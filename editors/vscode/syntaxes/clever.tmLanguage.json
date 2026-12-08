@@ -902,7 +902,7 @@
     "types": {
       "patterns": [
         {
-          "match": "\\b(?:U8|U16|U32|U64|U128|I8|I16|I32|I64|I128|Bool|Unit|F32|F64|FastF32|Array|Vec|Slice|Buf|Bytes|String|Map|Set|Option|Result|Secret|Io)\\b",
+          "match": "\\b(?:U8|U16|U32|U64|U128|I8|I16|I32|I64|I128|Bool|Unit|F32|F64|FastF32|Array|Vec|Slice|Buf|Bytes|String|Map|Set|Option|Result|Secret|Io|Texture2D|Texture2DF32|DepthTexture2D|Sampler|Float2|Float3|Float4|Int2|Int3|Int4|UInt2|UInt3|UInt4)\\b",
           "name": "support.type.builtin.clever"
         },
         {

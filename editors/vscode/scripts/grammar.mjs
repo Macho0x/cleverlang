@@ -54,7 +54,8 @@ export const contextual = {
 
 // ---- attributes (Lexer.lean `lexAttr`, Parser.lean `parseDecl`, statement attributes) ------
 export const attributes = ["hw", "align", "native", "limits", "budget", "sandbox", "derive", "noabort", "world",
-  "consensus", "symbol", "unroll", "rolled", "cold", "inline", "musttail"];
+  "consensus", "symbol", "unroll", "rolled", "cold", "inline", "musttail",
+  "gpu", "vertex", "fragment", "compute", "location", "builtin", "binding", "shared", "workgroup_size"];
 
 // ---- literal suffixes (Lexer.lean `suffixOf?`, `floatAt?`) --------------------------------
 export const intSuffixes = ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128"];
@@ -63,7 +64,8 @@ export const floatSuffixes = ["f32", "f64"];
 // ---- built-in type names (contextual: they lex as identifiers) -----------------------------
 export const builtinTypes = ["U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128",
   "Bool", "Unit", "F32", "F64", "FastF32", "Array", "Vec", "Slice", "Buf", "Bytes", "String",
-  "Map", "Set", "Option", "Result", "Secret", "Io"];
+  "Map", "Set", "Option", "Result", "Secret", "Io", "Texture2D", "Texture2DF32", "DepthTexture2D", "Sampler",
+  "Float2", "Float3", "Float4", "Int2", "Int3", "Int4", "UInt2", "UInt3", "UInt4"];
 
 // ---- operators (Lexer.lean `operators`, longest first) -------------------------------------
 export const operators = {

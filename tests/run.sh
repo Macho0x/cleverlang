@@ -415,6 +415,10 @@ python3 tests/proof/cache.py --lean | tail -n 1
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
 python3 tools/perf_expect.py --kinds static,count
 
+@@ GPU graphics stages, workgroup memory, and binding reflection
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
+python3 tests/gpu/stages.py
+
 @@ JS target: typed API, w32 legalization in the interpreter, clever wgsl (SPEC-v3 §11)
 inputs: tests/js/ tests/cases/ examples/
 tests/js/run.sh

@@ -1,3 +1,5 @@
+import Clever.Gpu.Check
+import Clever.Backend.GpuReflection
 import Clever.Toolchain
 import Clever.Syntax.Parser
 import Clever.Syntax.Tests
@@ -671,6 +673,7 @@ def checkAstStaged {m : Type → Type} [Monad m]
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
+  let (ast, shaders) ← stage "shader" fun _ => Gpu.elaborate ast
   let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script
   stage "kernel" fun _ => Core.Kernel.check core
   -- SPEC-v3 §6.13: a branch hint outside compiled code says nothing
@@ -717,7 +720,7 @@ def checkAstStaged {m : Type → Type} [Monad m]
         Core.ParOutline.run (Core.ParOutline.sequential beforeOutline) >>= Core.ParOutline.runGenerics
     else pure core
   -- comptime functions (SPEC-v3 §7.3) have been checked and run; nothing after this sees them
-  pure ({ core with funcs := core.funcs.filter (!·.comptime) }, ix)
+  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders }, ix)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
@@ -1089,11 +1092,19 @@ def compileMetalParts (src : String) (optimize : Bool := true)
   pure (← Backend.C.emitC host, ks)
 
 /-- `clever metal --msl`: the MSL text of every kernel, in source order. -/
-def compileMSL (src : String) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) : Except String String := do
+def compileMSLParts (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
   let core ← frontend src
   let (_, ks) ← buildMetal core optimize proven
-  pure ("\n".intercalate (ks.map (·.2)))
+  let source := Gpu.emit .metal core.shaders
+  let shaders := (if source.isEmpty then [] else [source]) ++ ks.map (·.2)
+  let manifest := if reflect then Backend.GpuReflection.manifest .metal core.shaders
+    (ks.map (Backend.GpuReflection.metalKernel ·.1)) else ""
+  return ("\n".intercalate shaders, manifest)
+
+def compileMSL (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) : Except String String :=
+  (·.1) <$> compileMSLParts src optimize proven
 
 /-- The CUDA build of a checked program: the host module (with every `par(gpu) for` replaced
 by a call to its `clever_cuda_*` launch stub) and each kernel paired with its NVRTC-ready
@@ -1254,11 +1265,20 @@ def buildWGSL (core : Core.Program) (optimize : Bool := true)
 
 /-- `clever wgsl` (SPEC-v3 §5.8): compile every `par(gpu) for` and `kernel fun` of `src` to
 WebGPU WGSL 1.0 (32-bit limbs). -/
-def compileWGSL (src : String) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) : Except String String := do
+def compileWGSLParts (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
   let core ← frontend src
-  let wks ← buildWGSL core optimize proven
-  Backend.WGSL.emitWGSLKernels wks
+  let source := Gpu.emit .wgsl core.shaders
+  let ks := Backend.WGSL.nameKernels (← buildWGSL core optimize proven) (!source.isEmpty)
+  let legacy ← if ks.isEmpty && core.shaders.funcs.any (·.stage != .helper) then pure ""
+    else Backend.WGSL.emitNamedKernels ks
+  let manifest := if reflect then Backend.GpuReflection.manifest .wgsl core.shaders
+    (ks.map Backend.GpuReflection.wgslKernel) else ""
+  return (source ++ legacy, manifest)
+
+def compileWGSL (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) : Except String String :=
+  (·.1) <$> compileWGSLParts src optimize proven
 
 /-- `frontend` for the Lean model: the same checks, and every parallel `let` in its
 sequential reading (`ParOutline.sequential`, SPEC-v3 §10.4) instead of outlined. -/

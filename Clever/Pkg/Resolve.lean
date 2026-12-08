@@ -589,7 +589,8 @@ those whose text `keepEnsures` accepts. -/
 def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
     (keepEnsures : String → Bool := fun _ => false) : R FunDecl := do
   let tenv := env.bind ("This" :: f.tparams.map (·.2))
-  let inner := { tenv.bind (f.params.map (·.name)) with
+  let localNames := f.params.map (·.name) ++ f.sharedVars.map (·.name)
+  let inner := { tenv.bind localNames with
                  inThis := env.inThis || (match f.params with | p :: _ => p.name == "this" | [] => false) }
   let ens := inner.bind ["result", "old"]
   let params ← f.params.mapM tenv.param

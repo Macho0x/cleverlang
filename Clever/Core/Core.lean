@@ -1,4 +1,4 @@
-import Clever.Syntax.Token
+import Clever.Gpu.IR
 import Clever.Core.Types
 import Clever.Prim
 
@@ -885,6 +885,7 @@ structure NetPolicy where
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
+  shaders : Gpu.Module := {}
   /-- Warnings of the front end, `LINE:COL: warning: …` (`clever check` and `clever c` print
   them; they never fail a build). -/
   warnings : List String := []

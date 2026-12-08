@@ -1340,7 +1340,19 @@ partial def parseWhile : P Stmt := do
 
 end
 
-def parseParam : P Param := do
+def parseGpuAttr : P Gpu.Attr := do
+  let t ← peek
+  match t.tok with
+  | .attr "builtin" (some n) => bump_; return .builtin n
+  | .attr kind arg =>
+    unless kind == "location" || kind == "binding" do failAt t.pos s!"unexpected GPU attribute `@{kind}`"
+    let some n := arg.bind String.toNat? | failAt t.pos s!"`@{kind}` needs an unsigned index"
+    bump_
+    return if kind == "location" then .location n else .binding n
+  | _ => return .plain
+
+def parseParam (shader := false) : P Param := do
+  let gpuAttr ← if shader then parseGpuAttr else pure .plain
   -- a receiver (SPEC-v3 §3.4): `this` (by value), `&this`, `&mut this`, of type `This`
   let t0 ← peek
   if t0.tok == .amp || t0.tok == .ident "this" then
@@ -1365,11 +1377,11 @@ def parseParam : P Param := do
       failAt t.pos (recvParensHint mode rt rest ret fOnce)
   -- `name: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
-  return { pos := p, name, mode, ty, default }
+  return { pos := p, name, mode, ty, default, gpuAttr }
 
-def parseParams : P (List Param) := do
+def parseParams (shader := false) : P (List Param) := do
   expect_ .lparen "`(` and the parameter list"
-  withNl true (commaList .rparen parseParam)
+  withNl true (commaList .rparen (parseParam shader))
 
 /-- `(this | &this | &mut this [, params])`: the parameters of an extension function or a
 capability member over type `recv` (SPEC-v3 §4.4). -/
@@ -1407,7 +1419,8 @@ def parseConst : P ConstDecl := do
   let value ← parseExpr
   return { pos := t.pos, name, ty, value }
 
-def parseField : P FieldDecl := do
+def parseField (allowStageIO := false) : P FieldDecl := do
+  let gpuAttr ← if allowStageIO then parseGpuAttr else pure .plain
   -- `private val f: T` (SPEC-v3 §8.1, "Private fields")
   let priv ← match (← peek).tok with
     | .ident "private" => do bump_; pure true
@@ -1424,7 +1437,7 @@ def parseField : P FieldDecl := do
   let ty ← parseType
   -- `val f: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
-  return { pos := t.pos, name, ty, mutable, default, priv }
+  return { pos := t.pos, name, ty, mutable, default, priv, gpuAttr }
 
 /-- `<A, B>` after the name of a `data` or `enum` (SPEC-v3 §3.2), if present. -/
 def parseTypeParams : P (List (Pos × String)) := do
@@ -1476,7 +1489,7 @@ Contract clauses (`requires e`, `ensures e [proof by ...]`, v1 §6) sit between 
 and the body, one per line. -/
 def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
     (recv : Option String := none) (inTrait : Bool := false)
-    (implRecvTy : Option TypeExpr := none) : P FunDecl := do
+    (implRecvTy : Option TypeExpr := none) (gpuStage : Option Gpu.Stage := none) : P FunDecl := do
   let after := if isExport then "after `export`" else if isExtern then "after `extern`"
     else if isInline then "after `inline`" else ""
   expect_ (.kw .fun) s!"`fun` {after}"
@@ -1520,7 +1533,7 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       pure (name ++ "$" ++ m, ← parseRecvParams np name recvTy)
     else match recv with
       | some r => pure (name, ← parseRecvParams np r implRecvTy)
-      | none => pure (name, ← parseParams)
+      | none => pure (name, ← parseParams gpuStage.isSome)
   -- the result type may start the next line (`fun f(...)\n    : (U64, Bool) {`)
   let (rt, rk) ← peekPastNl
   let ret ← if rt.tok == .colon then do jumpTo (rk + 1); some <$> parseType else pure none
@@ -1598,6 +1611,7 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
              decreases := dec, decreasesPos := decPos, tparams, bounds, traitReq := true }
   let outerInvs := (← get).loopInvs
   modify fun s => { s with loopInvs := #[] }
+  let mut sharedVars : List Param := []
   let body ← match n.tok with
     | .assign =>
       jumpTo (j + 1)
@@ -1606,14 +1620,25 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       pure (FunBody.expr e)
     | .lbrace =>
       jumpTo j
-      let (p, ss) ← parseBlock
-      pure (FunBody.block p ss)
+      let ob ← expect .lbrace "`{`"
+      skipSeps
+      while (← peekTok) == .attr "shared" none do
+        let attr ← bump
+        unless gpuStage == some .compute do failAt attr.pos "`@shared` requires a compute entry point"
+        expect_ (.kw .var) "`var` after `@shared`"
+        let (pos, name) ← expectIdent "a workgroup array name"
+        expect_ .colon "a type for the workgroup array"
+        let ty ← parseType
+        sharedVars := sharedVars ++ [{ pos, name, ty }]
+        unless (← peekTok) matches .semi | .newline | .rbrace do expected "a newline after the shared array"
+        skipSeps
+      pure (FunBody.block ob.pos (← parseStmtsUntilClose ob.pos))
     | _ => failAt n.pos s!"expected `=` or `{"{"}` to start the body of `{name}`, got \
         {n.tok.describe}"
   let loopInvs := (← get).loopInvs.toList
   modify fun s => { s with loopInvs := outerInvs }
   return { pos := start, name, params, ret, body, isExport, isExtern, isInline, requires, ensures,
-           decreases := dec, decreasesPos := decPos, tparams, bounds, loopInvs }
+           decreases := dec, decreasesPos := decPos, tparams, bounds, loopInvs, gpuStage, sharedVars }
 
 /-- One method of an inherent `impl Head { .. }` block: `fun`, `inline fun`, `partial fun`,
 `unsafe [partial] fun`, `suspend fun`, `const fun`, `comptime [partial] fun`, or
@@ -1698,7 +1723,7 @@ def parseData : P DataDecl := do
   let (_, name) ← expectIdent "a record name after `data`"
   let tparams ← parseTypeParams
   expect_ .lparen s!"`(` and the field list (`data {name}(val f: T, ...)`)"
-  let fields ← withNl true (commaList .rparen parseField)
+  let fields ← withNl true (commaList .rparen (parseField true))
   -- `: Tr by f, Tr2 by f` (SPEC-v3 §3.4): delegation to the single field
   let mut delegates : List (Pos × String × String) := []
   if (← peekTok) == .colon then
@@ -1828,6 +1853,13 @@ def parseInstance : P InstanceDecl := do
   expect_ .lparen s!"`(` and the arguments of module `{module}`"
   let args ← withNl true (commaList .rparen parseExpr)
   return { pos := t.pos, name, modulePos := mp, module, args }
+
+private def workgroupDims (p : Pos) (arg : Option String) : P (List Nat) := do
+  let some a := arg | failAt p "`@workgroup_size` needs one to three dimensions"
+  let some dims := (a.splitOn ",").mapM (fun n => n.trimAscii.toString.toNat?)
+    | failAt p "invalid workgroup dimension"
+  if dims.isEmpty || dims.length > 3 || dims.contains 0 then failAt p "expected one to three positive workgroup dimensions"
+  return dims
 
 partial def parseDecl : P Decl := do
   let t ← peek
@@ -2043,6 +2075,35 @@ partial def parseDecl : P Decl := do
     match (tokAt s (s.i + 1)).tok with
     | .strLit .. => return .law (← parseTest)
     | _ => expected "a declaration (`test` starts a test only before its name, `test \"name\" { .. }`)"
+  | .attr "workgroup_size" arg =>
+    let dims ← workgroupDims t.pos arg
+    bump_
+    skipNls
+    match ← parseDecl with
+    | .func f =>
+      unless f.gpuStage == some .compute && f.workgroup.isEmpty do failAt t.pos "`@workgroup_size` applies once, before `@compute`"
+      return .func { f with workgroup := dims }
+    | _ => failAt t.pos "expected `@compute fun`"
+  | .attr "vertex" arg | .attr "fragment" arg | .attr "compute" arg | .attr "gpu" arg =>
+    if arg.isSome then failAt t.pos "shader stage attributes take no arguments"
+    let st := match t.tok with
+      | .attr "vertex" _ => Gpu.Stage.vertex | .attr "fragment" _ => .fragment
+      | .attr "compute" _ => .compute | _ => .helper
+    bump_
+    skipNls
+    if st == .helper && (← peekTok) == .kw .data then
+      let d ← parseData
+      unless d.members.isEmpty do failAt d.pos "shader records cannot declare methods"
+      return .data { d with gpu := true }
+    let dims ← match ← peekTok with
+      | .attr "workgroup_size" a => do
+        unless st == .compute do failAt t.pos "`@workgroup_size` requires a compute entry point"
+        let ns ← workgroupDims (← peek).pos a
+        bump_
+        skipNls
+        pure ns
+      | _ => pure []
+    return .func { (← parseFun t.pos false false (gpuStage := some st)) with workgroup := dims }
   | .attr "hw" arg =>
     -- `@hw("name")` on the next `fun` (v1 §8; accepted only in the prelude, see `Driver.parse`)
     bump_

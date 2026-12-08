@@ -36,7 +36,7 @@ clever lean F [-o Model.lean] [--calls CALLS]
                                with --calls, append an `#eval` per line `fn args...` of CALLS
                                that prints `>>> fn args...` and the call's `clever run` output
 clever js F [-o out.mjs]       emit an ES module (SPEC-v3 §11.2)
-clever wgsl F [-o out.wgsl]    emit WebGPU WGSL compute shaders (SPEC-v3 §5.8)
+clever wgsl F [-o out.wgsl]    emit WebGPU WGSL shaders (SPEC-v3 §5.8)
 clever ast F | core F | flow F [--target T]   debug dumps (Repr)
 clever expand F                the program's source: for a file of a package (SPEC-v3 §8.1), the
                                entry file and every other file of its build after a marker line
@@ -73,7 +73,7 @@ def usage : String :=
       [--env NAME=VALUE ...]                       its environment (nothing else is visible)
   clever lean F [-o Model.lean] [--calls CALLS]
   clever js F [-o out.mjs] [--no-opt] [--opt-off P1,P2,...]
-  clever wgsl F [-o out.wgsl] [--no-opt] [--use-proofs M]
+  clever wgsl F [-o out.wgsl] [--emit-reflection FILE] [--no-opt] [--use-proofs M]
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
   clever expand F
     --opt-off phases: inline, fold, facts, linear, promote, shadow, expand, sched (SPEC-v2 §7.2)"
@@ -150,7 +150,8 @@ def cmdCheck (file : String) : IO UInt32 :=
     match Driver.frontend src with
     | .ok core =>
       for w in Driver.frontWarnings file src core do IO.eprintln w
-      IO.println s!"ok: {core.funcs.length} functions, {core.laws.length} laws"
+      let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
+      IO.println s!"ok: {core.funcs.length} functions, {core.laws.length} laws{shaders}"
       return 0
     | .error e => reportError file e
 
@@ -456,6 +457,9 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     return 2
   let opts := o.flow tv
   let optimize := o.optimizes
+  if o.reflection.isSome && !["wgsl", "metal"].contains (pos.headD "") then
+    IO.eprintln "clever: --emit-reflection is available on wgsl and metal --msl"
+    return 2
   if o.verify && (useProofs.isNone || !["c", "wasm", "wasm-c", "js", "wgsl"].contains (pos.headD "")) then
     IO.eprintln "clever: --verify re-proves the manifest of `--use-proofs M` (clever c, wasm, wasm-c, js, wgsl)"
     return 2
@@ -560,8 +564,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       pure (match host.debugFile with
         | some f => Driver.withSourceMap js f
         | none => js)
-  | ["wgsl", file] => emitProven file out useProofs o.verify fun src proven =>
-      Driver.compileWGSL src optimize proven
+  | ["wgsl", file] => withSource file fun src => do
+      match ← provenOf file src useProofs o.verify with
+      | .error e => IO.eprintln e; return 1
+      | .ok proven =>
+        let shader := Driver.compileWGSLParts src optimize proven o.reflection.isSome
+        Cli.Metal.writeShader file out o.reflection shader
   | ["expand", file] => emitWith file out fun src => pure src
   | ["ast", file] => emitWith file out fun src => do
       return s!"{repr (← Driver.parse src)}\n"

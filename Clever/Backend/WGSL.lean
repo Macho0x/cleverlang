@@ -1421,19 +1421,26 @@ def emitOneKernel (kPrefix : String) (wk : WgslKernel) : Except String EmittedKe
     retArities := retArities.toList,
     useMulhi := st.useMulhi, useRot := st.useRot, useFloat := st.useFloat }
 
-/-- Assemble one or more `WgslKernel`s into a single valid WebGPU WGSL 1.0 shader module. -/
-def emitWGSLKernels (ks : List WgslKernel) : Except String String := do
+/-- Allocate entry point names once for emission and reflection. -/
+def nameKernels (ks : List WgslKernel) (hasShaders := false) : List WgslKernel := Id.run do
+  let mut used : List String := []
+  let mut out := #[]
+  for (wk, idx) in ks.zipIdx do
+    let raw := sanitizeWgsl wk.name
+    let base := if hasShaders && raw.startsWith "cs_" then "legacy_" ++ raw else raw
+    let mut n := base
+    for i in [:used.length + 1] do
+      if !used.contains n then break
+      n := s!"{base}_{idx + i}"
+    used := n :: used
+    out := out.push { wk with name := n }
+  return out.toList
+
+/-- Assemble named kernels into a single WGSL module. -/
+def emitNamedKernels (ks : List WgslKernel) : Except String String := do
   if ks.isEmpty then
     throw "WGSL backend: no GPU kernels (`par(gpu) for` or `kernel fun`) found in this program"
-  let mut emitted : List EmittedKernel := []
-  let mut usedNames : List String := []
-  for (wk, idx) in ks.zipIdx do
-    let baseName := sanitizeWgsl wk.name
-    let uniqueName := if usedNames.contains baseName then s!"{baseName}_{idx}" else baseName
-    usedNames := uniqueName :: usedNames
-    let wk' := { wk with name := uniqueName }
-    let kPrefix := s!"k{idx}"
-    emitted := emitted ++ [← emitOneKernel kPrefix wk']
+  let emitted ← ks.zipIdx.mapM fun (wk, idx) => emitOneKernel s!"k{idx}" wk
   let useMulhi := emitted.any (·.useMulhi)
   let useRot := emitted.any (·.useRot)
   let useFloat := emitted.any (·.useFloat)
@@ -1467,6 +1474,10 @@ def emitWGSLKernels (ks : List WgslKernel) : Except String String := do
   for e in emitted do
     parts := parts ++ e.bindings ++ [""] ++ e.funcs ++ e.entry ++ [""]
   pure ("\n".intercalate parts)
+
+def emitWGSLKernels (ks : List WgslKernel) : Except String String :=
+  emitNamedKernels (nameKernels ks)
+
 
 /-! ## Building `WgslKernel`s from `par(gpu) for` and `kernel fun` -/
 

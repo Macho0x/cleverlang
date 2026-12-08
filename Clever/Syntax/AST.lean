@@ -1,4 +1,4 @@
-import Clever.Syntax.Token
+import Clever.Gpu.IR
 
 /-!
 # Clever.Syntax.AST — surface syntax tree for Clever v0
@@ -317,6 +317,7 @@ structure Param where
   /-- `name: T = e` (SPEC-v3 §1.2): the default value, an expression over constants and
   earlier parameters; a call that does not give the argument evaluates it. -/
   default : Option Expr := none
+  gpuAttr : Gpu.Attr := .plain
   deriving Repr, BEq, Inhabited
 
 /-- A record field: `val name: T` (v0 only has `val` fields; `mutable` is reserved for `var`). -/
@@ -333,6 +334,7 @@ structure FieldDecl where
   /-- For a private field: the lines `[start, stop)` of the combined source that hold the
   declaring file, set by `Pkg.Resolve`; `none` in a source of one file (no other file). -/
   privLines : Option (Nat × Nat) := none
+  gpuAttr : Gpu.Attr := .plain
   deriving Repr, BEq, Inhabited
 
 /-- Function body forms. -/
@@ -407,6 +409,9 @@ structure FunDecl where
   isSuspend : Bool := false
   /-- `kernel fun` (SPEC-v3 §5.2): the body and its callees satisfy the GPU kernel profile. -/
   isKernel : Bool := false
+  gpuStage : Option Gpu.Stage := none
+  workgroup : List Nat := []
+  sharedVars : List Param := []
   /-- `comptime fun` (SPEC-v3 §7.3): exists only at compile time (constant initializers,
   array sizes, module arguments and other comptime functions call it); no backend and no
   Lean model sees it. -/
@@ -495,6 +500,7 @@ structure DerivedProofs where
 
 /-- `data Name(val f1: T1, val f2: T2)` -/
 structure DataDecl where
+  gpu : Bool := false
   pos    : Pos
   name   : String
   fields : List FieldDecl
