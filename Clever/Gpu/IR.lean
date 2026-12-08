@@ -21,6 +21,7 @@ inductive Scalar where
 
 inductive Ty where
   | unit | bool | num (scalar : Scalar) (lanes : Nat)
+  | accel | rayQuery
   | record (name : String) | texture (depth : Bool) | sampler | array (elem : Ty) (count : Nat)
   deriving Repr, BEq, Inhabited
 
@@ -33,7 +34,7 @@ inductive Call where
   deriving Repr, BEq, Inhabited
 
 inductive Expr where
-  | literal (text : String) | var (name : String)
+  | literal (text : String) (ty : Ty) (bits : Nat) | var (name : String)
   | unary (op : String) (arg : Expr) | binary (op : String) (lhs rhs : Expr)
   | call (fn : Call) (args : List Expr) | field (base : Expr) (name : String) (swizzle : Bool)
   | index (base idx : Expr)
@@ -78,5 +79,37 @@ structure Module where
   records : List Record := []
   funcs : List Func := []
   deriving Repr, BEq, Inhabited
+
+/-- Shared host buffer ABI. A three-lane vector occupies its full 16-byte slot. -/
+def numericBytes (lanes : Nat) := (if lanes == 3 then 4 else lanes) * 4
+
+structure Layout where
+  size : Nat
+  alignment : Nat
+  offsets : List Nat
+  deriving Inhabited
+
+def Record.layout (r : Record) : Layout := Id.run do
+  let roundUp (n a : Nat) := (n + a - 1) / a * a
+  let mut offset := 0
+  let mut align := 1
+  let mut offsets := #[]
+  for f in r.fields do
+    if let .num _ lanes := f.ty then
+      let bytes := numericBytes lanes
+      offset := roundUp offset bytes
+      align := max align bytes
+      offsets := offsets.push offset
+      offset := offset + bytes
+  return ⟨roundUp offset align, align, offsets.toList⟩
+
+def Module.byteSize (m : Module) : Ty → Nat
+  | .num _ n => numericBytes n
+  | .record n => ((m.records.find? (·.name == n)).map (·.layout.size)).getD 0
+  | .array t n => m.byteSize t * n
+  | _ => 0
+
+def Module.usesRayQuery (m : Module) : Bool :=
+  m.funcs.any fun f => f.params.any (·.ty == .accel) || f.intrinsics.contains "rayQueryTrace"
 
 end Clever.Gpu

@@ -32,6 +32,7 @@ import Clever.Backend.WasmDirect
 import Clever.Backend.WasmSound
 import Clever.Backend.LeanModel
 import Clever.Backend.WGSL
+import Clever.Backend.SPIRV
 import Clever.Backend.Js
 import Clever.Backend.Metal
 import Clever.Backend.Cuda
@@ -1236,6 +1237,12 @@ def withSourceMap (js file : String) : String := Id.run do
   return js ++ (if js.endsWith "\n" then "" else "\n") ++
     s!"//# sourceMappingURL=data:application/json;base64,{base64 map}\n"
 
+/-- Compile the explicit GPU stages of a checked module into a Vulkan shader module. -/
+def compileSPIRV (src : String) (reflect := false) : Except String (ByteArray × String) := do
+  let shaders := (← frontend src).shaders
+  let bytes ← Backend.SPIRV.emit shaders
+  return (bytes, if reflect then Backend.GpuReflection.manifest .spirv shaders [] else "")
+
 /-- Build all WGSL kernels of a checked program (`par(gpu) for` loops AND `kernel fun`
 declarations), each optimized and legalized via `Flow.Legalize.legalize .w32` (32-bit limbs). -/
 def buildWGSL (core : Core.Program) (optimize : Bool := true)
@@ -1268,6 +1275,7 @@ WebGPU WGSL 1.0 (32-bit limbs). -/
 def compileWGSLParts (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
   let core ← frontend src
+  if core.shaders.usesRayQuery then throw "WebGPU WGSL does not support hardware ray queries; use spirv or metal --msl"
   let source := Gpu.emit .wgsl core.shaders
   let ks := Backend.WGSL.nameKernels (← buildWGSL core optimize proven) (!source.isEmpty)
   let legacy ← if ks.isEmpty && core.shaders.funcs.any (·.stage != .helper) then pure ""

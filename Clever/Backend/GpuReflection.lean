@@ -14,28 +14,6 @@ private def fieldJson (f : Field) : Json :=
     match f.attr with
     | .location i => [("location", toJson i)] | .builtin n => [("builtin", toJson n)] | _ => [])
 
-private def alignTo (n a : Nat) := (n + a - 1) / a * a
-
-private def recordLayout (r : Record) : Nat × Nat × List Json := Id.run do
-  let mut offset := 0
-  let mut align := 1
-  let mut fields := #[]
-  for f in r.fields do
-    if let .num _ lanes := f.ty then
-      let bytes := if lanes == 3 then 16 else lanes * 4
-      offset := alignTo offset bytes
-      align := max align bytes
-      let field := (fieldJson f).setObjVal! "emittedName" (toJson (fieldName f.name))
-      fields := fields.push (field.setObjVal! "offset" (toJson offset))
-      offset := offset + bytes
-  return (alignTo offset align, align, fields.toList)
-
-private def byteSize (m : Gpu.Module) : Ty → Nat
-  | .num _ n => (if n == 3 then 4 else n) * 4
-  | .record n => ((m.records.find? (·.name == n)).map (recordLayout · |>.1)).getD 0
-  | .array t n => byteSize m t * n
-  | _ => 0
-
 private def binding (i : Nat) (name kind access : String) := Json.mkObj [
   ("binding", toJson i), ("name", toJson name), ("kind", toJson kind), ("access", toJson access)]
 
@@ -49,14 +27,14 @@ private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
     if let .binding i := a.attr then
       let b := binding i a.name (bindingKind a.ty) (if a.writable then "read_write" else "read")
       let mut b := b.setObjVal! "type" (toJson (typeName .wgsl a.ty))
-      if bindingKind a.ty == "buffer" then b := b.setObjVal! "minBindingSize" (toJson (byteSize m a.ty))
-      if let .array el _ := a.ty then b := b.setObjVal! "arrayStride" (toJson (byteSize m el))
+      if bindingKind a.ty == "buffer" then b := b.setObjVal! "minBindingSize" (toJson (m.byteSize a.ty))
+      if let .array el _ := a.ty then b := b.setObjVal! "arrayStride" (toJson (m.byteSize el))
       bs := bs.push b
   let d := entry (entryName f) f.stage.name (if f.stage == .compute then some f.workgroup else none) bs.toList
   let d := d.setObjVal! "sourceName" (toJson f.name)
   let d := d.setObjVal! "inputs" (toJson ((inputs m f).map fieldJson))
   let d := d.setObjVal! "outputs" (toJson ((outputs m f).map fieldJson))
-  return d.setObjVal! "workgroupStorageBytes" (toJson ((f.sharedVars.map (byteSize m ·.ty)).sum))
+  return d.setObjVal! "workgroupStorageBytes" (toJson ((f.sharedVars.map (m.byteSize ·.ty)).sum))
 
 /-- Legacy WGSL buffers use group zero, with the optional return, params, and trap
 bindings immediately after the source buffers, as in `WGSL.emitOneKernel`. -/
@@ -82,16 +60,31 @@ def metalKernel (k : Flow.GpuKernel.Kernel) : Json := Id.run do
                binding (bs.length + 1) "clv_trap" "buffer" "read_write"]
   return entry k.name "compute" none bs
 
-def manifest (target : Gpu.Target) (m : Gpu.Module) (legacy : List Json) : String :=
+inductive Target where
+  | metal | wgsl | spirv
+  deriving BEq
+
+def manifest (target : Target) (m : Gpu.Module) (legacy : List Json) : String :=
   let records := m.records.map fun r =>
-    let (size, align, fields) := recordLayout r
+    let layout := r.layout
+    let fields := (r.fields.zip layout.offsets).map fun (f, off) =>
+      ((fieldJson f).setObjVal! "emittedName" (toJson (fieldName f.name))).setObjVal! "offset" (toJson off)
     Json.mkObj [("name", toJson r.name), ("type", toJson (typeName .wgsl (.record r.name))),
-      ("size", toJson size), ("alignment", toJson align), ("fields", toJson fields)]
+      ("size", toJson layout.size), ("alignment", toJson layout.alignment), ("fields", toJson fields)]
   let entries := (m.funcs.filter (·.stage != .helper)).map (shaderEntry m) ++ legacy
-  let obj := Json.mkObj [("version", 1), ("target", if target == .metal then "msl" else "wgsl"),
+  let obj := Json.mkObj [("version", 1), ("target", match target with | .metal => "msl" | .wgsl => "wgsl" | .spirv => "spirv"),
     ("structs", toJson records), ("entryPoints", toJson entries)]
-  let features : List String := if m.funcs.any (·.intrinsics.contains "simdShuffle") then ["subgroups"] else []
-  let obj := if target == .wgsl then (obj.setObjVal! "bindGroup" 0).setObjVal! "requiredFeatures" (toJson features) else obj
+  let obj := match target with
+    | .wgsl =>
+      let features : List String := if m.funcs.any (·.intrinsics.contains "simdShuffle") then ["subgroups"] else []
+      (obj.setObjVal! "bindGroup" 0).setObjVal! "requiredFeatures" (toJson features)
+    | .metal => if m.usesRayQuery then obj.setObjVal! "requiresRaytracing" true else obj
+    | .spirv =>
+      let obj := (obj.setObjVal! "descriptorSet" 0).setObjVal! "spirvVersion" "1.5"
+      let exts : List String := if m.usesRayQuery then
+        ["VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_KHR_ray_query"] else []
+      let features : List String := if m.usesRayQuery then ["accelerationStructure", "rayQuery"] else []
+      (obj.setObjVal! "requiredExtensions" (toJson exts)).setObjVal! "requiredFeatures" (toJson features)
   obj.pretty ++ "\n"
 
 end Clever.Backend.GpuReflection

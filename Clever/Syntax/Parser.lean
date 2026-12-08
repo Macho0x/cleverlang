@@ -2075,6 +2075,17 @@ partial def parseDecl : P Decl := do
     match (tokAt s (s.i + 1)).tok with
     | .strLit .. => return .law (← parseTest)
     | _ => expected "a declaration (`test` starts a test only before its name, `test \"name\" { .. }`)"
+  | .attr "ray" arg =>
+    if arg.isSome then failAt t.pos "`@ray` takes no arguments"
+    bump_
+    skipNls
+    if (← peekTok) == .kw .fun then return .func (← parseFun t.pos false false (gpuStage := some .compute))
+    match ← parseDecl with
+    | .func f =>
+      unless [some Gpu.Stage.compute, some .fragment, some .vertex].contains f.gpuStage do
+        failAt t.pos "`@ray` requires a GPU entry point"
+      return .func f
+    | _ => failAt t.pos "expected a ray-query entry point"
   | .attr "workgroup_size" arg =>
     let dims ← workgroupDims t.pos arg
     bump_

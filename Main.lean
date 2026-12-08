@@ -36,6 +36,7 @@ clever lean F [-o Model.lean] [--calls CALLS]
                                with --calls, append an `#eval` per line `fn args...` of CALLS
                                that prints `>>> fn args...` and the call's `clever run` output
 clever js F [-o out.mjs]       emit an ES module (SPEC-v3 §11.2)
+clever spirv F -o out.spv      emit a native SPIR-V 1.5 shader module for Vulkan
 clever wgsl F [-o out.wgsl]    emit WebGPU WGSL shaders (SPEC-v3 §5.8)
 clever ast F | core F | flow F [--target T]   debug dumps (Repr)
 clever expand F                the program's source: for a file of a package (SPEC-v3 §8.1), the
@@ -73,6 +74,7 @@ def usage : String :=
       [--env NAME=VALUE ...]                       its environment (nothing else is visible)
   clever lean F [-o Model.lean] [--calls CALLS]
   clever js F [-o out.mjs] [--no-opt] [--opt-off P1,P2,...]
+  clever spirv F -o out.spv [--emit-reflection FILE]
   clever wgsl F [-o out.wgsl] [--emit-reflection FILE] [--no-opt] [--use-proofs M]
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
   clever expand F
@@ -457,8 +459,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     return 2
   let opts := o.flow tv
   let optimize := o.optimizes
-  if o.reflection.isSome && !["wgsl", "metal"].contains (pos.headD "") then
-    IO.eprintln "clever: --emit-reflection is available on wgsl and metal --msl"
+  if o.reflection.isSome && !["wgsl", "metal", "spirv"].contains (pos.headD "") then
+    IO.eprintln "clever: --emit-reflection is available on spirv, wgsl and metal --msl"
     return 2
   if o.verify && (useProofs.isNone || !["c", "wasm", "wasm-c", "js", "wgsl"].contains (pos.headD "")) then
     IO.eprintln "clever: --verify re-proves the manifest of `--use-proofs M` (clever c, wasm, wasm-c, js, wgsl)"
@@ -564,6 +566,17 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       pure (match host.debugFile with
         | some f => Driver.withSourceMap js f
         | none => js)
+  | ["spirv", file] => withSource file fun src => do
+      let some p := out | IO.eprintln "clever spirv requires -o FILE"; return 2
+      if some p == o.reflection then
+        IO.eprintln "SPIR-V and reflection need distinct output paths"
+        return 2
+      match Driver.compileSPIRV src o.reflection.isSome with
+      | .error e => IO.eprintln (Driver.formatError file e); return 1
+      | .ok (bytes, manifest) =>
+        IO.FS.writeBinFile p bytes
+        if let some path := o.reflection then IO.FS.writeFile path manifest
+        return 0
   | ["wgsl", file] => withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1

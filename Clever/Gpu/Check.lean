@@ -23,6 +23,8 @@ def resolveTy (records : List String) (t : Syntax.TypeExpr) : Check Ty := do
     | "I32" => return i32
     | "Bool" => return .bool
     | "Unit" => return .unit
+    | "AccelStruct" => return .accel
+    | "RayQuery" => return .rayQuery
     | "Sampler" => return .sampler
     | "Texture2DF32" => return .texture false
     | "DepthTexture2D" => return .texture true
@@ -71,7 +73,7 @@ private def checkInterface (rs : List Record) (p : Pos) (f : Func) : Check Unit 
   for a in f.params do
     match f.stage, a.attr with
     | .helper, .plain =>
-      unless a.ty.value || (a.ty matches .texture _ | .sampler) do error p "unsupported helper parameter type"
+      unless a.ty.value || (a.ty matches .texture _ | .sampler | .accel) do error p "unsupported helper parameter type"
     | .helper, _ => error p "helper parameters cannot have interface attributes"
     | _, .binding n =>
       if binds.contains n then error p s!"duplicate @binding({n})"
@@ -117,8 +119,8 @@ private def signature (rs : List Record) (d : Syntax.FunDecl) : Check Func := do
     | .binding n, _ =>
       if n ≥ 31 then error a.pos "binding index exceeds the portable Metal range"
       match ty with
-      | .texture .. | .sampler =>
-        unless a.mode == .own do error a.pos "pass texture and sampler handles by value"
+      | .texture .. | .sampler | .accel =>
+        unless a.mode == .own do error a.pos "pass shader resource handles by value"
         if ty == .sampler && n ≥ 16 then error a.pos "Metal sampler index must be below 16"
       | .array el _ =>
         unless a.mode != .own && (el.numeric || (el matches .record _)) do error a.pos "buffer parameters borrow arrays of numeric values or records"
@@ -155,17 +157,28 @@ private structure Context where
   locals : List Local
   result : Ty
   divergent : Bool := false
+  lastQuery : Option String := none
 
 private structure Uses where
   intrinsics : List String := []
   callees : List String := []
   conditional : List (Pos × String) := []
+  queryCount : Nat := 0
 
 private abbrev M := StateT Uses Check
 private abbrev Value := Ty × Expr
 
+private def committedType? : String → Option Ty
+  | "rayQueryCommittedHit" => some .bool
+  | "rayQueryCommittedT" => some f32
+  | "rayQueryCommittedInstanceId" | "rayQueryCommittedPrimId" => some u32
+  | "rayQueryCommittedBary" => some (.num .f32 2)
+  | _ => none
+
 private def mathType (p : Pos) (n : String) (ts : List Ty) : Check Ty := do
   match n, ts with
+  | "rayQueryTrace", [.accel, .num .f32 3, .num .f32 1, .num .f32 3, .num .f32 1] => return .rayQuery
+  | _, [.rayQuery] => if let some t := committedType? n then return t
   | "workgroupBarrier", [] => return .unit
   | "simdShuffle", [t, lane] => if t.numeric && lane == u32 then return t
   | "texSample", [.texture d, .sampler, .num .f32 2] => return if d then f32 else .num .f32 4
@@ -199,8 +212,8 @@ private def binary (p : Pos) (op : Syntax.BinOp) (a b : Value) : Check Value := 
   | .and | .or => if x == .bool && y == .bool then return ans .bool
   | .shl | .shr =>
     if x == u32 && y == u32 then
-      if let .literal v := r then
-        if ((v.dropEnd 1).toString.toNat?).any (· < 32) then return ans x
+      if let .literal _ _ bits := r then
+        if bits < 32 then return ans x
   | .band | .bor | .bxor => if x == y && x == u32 then return ans x
   | _ => pure ()
   error p s!"unsupported operands for `{op.toString}` (unsigned arithmetic uses +%, -%, *%)"
@@ -220,20 +233,21 @@ private def constructor (c : Context) (p : Pos) (t : Ty) (vs : List Value) : Che
 
 /-- Print short source decimals directly. Very small or large values use scientific
 notation. Range-check before producing a target literal, including enormous exponents. -/
-private def floatLiteral (p : Pos) (m : Nat) (k : Int) : Check String := do
-  if m == 0 then return "0.0f"
+private def floatLiteral (p : Pos) (m : Nat) (k : Int) : Check Expr := do
+  let zero := Expr.literal "0.0f" f32 0
+  if m == 0 then return zero
   let digits := toString m
   let point := (digits.length : Int) + k
   if point > 39 then error p "literal exceeds finite F32 range"
-  if point < -45 then return "0.0f"
+  if point < -45 then return zero
   let bits := SoftFloat.ofDecimal SoftFloat.f32 false m k
   if bits == SoftFloat.f32.inf false then error p "literal exceeds finite F32 range"
-  if bits == 0 then return "0.0f"
-  if k == 0 then return digits ++ ".0f"
-  if k < 0 && point > 0 then return s!"{digits.take point.toNat}.{digits.drop point.toNat}f"
-  if point ≤ 0 && point ≥ -5 then
-    return "0." ++ String.ofList (List.replicate (-point).toNat '0') ++ digits ++ "f"
-  return s!"{m}.0e{k}f"
+  if bits == 0 then return zero
+  let text := if k == 0 then digits ++ ".0f"
+    else if k < 0 && point > 0 then s!"{digits.take point.toNat}.{digits.drop point.toNat}f"
+    else if point ≤ 0 && point ≥ -5 then "0." ++ String.ofList (List.replicate (-point).toNat '0') ++ digits ++ "f"
+    else s!"{m}.0e{k}f"
+  return .literal text f32 bits
 
 private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
   match e with
@@ -242,12 +256,13 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
     return (l.ty, .var n)
   | .floatLit p m k bits =>
     unless bits.getD 32 == 32 do error p "shader literals must be F32"
-    return (f32, .literal (← floatLiteral p m k))
+    return (f32, ← floatLiteral p m k)
   | .intLit p n suffix =>
     let s := suffix.getD .u32
     unless (s == .u32 && n < 2^32) || (s == .i32 && n < 2^31) do error p "expected a 32-bit integer literal"
-    return (if s.signed then i32 else u32, .literal (toString n ++ (if s.signed then "" else "u")))
-  | .boolLit _ b => return (.bool, .literal (toString b))
+    let t := if s.signed then i32 else u32
+    return (t, .literal (toString n ++ (if s.signed then "" else "u")) t n)
+  | .boolLit _ b => return (.bool, .literal (toString b) .bool b.toNat)
   | .unary p op arg =>
     let (t, a) ← expr c arg
     if op == .neg && t.floating then return (t, .unary "-" a)
@@ -275,19 +290,25 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
     if let .intLit _ n _ := idx then
       if n ≥ count then error p "array index out of bounds"
       return (el, .index a i)
-    return (el, .index a (.call (.intrinsic "min") [i, .literal s!"{count - 1}u"]))
+    return (el, .index a (.call (.intrinsic "min") [i, .literal s!"{count - 1}u" u32 (count - 1)]))
   | .vecCons p lane n none args =>
     let t ← resolveTy [] (.app p "Vec" [lane, n])
     if args.any (·.name.isSome) then error p "expected positional vector components"
     constructor c p t (← args.mapM fun a => expr c a.value)
   | .call p n args =>
     if args.any (·.name.isSome) then error p "expected positional shader arguments"
-    let vs ← args.mapM fun a => expr c a.value
+    let helper := c.funcs.find? (·.name == n)
+    let implicitQuery := args.isEmpty && helper.isNone && (committedType? n).isSome &&
+      !c.records.any (·.name == n)
+    let vs ← if implicitQuery then do
+        let some q := c.lastQuery | error p "no preceding ray query in this scope"
+        pure [(Ty.rayQuery, Expr.var q)]
+      else args.mapM fun a => expr c a.value
     let ts := vs.map Prod.fst
     let as_ := vs.map Prod.snd
     if let .ok t := resolveTy (c.records.map (·.name)) (.named p n) then return ← constructor c p t vs
     if c.divergent then modify fun s => { s with conditional := (p, n) :: s.conditional }
-    if let some f := c.funcs.find? (·.name == n) then
+    if let some f := helper then
       unless f.stage == .helper && f.params.map (·.ty) == ts do error p s!"invalid call to shader function `{n}`"
       modify fun s => { s with callees := n :: s.callees }
       return (f.result, .call (.helper n) as_)
@@ -313,7 +334,11 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
     match s with
     | .valDecl p n ty init | .varDecl p n ty init =>
       let (t, a) ← expr c init
-      unless t.value do error p "expected a shader value"
+      if t == .rayQuery then
+        unless (a matches .call (.intrinsic "rayQueryTrace") _) && (s matches .valDecl ..) do
+          error p "RayQuery must be an immutable local initialized by rayQueryTrace"
+        c := { c with lastQuery := some n }
+      else unless t.value do error p "expected a shader value"
       if let some ann := ty then
         unless t == (← resolveTy (c.records.map (·.name)) ann) do error p "local type mismatch"
       let mutVar := s matches .varDecl ..
@@ -354,8 +379,15 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
         unless last && t == c.result && t != .unit do error p "shader return type mismatch or non-final return"
         body := body.push (.ret (some a))
       else
-        unless t == .unit do error p "unused shader value"
-        body := body.push (.eval a)
+        if t == .rayQuery && (a matches .call (.intrinsic "rayQueryTrace") _) then
+          let id := (← get).queryCount
+          modify fun uses => { uses with queryCount := id + 1 }
+          let n := s!"$query{id}"
+          c := { c with lastQuery := some n }
+          body := body.push (.decl n .rayQuery false a)
+        else
+          unless t == .unit do error p "unused shader value"
+          body := body.push (.eval a)
     | _ => error s.pos "statement outside the shader profile"
   if top && c.result != .unit && !(body.back?.any (· matches .ret _)) then
     error (ss.getLast?.map (·.pos) |>.getD {}) "missing shader result"
@@ -403,7 +435,7 @@ def elaborate (ast : Syntax.Program) : Check (Syntax.Program × Module) := do
       | .block _ ss => pure ss
       | .expr e => pure [Syntax.Stmt.expr e.pos e]
       | .none => error d.pos "missing shader body"
-    let (body, uses) ← (block ⟨rs, sigs, locals, f.result, false⟩ ss true).run {}
+    let (body, uses) ← (block ⟨rs, sigs, locals, f.result, false, none⟩ ss true).run {}
     return ((d.pos, { f with body, intrinsics := uses.intrinsics.eraseDups, callees := uses.callees.eraseDups }), uses.conditional)
   let fs ← order (bodies.map Prod.fst)
   for (p, n) in bodies.flatMap Prod.snd do

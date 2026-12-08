@@ -34,6 +34,8 @@ def typeName (g : Target) : Ty → String
   | .texture false => if g == .metal then "texture2d<float>" else "texture_2d<f32>"
   | .texture true => if g == .metal then "depth2d<float>" else "texture_depth_2d"
   | .sampler => "sampler"
+  | .accel => if g == .metal then "metal::raytracing::instance_acceleration_structure" else "AccelStruct"
+  | .rayQuery => if g == .metal then "metal::raytracing::intersection_result<metal::raytracing::triangle_data, metal::raytracing::instancing>" else "RayQuery"
 
 private def typed (g : Target) (name ty : String) :=
   if g == .metal then s!"{ty} {name}" else s!"{name}: {ty}"
@@ -103,6 +105,12 @@ private def call (g : Target) (n : String) (args : List String) : String :=
     | .wgsl, "texSample" => "textureSample" | .wgsl, "texSampleLevel" => "textureSampleLevel"
     | .wgsl, "texLoad" => "textureLoad" | _, _ => n
   match g, n, args with
+  | .metal, "rayQueryTrace", _ => "cs_trace(" ++ ", ".intercalate args ++ ")"
+  | .metal, "rayQueryCommittedHit", [q] => s!"({q}.type == metal::raytracing::intersection_type::triangle)"
+  | .metal, "rayQueryCommittedT", [q] => q ++ ".distance"
+  | .metal, "rayQueryCommittedInstanceId", [q] => q ++ ".instance_id"
+  | .metal, "rayQueryCommittedPrimId", [q] => q ++ ".primitive_id"
+  | .metal, "rayQueryCommittedBary", [q] => q ++ ".triangle_barycentric_coord"
   | .metal, "workgroupBarrier", _ => "threadgroup_barrier(mem_flags::mem_threadgroup)"
   | .metal, "texSample", [tex, smp, uv] => s!"{tex}.sample({smp}, {uv})"
   | .metal, "texSampleLevel", [tex, smp, uv, lod] => s!"{tex}.sample({smp}, {uv}, level({lod}))"
@@ -110,7 +118,7 @@ private def call (g : Target) (n : String) (args : List String) : String :=
   | _, _, _ => fn ++ "(" ++ ", ".intercalate args ++ ")"
 
 private partial def expression (g : Target) (f : Func) : Expr → String
-  | .literal s => s
+  | .literal s _ _ => s
   | .var n => valueName g f n
   | .unary op x => s!"({op}{expression g f x})"
   | .binary op l r => s!"({expression g f l} {op} {expression g f r})"
@@ -162,14 +170,14 @@ private partial def statements (g : Target) (m : Module) (f : Func) (indent : St
   return lines.toList
 
 def bindingKind (t : Ty) := match t with
-  | .texture _ => "texture" | .sampler => "sampler" | _ => "buffer"
+  | .texture _ => "texture" | .sampler => "sampler" | .accel => "acceleration_structure" | _ => "buffer"
 
 private def mslResource (a : Param) (n : Nat) : String :=
   let ty := match a.ty with
     | .array el _ => (if a.writable then "device " else "const device ") ++ typeName .metal el ++ "*"
     | .record _ => "const device " ++ typeName .metal a.ty ++ "&"
     | _ => typeName .metal a.ty
-  s!"{ty} {varName a.name} [[{bindingKind a.ty}({n})]]"
+  s!"{ty} {varName a.name} [[{if a.ty == .accel then "buffer" else bindingKind a.ty}({n})]]"
 
 private def inputExpr (g : Target) (a : Attr) :=
   (if g == .metal && (a matches .location _) then "cs_in." else "") ++ slot a
@@ -236,6 +244,10 @@ def emit (g : Target) (m : Module) : String := Id.run do
   if m.funcs.isEmpty then return ""
   let mut parts := #[]
   if g == .metal then parts := parts.push "#include <metal_stdlib>\nusing namespace metal;"
+  if g == .metal && m.usesRayQuery then
+    parts := parts.push "#include <metal_raytracing>"
+    if m.funcs.any (·.intrinsics.contains "rayQueryTrace") then
+      parts := parts.push "inline auto cs_trace(metal::raytracing::instance_acceleration_structure scene, float3 origin, float tmin, float3 direction, float tmax) {\n  using namespace metal::raytracing;\n  intersector<triangle_data, instancing> tracer;\n  tracer.assume_geometry_type(geometry_type::triangle);\n  tracer.force_opacity(forced_opacity::opaque);\n  return tracer.intersect(ray(origin, direction, tmin, tmax), scene, 0xffu);\n}"
   if g == .wgsl && m.funcs.any (·.intrinsics.contains "simdShuffle") then parts := parts.push "enable subgroups;"
   for r in m.records do
     let fields := r.fields.map fun a =>

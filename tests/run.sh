@@ -419,6 +419,10 @@ python3 tools/perf_expect.py --kinds static,count
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
 python3 tests/gpu/stages.py
 
+@@ Native SPIR-V shaders and hardware ray queries
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean
+python3 tests/gpu/spirv_ray.py
+
 @@ JS target: typed API, w32 legalization in the interpreter, clever wgsl (SPEC-v3 §11)
 inputs: tests/js/ tests/cases/ examples/
 tests/js/run.sh
