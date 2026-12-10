@@ -573,7 +573,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
         return 2
       match Driver.compileSPIRV src o.reflection.isSome with
       | .error e => IO.eprintln (Driver.formatError file e); return 1
-      | .ok (bytes, manifest) =>
+      | .ok (bytes, manifest, warnings) =>
+        for w in warnings do IO.eprintln s!"{file}: warning: {w}"
         IO.FS.writeBinFile p bytes
         if let some path := o.reflection then IO.FS.writeFile path manifest
         return 0

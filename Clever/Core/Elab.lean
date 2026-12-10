@@ -2309,6 +2309,8 @@ partial def resolveTyL : Syntax.TypeExpr → ElabM (Ty × Labels)
     unless t.isBool || t.isInt || t.isVec do
       throwAt p s!"`Secret<..>` labels a scalar or a Vec, not {t}; label the elements instead"
     pure (t, .leaf true)
+  | .app p "Array" [_] =>
+    throwAt p "`Array<T>` without a length is a shader buffer type; host arrays need a length: `Array<T, N>`"
   | .app p "Option" [a] => resolveTyL (.optional p a)
   | .app p "Result" [a, b] => do
     let (t, l) ← resolveTyL a

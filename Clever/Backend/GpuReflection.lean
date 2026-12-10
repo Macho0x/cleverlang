@@ -21,6 +21,7 @@ private def entry (name stage : String) (size : Option (List Nat)) (bindings : L
   Json.mkObj [("name", toJson name), ("stage", toJson stage), ("workgroupSize", toJson size),
     ("bindings", toJson bindings)]
 
+/-- Keys beyond the Phase 2 schema appear only on bindings that use the new features. -/
 private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
   let mut bs := #[]
   for a in f.params do
@@ -28,8 +29,20 @@ private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
       let b := binding i a.name (bindingKind a.ty) (if a.writable then "read_write" else "read")
       let mut b := b.setObjVal! "type" (toJson (typeName .wgsl a.ty))
       if bindingKind a.ty == "buffer" then b := b.setObjVal! "minBindingSize" (toJson (m.byteSize a.ty))
-      if let .array el _ := a.ty then b := b.setObjVal! "arrayStride" (toJson (m.byteSize el))
+      match a.ty with
+      | .array el _ => b := b.setObjVal! "arrayStride" (toJson (m.byteSize el))
+      | .runtimeArray el =>
+        unless el matches .texture _ do b := b.setObjVal! "arrayStride" (toJson (m.byteSize el))
+        b := (b.setObjVal! "runtimeSized" true).setObjVal! "lengthIndex" (toJson (f.lengthIndex a.name))
+      | _ => pure ()
+      if a.constant then b := b.setObjVal! "addressSpace" "constant"
       bs := bs.push b
+  if !f.unsized.isEmpty then
+    let n := f.unsized.length
+    let b := binding f.lengthsBinding "cs_lengths" "buffer" "read"
+    bs := bs.push (((((((b.setObjVal! "type" "array<u32>").setObjVal! "minBindingSize" (toJson (4 * n))).setObjVal!
+      "arrayStride" 4).setObjVal! "runtimeSized" true).setObjVal! "addressSpace" "constant").setObjVal!
+      "hidden" "elementCounts").setObjVal! "lengthsOf" (toJson (f.unsized.map (·.name))))
   let d := entry (entryName f) f.stage.name (if f.stage == .compute then some f.workgroup else none) bs.toList
   let d := d.setObjVal! "sourceName" (toJson f.name)
   let d := d.setObjVal! "inputs" (toJson ((inputs m f).map fieldJson))
@@ -64,6 +77,12 @@ inductive Target where
   | metal | wgsl | spirv
   deriving BEq
 
+/-- Source features a Vulkan module cannot honor exactly. -/
+def spirvWarnings (m : Gpu.Module) : List String :=
+  if m.usesIntrinsic "rayQueryTraceMotion" then
+    ["rayQueryTraceMotion: Vulkan ray queries have no time operand (SPV_NV_ray_tracing_motion_blur covers only pipeline traces). The time argument is ignored; instances are traversed at the transforms the TLAS was built with."]
+  else []
+
 def manifest (target : Target) (m : Gpu.Module) (legacy : List Json) : String :=
   let records := m.records.map fun r =>
     let layout := r.layout
@@ -78,13 +97,23 @@ def manifest (target : Target) (m : Gpu.Module) (legacy : List Json) : String :=
     | .wgsl =>
       let features : List String := if m.funcs.any (·.intrinsics.contains "simdShuffle") then ["subgroups"] else []
       (obj.setObjVal! "bindGroup" 0).setObjVal! "requiredFeatures" (toJson features)
-    | .metal => if m.usesRayQuery then obj.setObjVal! "requiresRaytracing" true else obj
+    | .metal =>
+      let obj := if m.usesRayQuery then obj.setObjVal! "requiresRaytracing" true else obj
+      let obj := if m.usesMotion then obj.setObjVal! "requiresInstanceMotion" true else obj
+      -- Metal 3 argument buffer: one 8-byte MTLResourceID (`gpuResourceID`) per texture.
+      if m.usesTextureTable then obj.setObjVal! "textureTable" (Json.mkObj [
+        ("encoding", "MTLResourceID"), ("entryBytes", 8), ("namespace", "buffer")]) else obj
     | .spirv =>
       let obj := (obj.setObjVal! "descriptorSet" 0).setObjVal! "spirvVersion" "1.5"
       let exts : List String := if m.usesRayQuery then
         ["VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_KHR_ray_query"] else []
-      let features : List String := if m.usesRayQuery then ["accelerationStructure", "rayQuery"] else []
-      (obj.setObjVal! "requiredExtensions" (toJson exts)).setObjVal! "requiredFeatures" (toJson features)
+      let features : List String := (if m.usesRayQuery then ["accelerationStructure", "rayQuery"] else []) ++
+        (if m.usesTextureTable then ["runtimeDescriptorArray", "shaderSampledImageArrayNonUniformIndexing",
+          "descriptorBindingPartiallyBound", "descriptorBindingVariableDescriptorCount"] else [])
+      let obj := (obj.setObjVal! "requiredExtensions" (toJson exts)).setObjVal! "requiredFeatures" (toJson features)
+      match spirvWarnings m with
+      | [] => obj
+      | ws => obj.setObjVal! "warnings" (toJson ws)
   obj.pretty ++ "\n"
 
 end Clever.Backend.GpuReflection

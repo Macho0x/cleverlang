@@ -1,0 +1,86 @@
+// CleverFX v3 path-tracing interface: motion-blurred and masked traces, user instance IDs and
+// instance transforms, alpha-tested foliage through a step query, `@constant` scene data,
+// unsized vertex buffers and a bindless texture table.
+@gpu data Camera(val origin: Float3, val time: F32, val mask: U32, val alphaCutoff: F32)
+@gpu data Material(val baseColor: Float4, val texture: U32, val alphaTexture: U32)
+@gpu data Hit(val color: Float4, val normal: Float3, val distance: F32,
+              val user: U32, val instance: U32, val front: U32, val shadowed: U32)
+
+@gpu fun coverage(tex: Texture2D, smp: Sampler, uv: Float2): F32 = texSampleLevel(tex, smp, uv, 0.0).w
+
+@gpu fun corner(uvs: Float2, bary: Float2, a: Float2, b: Float2): Float2 =
+  uvs * (1.0 - bary.x - bary.y) + a * bary.x + b * bary.y
+
+@ray @compute @workgroup_size(8, 8)
+fun shade(@builtin(global_invocation_id) pixel: UInt3,
+          @constant @binding(0) camera: &Camera,
+          @binding(1) foliage: AccelStruct,
+          @binding(2) bodies: MotionAccelStruct,
+          @constant @binding(3) materials: &Array<Material>,
+          @binding(4) uvs: &Array<Float2>,
+          @binding(5) textures: Array<Texture2D>,
+          @binding(6) smp: Sampler,
+          @binding(7) hits: &mut Array<Hit>) {
+  val dir = normalize(Float3(F32(pixel.x) - 32.0, F32(pixel.y) - 32.0, 64.0))
+  // Rigid bodies: hardware instance motion at this sample's shutter time.
+  val body: RayQuery = rayQueryTraceMotion(bodies, camera.origin, dir, 0.001, 1000.0, camera.mask, camera.time)
+  // Foliage cards: a non-opaque candidate counts only where its alpha texture covers it.
+  val leaf: RayQuery = rayQueryBegin(foliage, camera.origin, dir, 0.001, 1000.0, camera.mask)
+  while (rayQueryProceed(leaf)) {
+    if (rayQueryCandidateHit(leaf)) {
+      val m = materials[rayQueryCandidateUserInstanceId(leaf)]
+      val base = 3u32 *% rayQueryCandidatePrimId(leaf)
+      val uv = corner(uvs[base], rayQueryCandidateBary(leaf), uvs[base +% 1u32], uvs[base +% 2u32])
+      if (coverage(textures[m.alphaTexture], smp, uv) >= camera.alphaCutoff) {
+        rayQueryConfirmIntersection(leaf)
+      }
+    }
+  }
+  var hit = Hit(Float4(0.0), Float3(0.0), 0.0, 0u32, 0u32, 0u32, 0u32)
+  if (rayQueryCommittedHit(body)) {
+    val m = materials[rayQueryUserInstanceId(body)]
+    val local = rayQueryWorldToObject(body) * Float4(camera.origin + dir * rayQueryCommittedT(body), 1.0)
+    val back = rayQueryObjectToWorld(body) * Float4(local, 1.0)
+    // Normals use the inverse transpose: a row vector times the world-to-object transform.
+    val normal = normalize((Float3(0.0, 0.0, 1.0) * rayQueryWorldToObject(body)).xyz)
+    var front = 0u32
+    if (rayQueryCommittedFrontFace(body)) { front = 1u32 }
+    hit = Hit(m.baseColor * texSampleLevel(textures[m.texture], smp, Float2(0.5), 0.0), normal,
+              length3(back - camera.origin), rayQueryUserInstanceId(body), rayQueryCommittedInstanceId(body), front, 0u32)
+  }
+  if (rayQueryCommittedHit(leaf) && rayQueryCommittedT(leaf) < hit.distance) {
+    hit = Hit(materials[rayQueryUserInstanceId(leaf)].baseColor, Float3(0.0, 1.0, 0.0),
+              rayQueryCommittedT(leaf), rayQueryUserInstanceId(leaf), rayQueryCommittedInstanceId(leaf), 1u32, 0u32)
+  }
+  // Shadow ray towards the sun against camera-visible geometry only (mask bit 1).
+  rayQueryTraceMasked(foliage, camera.origin, Float3(0.0, 0.0, 1.0), 0.001, 1000.0, 2u32)
+  if (rayQueryCommittedHit()) {
+    hit = Hit(hit.color, hit.normal, hit.distance, hit.user, hit.instance, hit.front, 1u32)
+  }
+  hits[pixel.y *% 64u32 +% pixel.x] = hit
+}
+
+@gpu fun length3(v: Float3): F32 = sqrt(dot(v, v))
+
+@gpu data Varying(@location(0) val uv: Float2, @location(1) val material: U32)
+
+// Any-hit shadow test with early termination, and a bindless lookup in a fragment shader.
+@ray @fragment
+fun foliageShadow(input: Varying, @builtin(position) frag: Float4,
+                  @binding(0) scene: AccelStruct, @constant @binding(1) materials: &Array<Material>,
+                  @binding(2) textures: Array<Texture2D>, @binding(3) smp: Sampler): Float4 {
+  val m = materials[input.material]
+  val albedo = texSample(textures[m.texture], smp, input.uv)
+  rayQueryBegin(scene, Float3(frag.x, frag.y, 0.0), Float3(0.0, 0.0, 1.0), 0.0, 100.0, 255u32)
+  var steps = 0u32
+  while (rayQueryProceed()) {
+    steps = steps +% 1u32
+    if (rayQueryCandidateFrontFace() || rayQueryCandidateT() > 50.0) {
+      rayQueryConfirmIntersection()
+      rayQueryTerminate()
+    }
+  }
+  var light = 1.0
+  if (rayQueryCommittedHit()) { light = 0.25 }
+  albedo * light
+}

@@ -23,16 +23,22 @@ def resolveTy (records : List String) (t : Syntax.TypeExpr) : Check Ty := do
     | "I32" => return i32
     | "Bool" => return .bool
     | "Unit" => return .unit
-    | "AccelStruct" => return .accel
-    | "RayQuery" => return .rayQuery
+    | "AccelStruct" => return .accel false
+    | "MotionAccelStruct" => return .accel true
+    | "RayQuery" => return .rayQuery (.trace false)
+    | "Float4x3" => return .mat4x3
     | "Sampler" => return .sampler
-    | "Texture2DF32" => return .texture false
+    | "Texture2DF32" | "Texture2D" => return .texture false
     | "DepthTexture2D" => return .texture true
     | _ =>
       if let some v := numName n then return v
       if records.contains n then return .record n
       error p s!"unknown shader type `{n}`"
   | .app _ "Texture2D" [.named _ "F32"] => return .texture false
+  | .app p "Array" [el] =>
+    match ← resolveTy records el with
+    | t@(.num ..) | t@(.record _) | t@(.texture false) => return .runtimeArray t
+    | _ => error p "`Array<T>` holds numbers, records or `Texture2D` handles"
   | .app _ "Vec" [lane, .intArg _ n] =>
     if let .num s 1 ← resolveTy records lane then
       if [2, 3, 4].contains n then return .num s n
@@ -45,7 +51,7 @@ def resolveTy (records : List String) (t : Syntax.TypeExpr) : Check Ty := do
 
 private def Ty.numeric : Ty → Bool | .num .. => true | _ => false
 private def Ty.floating : Ty → Bool | .num .f32 _ => true | _ => false
-private def Ty.value : Ty → Bool | .num .. | .record _ | .bool => true | _ => false
+private def Ty.value : Ty → Bool | .num .. | .record _ | .bool | .mat4x3 => true | _ => false
 
 private def checkBuiltin (p : Pos) (stage : Stage) (output : Bool) (f : Field) : Check Unit := do
   match f.attr with
@@ -73,7 +79,7 @@ private def checkInterface (rs : List Record) (p : Pos) (f : Func) : Check Unit 
   for a in f.params do
     match f.stage, a.attr with
     | .helper, .plain =>
-      unless a.ty.value || (a.ty matches .texture _ | .sampler | .accel) do error p "unsupported helper parameter type"
+      unless a.ty.value || (a.ty matches .texture _ | .sampler | .accel _) do error p "unsupported helper parameter type"
     | .helper, _ => error p "helper parameters cannot have interface attributes"
     | _, .binding n =>
       if binds.contains n then error p s!"duplicate @binding({n})"
@@ -119,15 +125,18 @@ private def signature (rs : List Record) (d : Syntax.FunDecl) : Check Func := do
     | .binding n, _ =>
       if n ≥ 31 then error a.pos "binding index exceeds the portable Metal range"
       match ty with
-      | .texture .. | .sampler | .accel =>
+      | .texture .. | .sampler | .accel _ | .runtimeArray (.texture _) =>
         unless a.mode == .own do error a.pos "pass shader resource handles by value"
         if ty == .sampler && n ≥ 16 then error a.pos "Metal sampler index must be below 16"
-      | .array el _ =>
+      | .array el _ | .runtimeArray el =>
         unless a.mode != .own && (el.numeric || (el matches .record _)) do error a.pos "buffer parameters borrow arrays of numeric values or records"
       | .record _ => unless a.mode == .ref do error a.pos "record bindings use &Record"
       | _ => error a.pos "@binding needs a texture, sampler, or borrowed buffer"
     | _, _ => unless a.mode == .own do error a.pos "a borrowed buffer needs @binding"
-    pure ({ name := a.name, ty, attr := a.gpuAttr, writable := a.mode == .refMut } : Param)
+    if a.gpuConstant then
+      unless (a.gpuAttr matches .binding _) && a.mode == .ref do
+        error a.pos "@constant applies to a read-only `&` buffer binding"
+    pure ({ name := a.name, ty, attr := a.gpuAttr, writable := a.mode == .refMut, constant := a.gpuConstant } : Param)
   let sharedVars ← d.sharedVars.mapM fun a => do
     let ty ← resolveTy names a.ty
     unless (ty matches .array (.num ..) _) do error a.pos "@shared needs a fixed numeric array"
@@ -143,6 +152,8 @@ private def signature (rs : List Record) (d : Syntax.FunDecl) : Check Func := do
   let f : Func := { name := d.name, stage := st, params := ps, sharedVars, body := [], callees := [], intrinsics := []
                     result := (← d.ret.mapM (resolveTy names)).getD .unit
                     workgroup := (dims ++ [1, 1]).take 3 }
+  if !f.unsized.isEmpty && f.lengthsBinding ≥ 31 then
+    error d.pos s!"the hidden element-count buffer of `Array<T>` bindings needs @binding({f.lengthsBinding}), past the portable Metal range"
   checkInterface rs d.pos f
   return f
 
@@ -168,17 +179,38 @@ private structure Uses where
 private abbrev M := StateT Uses Check
 private abbrev Value := Ty × Expr
 
-private def committedType? : String → Option Ty
-  | "rayQueryCommittedHit" => some .bool
-  | "rayQueryCommittedT" => some f32
-  | "rayQueryCommittedInstanceId" | "rayQueryCommittedPrimId" => some u32
-  | "rayQueryCommittedBary" => some (.num .f32 2)
+/-- Operations on one ray query: whether they need a step query (`rayQueryBegin`), and
+their result. Committed state is available from every query. -/
+def queryOp? : String → Option (Bool × Ty)
+  | "rayQueryCommittedHit" | "rayQueryCommittedFrontFace" => some (false, .bool)
+  | "rayQueryCommittedT" => some (false, f32)
+  | "rayQueryCommittedInstanceId" | "rayQueryCommittedPrimId" | "rayQueryUserInstanceId" => some (false, u32)
+  | "rayQueryCommittedBary" => some (false, .num .f32 2)
+  | "rayQueryObjectToWorld" | "rayQueryWorldToObject" => some (false, .mat4x3)
+  | "rayQueryCandidateHit" | "rayQueryCandidateFrontFace" | "rayQueryProceed" => some (true, .bool)
+  | "rayQueryCandidateT" => some (true, f32)
+  | "rayQueryCandidateInstanceId" | "rayQueryCandidatePrimId" | "rayQueryCandidateUserInstanceId" => some (true, u32)
+  | "rayQueryCandidateBary" => some (true, .num .f32 2)
+  | "rayQueryConfirmIntersection" | "rayQueryTerminate" => some (true, .unit)
   | _ => none
 
 private def mathType (p : Pos) (n : String) (ts : List Ty) : Check Ty := do
+  let f3 := Ty.num .f32 3
   match n, ts with
-  | "rayQueryTrace", [.accel, .num .f32 3, .num .f32 1, .num .f32 3, .num .f32 1] => return .rayQuery
-  | _, [.rayQuery] => if let some t := committedType? n then return t
+  | "rayQueryTrace", [.accel false, .num .f32 3, .num .f32 1, .num .f32 3, .num .f32 1] => return .rayQuery (.trace false)
+  | "rayQueryTraceMasked", [.accel false, o, d, .num .f32 1, .num .f32 1, .num .u32 1] =>
+    if o == f3 && d == f3 then return .rayQuery (.trace false)
+  | "rayQueryTraceMotion", [.accel true, o, d, .num .f32 1, .num .f32 1, .num .u32 1, .num .f32 1] =>
+    if o == f3 && d == f3 then return .rayQuery (.trace true)
+  | "rayQueryBegin", [.accel false, o, d, .num .f32 1, .num .f32 1, .num .u32 1] =>
+    if o == f3 && d == f3 then return .rayQuery .step
+  | "rayQueryTraceMotion", .accel false :: _ => error p "rayQueryTraceMotion needs a MotionAccelStruct"
+  | "rayQueryBegin", .accel true :: _ =>
+    error p "step queries traverse a static AccelStruct (Metal intersection_query has no instance motion)"
+  | _, [.rayQuery k] =>
+    if let some (step, t) := queryOp? n then
+      if step && k != .step then error p s!"`{n}` needs a step query from rayQueryBegin"
+      return t
   | "workgroupBarrier", [] => return .unit
   | "simdShuffle", [t, lane] => if t.numeric && lane == u32 then return t
   | "texSample", [.texture d, .sampler, .num .f32 2] => return if d then f32 else .num .f32 4
@@ -204,6 +236,8 @@ private def binary (p : Pos) (op : Syntax.BinOp) (a b : Value) : Check Value := 
   match op with
   | .add | .sub | .mul | .div =>
     if x == y && x.floating then return ans x
+    if op == .mul && x == .mat4x3 && y == .num .f32 4 then return ans (.num .f32 3)
+    if op == .mul && x == .num .f32 3 && y == .mat4x3 then return ans (.num .f32 4)
     if op == .mul && x.floating && y.floating && (x == f32 || y == f32) then return ans (if x == f32 then y else x)
   | .addWrap | .subWrap | .mulWrap =>
     if x == y && (x matches .num .u32 _) then return ans x (op.toString.dropEnd 1).toString
@@ -284,6 +318,11 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
       error p s!"invalid vector swizzle `{n}`"
     | _ => error p "expected a shader record or vector"
   | .index p base idx =>
+    if let (.runtimeArray el, a) ← expr c base then
+      let (t, i) ← expr c idx
+      unless t == u32 do error p "array indices must be U32"
+      -- Clamp to the host-supplied element count.
+      return (el, .index a (.call (.intrinsic "min") [i, .call (.intrinsic "$lastIndex") [a]]))
     let (.array el count, a) ← expr c base | error p "expected an array"
     let (t, i) ← expr c idx
     unless t == u32 do error p "array indices must be U32"
@@ -298,11 +337,12 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
   | .call p n args =>
     if args.any (·.name.isSome) then error p "expected positional shader arguments"
     let helper := c.funcs.find? (·.name == n)
-    let implicitQuery := args.isEmpty && helper.isNone && (committedType? n).isSome &&
+    let implicitQuery := args.isEmpty && helper.isNone && (queryOp? n).isSome &&
       !c.records.any (·.name == n)
     let vs ← if implicitQuery then do
         let some q := c.lastQuery | error p "no preceding ray query in this scope"
-        pure [(Ty.rayQuery, Expr.var q)]
+        let some l := c.locals.find? (·.name == q) | error p "no preceding ray query in this scope"
+        pure [(l.ty, Expr.var q)]
       else args.mapM fun a => expr c a.value
     let ts := vs.map Prod.fst
     let as_ := vs.map Prod.snd
@@ -316,6 +356,10 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
     modify fun s => { s with intrinsics := n :: s.intrinsics }
     return (t, .call (.intrinsic n) as_)
   | _ => error e.pos "expression outside the shader profile"
+
+private def isQueryConstructor : Expr → Bool
+  | .call (.intrinsic n) _ => queryConstructors.contains n
+  | _ => false
 
 private def bindLocal (c : Context) (p : Pos) (l : Local) : Check Context := do
   if c.locals.any (·.name == l.name) then error p s!"duplicate shader local `{l.name}`"
@@ -334,15 +378,16 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
     match s with
     | .valDecl p n ty init | .varDecl p n ty init =>
       let (t, a) ← expr c init
-      if t == .rayQuery then
-        unless (a matches .call (.intrinsic "rayQueryTrace") _) && (s matches .valDecl ..) do
-          error p "RayQuery must be an immutable local initialized by rayQueryTrace"
-        c := { c with lastQuery := some n }
+      if t.isQuery then
+        unless isQueryConstructor a && (s matches .valDecl ..) do
+          error p "RayQuery must be an immutable local initialized by rayQueryTrace, rayQueryTraceMasked, rayQueryTraceMotion or rayQueryBegin"
       else unless t.value do error p "expected a shader value"
       if let some ann := ty then
-        unless t == (← resolveTy (c.records.map (·.name)) ann) do error p "local type mismatch"
+        let annTy ← resolveTy (c.records.map (·.name)) ann
+        unless t == annTy || (t.isQuery && annTy.isQuery) do error p "local type mismatch"
       let mutVar := s matches .varDecl ..
       c ← bindLocal c p ⟨n, t, mutVar⟩
+      if t.isQuery then c := { c with lastQuery := some n }
       body := body.push (.decl n t mutVar a)
     | .assign p dest op value =>
       let some v := c.locals.find? (·.name == dest.root) | error p "unknown assignment target"
@@ -370,6 +415,13 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
       let inner ← bindLocal c p ⟨n, u32, false⟩
       let uniformBounds := (lo matches .intLit ..) && (hi matches .intLit ..)
       body := body.push (.range n l h (← block { inner with divergent := c.divergent || !uniformBounds } ss false))
+    | .whileLoop p cond measure ss =>
+      if measure.isSome then error p "shader loops take no `decreases` measure"
+      -- The condition runs again after each iteration, so it is divergent too.
+      let inner := { c with divergent := true }
+      let (t, test) ← expr inner cond
+      unless t == .bool do error p "while condition must be Bool"
+      body := body.push (.loop test (← block inner ss false))
     | .ret p none =>
       unless last && c.result == .unit do error p "expected a final return matching the result type"
       body := body.push (.ret none)
@@ -379,12 +431,12 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
         unless last && t == c.result && t != .unit do error p "shader return type mismatch or non-final return"
         body := body.push (.ret (some a))
       else
-        if t == .rayQuery && (a matches .call (.intrinsic "rayQueryTrace") _) then
+        if t.isQuery && isQueryConstructor a then
           let id := (← get).queryCount
           modify fun uses => { uses with queryCount := id + 1 }
           let n := s!"$query{id}"
-          c := { c with lastQuery := some n }
-          body := body.push (.decl n .rayQuery false a)
+          c := { c with lastQuery := some n, locals := ⟨n, t, false⟩ :: c.locals }
+          body := body.push (.decl n t false a)
         else
           unless t == .unit do error p "unused shader value"
           body := body.push (.eval a)

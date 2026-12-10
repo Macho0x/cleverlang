@@ -318,6 +318,8 @@ structure Param where
   earlier parameters; a call that does not give the argument evaluates it. -/
   default : Option Expr := none
   gpuAttr : Gpu.Attr := .plain
+  /-- `@constant`: a read-only shader buffer in the Metal `constant` address space. -/
+  gpuConstant : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- A record field: `val name: T` (v0 only has `val` fields; `mutable` is reserved for `var`). -/

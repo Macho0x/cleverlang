@@ -48,6 +48,9 @@ def check_interface(ops, abi):
     structs = {a[0]: a[1:] for op, a in ops if op == 30}
     variables = {a[1]: a[0] for op, a in ops if op == 59}
     arrays = {a[0]: a[2] for op, a in ops if op == 28}
+    runtime = {a[0]: a[1] for op, a in ops if op == 29}
+    images = {a[0] for op, a in ops if op == 25}
+    storage = {a[0]: a[1] for op, a in ops if op == 32}
     constants = {a[1]: a[2] for op, a in ops if op == 43}
     sizes = {a[0]: list(a[2:]) for op, a in ops if op == 16 and a[1] == 17}
     for op, args in ops:
@@ -69,7 +72,15 @@ def check_interface(ops, abi):
                 if "arrayStride" in b:
                     array, = structs[wrapper]
                     stride, = decorations[array, 6]
-                    assert stride == b["arrayStride"] and stride * constants[arrays[array]] == b["minBindingSize"]
+                    assert stride == b["arrayStride"]
+                    if b.get("runtimeSized"):
+                        assert array in runtime and b["minBindingSize"] == stride * len(b.get("lengthsOf", [0]))
+                    else:
+                        assert stride * constants[arrays[array]] == b["minBindingSize"]
+            if b["kind"] == "texture_array":
+                # A runtime descriptor array of sampled images, without an ArrayStride.
+                array = pointers[variables[var]]
+                assert storage[variables[var]] == 0 and runtime[array] in images and (array, 6) not in decorations
     assert not entries
 
 

@@ -19,10 +19,21 @@ inductive Scalar where
   | f32 | u32 | i32
   deriving Repr, BEq, Inhabited
 
+/-- A trace runs to completion and keeps the closest opaque triangle (Metal `intersector`).
+A step query visits candidates under program control (Metal `intersection_query`). -/
+inductive QueryKind where
+  | trace (motion : Bool) | step
+  deriving Repr, BEq, Inhabited
+
 inductive Ty where
   | unit | bool | num (scalar : Scalar) (lanes : Nat)
-  | accel | rayQuery
+  /-- An instance acceleration structure. `motion` structures carry per-instance motion keys. -/
+  | accel (motion : Bool) | rayQuery (kind : QueryKind)
+  /-- A four-column, three-row affine transform: Metal `float4x3`, SPIR-V `mat4x3`. -/
+  | mat4x3
   | record (name : String) | texture (depth : Bool) | sampler | array (elem : Ty) (count : Nat)
+  /-- A buffer of host-chosen length (`Array<T>`), or a bindless table of texture handles. -/
+  | runtimeArray (elem : Ty)
   deriving Repr, BEq, Inhabited
 
 def f32 := Ty.num .f32 1
@@ -45,6 +56,8 @@ inductive Stmt where
   | assign (dest value : Expr) | eval (e : Expr) | ret (value : Option Expr)
   | branch (cond : Expr) (yes no : List Stmt)
   | range (name : String) (lo hi : Expr) (body : List Stmt)
+  /-- Evaluate `cond` before every iteration; it may have effects (`rayQueryProceed`). -/
+  | loop (cond : Expr) (body : List Stmt)
   deriving Repr, BEq, Inhabited
 
 structure Field where
@@ -60,6 +73,8 @@ structure Record where
 
 structure Param extends Field where
   writable : Bool := false
+  /-- A read-only buffer in the Metal `constant` address space. -/
+  constant : Bool := false
   deriving Repr, BEq, Inhabited
 
 structure Func where
@@ -107,9 +122,35 @@ def Module.byteSize (m : Module) : Ty → Nat
   | .num _ n => numericBytes n
   | .record n => ((m.records.find? (·.name == n)).map (·.layout.size)).getD 0
   | .array t n => m.byteSize t * n
+  | .runtimeArray t => m.byteSize t
   | _ => 0
 
+/-- Ray-query constructors. Each returns a `RayQuery` and is the only way to make one. -/
+def queryConstructors : List String :=
+  ["rayQueryTrace", "rayQueryTraceMasked", "rayQueryTraceMotion", "rayQueryBegin"]
+
+def Ty.isAccel : Ty → Bool | .accel _ => true | _ => false
+def Ty.isQuery : Ty → Bool | .rayQuery _ => true | _ => false
+
+def Module.usesIntrinsic (m : Module) (n : String) : Bool := m.funcs.any (·.intrinsics.contains n)
+
 def Module.usesRayQuery (m : Module) : Bool :=
-  m.funcs.any fun f => f.params.any (·.ty == .accel) || f.intrinsics.contains "rayQueryTrace"
+  m.funcs.any fun f => f.params.any (·.ty.isAccel) || queryConstructors.any f.intrinsics.contains
+
+def Module.usesMotion (m : Module) : Bool :=
+  m.funcs.any fun f => f.params.any (·.ty == .accel true) || f.intrinsics.contains "rayQueryTraceMotion"
+
+/-- Unsized buffers and texture tables of an entry point, in parameter order. Their element
+counts arrive in the hidden `cs_lengths` buffer, which follows the highest source binding. -/
+def Func.unsized (f : Func) : List Param :=
+  f.params.filter fun a => (a.attr matches .binding _) && (a.ty matches .runtimeArray _)
+
+def Func.lengthsBinding (f : Func) : Nat :=
+  (f.params.filterMap fun a => match a.attr with | .binding n => some n | _ => none).foldl max 0 + 1
+
+def Func.lengthIndex (f : Func) (n : String) : Nat := f.unsized.findIdx (·.name == n)
+
+def Module.usesTextureTable (m : Module) : Bool :=
+  m.funcs.any fun f => f.params.any (·.ty matches .runtimeArray (.texture _))
 
 end Clever.Gpu

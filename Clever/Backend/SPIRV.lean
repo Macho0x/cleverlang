@@ -24,6 +24,7 @@ private abbrev locationDecoration := 30
 private abbrev bindingDecoration := 33
 private abbrev descriptorSetDecoration := 34
 private abbrev offsetDecoration := 35
+private abbrev nonUniformDecoration := 5300
 
 private structure Value where
   ty : Ty
@@ -51,6 +52,11 @@ private structure Builder where
   body : Array Nat := #[]
   label : Nat := 0
   outVars : List (Field × Nat) := []
+  /-- The entry point's element counts for `Array<T>` bindings, and the binding names in order. -/
+  lengths : Option Value := none
+  unsized : List String := []
+  /-- Images loaded from a texture table with a possibly divergent index. -/
+  nonUniform : List Nat := []
   deriving Inhabited
 
 private abbrev M := StateT Builder (Except String)
@@ -99,8 +105,16 @@ private partial def typeId (t : Ty) : M Nat := do
     if lanes == 1 then return base else intern .TypeVector [base, lanes]
   | .sampler => intern .TypeSampler []
   | .texture depth => intern .TypeImage [← typeId f32, 1, depth.toNat, 0, 0, 1, 0]
-  | .accel => intern .TypeAccelerationStructureKHR []
-  | .rayQuery => intern .TypeRayQueryKHR []
+  | .accel _ => intern .TypeAccelerationStructureKHR []
+  | .rayQuery _ => intern .TypeRayQueryKHR []
+  | .mat4x3 => intern .TypeMatrix [← typeId (.num .f32 3), 4]
+  | .runtimeArray el =>
+    let args := [← typeId el]
+    if let some id := (← get).interned.lookup (.TypeRuntimeArray, args) then return id
+    let id ← intern .TypeRuntimeArray args
+    -- Vulkan forbids an ArrayStride on arrays of descriptors.
+    unless el matches .texture _ do decorate id arrayStrideDecoration [(← get).m.byteSize el]
+    return id
   | .array el count =>
     let args := [← typeId el, ← intern .Constant [count] (← typeId u32)]
     if let some id := (← get).interned.lookup (.TypeArray, args) then return id
@@ -134,7 +148,7 @@ private def result (op : Op) (ty : Ty) (args : List Nat) : M Value := do
   return ⟨ty, ← resultId op (← typeId ty) args, none⟩
 
 private def loadVal (v : Value) : M Value := do
-  if v.storage.isSome && v.ty != .rayQuery then result .Load v.ty [v.id] else return v
+  if v.storage.isSome && !v.ty.isQuery then result .Load v.ty [v.id] else return v
 
 private def ptr (sc ty : Nat) := intern .TypePointer [sc, ty]
 
@@ -177,6 +191,8 @@ private def construct (t : Ty) (args : List Value) : M Value := do
 private def binary (op : String) (a b : Value) : M Value := do
   let float := a.ty matches .num .f32 _
   let signed := a.ty == i32
+  if op == "*" && a.ty == .mat4x3 then return ← result .MatrixTimesVector (.num .f32 3) [a.id, b.id]
+  if op == "*" && b.ty == .mat4x3 then return ← result .VectorTimesMatrix (.num .f32 4) [a.id, b.id]
   if op == "*" && a.ty != b.ty then
     let (v, scalar) := if a.ty == f32 then (b, a) else (a, b)
     return ← result .VectorTimesScalar v.ty [v.id, scalar.id]
@@ -202,13 +218,22 @@ private def barrier : M Unit := do
   let scope := (← constant u32 2).id
   inst .ControlBarrier [scope, scope, (← constant u32 264).id]
 
-/-- Force opaque triangle traversal. AABBs are never confirmed. OpRayQueryProceedKHR
-must run to completion to find the nearest triangle. Its object stays in Function memory. -/
-private def traceRay (args : List Value) : M Value := do
-  let [scene, origin, tmin, dir, tmax] := args | throw "invalid ray query"
-  let q ← newVar .rayQuery functionStorage
-  inst .RayQueryInitializeKHR [q.id, scene.id, (← constant u32 1).id, (← constant u32 255).id,
-    origin.id, tmin.id, dir.id, tmax.id]
+/-- Traces force opaque triangle traversal (ray flag `Opaque`), so AABBs are never
+confirmed and OpRayQueryProceedKHR runs to completion to find the nearest triangle. A step
+query (`rayQueryBegin`, no ray flags) honors geometry opacity and leaves Proceed to the
+program, which confirms candidates itself. Vulkan ray queries have no time operand: a
+motion trace drops `time`, and the manifest reports it. The query stays in Function memory. -/
+private def traceRay (n : String) (args : List Value) : M Value := do
+  let (scene, origin, dir, tmin, tmax, mask) ← match n, args with
+    | "rayQueryTrace", [scene, origin, tmin, dir, tmax] => pure (scene, origin, dir, tmin, tmax, none)
+    | _, scene :: origin :: dir :: tmin :: tmax :: mask :: _ => pure (scene, origin, dir, tmin, tmax, some mask)
+    | _, _ => throw "invalid ray query"
+  let step := n == "rayQueryBegin"
+  let q ← newVar (.rayQuery (if step then .step else .trace (n == "rayQueryTraceMotion"))) functionStorage
+  let flags ← constant u32 (if step then 0 else 1)
+  let mask ← match mask with | some v => pure v | none => constant u32 255
+  inst .RayQueryInitializeKHR [q.id, scene.id, flags.id, mask.id, origin.id, tmin.id, dir.id, tmax.id]
+  if step then return q
   let header ← fresh
   let next ← fresh
   let doneId ← fresh
@@ -227,19 +252,33 @@ private def intrinsic (n : String) (args : List Value) : M Value := do
   if n == "workgroupBarrier" then
     barrier
     return ⟨.unit, 0, none⟩
-  if n == "rayQueryTrace" then return ← traceRay args
+  if queryConstructors.contains n then return ← traceRay n args
   let first := args.head!
-  if n.startsWith "rayQueryCommitted" then
-    let selector := (← constant u32 1).id
-    let ops := [first.id, selector]
-    match n with
-    | "rayQueryCommittedHit" =>
+  match n with
+  | "rayQueryProceed" => return ← result .RayQueryProceedKHR .bool [first.id]
+  | "rayQueryConfirmIntersection" | "rayQueryTerminate" =>
+    inst (if n == "rayQueryTerminate" then .RayQueryTerminateKHR else .RayQueryConfirmIntersectionKHR) [first.id]
+    return ⟨.unit, 0, none⟩
+  | _ => pure ()
+  if n.startsWith "rayQuery" then
+    -- Intersection 1 reads committed state, 0 the current candidate.
+    let candidate := n.startsWith "rayQueryCandidate"
+    let ops := [first.id, (← constant u32 (if candidate then 0 else 1)).id]
+    let field := if candidate then n.drop "rayQueryCandidate".length else
+      if n.startsWith "rayQueryCommitted" then n.drop "rayQueryCommitted".length else n.drop "rayQuery".length
+    match field.toString with
+    | "Hit" =>
+      -- Committed type 1 is a triangle; candidate type 0 is a triangle.
       let kind ← result .RayQueryGetIntersectionTypeKHR u32 ops
-      return ← binary "==" kind (← constant u32 1)
-    | "rayQueryCommittedT" => return ← result .RayQueryGetIntersectionTKHR f32 ops
-    | "rayQueryCommittedInstanceId" => return ← result .RayQueryGetIntersectionInstanceIdKHR u32 ops
-    | "rayQueryCommittedPrimId" => return ← result .RayQueryGetIntersectionPrimitiveIndexKHR u32 ops
-    | "rayQueryCommittedBary" => return ← result .RayQueryGetIntersectionBarycentricsKHR (.num .f32 2) ops
+      return ← binary "==" kind (← constant u32 (if candidate then 0 else 1))
+    | "T" => return ← result .RayQueryGetIntersectionTKHR f32 ops
+    | "InstanceId" => return ← result .RayQueryGetIntersectionInstanceIdKHR u32 ops
+    | "UserInstanceId" => return ← result .RayQueryGetIntersectionInstanceCustomIndexKHR u32 ops
+    | "PrimId" => return ← result .RayQueryGetIntersectionPrimitiveIndexKHR u32 ops
+    | "Bary" => return ← result .RayQueryGetIntersectionBarycentricsKHR (.num .f32 2) ops
+    | "FrontFace" => return ← result .RayQueryGetIntersectionFrontFaceKHR .bool ops
+    | "ObjectToWorld" => return ← result .RayQueryGetIntersectionObjectToWorldKHR .mat4x3 ops
+    | "WorldToObject" => return ← result .RayQueryGetIntersectionWorldToObjectKHR .mat4x3 ops
     | _ => throw s!"unknown ray operation {n}"
   if n.startsWith "tex" then
     let .texture depth := first.ty | throw "expected texture"
@@ -247,6 +286,7 @@ private def intrinsic (n : String) (args : List Value) : M Value := do
     let v ← if n == "texLoad" then result .ImageFetch color [first.id, ids[1]!, 2, ids[2]!]
       else do
         let combined ← resultId .SampledImage (← intern .TypeSampledImage [← typeId first.ty]) [first.id, ids[1]!]
+        if (← get).nonUniform.contains first.id then decorate combined nonUniformDecoration
         if n == "texSample" then result .ImageSampleImplicitLod color [combined, ids[2]!]
         else
           let lod ← construct f32 [args[3]!]
@@ -275,10 +315,25 @@ private partial def expression (e : Expr) (address : Bool := false) : M Value :=
   | .var n =>
     let v ← lookupVar n
     if address then return v else loadVal v
+  | .call (.intrinsic "$lastIndex") [.var n] =>
+    let s ← get
+    let some lengths := s.lengths | throw "missing element counts"
+    let some k := s.unsized.idxOf? n | throw s!"unknown unsized binding {n}"
+    let count ← loadVal (← access lengths u32 (← constant u32 k).id)
+    binary "-" count (← constant u32 1)
   | .index a i =>
     let base ← expression a true
-    let .array el _ := base.ty | throw "expected array"
+    let el ← match base.ty with
+      | .array el _ | .runtimeArray el => pure el
+      | _ => throw "expected array"
     let p ← access base el (← expression i).id
+    if el matches .texture _ then
+      -- The index may diverge, so every handle derived from it is NonUniform.
+      decorate p.id nonUniformDecoration
+      let v ← loadVal p
+      decorate v.id nonUniformDecoration
+      modify fun s => { s with nonUniform := v.id :: s.nonUniform }
+      return v
     if address then return p else loadVal p
   | .field a n sw =>
     let v ← expression a
@@ -390,6 +445,25 @@ private partial def block (f : Gpu.Func) (ss : List Stmt) : M Unit := do
       inst .Store [p.id, next.id]
       inst .Branch [header]
       mark doneId
+    | .loop c ss =>
+      let header ← fresh
+      let condId ← fresh
+      let runId ← fresh
+      let stepId ← fresh
+      let doneId ← fresh
+      inst .Branch [header]
+      mark header
+      inst .LoopMerge [doneId, stepId, 0]
+      inst .Branch [condId]
+      mark condId
+      let test ← expression c
+      inst .BranchConditional [test.id, runId, doneId]
+      mark runId
+      block f ss
+      inst .Branch [stepId]
+      mark stepId
+      inst .Branch [header]
+      mark doneId
   modify fun s => { s with bindings := env }
 
 private def ioVar (f : Gpu.Func) (field : Field) (out : Bool) : M Value := do
@@ -459,6 +533,11 @@ private def interface (f : Gpu.Func) : M (List Nat) := do
       let vals ← (← recordOf n).fields.mapM fun field => loadVal (wires.lookup field.attr).get!
       bind p.name (← construct p.ty vals)
     | attr => bind p.name (← loadVal (wires.lookup attr).get!)
+  if !f.unsized.isEmpty then
+    let counts : Param := { name := "cs_lengths", ty := .runtimeArray u32, attr := .binding f.lengthsBinding, constant := true }
+    let (id, v) ← resource counts f.lengthsBinding
+    modify fun s => { s with lengths := some v, unsized := f.unsized.map (·.name) }
+    ids := ids.push id
   if !f.sharedVars.isEmpty then
     let lane ← match wires.lookup (.builtin "local_invocation_index") with
       | some v => pure v
@@ -488,11 +567,15 @@ private def function (f : Gpu.Func) : M Unit := do
   let id ← fresh
   nameId id (if helper then f.name else entryName f)
   modify fun s => {s with funcs := (f.name, id) :: s.funcs, bindings := [], outVars := [],
-                          body := #[], vars := #[]}
+                          body := #[], vars := #[], lengths := none, unsized := []}
   let mut head := instruction .Function [ret, id, 0, fnTy]
   for a in params do
     let arg ← fresh
     head := head ++ instruction .FunctionParameter [← typeId a.ty, arg]
+    -- A helper may receive a handle loaded from a texture table with a divergent index.
+    if (a.ty matches .texture _) && (← get).m.usesTextureTable then
+      decorate arg nonUniformDecoration
+      modify fun s => { s with nonUniform := arg :: s.nonUniform }
     bind a.name ⟨a.ty, arg, none⟩
   let firstLabel ← fresh
   head := head ++ instruction .Label [firstLabel]
@@ -520,8 +603,13 @@ private def build (m : Gpu.Module) : M ByteArray := do
   let mut words := #[0x07230203, 0x00010500, 0, s.next, 0] ++ instruction .Capability [1]
   if m.funcs.any (·.intrinsics.contains "simdShuffle") then
     words := words ++ instruction .Capability [61] ++ instruction .Capability [65]
+  if m.usesTextureTable then
+    -- RuntimeDescriptorArray, ShaderNonUniform, SampledImageArrayNonUniformIndexing.
+    words := words ++ instruction .Capability [5302] ++ instruction .Capability [5301] ++ instruction .Capability [5307]
   if m.usesRayQuery then
     words := words ++ instruction .Capability [4472] ++ instruction .Extension (stringWords "SPV_KHR_ray_query")
+  if m.usesTextureTable then
+    words := words ++ instruction .Extension (stringWords "SPV_EXT_descriptor_indexing")
   words := words ++ instruction .ExtInstImport (1 :: stringWords "GLSL.std.450") ++ instruction .MemoryModel [0, 1]
   return encode (words ++ s.entries ++ s.modes ++ s.debug ++ s.decorations ++ s.types ++ s.globals ++ s.functions)
 

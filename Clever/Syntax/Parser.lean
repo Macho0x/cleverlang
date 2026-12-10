@@ -492,6 +492,10 @@ partial def parseTypeBase : P TypeExpr := do
     bump_
     let arrTy ← withNl true do
       let elem ← parseType
+      -- `Array<T>`: a shader buffer or texture table of host-chosen length.
+      if [Tok.gt, .shr].contains (← peekTok) then
+        expectCloseAngle "`>` to close `Array<T>`"
+        return TypeExpr.app t.pos "Array" [elem]
       expect_ .comma "`,` and the length in `Array<T, N>`"
       let len ← parseArrayLen
       expectCloseAngle "`>` to close `Array<T, N>`"
@@ -1352,7 +1356,12 @@ def parseGpuAttr : P Gpu.Attr := do
   | _ => return .plain
 
 def parseParam (shader := false) : P Param := do
+  -- `@constant` may come before or after the interface attribute.
+  let isConstant : P Bool := do
+    if shader && (← peekTok) == .attr "constant" none then bump_; return true else return false
+  let c1 ← isConstant
   let gpuAttr ← if shader then parseGpuAttr else pure .plain
+  let gpuConstant := c1 || (← isConstant)
   -- a receiver (SPEC-v3 §3.4): `this` (by value), `&this`, `&mut this`, of type `This`
   let t0 ← peek
   if t0.tok == .amp || t0.tok == .ident "this" then
@@ -1377,7 +1386,7 @@ def parseParam (shader := false) : P Param := do
       failAt t.pos (recvParensHint mode rt rest ret fOnce)
   -- `name: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
-  return { pos := p, name, mode, ty, default, gpuAttr }
+  return { pos := p, name, mode, ty, default, gpuAttr, gpuConstant }
 
 def parseParams (shader := false) : P (List Param) := do
   expect_ .lparen "`(` and the parameter list"

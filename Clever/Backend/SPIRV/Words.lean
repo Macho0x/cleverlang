@@ -24,6 +24,9 @@ inductive Op where
   | BranchConditional | Return | ReturnValue | GroupNonUniformShuffle | TypeRayQueryKHR
   | RayQueryInitializeKHR | RayQueryProceedKHR | RayQueryGetIntersectionTypeKHR | TypeAccelerationStructureKHR | RayQueryGetIntersectionTKHR
   | RayQueryGetIntersectionInstanceIdKHR | RayQueryGetIntersectionPrimitiveIndexKHR | RayQueryGetIntersectionBarycentricsKHR
+  | TypeMatrix | TypeRuntimeArray | VectorTimesMatrix | MatrixTimesVector | RayQueryTerminateKHR
+  | RayQueryConfirmIntersectionKHR | RayQueryGetIntersectionInstanceCustomIndexKHR | RayQueryGetIntersectionFrontFaceKHR
+  | RayQueryGetIntersectionObjectToWorldKHR | RayQueryGetIntersectionWorldToObjectKHR
   deriving BEq, Inhabited
 
 def Op.code : Op → Nat
@@ -130,6 +133,16 @@ def Op.code : Op → Nat
   | .RayQueryGetIntersectionInstanceIdKHR => 6020
   | .RayQueryGetIntersectionPrimitiveIndexKHR => 6023
   | .RayQueryGetIntersectionBarycentricsKHR => 6024
+  | .TypeMatrix => 24
+  | .TypeRuntimeArray => 29
+  | .VectorTimesMatrix => 144
+  | .MatrixTimesVector => 145
+  | .RayQueryTerminateKHR => 4474
+  | .RayQueryConfirmIntersectionKHR => 4476
+  | .RayQueryGetIntersectionInstanceCustomIndexKHR => 6019
+  | .RayQueryGetIntersectionFrontFaceKHR => 6025
+  | .RayQueryGetIntersectionObjectToWorldKHR => 6031
+  | .RayQueryGetIntersectionWorldToObjectKHR => 6032
 
 def instruction (op : Op) (operands : List Nat) : Array Nat :=
   (((operands.length + 1) * 65536 + op.code) :: operands).toArray
