@@ -554,7 +554,8 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let km := if optimize then Flow.CopySplit.run km true else km
     let km ← Flow.Legalize.legalizeWasmC km
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
-    pure (k, ← Backend.Metal.emitMSL k km)
+    let constants := core.constantParams.filterMap fun (f, p) => if f == k.host then some p else none
+    pure (k, ← Backend.Metal.emitMSL k km constants)
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/
@@ -721,7 +722,10 @@ def checkAstStaged {m : Type → Type} [Monad m]
         Core.ParOutline.run (Core.ParOutline.sequential beforeOutline) >>= Core.ParOutline.runGenerics
     else pure core
   -- comptime functions (SPEC-v3 §7.3) have been checked and run; nothing after this sees them
-  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders }, ix)
+  let constantParams := ast.decls.flatMap fun
+    | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
+    | _ => []
+  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)

@@ -18,6 +18,7 @@ from spirv_ray import NAGA, SPIRV_VAL, compile_binary, instructions, literal, re
 HERE = Path(__file__).resolve().parent
 FEATURES = HERE / "cfx3_hwrt_features.clvr"
 CONSTANT = HERE / "cfx3_constant.clvr"
+CAPTURE = HERE / "cfx3_constant_capture.clvr"
 RUNTIME = HERE / "cfx3_hwrt_runtime.clvr"
 HARNESS = HERE / "cfx3_metal_run.swift"
 SWIFTC = shutil.which("swiftc")
@@ -128,6 +129,27 @@ def check_constant(out):
     assert b["scene"]["addressSpace"] == b["weights"]["addressSpace"] == "constant" and "addressSpace" not in b["out"]
 
 
+def check_capture(out):
+    """`@constant` on a captured `par(gpu)` buffer changes only its address space, in the kernel
+    and in each helper instance, which is what CleverFX's `upgrade_constant_scene` patched."""
+    plain = out / "capture_plain.clvr"
+    plain.write_text(CAPTURE.read_text().replace("@constant sc", "sc"))
+    texts = []
+    for src in (CAPTURE, plain):
+        msl = out / (src.stem + ".metal")
+        run(CLEVER, "metal", src, "--msl", "--no-opt", "-o", msl)
+        texts.append(msl.read_text())
+        if METAL:
+            run("xcrun", "-sdk", "macosx", "metal", "-Werror", "-Wno-unused-function",
+                f"-fmodules-cache-path={out / 'modules'}", "-c", msl, "-o", msl.with_suffix(".air"))
+    annotated, base = texts
+    assert "constant uint* clv_b1 [[buffer(1)]]" in annotated and "device uint* clv_b0 [[buffer(0)]]" in annotated
+    assert "static uint clv_f1_lookup(constant uint* l0, ulong l1)" in annotated
+    expected = base.replace("device uint* clv_b1", "constant uint* clv_b1").replace(
+        "device uint* l2", "constant uint* l2").replace("clv_f1_lookup(device uint*", "clv_f1_lookup(constant uint*")
+    assert annotated == expected
+
+
 def diagnostics(out):
     src = out / "bad.clvr"
     head = "@gpu data D(val x: U32)\n"
@@ -148,6 +170,7 @@ def diagnostics(out):
         ("@ray fun f(@binding(0) a: AccelStruct) {\n  val q: RayQuery = rayQueryBegin(a, Float3(0.0), Float3(1.0), 0.0, 1.0, 1u32)\n"
          "  var r = q\n}", "RayQuery must be an immutable local"),
         ("export fun host(a: Array<U32>): U32 = 1u32", "without a length is a shader buffer type"),
+        ("export fun host(@constant a: &mut Array<U32, 4>) { }", "`@constant` marks a read-only `&` buffer parameter"),
     ]
     for body, expect in cases:
         src.write_text(head + body + "\n")
@@ -182,9 +205,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cfx3-", dir=ROOT / "out") as d:
         out = Path(d)
         abi = check_spirv(out)
+        compile_binary(RUNTIME, out, ray=True)
         check_metal(out, abi)
         check_manifest(abi)
         check_constant(out)
+        check_capture(out)
         diagnostics(out)
         ran = False
         if SWIFTC and METAL and os.environ.get("CFX3_SKIP_DEVICE") != "1":

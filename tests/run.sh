@@ -423,6 +423,10 @@ python3 tests/gpu/stages.py
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean
 python3 tests/gpu/spirv_ray.py
 
+@@ CleverFX v3 ray queries, constant buffers and bindless tables (Metal and SPIR-V)
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Syntax/ Clever/Driver.lean Main.lean
+python3 tests/gpu/cfx3_features.py
+
 @@ JS target: typed API, w32 legalization in the interpreter, clever wgsl (SPEC-v3 §11)
 inputs: tests/js/ tests/cases/ examples/
 tests/js/run.sh

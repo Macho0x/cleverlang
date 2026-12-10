@@ -1358,7 +1358,7 @@ def parseGpuAttr : P Gpu.Attr := do
 def parseParam (shader := false) : P Param := do
   -- `@constant` may come before or after the interface attribute.
   let isConstant : P Bool := do
-    if shader && (← peekTok) == .attr "constant" none then bump_; return true else return false
+    if (← peekTok) == .attr "constant" none then bump_; return true else return false
   let c1 ← isConstant
   let gpuAttr ← if shader then parseGpuAttr else pure .plain
   let gpuConstant := c1 || (← isConstant)
@@ -1384,6 +1384,10 @@ def parseParam (shader := false) : P Param := do
   if mode != .own then
     if let .fn _ ((.own, rt) :: rest) ret fOnce true := ty then
       failAt t.pos (recvParensHint mode rt rest ret fOnce)
+  -- On a host function, `@constant` marks a buffer that `par(gpu) for` kernels read through
+  -- the Metal `constant` address space. The shader checker reports its own misuse.
+  if gpuConstant && !shader && mode != .ref then
+    failAt t.pos "`@constant` marks a read-only `&` buffer parameter"
   -- `name: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
   return { pos := p, name, mode, ty, default, gpuAttr, gpuConstant }

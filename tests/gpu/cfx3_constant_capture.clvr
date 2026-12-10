@@ -1,0 +1,9 @@
+// `@constant` on a buffer that a `par(gpu) for` captures: the kernel and every helper
+// instance it reaches read it through the Metal `constant` address space.
+fun lookup(sc: &Array<U32, 64>, i: U64): U32 = sc[i & 63u64] ^ sc[(i +% 1u64) & 63u64]
+
+export fun shade(acc: &mut Slice<U32>, @constant sc: &Array<U32, 64>, w: U32) {
+  par(gpu) for (i, px in acc.chunksExact(1)) {
+    px[0] = lookup(sc, i.toU64()) +% w
+  }
+}

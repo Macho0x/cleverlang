@@ -886,6 +886,9 @@ structure NetPolicy where
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
   shaders : Gpu.Module := {}
+  /-- `@constant` parameters of host functions, `(function, parameter)`: a `par(gpu) for`
+  that captures one reads it through the Metal `constant` address space. -/
+  constantParams : List (String × String) := []
   /-- Warnings of the front end, `LINE:COL: warning: …` (`clever check` and `clever c` print
   them; they never fail a build). -/
   warnings : List String := []
