@@ -13,8 +13,13 @@ func fail(_ message: String) -> Never {
 
 let args = CommandLine.arguments
 guard args.count == 3 else { fail("usage: cfx3_metal_run SHADER.metal MANIFEST.json") }
-guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }
-guard device.supportsRaytracing, device.supportsFamily(.metal3) else { fail("\(device.name) lacks Metal 3 ray tracing") }
+// Exit status 2: no usable device, which the test suite reports as a skip.
+func unavailable(_ message: String) -> Never {
+  FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
+  exit(2)
+}
+guard let device = MTLCreateSystemDefaultDevice() else { unavailable("no Metal device") }
+guard device.supportsRaytracing, device.supportsFamily(.metal3) else { unavailable("\(device.name) lacks Metal 3 ray tracing") }
 
 let source = try String(contentsOfFile: args[1], encoding: .utf8)
 let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[2]))) as! [String: Any]

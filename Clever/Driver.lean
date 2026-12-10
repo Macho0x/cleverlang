@@ -556,6 +556,9 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
     let constants := core.constantParams.filterMap fun (f, p) => if f == k.host then some p else none
     pure (k, ← Backend.Metal.emitMSL k km constants)
+  for (f, p) in core.constantParams do
+    unless ks.any fun (k, _) => k.host == f && k.capNames.contains p do
+      throw s!"`@constant` parameter `{p}` of `{f}` is not a buffer captured by a `par(gpu) for` in `{f}`"
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/

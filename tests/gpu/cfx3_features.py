@@ -135,6 +135,9 @@ def check_capture(out):
     plain = out / "capture_plain.clvr"
     plain.write_text(CAPTURE.read_text().replace("@constant sc", "sc"))
     texts = []
+    optimized = out / "capture_opt.metal"
+    run(CLEVER, "metal", CAPTURE, "--msl", "-o", optimized)
+    assert "constant uint* clv_b1 [[buffer(1)]]" in optimized.read_text()
     for src in (CAPTURE, plain):
         msl = out / (src.stem + ".metal")
         run(CLEVER, "metal", src, "--msl", "--no-opt", "-o", msl)
@@ -148,6 +151,28 @@ def check_capture(out):
     expected = base.replace("device uint* clv_b1", "constant uint* clv_b1").replace(
         "device uint* l2", "constant uint* l2").replace("clv_f1_lookup(device uint*", "clv_f1_lookup(constant uint*")
     assert annotated == expected
+
+
+def sibling_queries(out):
+    """Sibling scopes may reuse a query name for queries of different kinds."""
+    src = out / "siblings.clvr"
+    src.write_text("""@ray fun f(@binding(0) a: AccelStruct, @binding(1) o: &mut Array<F32, 3>, @binding(2) n: &Array<U32, 1>) {
+  if (n[0u32] == 0u32) {
+    val q = rayQueryBegin(a, Float3(0.0), Float3(1.0), 0.0, 1.0, 1u32)
+    while (rayQueryProceed(q)) { rayQueryConfirmIntersection(q) }
+    o[0u32] = rayQueryCommittedT(q)
+  } else {
+    val q = rayQueryTraceMasked(a, Float3(0.0), Float3(1.0), 0.0, 1.0, 1u32)
+    o[1u32] = rayQueryCommittedT(q) + rayQueryCommittedT()
+  }
+  val q = rayQueryBegin(a, Float3(0.0), Float3(1.0), 0.0, 1.0, 1u32)
+  rayQueryTerminate(q)
+  o[2u32] = rayQueryCommittedT(q)
+}
+""")
+    msl, _ = compile_shader(src, out, "metal")
+    assert msl.count("get_committed_distance()") == 2 and msl.count(".distance") == 2, msl
+    compile_binary(src, out, ray=True)
 
 
 def diagnostics(out):
@@ -178,6 +203,10 @@ def diagnostics(out):
     src.write_text("@fragment fun f(@builtin(position) p: Float4): F32 {\n  var i = 0u32\n  var d = 0.0\n"
                    "  while (i < 2u32) {\n    d = dpdx(p.x)\n    i = i +% 1u32\n  }\n  d\n}\n")
     rejection(["check", src], "`dpdx` requires uniform control flow")
+    src.write_text("export fun f(@constant a: &Array<U32, 4>, b: &mut Slice<U32>) {\n"
+                   "  par(gpu) for (i, x in b.chunksExact(1)) { x[0] = 1u32 }\n}\n")
+    rejection(["metal", src, "--msl", "-o", out / "unused.metal"],
+              "`@constant` parameter `a` of `f` is not a buffer captured by a `par(gpu) for` in `f`")
     target = out / "unsupported.wgsl"
     rejection(["wgsl", FEATURES, "-o", target], "WebGPU WGSL does not support hardware ray queries")
     src.write_text("@compute fun f(@binding(0) a: &Array<U32>, @binding(1) b: &mut Array<U32, 4>) {\n  b[0u32] = a[3u32]\n}\n")
@@ -192,7 +221,13 @@ def run_metal(out):
     run(CLEVER, "metal", "--msl", RUNTIME, "-o", msl, "--emit-reflection", manifest)
     exe = out / "cfx3_metal_run"
     run(SWIFTC, "-O", HARNESS, "-o", exe)
-    print(run(exe, msl, manifest).strip())
+    r = subprocess.run([exe, msl, manifest], capture_output=True, text=True)
+    if r.returncode == 2:
+        print(f"Metal hardware run skipped: {r.stderr.strip()}")
+        return False
+    assert r.returncode == 0, r.stdout + r.stderr
+    print(r.stdout.strip())
+    return True
 
 
 def main():
@@ -210,13 +245,11 @@ def main():
         check_manifest(abi)
         check_constant(out)
         check_capture(out)
+        sibling_queries(out)
         diagnostics(out)
-        ran = False
-        if SWIFTC and METAL and os.environ.get("CFX3_SKIP_DEVICE") != "1":
-            run_metal(out)
-            ran = True
-        elif strict:
-            raise SystemExit("--require-tools: no Metal device run")
+        ran = bool(SWIFTC and METAL and os.environ.get("CFX3_SKIP_DEVICE") != "1") and run_metal(out)
+        if strict and not ran:
+            raise SystemExit("--require-tools: no Metal ray-tracing device run")
     print(f"CleverFX v3 compiler features passed. spirv-val={bool(SPIRV_VAL)}, Naga={bool(NAGA)}, "
           f"Metal={bool(METAL)}, device run={ran}")
 

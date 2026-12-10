@@ -169,12 +169,17 @@ private structure Context where
   result : Ty
   divergent : Bool := false
   lastQuery : Option String := none
+  /-- Source names of query locals whose IR name differs (see `queryNames`). -/
+  renames : List (String × String) := []
 
 private structure Uses where
   intrinsics : List String := []
   callees : List String := []
   conditional : List (Pos × String) := []
   queryCount : Nat := 0
+  /-- IR names of the function's query locals. Sibling scopes may reuse a source name, but
+  the Metal printer finds a query's kind by its IR name, so a reused name gets a suffix. -/
+  queryNames : List String := []
 
 private abbrev M := StateT Uses Check
 private abbrev Value := Ty × Expr
@@ -287,7 +292,7 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
   match e with
   | .ident p n =>
     let some l := c.locals.find? (·.name == n) | error p s!"unknown shader value `{n}`"
-    return (l.ty, .var n)
+    return (l.ty, .var ((c.renames.lookup n).getD n))
   | .floatLit p m k bits =>
     unless bits.getD 32 == 32 do error p "shader literals must be F32"
     return (f32, ← floatLiteral p m k)
@@ -387,8 +392,15 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
         unless t == annTy || (t.isQuery && annTy.isQuery) do error p "local type mismatch"
       let mutVar := s matches .varDecl ..
       c ← bindLocal c p ⟨n, t, mutVar⟩
-      if t.isQuery then c := { c with lastQuery := some n }
-      body := body.push (.decl n t mutVar a)
+      let mut irName := n
+      if t.isQuery then
+        let used := (← get).queryNames
+        if used.contains n then
+          irName := s!"{n}${used.length}"
+          c := { c with renames := (n, irName) :: c.renames, locals := ⟨irName, t, false⟩ :: c.locals }
+        modify fun uses => { uses with queryNames := irName :: uses.queryNames }
+        c := { c with lastQuery := some irName }
+      body := body.push (.decl irName t mutVar a)
     | .assign p dest op value =>
       let some v := c.locals.find? (·.name == dest.root) | error p "unknown assignment target"
       unless v.writable do error p s!"cannot write immutable `{v.name}`"
@@ -487,7 +499,7 @@ def elaborate (ast : Syntax.Program) : Check (Syntax.Program × Module) := do
       | .block _ ss => pure ss
       | .expr e => pure [Syntax.Stmt.expr e.pos e]
       | .none => error d.pos "missing shader body"
-    let (body, uses) ← (block ⟨rs, sigs, locals, f.result, false, none⟩ ss true).run {}
+    let (body, uses) ← (block ⟨rs, sigs, locals, f.result, false, none, []⟩ ss true).run {}
     return ((d.pos, { f with body, intrinsics := uses.intrinsics.eraseDups, callees := uses.callees.eraseDups }), uses.conditional)
   let fs ← order (bodies.map Prod.fst)
   for (p, n) in bodies.flatMap Prod.snd do
