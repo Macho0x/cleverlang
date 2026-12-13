@@ -83,9 +83,9 @@ def emitC : Prim → (wasm : Bool) → (dsts args : List String) → Except Stri
   | .scalar p => p.emitC | .vec p => p.emitC | .ct p => p.emitC | .float p => p.emitC
 
 /-- C definitions needed by the primitives a module uses (typedefs, helpers). -/
-def cPrelude (wasm : Bool) (used : List Prim) : List String :=
+def cPrelude (wasm : Bool) (used : List Prim) (headers := true) : List String :=
   ScalarPrim.cPrelude wasm (used.filterMap fun | .scalar p => some p | _ => none) ++
-  VecPrim.cPrelude wasm (used.filterMap fun | .vec p => some p | _ => none) ++
+  VecPrim.cPrelude wasm (used.filterMap fun | .vec p => some p | _ => none) headers ++
   CtPrim.cPrelude wasm (used.filterMap fun | .ct p => some p | _ => none) ++
   FloatPrim.cPrelude wasm (used.filterMap fun | .float p => some p | _ => none)
 

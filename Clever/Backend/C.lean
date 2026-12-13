@@ -2287,7 +2287,7 @@ def funcDefLines (mc : MCtx) (funcs : Std.HashMap String (String × Func)) (wasm
     let some sl := locals.get? sp | throw "C backend: internal error"
     return ["static " ++ simSig ++ " __attribute__((unused));"] ++
       (← emitFunc mc simName f) ++
-      [s!"/* clv$sched$run: the seeded scheduler, or the multi-core executor of runtime/clever_rt.c */",
+      ["/* clv$sched$run: seeded scheduler or native executor */",
        sig ++ " {", simGuard, s!"  {simName}({lname sl});", "#else",
        s!"  clv_tasks_run({lname sl}, (uint64_t (*)(uint64_t, uint8_t *, uint8_t *)){dname});",
        "#endif", "}", ""]
@@ -2637,7 +2637,7 @@ wasm names need not be C identifiers. Export names must be distinct and not `mem
 Errors if the module was not legalized for the dialect's target, or is ill-formed (see the
 module doc). -/
 def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
-    (host : HostOpts := {}) (systemUnit := false) : Except String String := do
+    (host : HostOpts := {}) (systemUnit := false) (linuxBare := false) : Except String String := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if freestanding && wasm then throw "C backend: --freestanding is for `clever c`, not wasm32"
@@ -2652,7 +2652,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   -- only what an export reaches: the unit is entered through its exports alone
   let m := dropUnreachable m
   -- the AES group chosen at run time (SPEC-v1 §8.6): hosted native C only
-  let (m, hwPlan) := if wasm || freestanding then (m, {}) else hwDispatch m
+  let (m, hwPlan) := if wasm || freestanding || linuxBare then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !wasm && !freestanding)
   -- run-time erasure: hosted native C in one unit (`scrubMeasuredPrelude`)
   let scrubMeasured := if wasm || freestanding then {} else measuredEntries m scrubFns
@@ -2752,8 +2752,13 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         protos := protos ++ [s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"]
         exportSigs := exportSigs ++ [s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else "")]
       else
-        let linkage := if systemUnit && e.startsWith "sysio_" then "static __attribute__((unused)) " else ""
-        protos := protos ++ [linkage ++ fsAttr ++ sig ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
+        let linkage := if linuxBare && systemUnit && (e == "sysio_boot" || e == "sysio_worker" ||
+              ["sysio_memcpy", "sysio_memmove", "sysio_memset", "sysio_memcmp", "sysio_strlen"].contains e)
+            then "__attribute__((used)) "
+            else if systemUnit && e.startsWith "sysio_" then "static __attribute__((unused)) " else ""
+        let asmName := if linuxBare && systemUnit && (e.startsWith "sysio_mem" || e == "sysio_strlen")
+            then " __asm__(\"" ++ (e.drop 6).toString ++ "\")" else ""
+        protos := protos ++ [linkage ++ fsAttr ++ sig ++ asmName ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
         exportSigs := exportSigs ++ [sig ++ ";" ++ (if f.sret then "  (sret)" else "")]
     | none =>
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
@@ -2776,7 +2781,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let usedExt : Std.HashMap String Unit := allInsts0.foldl (fun h i => match i with
     | .call .extern _ n _ => h.insert n () | _ => h) {}
   let extImports := m.imports.filter fun im =>
-    !isMmioSymbol im.name && (!(freestanding || systemUnit) || usedExt.contains im.name)
+    !isMmioSymbol im.name && (!(freestanding || systemUnit || linuxBare) || usedExt.contains im.name)
   if freestanding && !extImports.isEmpty then
     throw s!"C backend (--freestanding): forbidden external imports: {", ".intercalate (extImports.map (·.name))}"
   let importSig (im : Import) (cname : String) : String :=
@@ -2814,7 +2819,13 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let mut bodies : List String := []
   for f in m.funcs do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
-    bodies := bodies ++ (← funcDefLines mc funcs wasm tasksPar cname f)
+    if linuxBare && (f.name == Locked.lockFn || f.name == Locked.unlockFn) then
+      let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
+      let some p := f.params.head?.bind locals.get? | throw "missing lock address"
+      let op := if f.name == Locked.lockFn then "sysio_lock" else "sysio_unlock"
+      bodies := bodies ++ [(← signature cname f locals) ++ " { " ++ op ++ "(" ++ lname p ++ "); }"]
+    else
+      bodies := bodies ++ (← funcDefLines mc funcs wasm tasksPar cname f)
   -- `--trap=return`: the export wrappers, `clv_trap_status` and `clv_reset`
   if host.trapReturn then
     for ((fname, e), k) in wrapped.zipIdx do
@@ -2842,6 +2853,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     exportSigs := exportSigs ++ ["uint32_t clv_trap_status(void);", "void clv_reset(void);"]
   let header := if wasm then wasm32AbiComment exportSigs importDoc ++ wasm32Prelude
     else if freestanding then freestandingAbiComment exportSigs ++ freestandingPrelude
+    else if linuxBare then []
     else abiComment exportSigs importDoc ++ runtimePrelude
   -- v1 extras, printed only for modules that use them (v0 programs print as before)
   let allInsts := m.funcs.flatMap fun f => flatInsts f.body
@@ -2857,7 +2869,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if vecTys.isEmpty then [] else
       (if wasm then [simd128Marker] else []) ++
       vecTys.flatMap (fun (l, n) => VecPrim.cTypedefs l n) ++ [""]) ++
-    (let p := Prim.cPrelude wasm prims; if p.isEmpty then [] else p ++ [""]) ++
+    (let p := Prim.cPrelude wasm prims (headers := !linuxBare); if p.isEmpty then [] else p ++ [""]) ++
     (if allInsts.any (· matches .assume ..) then assumePrelude freestanding ++ [""] else []) ++
     (if !wasm && m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
       musttailPrelude ++ [""] else []) ++
@@ -2865,9 +2877,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       musttailCCPrelude ++ [""] else []) ++
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
-      zeroizePrelude wasm freestanding (measured := !scrubMeasured.isEmpty) ++ [""]) ++
+      zeroizePrelude wasm (freestanding || linuxBare) (measured := !scrubMeasured.isEmpty) ++ [""]) ++
     (if ditFns.isEmpty then [] else ditPrelude ++ [""]) ++
-    (if usesHeapRt allInsts then
+    (if !linuxBare && usesHeapRt allInsts then
       if host.trapReturn || host.heapHost then heapHostPrelude m host (usesArenas allInsts)
       else (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m (usesArenas allInsts)
      else []) ++
@@ -2877,7 +2889,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
        "#error \"built with --check-elisions: compile with -DCLEVER_CHECK_ASSUMES\"",
        "#endif", ""] else []) ++
     (if !wasmStackCheck.isEmpty then stackPreludeWasm
-     else if !guarded.isEmpty then stackPrelude (stackReserve m guarded)
+     else if !linuxBare && !guarded.isEmpty then stackPrelude (stackReserve m guarded)
      else []) ++
     (if wasm then
        let need := wasmStaticStack m
@@ -2889,10 +2901,10 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
          [s!"{wasmStackSizePrefix}{pages} */", ""]
        else []
      else []) ++
-    (if parNames.isEmpty || wasm then [] else parPrelude ++ [""]) ++
-    (if tasksPar then tasksPrelude ++ [""] else []) ++
+    (if parNames.isEmpty || wasm || linuxBare then [] else parPrelude ++ [""]) ++
+    (if tasksPar && !linuxBare then tasksPrelude ++ [""] else []) ++
     (let hws := (m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.Hw.find?
-     if hws.isEmpty then [] else
+     if hws.isEmpty || linuxBare then [] else
        (if hwPlan.isEmpty then [] else Prim.Hw.rtPrelude) ++
        (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
        (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++

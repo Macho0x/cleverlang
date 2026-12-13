@@ -1491,13 +1491,13 @@ private def wideCompressHelper (l : W) (n : Nat) : List String := Id.run do
 
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
 C printer, see `cTypes`). -/
-def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
+def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List String :=
   let wideX86 := used.any fun
     | .bin op l n => (l.bits * n == 256 || l.bits * n == 512) &&
       (op == .add || op == .sub || op == .mul || op == .mulHiDblRound)
     | .eor3 n | .rax1 n | .xar n _ | .bcax n => n > 2
     | _ => false
-  let incl := (if used.any usesNeon then neonInclude else []) ++
+  let incl := if !headers then [] else (if used.any usesNeon then neonInclude else []) ++
     (if wideX86 || used.any usesNeon then immintrinInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p matches .compress ..) then
       [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
