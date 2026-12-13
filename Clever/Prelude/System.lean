@@ -79,7 +79,7 @@ for a path, package name, or user-selected target source. Storage accessors
 and intrinsics go through the same RawPtr and unsafe checks as the host ABI. -/
 structure LinuxUnit where
   ast : Syntax.Program
-  storage : String
+  globals : List (String × Nat × Nat)
   entry : String
 
 def linuxSources : List (String × String) := [
@@ -103,7 +103,7 @@ def linuxSources : List (String × String) := [
 
 def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
   let mut ds := []
-  let mut storage := ""
+  let mut globals := []
   let mut entry := ""
   for (file, src) in linuxSources do
     let mut lines := #[]
@@ -116,8 +116,7 @@ def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
           | _ => throw "system globals require a word-sized Atomic<T>"
         let some bytes := n.toNat? | throw "invalid global extent"
         if bytes == 0 || bytes % width != 0 then throw "misaligned atomic global"
-        storage := storage ++ s!"static _Alignas(64) uint{width*8}_t {sym}_words[{bytes/width}];\n" ++
-          s!"static inline uint8_t *{sym}(void) \{ return (uint8_t *){sym}_words; }\n"
+        globals := (sym, bytes, width) :: globals
         lines := lines.push s!"extern fun {sym}(): RawPtr"
       | ["@sys_tls", n, "sysabi_tls"] =>
         let some bytes := n.toNat? | throw "invalid TLS extent"
@@ -141,7 +140,7 @@ def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
-  return { ast := { decls := limit.decls ++ ds.reverse }, storage, entry }
+  return { ast := { decls := limit.decls ++ ds.reverse }, globals := globals.reverse, entry }
 
 private def atomicInstructions (bits suffix : String) : String :=
   let code := r#"
@@ -193,7 +192,10 @@ static inline uint64_t sysabi_clone(uint64_t n,uint64_t a,uint64_t b,uint64_t t)
 }
 __asm__(".text\n.globl _start\n_start:\n mov %rsp,%rdi\n and $-16,%rsp\n call ENTRY\n ud2");
 "#
-  u.storage ++ (arch.replace "ENTRY" u.entry) ++
+  let storage := String.join <| u.globals.map fun (sym, bytes, width) =>
+    s!"static _Alignas(64) uint{width*8}_t {sym}_words[{bytes/width}];\n" ++
+          s!"static inline uint8_t *{sym}(void) \{ return (uint8_t *){sym}_words; }\n"
+  storage ++ (arch.replace "ENTRY" u.entry) ++
     atomicInstructions "64" "" ++ atomicInstructions "32" "32" ++
     r#"
 static inline uint64_t sysabi_addr(uint8_t *p) { return (uintptr_t)p; }

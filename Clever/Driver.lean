@@ -1906,10 +1906,9 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
-/-- Lower the two separately elaborated modules into one freestanding TU.
-The compiler supplies the Io invocation and typed parallel dispatch callbacks. -/
-def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) : Except String String := do
+/-- Both native backends share the checked platform module and foreign-call boundary. -/
+def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
   if core.netPolicy.isSome || host.sandbox then throw "cleverlibc cannot install a host sandbox"
   if platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch then
     throw "cleverlibc requires a supported Linux target"
@@ -1930,16 +1929,28 @@ def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
       if let .call .extern _ name _ := i then
         unless roots.contains name && !name.startsWith "sysio_" do
           throw s!"cleverlibc: unavailable foreign import {name}"
+  return (u, sm)
+
+/-- Serialize initial capability records using the same byte layout as Flow. -/
+def initialCapabilities (core : Core.Program) : Except String (List (Array UInt8)) := do
+  let some main := core.findFunc? "clever_main" | throw "missing main"
+  let args ← mainArgs core
+  return main.params.zipIdx.map fun (q, k) =>
+    let size := Ty.sizeOf core.recordEnv q.ty
+    Flow.Lower.writeValue core.recordEnv (Array.replicate size 0) 0 ((args[k]?).getD .unit)
+
+def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) : Except String String := do
+  let (u, sm) ← linuxModules core m host platform
+  let arm := platform.arch == "aarch64"
   let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true)
   let code ← Backend.C.emitCWith .native m false host (linuxBare := true)
   let some main := core.findFunc? "clever_main" | throw "missing main"
-  let args ← mainArgs core
   let mut init := ["static uint64_t sysabi_main(void) {"]
   let mut names := []
-  for (q, k) in main.params.zipIdx do
+  for (bytes, k) in (← initialCapabilities core).zipIdx do
     let name := s!"clv_arg{k}"
-    let size := Ty.sizeOf core.recordEnv q.ty
-    let bytes := Flow.Lower.writeValue core.recordEnv (Array.replicate size 0) 0 ((args[k]?).getD .unit)
+    let size := bytes.size
     init := init ++ [s!"  static _Alignas(16) uint8_t {name}[{max size 1}] = \{" ++
       ", ".intercalate (bytes.toList.map (toString ·.toNat)) ++ "};"]
     names := names ++ [name]
