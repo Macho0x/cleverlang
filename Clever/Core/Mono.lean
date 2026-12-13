@@ -254,7 +254,7 @@ partial def run (p : Program) : Except String Program := do
       (inst.body.map fun b => foldExpr (fun acc e => e.ty :: acc) [] b).getD []
     if let some e := tys.findSome? badBufElem? then
       throw (gf.pos.errorAt s!"not implemented yet: `Buf<{e}>` (elements of type Bool, U8..U128, I8..I128, F32 or F64), in the instance `{n}`")
-    out := out.push { inst with name := n, tparams := [], instOf := some instOf, recGroup := [],
+    out := out.push { inst with name := n, origin := gf.origin, tparams := [], instOf := some instOf, recGroup := [],
                                 bounds := [] }
     for c in funcCalls gf do
       if let some (_, h, hargs) := table.find? (·.1 == c) then

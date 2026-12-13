@@ -356,9 +356,26 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
       claim := substE toModel callee rec_ id l.claim }
     worldModels := syms.map fun (_, sym, g) => (sym, g) }
 
+/-- Reserve both the private ABI and the host symbols that consume world capabilities.
+Test the effective C name too, including default and explicit member symbols. -/
+def checkPlatformNames (p : Program) : Except String Unit := do
+  for f in p.funcs do
+    if f.origin.isSystem then
+      if f.isExport then throw (f.pos.errorAt "a system module cannot export platform handles or scratch storage")
+      if f.isExtern && !(f.name.startsWith "sysabi_") then
+        throw (f.pos.errorAt "expected a private platform extern")
+    else if f.origin == .user && (f.isExtern || f.isExport) then
+      let sym := match p.caps.find? (fun (c, _) => f.name.startsWith (c ++ "$")) with
+        | some (c, _) => hostSymbol c f
+        | none => f.name
+      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_"].any (sym.startsWith ·) ||
+          ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then
+        throw (f.pos.errorAt s!"private platform symbol `{sym}` is reserved for compiler-embedded I/O")
+
 /-- Check the members' model functions and affinity, then substitute the models
 (model mode). `p.caps` lists `(capability, model)`. -/
 def run (p : Program) (host : Bool := false) : Except String Program := do
+  checkPlatformNames p
   for f in p.funcs do
     if f.existsProof.isSome && !f.isPure then
       throw (f.pos.errorAt s!"extern fun {f.name}: `exists by` is only allowed on a `pure extern fun` (SPEC-v3 §4.7)")

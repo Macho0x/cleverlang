@@ -1,0 +1,61 @@
+// stdio owns buffering and stream locks. A short transfer commits its prefix.
+extern fun sysabi_output(stream: U64, p: RawPtr, n: U64): U64
+extern fun sysabi_input(p: RawPtr, n: U64): U64
+
+unsafe partial fun output(log: RawPtr, p: RawPtr, n: U64, newline: Bool) {
+  val stream = wordAt(log, 0)
+  var done = 0u64
+  while (done < n) {
+    val k = sysabi_output(stream, offset(p, done), n -% done)
+    if (k == 0) {
+      advance(log, 8, done)
+      return
+    }
+    if (k != sysIntr) { done = done +% k }
+  }
+  if (newline) {
+    // The zero-length ABI call writes one newline.
+    var k = sysIntr
+    while (k == sysIntr) { k = sysabi_output(stream, p, 0) }
+    done = done +% k
+    advance(log, 16, k)
+  }
+  advance(log, 8, done)
+}
+
+unsafe partial fun clever_io_write(log: RawPtr, p: RawPtr, n: U64) {
+  output(log, p, n, false)
+}
+
+unsafe partial fun clever_io_println(log: RawPtr, p: RawPtr, n: U64) {
+  output(log, p, n, true)
+}
+
+// The caller lends a twenty-byte stack buffer.
+unsafe partial fun sysio_decimal(log: RawPtr, x: U64, buf: RawPtr) {
+  val perm = Perm()
+  var v = x
+  var i = 20u64
+  while (i == 20 || v != 0) {
+    i = i -% 1
+    store<U8>(buf, i, (48u64 +% (v % 10)).truncU8(), perm)
+    v = v / 10
+  }
+  output(log, offset(buf, i), 20u64 -% i, true)
+}
+
+unsafe partial fun clever_io_read(log: RawPtr, p: RawPtr, n: U64): U64 {
+  if (wordAt(log, 0) != 0) { return 0 }
+  var done = 0u64
+  var more = true
+  while (more && done < n) {
+    val k = sysabi_input(offset(p, done), n -% done)
+    if (k == 0) { more = false }
+    else if (k != sysIntr) { done = done +% k }
+  }
+  advance(log, 8, done)
+  done
+}
+
+unsafe partial fun sysio_readByte(log: RawPtr, buf: RawPtr): U64 =
+  if (clever_io_read(log, buf, 1) == 1) byteAt(buf, 0) else 256u64

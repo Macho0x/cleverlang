@@ -1,47 +1,6 @@
-/* Clever standard capabilities, C host (SPEC-v3 §4.4, §4.9): the members of
- * Clever/Prelude/io.clvr for a native executable (`clever c F.clvr --exe -o F`, which appends
- * this file and an entry point to the program's C). Each function receives the address of
- * its capability's model value and keeps it up to date, as the interpreter's host functions
- * do (Clever/Flow/Interp.lean, `ioCall`): OutLog {stream, bytes, lines}, InPos {stream, pos},
- * ClockAt {next, stream}, RngAt {next}, each field a little-endian 64-bit word.
- *
- * Clock and randomness: with CLEVER_CLOCK=T set, the n-th reading is T + n; with
- * CLEVER_SEED=S set, the n-th random word is SplitMix64 of S + (n + 1) * 0x9E3779B97F4A7C15
- * (both as in the interpreter, `clever run --clock T --seed S`). Otherwise the clock is
- * CLOCK_MONOTONIC in nanoseconds and the words come from the operating system.
- *
- * A `&Bytes` argument of an extern is `(ptr, len)`, as for every v1 slice (SPEC-v3 §2.4).
- *
- * Files (`Fs`, model FsAt {dir, ro, ops}): confined to the run's root, CLEVER_ROOT or else the
- * current directory; a path is relative, its components neither empty, `.` nor `..` (as in the
- * interpreter). Directory handle 0 is the root, `under` adds one per directory (one per
- * distinct directory: the same directory again gives the same handle). All path traversal
- * starts at pinned directory fds and follows no symbolic link: one openat with O_NOFOLLOW_ANY
- * (macOS 11+) or openat2 RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS (Linux 5.6+), else step-by-step
- * openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC), so symlinks inside CLEVER_ROOT can never
- * escape the sandbox.
- * Network (`Net`, model NetAt {stream, ops}): TCP over IPv4/IPv6, listeners on loopback or an
- * explicit address; handles are tracked file descriptors + 1. With CLEVER_NET=FILE set, the
- * network is the oracle the interpreter runs (`clever run --net FILE`): one peer per line of
- * FILE, in the order connections are made, its sends written to standard error as
- * `net H: <bytes>`.
- * Readiness (SPEC-v3 §4.13, amended 2026-11-13): `poller` is a kqueue (epoll on Linux), `watch`
- * makes a handle non-blocking and sets what the poller reports for it, `wait` fills 16-byte
- * events (handle, flags: 1 readable, 2 writable, 4 the peer closed, 8 an error). On a
- * non-blocking handle `recv`, `send` and `accept` answer CLV_AGAIN / 0 instead of blocking.
- * Under the oracle a listener is readable while peers are left, a watched connection is
- * readable (and writable, when asked) until it is closed, and `wait` answers CLV_FAIL when no
- * watched handle will ever be ready (the network has ended). SIGPIPE is ignored.
- * Arguments (`Io.args`): the process's, after the program name; `Io.args.env` reads the
- * process's environment.
- *
- * Added 2026-11-15 (SPEC-v3 §4.13, stream `std-sys`): `In.read` (standard input as a stream),
- * `Clock.wallNow` (CLOCK_REALTIME; with CLEVER_CLOCK=T the n-th reading of either clock is
- * T + n), files opened to read and write (mode 3), `readAt`/`writeAt` (pread/pwrite), `seek`,
- * `truncate`, `sync` (F_FULLFSYNC on macOS, fsync elsewhere), `syncDir`, `rename`, `mtime`;
- * `listenOn` (an explicit IPv4 or IPv6 address), IPv6 `connect`, `connectTimeout` and
- * `recvTimeout` (poll(2)), `shutdown` (of the write half), `setNoDelay`, `peerAddr`. Under
- * the network oracle peer k is at 127.0.0.1:(50000 + k), as in the interpreter. */
+/* Native ABI for the compiler-embedded lib/std/src/sys unit. For standalone C
+ * builds, use the matching clever_sys.inc emitted by "clever runtime DIR".
+ * Capability model layouts are defined in Clever/Prelude/io.clvr. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 /* When clever_io.c is appended after generated C (which includes <stdint.h> under
@@ -117,7 +76,6 @@ __attribute__((weak)) __int128 __muloti4(__int128 a, __int128 b, int *overflow) 
 #endif
 
 static uint64_t clv_io_ld(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
-static void clv_io_st(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static char *clv_io_strdup(const char *s) {
   size_t len = strlen(s);
   char *copy = malloc(len + 1);
@@ -125,30 +83,36 @@ static char *clv_io_strdup(const char *s) {
   return copy;
 }
 
-static void clv_io_out(uint8_t *log, const uint8_t *data, uint64_t n, int nl) {
-  FILE *f = clv_io_ld(log) == 2 ? stderr : stdout;
-  uint64_t written = 0;
-  if (n) {
-    if (n > (uint64_t)SIZE_MAX) return;
-    written = (uint64_t)fwrite(data, 1, (size_t)n, f);
-  }
-  uint64_t nl_written = 0;
-  if (nl && written == n) {
-    if (fputc('\n', f) != EOF) nl_written = 1;
-  }
-  clv_io_st(log + 8, clv_io_ld(log + 8) + written + nl_written);
-  clv_io_st(log + 16, clv_io_ld(log + 16) + nl_written);
+#include "clever_sys.inc"
+
+static bool sysabi_present(uint8_t *p) { return p != NULL; }
+static void sysabi_copy(uint8_t *dst, uint8_t *src, uint64_t n) {
+  if (n) memcpy(dst, src, n);
 }
 
-void clever_io_write(uint8_t *a0, uint8_t *a1, uint64_t a2) { clv_io_out(a0, a1, a2, 0); }
-
-void clever_io_println(uint8_t *a0, uint8_t *a1, uint64_t a2) { clv_io_out(a0, a1, a2, 1); }
-
-void clever_io_print_u64(uint8_t *a0, uint64_t a1) {
-  char buf[24];
-  int n = snprintf(buf, sizeof buf, "%llu", (unsigned long long)a1);
-  if (n < 0) return;
-  clv_io_out(a0, (const uint8_t *)buf, (uint64_t)n, 1);
+static uint64_t sysabi_stdio(FILE *f, size_t count) {
+  if (ferror(f) && errno == EINTR) {
+    clearerr(f);
+    if (!count) return UINT64_MAX - 2;
+  }
+  return count;
+}
+static uint64_t sysabi_output(uint64_t stream, uint8_t *p, uint64_t n) {
+  FILE *f = stream == 2 ? stderr : stdout;
+  errno = 0;
+  return sysabi_stdio(f, n ? fwrite(p, 1, n, f) : (fputc('\n', f) != EOF));
+}
+static uint64_t sysabi_input(uint8_t *p, uint64_t n) {
+  errno = 0;
+  return sysabi_stdio(stdin, fread(p, 1, n, stdin));
+}
+void clever_io_print_u64(uint8_t *log, uint64_t x) {
+  uint8_t buf[20];
+  sysio_decimal(log, x, buf);
+}
+uint64_t clever_io_read_byte(uint8_t *log) {
+  uint8_t b;
+  return sysio_readByte(log, &b);
 }
 
 /* the terminal behind an output stream: rows << 32 | columns, or 0 when it is not a terminal */
@@ -247,21 +211,6 @@ uint64_t clever_io_raw(uint8_t *in, uint64_t on) {
   return tcsetattr(0, TCSAFLUSH, &r) == 0 ? 0 : UINT64_MAX;
 }
 
-uint64_t clever_io_read(uint8_t *a0, uint8_t *buf, uint64_t n) {
-  if (clv_io_ld(a0) != 0 || n == 0 || n > (uint64_t)SIZE_MAX) return 0;
-  uint64_t k = (uint64_t)fread(buf, 1, (size_t)n, stdin);
-  clv_io_st(a0 + 8, clv_io_ld(a0 + 8) + k);
-  return k;
-}
-
-uint64_t clever_io_read_byte(uint8_t *a0) {
-  if (clv_io_ld(a0) != 0) return 256;
-  int c = getchar();
-  if (c == EOF) return 256;
-  clv_io_st(a0 + 8, clv_io_ld(a0 + 8) + 1);
-  return (uint64_t)(unsigned char)c;
-}
-
 static int clv_io_env(const char *name, uint64_t *v) {
   const char *s = getenv(name);
   if (!s || !*s) return 0;
@@ -282,2129 +231,46 @@ static void clv_io_init_seed(void) {
   clv_io_seed_set = clv_io_env("CLEVER_SEED", &clv_io_seed0);
 }
 
-uint64_t clever_io_clock_now(uint8_t *a0) {
-  uint64_t n = clv_io_ld(a0);
-  clv_io_st(a0, n + 1);
-  pthread_once(&clv_io_clock_once, clv_io_init_clock);
-  if (clv_io_clock_set) return clv_io_clock0 + n;
+static bool sysabi_fixed(bool seed) {
+  if (seed) pthread_once(&clv_io_seed_once, clv_io_init_seed);
+  else pthread_once(&clv_io_clock_once, clv_io_init_clock);
+  return seed ? clv_io_seed_set : clv_io_clock_set;
+}
+static uint64_t sysabi_value(bool seed) { return seed ? clv_io_seed0 : clv_io_clock0; }
+static uint64_t sysabi_clock(bool wall) {
   struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  if (clock_gettime(wall ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts)) return 0;
   return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
-
-uint64_t clever_io_wall_now(uint8_t *a0) {
-  uint64_t n = clv_io_ld(a0);
-  clv_io_st(a0, n + 1);
-  pthread_once(&clv_io_clock_once, clv_io_init_clock);
-  if (clv_io_clock_set) return clv_io_clock0 + n;
-  struct timespec ts;
-  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
-  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
-}
-
-uint64_t clever_io_clock_deadline(uint8_t *a0, uint64_t ms) {
-  uint64_t n = clv_io_ld(a0);
-  clv_io_st(a0, n + 1);
-  pthread_once(&clv_io_clock_once, clv_io_init_clock);
-  /* Under CLEVER_CLOCK=T (deterministic test), return 0 so timers never stall waiting on wall/monotonic time. */
-  if (clv_io_clock_set) return 0;
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-  uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
-  uint64_t max60 = (((uint64_t)1 << 60) - 1);
-  if (ms == 0) return now < max60 ? now : max60;
-  uint64_t add = ms > max60 / 1000000u ? max60 : ms * 1000000u;
-  uint64_t dl = (now > max60 - add) ? max60 : now + add;
-  return dl;
-}
-
-static inline uint64_t clv_splitmix64(uint64_t seed, uint64_t n) {
-  uint64_t z = seed + (n + 1) * UINT64_C(0x9E3779B97F4A7C15);
-  z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-  z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-  return z ^ (z >> 31);
-}
-
-static inline uint64_t clv_rng_seed(uint8_t *a0) {
-  uint64_t stream = clv_io_ld(a0 + 8);
-  return stream == 0 ? clv_io_seed0 : (clv_io_seed0 ^ (stream * UINT64_C(0xD1B54A32D192ED03)));
-}
-
-uint64_t clever_io_random(uint8_t *a0) {
-  uint64_t n = clv_io_ld(a0);
-  clv_io_st(a0, n + 1);
-  pthread_once(&clv_io_seed_once, clv_io_init_seed);
-  if (clv_io_seed_set) return clv_splitmix64(clv_rng_seed(a0), n);
-  uint64_t r;
+static void sysabi_entropy(uint8_t *p, uint64_t n) {
 #ifdef __APPLE__
-  arc4random_buf(&r, sizeof r);
+  arc4random_buf(p, n);
 #else
-  if (getentropy(&r, sizeof r) != 0) abort();
+  if (getentropy(p, n)) abort();
 #endif
-  return r;
+}
+uint64_t clever_io_random(uint8_t *log) {
+  uint8_t word[8];
+  return sysio_random(log, word);
 }
 
-uint64_t clever_io_random_fill(uint8_t *a0, uint8_t *buf, uint64_t len) {
-  uint64_t n = clv_io_ld(a0);
-  uint64_t words = len ? ((len - 1) / 8 + 1) : 0;
-  clv_io_st(a0, n + words);
-  if (len == 0 || !buf || len > (uint64_t)SIZE_MAX) return 0;
-  pthread_once(&clv_io_seed_once, clv_io_init_seed);
-  if (clv_io_seed_set) {
-    uint64_t seed = clv_rng_seed(a0);
-    uint64_t off = 0;
-    for (uint64_t w = 0; w < words; w++) {
-      uint64_t v = clv_splitmix64(seed, n + w);
-      uint64_t rem = len - off;
-      size_t cp = rem < 8 ? (size_t)rem : 8;
-      memcpy(buf + off, &v, cp);
-      off += cp;
-    }
-    return len;
-  }
-#ifdef __APPLE__
-  arc4random_buf(buf, (size_t)len);
-#else
-  uint64_t off = 0;
-  while (off < len) {
-    size_t chunk = (len - off > 256) ? 256 : (size_t)(len - off);
-    if (getentropy(buf + off, chunk) != 0) abort();
-    off += chunk;
-  }
-#endif
-  return len;
-}
-
-/* ---- arguments ---------------------------------------------------------------------- */
 
 static int clv_io_argc;
 static char **clv_io_argv;
 
-uint64_t ioArgCount(void) { return (uint64_t)clv_io_argc; }
-uint64_t ioArgLen(uint64_t i) { return i < (uint64_t)clv_io_argc ? strlen(clv_io_argv[i]) : 0; }
-uint64_t ioArgByte(uint64_t i, uint64_t k) {
-  return i < (uint64_t)clv_io_argc && k < strlen(clv_io_argv[i]) ? (unsigned char)clv_io_argv[i][k] : 0;
-}
-
-/* the value of environment variable `name` (n bytes), or 0 when it is not set */
-static const char *clv_io_getenv(const uint8_t *p, uint64_t n) {
+static uint64_t sysabi_argc(void) { return (uint64_t)clv_io_argc; }
+static uint8_t *sysabi_arg(uint64_t i) { return (uint8_t *)clv_io_argv[i]; }
+static uint64_t sysabi_length(uint8_t *p) { return strlen((char *)p); }
+static uint8_t *sysabi_getenv(uint8_t *p, uint64_t n) {
   char name[256];
-  if (n >= sizeof name || (n && !p) || (n && memchr(p, 0, (size_t)n))) return 0;
-  if (n) memcpy(name, p, (size_t)n);
+  memcpy(name, p, n);
   name[n] = 0;
-  return getenv(name);
+  return (uint8_t *)getenv(name);
 }
-uint64_t ioEnvLen(uint8_t *p, uint64_t n) {
-  const char *v = clv_io_getenv(p, n);
-  return v ? strlen(v) : UINT64_MAX;
-}
-uint64_t ioEnvByte(uint8_t *p, uint64_t n, uint64_t k) {
-  const char *v = clv_io_getenv(p, n);
-  return v && k < strlen(v) ? (unsigned char)v[k] : 0;
-}
-
-/* ---- files -------------------------------------------------------------------------- */
-
-#define CLV_FAIL UINT64_MAX
-#define CLV_AGAIN (UINT64_MAX - 1)
-
-/* Lock-free two-level atomic descriptor table (grow-only chunks, never freed):
- * 1024 chunks * 1024 slots = 1,048,576 tracked file descriptors with zero mutex contention
- * on the hot read/write/recv/send/watch paths and zero data races under TSan/ASan. */
-#define CLV_FD_CHUNK_SHIFT 10u
-#define CLV_FD_CHUNK_SIZE  (1u << CLV_FD_CHUNK_SHIFT)
-#define CLV_FD_CHUNK_MASK  (CLV_FD_CHUNK_SIZE - 1u)
-#define CLV_FD_MAX_CHUNKS  1024u
-
-typedef struct {
-  _Atomic uint8_t entries[CLV_FD_CHUNK_SIZE];
-} clv_fd_chunk_t;
-
-static inline uint8_t clv_fdtbl_get(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
-  if (h == 0 || h - 1 > (uint64_t)INT_MAX) return 0;
-  size_t idx = (size_t)(h - 1);
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return 0;
-  clv_fd_chunk_t *ch = atomic_load_explicit(&chunks[c], memory_order_acquire);
-  if (!ch) return 0;
-  return atomic_load_explicit(&ch->entries[idx & CLV_FD_CHUNK_MASK], memory_order_acquire);
-}
-
-static int clv_fdtbl_set(_Atomic(clv_fd_chunk_t *) *chunks, pthread_mutex_t *mu, int fd, uint8_t val) {
-  if (fd < 0) return 0;
-  size_t idx = (size_t)fd;
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return 0;
-  clv_fd_chunk_t *ch = atomic_load_explicit(&chunks[c], memory_order_acquire);
-  if (!ch) {
-    pthread_mutex_lock(mu);
-    ch = atomic_load_explicit(&chunks[c], memory_order_relaxed);
-    if (!ch) {
-      ch = calloc(1, sizeof(clv_fd_chunk_t));
-      if (!ch) {
-        pthread_mutex_unlock(mu);
-        return 0;
-      }
-      atomic_store_explicit(&chunks[c], ch, memory_order_release);
-    }
-    pthread_mutex_unlock(mu);
-  }
-  atomic_store_explicit(&ch->entries[idx & CLV_FD_CHUNK_MASK], val, memory_order_release);
-  return 1;
-}
-
-static uint8_t clv_fdtbl_clear(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
-  if (h == 0 || h - 1 > (uint64_t)INT_MAX) return 0;
-  size_t idx = (size_t)(h - 1);
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return 0;
-  clv_fd_chunk_t *ch = atomic_load_explicit(&chunks[c], memory_order_acquire);
-  if (!ch) return 0;
-  return atomic_exchange_explicit(&ch->entries[idx & CLV_FD_CHUNK_MASK], 0, memory_order_acq_rel);
-}
-
-/* Directory handles (`openDir`, what `under` and `withUnder` are built on). A handle is
- * (generation << 32 | slot); slot 0 is the run's root, never released. A slot's `st` holds
- * its generation (bits 32..62), CLV_DIR_ALIVE while a view holds it (`views` > 0, counted
- * under clv_fs_mu: one per `openDir` that answered it, one less per `Fs.release`) and how
- * many operations use its descriptor now (bits 0..30). An operation takes a use when it
- * looks the handle up and gives it back when this thread starts its next file operation
- * (clv_fs_op), so a descriptor is never closed while an operation works below it; the slot
- * is freed (descriptor closed, slot reused with the next generation) by whoever sees it
- * neither alive nor used. A released handle, or one of an older generation, fails. */
-#define CLV_DIR_ALIVE (1ull << 31)
-#define CLV_DIR_USES 0x7fffffffull
-typedef struct {
-  _Atomic int fds[CLV_FD_CHUNK_SIZE]; /* stored as dirfd + 1; 0 = unassigned */
-  _Atomic uint64_t st[CLV_FD_CHUNK_SIZE];
-  size_t views[CLV_FD_CHUNK_SIZE];    /* under clv_fs_mu */
-  dev_t dev[CLV_FD_CHUNK_SIZE];       /* under clv_fs_mu: the directory, for the pin table */
-  ino_t ino[CLV_FD_CHUNK_SIZE];
-  uint8_t pinned[CLV_FD_CHUNK_SIZE];  /* under clv_fs_mu: in the pin table */
-} clv_dir_chunk_t;
-
-static pthread_mutex_t clv_fs_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic(clv_dir_chunk_t *) clv_fs_dir_chunks[CLV_FD_MAX_CHUNKS]; /* dir handle -> pinned dirfd + 1 */
-static _Atomic size_t clv_fs_ndirs = 0;   /* slots ever used */
-static size_t *clv_fs_dir_frees, clv_fs_ndir_free, clv_fs_capdir_free; /* under clv_fs_mu */
-static _Atomic(clv_fd_chunk_t *) clv_fs_mode_chunks[CLV_FD_MAX_CHUNKS]; /* fd -> mode + 1 */
-
-/* Per-thread directory listing cache (pthread TLS) to avoid O(N^2 log N) re-scans when
- * iterating entries k = 0..N-1 with zero lock contention or cross-thread eviction under
- * concurrent Fs.split() walks. Invalidated lock-free by bumping clv_fs_dcache_gen. */
-typedef struct {
-  int valid;
-  uint64_t gen;
-  uint64_t dir;
-  char *path;
-  size_t path_len;
-  dev_t dev;
-  ino_t ino;
-  int64_t mtime_sec, mtime_nsec;
-  int64_t ctime_sec, ctime_nsec;
-  char **names;
-  size_t count;
-  uint64_t last_k;  /* the entry answered last */
-} clv_fs_dir_cache_t;
-
-static _Atomic uint64_t clv_fs_dcache_gen = 1;
-static pthread_key_t clv_fs_dcache_key;
-static pthread_once_t clv_fs_dcache_once = PTHREAD_ONCE_INIT;
-static int clv_fs_dcache_key_ok = 0;
-
-static void clv_fs_dcache_clear(clv_fs_dir_cache_t *c) {
-  if (!c || !c->valid) return;
-  free(c->path);
-  for (size_t i = 0; i < c->count; i++) free(c->names[i]);
-  free(c->names);
-  memset(c, 0, sizeof *c);
-}
-
-static void clv_fs_dcache_destroy(void *p) {
-  clv_fs_dir_cache_t *c = (clv_fs_dir_cache_t *)p;
-  if (!c) return;
-  clv_fs_dcache_clear(c);
-  free(c);
-}
-
-static void clv_fs_dcache_init_key(void) {
-  if (pthread_key_create(&clv_fs_dcache_key, clv_fs_dcache_destroy) == 0)
-    clv_fs_dcache_key_ok = 1;
-}
-
-static clv_fs_dir_cache_t *clv_fs_dcache_tls(void) {
-  pthread_once(&clv_fs_dcache_once, clv_fs_dcache_init_key);
-  if (!clv_fs_dcache_key_ok) return NULL;
-  clv_fs_dir_cache_t *c = (clv_fs_dir_cache_t *)pthread_getspecific(clv_fs_dcache_key);
-  if (!c) {
-    c = calloc(1, sizeof *c);
-    if (!c) return NULL;
-    if (pthread_setspecific(clv_fs_dcache_key, c) != 0) {
-      free(c);
-      return NULL;
-    }
-  }
-  return c;
-}
-
-static inline void clv_fs_dcache_invalidate(void) {
-  atomic_fetch_add_explicit(&clv_fs_dcache_gen, 1, memory_order_release);
-}
-
-static clv_dir_chunk_t *clv_fs_dir_chunk(size_t idx) {
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return 0;
-  return atomic_load_explicit(&clv_fs_dir_chunks[c], memory_order_acquire);
-}
-
-/* slot `idx` holds `fd` with generation `gen`, one view, no use (clv_fs_mu held) */
-static int clv_fs_dir_set_locked(size_t idx, int fd, uint64_t gen) {
-  if (fd < 0) return 0;
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return 0;
-  clv_dir_chunk_t *ch = atomic_load_explicit(&clv_fs_dir_chunks[c], memory_order_relaxed);
-  if (!ch) {
-    ch = calloc(1, sizeof(clv_dir_chunk_t));
-    if (!ch) return 0;
-    atomic_store_explicit(&clv_fs_dir_chunks[c], ch, memory_order_release);
-  }
-  size_t i = idx & CLV_FD_CHUNK_MASK;
-  ch->views[i] = 1;
-  ch->pinned[i] = 0;
-  atomic_store_explicit(&ch->fds[i], fd + 1, memory_order_release);
-  atomic_store_explicit(&ch->st[i], (gen << 32) | CLV_DIR_ALIVE, memory_order_release);
-  return 1;
-}
-
-static int clv_fs_set_mode(int fd, uint64_t mode) {
-  return clv_fdtbl_set(clv_fs_mode_chunks, &clv_fs_mu, fd, (uint8_t)mode);
-}
-
-/* the mode of open file handle h (0..3), or -1 if invalid/untracked/out-of-range (lock-free) */
-static inline int clv_fs_mode(uint64_t h) {
-  uint8_t v = clv_fdtbl_get(clv_fs_mode_chunks, h);
-  return v ? (int)v - 1 : -1;
-}
-
-static const char *clv_fs_root(void) {
-  const char *r = getenv("CLEVER_ROOT");
-  return r && *r ? r : ".";
-}
-
-static int clv_fs_init_root(void) {
-  pthread_mutex_lock(&clv_fs_mu);
-  if (atomic_load_explicit(&clv_fs_ndirs, memory_order_relaxed) == 0) {
-    const char *r = clv_fs_root();
-    int rfd = open(r, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (rfd < 0) {
-      pthread_mutex_unlock(&clv_fs_mu);
-      return -1;
-    }
-    if (!clv_fs_dir_set_locked(0, rfd, 0)) {
-      close(rfd);
-      pthread_mutex_unlock(&clv_fs_mu);
-      return -1;
-    }
-    atomic_store_explicit(&clv_fs_ndirs, 1, memory_order_release);
-  }
-  pthread_mutex_unlock(&clv_fs_mu);
-  return 0;
-}
-
-/* What this thread's current file operation uses (directory handles and scans), given back
- * when it starts its next one (clv_fs_op) or ends. At most a few per operation; past
- * CLV_HELD_MAX a use is kept for good (its descriptor stays open: never closed in use). */
-#define CLV_HELD_MAX 8
-typedef struct { uint64_t id; int scan; } clv_held_t;
-static _Thread_local clv_held_t clv_held[CLV_HELD_MAX];
-static _Thread_local int clv_nheld;
-static pthread_key_t clv_held_key;
-static pthread_once_t clv_held_once = PTHREAD_ONCE_INIT;
-static void clv_fs_drop_held(void);
-static void clv_held_exit(void *p) { (void)p; clv_fs_drop_held(); }
-static void clv_held_init(void) { (void)pthread_key_create(&clv_held_key, clv_held_exit); }
-static void clv_fs_hold(uint64_t id, int scan) {
-  if (clv_nheld == 0) {
-    /* the key's destructor gives the uses back when the thread ends */
-    pthread_once(&clv_held_once, clv_held_init);
-    (void)pthread_setspecific(clv_held_key, (void *)1);
-  }
-  if (clv_nheld < CLV_HELD_MAX) clv_held[clv_nheld++] = (clv_held_t){id, scan};
-}
-
-static void clv_fs_dir_free(uint64_t id);
-
-/* the descriptor of directory handle `dir`, used by this thread's operation until its next
- * one, or -1 (no such handle, or released). Lock-free: no mutex, no system call. */
-static int clv_fs_pin_dirfd(uint64_t dir) {
-  size_t n = atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire);
-  if (n == 0) {
-    if (clv_fs_init_root() != 0) return -1;
-    n = atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire);
-  }
-  size_t idx = (size_t)(dir & 0xffffffffu);
-  uint64_t gen = dir >> 32;
-  if (idx >= n || gen > 0x7fffffffu) return -1;
-  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-  if (!ch) return -1;
-  size_t i = idx & CLV_FD_CHUNK_MASK;
-  if (idx == 0) { /* the root: never released */
-    if (dir != 0) return -1;
-    int v = atomic_load_explicit(&ch->fds[0], memory_order_acquire);
-    return v > 0 ? v - 1 : -1;
-  }
-  uint64_t s = atomic_load_explicit(&ch->st[i], memory_order_acquire);
-  for (;;) {
-    if ((s >> 32) != gen || !(s & CLV_DIR_ALIVE) || (s & CLV_DIR_USES) == CLV_DIR_USES) return -1;
-    if (atomic_compare_exchange_weak_explicit(&ch->st[i], &s, s + 1, memory_order_acq_rel,
-                                              memory_order_acquire))
-      break;
-  }
-  clv_fs_hold(dir, 0);
-  int v = atomic_load_explicit(&ch->fds[i], memory_order_acquire);
-  return v > 0 ? v - 1 : -1;
-}
-
-/* is directory handle `dir` a view's (not released)? */
-static int clv_fs_dir_live(uint64_t dir) {
-  if (dir == 0) return 1;
-  size_t idx = (size_t)(dir & 0xffffffffu);
-  if (idx == 0 || idx >= atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire)) return 0;
-  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-  if (!ch) return 0;
-  uint64_t s = atomic_load_explicit(&ch->st[idx & CLV_FD_CHUNK_MASK], memory_order_acquire);
-  return (s >> 32) == (dir >> 32) && (s & CLV_DIR_ALIVE);
-}
-
-/* a use of directory handle `dir` given back: the last one of a released handle frees it */
-static void clv_fs_dir_unuse(uint64_t dir) {
-  size_t idx = (size_t)(dir & 0xffffffffu);
-  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-  if (!ch || idx == 0) return;
-  uint64_t old = atomic_fetch_sub_explicit(&ch->st[idx & CLV_FD_CHUNK_MASK], 1, memory_order_acq_rel);
-  if ((old & CLV_DIR_USES) == 1 && !(old & CLV_DIR_ALIVE)) clv_fs_dir_free(dir);
-}
-
-/* Validate relative path `rel` (n bytes): non-empty, no NUL, no leading/trailing/double '/',
- * no '.' or '..' components. */
-static int clv_fs_valid_rel(const uint8_t *rel, uint64_t n) {
-  if (n == 0 || !rel || n > (uint64_t)SIZE_MAX) return 0;
-  uint64_t start = 0;
-  for (uint64_t i = 0; i <= n; i++) {
-    if (i == n || rel[i] == '/') {
-      uint64_t len = i - start;
-      if (len == 0) return 0;
-      if (len == 1 && rel[start] == '.') return 0;
-      if (len == 2 && rel[start] == '.' && rel[start + 1] == '.') return 0;
-      start = i + 1;
-    } else if (rel[i] == 0) return 0;
-  }
-  return 1;
-}
-
-/* Copy slice [p, p+len) into stack buffer if it fits, else heap-allocate. Returns 0 on OOM. */
-static char *clv_fs_copy_comp(const uint8_t *p, uint64_t len, char *stack_buf, size_t stack_sz) {
-  if (len < stack_sz) {
-    memcpy(stack_buf, p, (size_t)len);
-    stack_buf[len] = 0;
-    return stack_buf;
-  }
-  if (len >= (uint64_t)SIZE_MAX) return 0;
-  char *buf = malloc((size_t)len + 1);
-  if (!buf) return 0;
-  memcpy(buf, p, (size_t)len);
-  buf[len] = 0;
-  return buf;
-}
-
-/* One directory component below `dir`: O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, and
- * for a folder that may be entered but not listed (mode 0311, or macOS's ~/.Trash without Full
- * Disk Access) a search-only handle, enough for names below it, not for listing it. */
-static int clv_fs_openat_dir(int dir, const char *comp) {
-  int fd = openat(dir, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#if defined(O_SEARCH)
-  if (fd < 0 && (errno == EACCES || errno == EPERM))
-    fd = openat(dir, comp, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#elif defined(O_PATH)
-  if (fd < 0 && (errno == EACCES || errno == EPERM))
-    fd = openat(dir, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#endif
-  return fd;
-}
-
-/* A directory several components below `base` opened in one system call that refuses every
- * symbolic link on the way, the last component included, and never leaves `base` (the path is
- * relative and holds no `.` or `..`, clv_fs_valid_rel): O_NOFOLLOW_ANY on macOS 11 and later,
- * openat2 with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS on Linux 5.6 and later. It reaches what
- * the component walk below reaches, with one open in place of one per component (and one
- * close each). Answers the handle, or -1 with errno for an answer the walk would give too
- * (missing, not a folder, a link, no permission, out of descriptors or memory), or -2 when the
- * call is not there or answered otherwise (the caller walks: same answers as before). */
-#if defined(__APPLE__) && !defined(O_NOFOLLOW_ANY)
-#define O_NOFOLLOW_ANY 0x20000000
-#endif
-#if defined(__linux__) && !defined(SYS_openat2) && defined(__NR_openat2)
-#define SYS_openat2 __NR_openat2
-#endif
-#if defined(__APPLE__) || (defined(__linux__) && defined(SYS_openat2))
-#define CLV_FS_BENEATH 1
-#include <sys/utsname.h>
-static _Atomic int clv_fs_beneath_ok = -1; /* -1 untried, 0 unavailable, 1 available */
-static int clv_fs_beneath_avail(void) {
-  int ok = atomic_load_explicit(&clv_fs_beneath_ok, memory_order_relaxed);
-  if (ok >= 0) return ok;
-#if defined(__APPLE__)
-  /* an older kernel may ignore an unknown open flag: only Darwin 20 (macOS 11) and later */
-  struct utsname u;
-  ok = uname(&u) == 0 && atoi(u.release) >= 20;
-#else
-  ok = 1; /* the first ENOSYS turns it off */
-#endif
-  const char *w = getenv("CLEVER_FS_WALK"); /* tests: the component walk alone */
-  if (w && *w && *w != '0') ok = 0;
-  atomic_store_explicit(&clv_fs_beneath_ok, ok, memory_order_relaxed);
-  return ok;
-}
-static int clv_fs_beneath_once(int base, const char *path, int search) {
-#if defined(__APPLE__)
-  /* O_NOFOLLOW_ANY covers the last component too (with O_NOFOLLOW the call is refused) */
-  return openat(base, path, (search ? O_SEARCH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW_ANY |
-                O_CLOEXEC);
-#else
-  struct { uint64_t flags, mode, resolve; } how = {
-    (uint64_t)((search ? O_PATH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), 0,
-    0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
-  long r;
-  do r = syscall(SYS_openat2, base, path, &how, sizeof how);
-  while (r < 0 && errno == EINTR);
-  /* not this kernel's, or a filter refuses it (seccomp): the walk from now on */
-  if (r < 0 && (errno == ENOSYS || errno == E2BIG || errno == EPERM))
-    atomic_store_explicit(&clv_fs_beneath_ok, 0, memory_order_relaxed);
-  return (int)r;
-#endif
-}
-static int clv_fs_open_beneath(int base, const char *path) {
-  if (!clv_fs_beneath_avail()) return -2;
-  int fd = clv_fs_beneath_once(base, path, 0);
-  if (fd < 0 && errno == EACCES) fd = clv_fs_beneath_once(base, path, 1);
-  if (fd >= 0) return fd;
-  switch (errno) {
-  case ENOENT: case ENOTDIR: case ELOOP: case EACCES: case EMFILE: case ENFILE: case ENOMEM:
-    return -1;
-  default: /* EPERM (a sandbox or filter), EAGAIN (a rename raced it), ENAMETOOLONG, ... */
-    return -2;
-  }
-}
-#endif
-
-/* Traversal from `base_fd` to the parent dirfd of `rel` (n bytes), storing the final
- * component in *leaf_out (using leaf_stack if it fits): the parent opened in one call
- * (clv_fs_open_beneath) where it can be, else step by step, every intermediate component
- * opened with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC (search-only when it cannot be listed).
- * If `own_base` is non-zero, `base_fd` is owned and consumed; if 0, `base_fd` is borrowed
- * and never closed. Sets *own_out = 1 iff the caller must close the returned dirfd.
- * Returns parent dirfd >= 0 on success, or -1 (errno preserved) on error. */
-static int clv_fs_resolve_parent_from(int base_fd, int own_base, const uint8_t *rel, uint64_t n,
-                                      char *leaf_stack, size_t leaf_stack_sz,
-                                      char **leaf_out, int *own_out) {
-  *leaf_out = 0;
-  *own_out = 0;
-  if (base_fd < 0 || !clv_fs_valid_rel(rel, n)) {
-    if (own_base && base_fd >= 0) close(base_fd);
-    errno = EINVAL;
-    return -1;
-  }
-  int cur = base_fd;
-  int own = own_base;
-  uint64_t start = 0;
-#ifdef CLV_FS_BENEATH
-  {
-    uint64_t slash = n;
-    while (slash > 0 && rel[slash - 1] != '/') slash--;
-    if (slash > 0) { /* two components or more: the parent `rel[0, slash - 1)` in one call */
-      char pstack[512];
-      char *par = clv_fs_copy_comp(rel, slash - 1, pstack, sizeof pstack);
-      if (!par) {
-        if (own) close(cur);
-        errno = ENOMEM;
-        return -1;
-      }
-      int pfd = clv_fs_open_beneath(cur, par);
-      int saved = errno;
-      if (par != pstack) free(par);
-      if (pfd != -2) {
-        if (own) close(cur);
-        if (pfd < 0) {
-          errno = saved;
-          return -1;
-        }
-        char *leaf = clv_fs_copy_comp(rel + slash, n - slash, leaf_stack, leaf_stack_sz);
-        if (!leaf) {
-          close(pfd);
-          errno = ENOMEM;
-          return -1;
-        }
-        *leaf_out = leaf;
-        *own_out = 1;
-        return pfd;
-      }
-    }
-  }
-#endif
-  for (uint64_t i = 0; i <= n; i++) {
-    if (i == n) {
-      uint64_t len = i - start;
-      char *leaf = clv_fs_copy_comp(rel + start, len, leaf_stack, leaf_stack_sz);
-      if (!leaf) {
-        if (own) close(cur);
-        errno = ENOMEM;
-        return -1;
-      }
-      *leaf_out = leaf;
-      *own_out = own;
-      return cur;
-    }
-    if (rel[i] == '/') {
-      uint64_t len = i - start;
-      char cstack[256];
-      char *comp = clv_fs_copy_comp(rel + start, len, cstack, sizeof cstack);
-      if (!comp) {
-        if (own) close(cur);
-        errno = ENOMEM;
-        return -1;
-      }
-      int next = clv_fs_openat_dir(cur, comp);
-      int saved = errno;
-      if (comp != cstack) free(comp);
-      if (own) close(cur);
-      if (next < 0) {
-        errno = saved;
-        return -1;
-      }
-      cur = next;
-      own = 1;
-      start = i + 1;
-    }
-  }
-  if (own) close(cur);
-  errno = EINVAL;
-  return -1;
-}
-
-static int clv_fs_resolve_parent(uint64_t dir, const uint8_t *rel, uint64_t n,
-                                 char *leaf_stack, size_t leaf_stack_sz,
-                                 char **leaf_out, int *own_out) {
-  *leaf_out = 0;
-  *own_out = 0;
-  if (!clv_fs_valid_rel(rel, n)) {
-    errno = EINVAL;
-    return -1;
-  }
-  int base = clv_fs_pin_dirfd(dir);
-  if (base < 0) return -1;
-  return clv_fs_resolve_parent_from(base, 0, rel, n, leaf_stack, leaf_stack_sz, leaf_out, own_out);
-}
-
-/* Open the directory at `p` (n bytes) strictly below `dir` with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC.
- * Returns owned dirfd >= 0 or -1. */
-static int clv_fs_open_subdir_owned(uint64_t dir, const uint8_t *p, uint64_t n) {
-#ifdef CLV_FS_BENEATH
-  /* the whole path in one call (the walk below opens and closes one folder per component) */
-  if (n > 1 && clv_fs_valid_rel(p, n) && memchr(p, '/', (size_t)n)) {
-    int base = clv_fs_pin_dirfd(dir);
-    if (base < 0) return -1;
-    char pstack[512];
-    char *path = clv_fs_copy_comp(p, n, pstack, sizeof pstack);
-    if (!path) {
-      errno = ENOMEM;
-      return -1;
-    }
-    int fd = clv_fs_open_beneath(base, path);
-    int saved = errno;
-    if (path != pstack) free(path);
-    if (fd != -2) {
-      errno = saved;
-      return fd;
-    }
-  }
-#endif
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return -1;
-  int dfd = clv_fs_openat_dir(pfd, leaf);
-  int saved = errno;
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  if (dfd < 0) errno = saved;
-  return dfd;
-}
-
-static void clv_scan_unuse(uint64_t slot);
-/* the uses of this thread's previous file operation given back */
-static void clv_fs_drop_held(void) {
-  while (clv_nheld > 0) {
-    clv_held_t h = clv_held[--clv_nheld];
-    if (h.scan) clv_scan_unuse(h.id); else clv_fs_dir_unuse(h.id);
-  }
-}
-static uint64_t clv_fs_op(uint8_t *fs) { /* counts the operation; is the view read only? */
-  if (clv_nheld) clv_fs_drop_held();
-  clv_io_st(fs + 16, clv_io_ld(fs + 16) + 1);
-  return clv_io_ld(fs + 8);
-}
-
-/* Mapped files (`Fs.withMappedFile`, SPEC-v3 §4.13). Live mappings are kept by (dev, ino) so
- * that this program never writes a file it has mapped: `clv_map_lock` is held shared while a
- * file is opened for writing and exclusively while a mapping is added or removed. */
-static pthread_rwlock_t clv_map_lock = PTHREAD_RWLOCK_INITIALIZER;
-typedef struct {
-  int used;
-  int fd;             /* open while the file is not mapped itself: it keeps (dev, ino) taken,
-                       * as a mapping does, so that a new file does not get them */
-  dev_t dev;
-  ino_t ino;
-  uint64_t len;
-  uint8_t *base;      /* the mapping (with the page of its header), or a malloc'd block */
-  size_t span;        /* the mapping's size, 0 for a malloc'd block */
-  uint8_t *block;     /* the `Bytes` block: its 32-byte header, then the file's bytes */
-} clv_map_t;
-static clv_map_t *clv_maps;
-static size_t clv_maps_cap, clv_maps_live;
-static _Atomic size_t clv_fs_writers;  /* file handles open for writing */
-
-/* how many files are mapped now (for leak checks) */
-uint64_t clever_fs_live_maps(void) {
-  pthread_rwlock_rdlock(&clv_map_lock);
-  size_t n = clv_maps_live;
-  pthread_rwlock_unlock(&clv_map_lock);
-  return (uint64_t)n;
-}
-
-/* Is the file of `st` mapped? The caller holds clv_map_lock. */
-static int clv_map_has(const struct stat *st) {
-  if (clv_maps_live == 0) return 0;
-  for (size_t i = 0; i < clv_maps_cap; i++)
-    if (clv_maps[i].used && clv_maps[i].dev == st->st_dev && clv_maps[i].ino == st->st_ino) return 1;
-  return 0;
-}
-
-static uint64_t clv_fs_open_file(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode);
-
-uint64_t clever_fs_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) {
-  uint64_t ro = clv_fs_op(fs);
-  if (mode > 3 || (mode != 0 && ro)) return 0;
-  if (mode == 0) return clv_fs_open_file(fs, p, n, 0);
-  pthread_rwlock_rdlock(&clv_map_lock);
-  uint64_t h = clv_fs_open_file(fs, p, n, mode);
-  if (h) atomic_fetch_add_explicit(&clv_fs_writers, 1, memory_order_relaxed);
-  pthread_rwlock_unlock(&clv_map_lock);
-  return h;
-}
-
-static uint64_t clv_fs_open_file(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) {
-  /* while files are mapped, truncate only after checking that this one is not */
-  int late = mode == 1 && clv_maps_live != 0;
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return 0;
-  int flags;
-  if (mode == 0) flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-  else flags = (mode == 3 ? O_RDWR : O_WRONLY) | O_CREAT |
-               (mode == 1 ? (late ? 0 : O_TRUNC) : mode == 2 ? O_APPEND : 0) |
-               O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-  int fd;
-  do fd = openat(pfd, leaf, flags, 0666);
-  while (fd < 0 && errno == EINTR);
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  if (fd < 0) return 0;
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (mode != 0 && clv_map_has(&st)) ||
-      (late && st.st_size != 0 && ftruncate(fd, 0) != 0)) {
-    close(fd);
-    return 0;
-  }
-  /* O_NONBLOCK has no effect on regular-file read/pread; skip 2 fcntl syscalls for mode == 0. */
-  if (mode != 0) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-  }
-  int ok = clv_fs_set_mode(fd, mode + 1);
-  if (ok && mode != 0) clv_fs_dcache_invalidate();
-  if (!ok) {
-    close(fd);
-    return 0;
-  }
-  return (uint64_t)fd + 1;
-}
-
-uint64_t clever_fs_read(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t n) {
-  clv_fs_op(fs);
-  int m = clv_fs_mode(h);
-  if (m != 0 && m != 3) return CLV_FAIL;
-  if (n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  uint64_t got = 0;
-  while (got < n) {
-    ssize_t r = read((int)(h - 1), buf + got, (size_t)(n - got));
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) return got ? got : CLV_FAIL;
-    if (r == 0) break;
-    got += (uint64_t)r;
-  }
-  return got;
-}
-
-uint64_t clever_fs_write(uint8_t *fs, uint64_t h, uint8_t *src, uint64_t n) {
-  clv_fs_op(fs);
-  int m = clv_fs_mode(h);
-  if (m != 1 && m != 2 && m != 3) return CLV_FAIL;
-  if (n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  uint64_t put = 0;
-  while (put < n) {
-    ssize_t r = write((int)(h - 1), src + put, (size_t)(n - put));
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return put ? put : CLV_FAIL;
-    put += (uint64_t)r;
-  }
-  return put;
-}
-
-uint64_t clever_fs_read_at(uint8_t *fs, uint64_t h, uint64_t off, uint8_t *buf, uint64_t n) {
-  clv_fs_op(fs);
-  int m = clv_fs_mode(h);
-  if (m != 0 && m != 3) return CLV_FAIL;
-  if (off > (uint64_t)INT64_MAX || n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  uint64_t got = 0;
-  while (got < n) {
-    if (got > (uint64_t)INT64_MAX - off) return got ? got : CLV_FAIL;
-    ssize_t r = pread((int)(h - 1), buf + got, (size_t)(n - got), (off_t)(off + got));
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) return got ? got : CLV_FAIL;
-    if (r == 0) break;
-    got += (uint64_t)r;
-  }
-  return got;
-}
-
-uint64_t clever_fs_write_at(uint8_t *fs, uint64_t h, uint64_t off, uint8_t *src, uint64_t n) {
-  clv_fs_op(fs);
-  int m = clv_fs_mode(h);
-  if (m != 1 && m != 3) return CLV_FAIL;
-  if (off > (uint64_t)INT64_MAX || n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  uint64_t put = 0;
-  while (put < n) {
-    if (put > (uint64_t)INT64_MAX - off) return put ? put : CLV_FAIL;
-    ssize_t r = pwrite((int)(h - 1), src + put, (size_t)(n - put), (off_t)(off + put));
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return put ? put : CLV_FAIL;
-    put += (uint64_t)r;
-  }
-  return put;
-}
-
-uint64_t clever_fs_seek(uint8_t *fs, uint64_t h, uint64_t off) {
-  clv_fs_op(fs);
-  int m = clv_fs_mode(h);
-  if (m < 0 || m == 2 || off > (uint64_t)INT64_MAX) return CLV_FAIL;
-  return lseek((int)(h - 1), (off_t)off, SEEK_SET) < 0 ? CLV_FAIL : off;
-}
-
-uint64_t clever_fs_truncate(uint8_t *fs, uint64_t h, uint64_t len) {
-  clv_fs_op(fs);
-  int m = clv_fs_mode(h);
-  if (m <= 0 || len > (uint64_t)INT64_MAX) return CLV_FAIL;
-  int r;
-  do r = ftruncate((int)(h - 1), (off_t)len);
-  while (r < 0 && errno == EINTR);
-  return r == 0 ? 0 : CLV_FAIL;
-}
-
-static int clv_fs_fsync(int fd) {
-#ifdef F_FULLFSYNC
-  if (fcntl(fd, F_FULLFSYNC) == 0) return 0; /* macOS: through the drive's cache */
-#endif
-  int r;
-  do r = fsync(fd);
-  while (r < 0 && errno == EINTR);
-  return r;
-}
-
-uint64_t clever_fs_sync(uint8_t *fs, uint64_t h) {
-  clv_fs_op(fs);
-  if (clv_fs_mode(h) < 0) return CLV_FAIL;
-  return clv_fs_fsync((int)(h - 1)) == 0 ? 0 : CLV_FAIL;
-}
-
-uint64_t clever_fs_sync_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  uint64_t dir = clv_io_ld(fs);
-  if (n == 1 && p && p[0] == '.') {
-    int fd = clv_fs_pin_dirfd(dir);
-    if (fd < 0) return CLV_FAIL;
-    return clv_fs_fsync(fd) == 0 ? 0 : CLV_FAIL;
-  }
-  int fd = clv_fs_open_subdir_owned(dir, p, n);
-  if (fd < 0) return CLV_FAIL;
-  uint64_t r = clv_fs_fsync(fd) == 0 ? 0 : CLV_FAIL;
-  close(fd);
-  return r;
-}
-
-uint64_t clever_fs_rename(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *q, uint64_t m) {
-  uint64_t ro = clv_fs_op(fs);
-  if (ro) return CLV_FAIL;
-  uint64_t dir = clv_io_ld(fs);
-  char fstack[256], *fleaf = 0;
-  int own_fdir = 0;
-  int fdir = clv_fs_resolve_parent(dir, p, n, fstack, sizeof fstack, &fleaf, &own_fdir);
-  if (fdir < 0) return CLV_FAIL;
-  char tstack[256], *tleaf = 0;
-  int own_tdir = 0;
-  int tdir = clv_fs_resolve_parent(dir, q, m, tstack, sizeof tstack, &tleaf, &own_tdir);
-  uint64_t r = CLV_FAIL;
-  if (tdir >= 0) {
-    struct stat st, st2;
-    if (fstatat(fdir, fleaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
-      int dst_ok = 1;
-      if (fstatat(tdir, tleaf, &st2, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (S_ISDIR(st2.st_mode) || S_ISLNK(st2.st_mode)) dst_ok = 0;
-      } else if (errno != ENOENT) {
-        dst_ok = 0;
-      }
-      if (dst_ok && renameat(fdir, fleaf, tdir, tleaf) == 0) {
-        r = 0;
-        clv_fs_dcache_invalidate();
-      }
-    }
-    if (tleaf != tstack) free(tleaf);
-    if (own_tdir) close(tdir);
-  }
-  if (fleaf != fstack) free(fleaf);
-  if (own_fdir) close(fdir);
-  return r;
-}
-
-static uint64_t clv_fs_stat_mtime(const struct stat *st) {
-#ifdef __APPLE__
-  return (uint64_t)st->st_mtimespec.tv_sec * 1000000000u + (uint64_t)st->st_mtimespec.tv_nsec;
-#else
-  return (uint64_t)st->st_mtim.tv_sec * 1000000000u + (uint64_t)st->st_mtim.tv_nsec;
-#endif
-}
-
-uint64_t clever_fs_mtime(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  uint64_t dir = clv_io_ld(fs);
-  struct stat st;
-  if (n == 1 && p && p[0] == '.') {
-    int fd = clv_fs_pin_dirfd(dir);
-    if (fd < 0) return CLV_FAIL;
-    return fstat(fd, &st) == 0 ? clv_fs_stat_mtime(&st) : CLV_FAIL;
-  }
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return CLV_FAIL;
-  uint64_t r = CLV_FAIL;
-  if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISLNK(st.st_mode))
-    r = clv_fs_stat_mtime(&st);
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  return r;
-}
-
-static void clv_fs_put_le(uint8_t *b, uint64_t v, int n) {
-  for (int i = 0; i < n; i++) b[i] = (uint8_t)(v >> (8 * i));
-}
-
-/* `Fs.stat`: the entry `p` (`.`: the view's own directory) below the view, the last component
- * not followed (lstat; every other component is opened O_NOFOLLOW beneath the view, as for
- * every operation), as a 24-byte record into `rec` (as far as `m` bytes): kind u8 (1 file,
- * 2 directory, 3 symbolic link, 4 other, as `scanRead`), three zero bytes, mode u32 (the
- * permission bits), size u64, mtime u64 (ns), little-endian. 24, or CLV_FAIL. */
-uint64_t clever_fs_stat(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *rec, uint64_t m) {
-  clv_fs_op(fs);
-  uint64_t dir = clv_io_ld(fs);
-  struct stat st;
-  int ok;
-  if (n == 1 && p && p[0] == '.') {
-    int fd = clv_fs_pin_dirfd(dir);
-    if (fd < 0) return CLV_FAIL;
-    ok = fstat(fd, &st) == 0;
-  } else {
-    char lstack[256], *leaf = 0;
-    int own_pfd = 0;
-    int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-    if (pfd < 0) return CLV_FAIL;
-    ok = fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0;
-    if (leaf != lstack) free(leaf);
-    if (own_pfd) close(pfd);
-  }
-  if (!ok) return CLV_FAIL;
-  uint8_t r[24] = {0};
-  r[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 4;
-  clv_fs_put_le(r + 4, (uint64_t)(st.st_mode & 07777), 4);
-  clv_fs_put_le(r + 8, st.st_size < 0 ? 0 : (uint64_t)st.st_size, 8);
-  clv_fs_put_le(r + 16, clv_fs_stat_mtime(&st), 8);
-  if (rec && m) memcpy(rec, r, (size_t)(m < 24 ? m : 24));
-  return 24;
-}
-
-/* `Fs.readLink`: the target of the symbolic link `p` below the view (its parent reached as for
- * every operation, the link itself read with readlinkat, never followed) into `buf`, as far as
- * `m` bytes: the target's length, or CLV_FAIL (not a link, no such entry, an invalid path). */
-uint64_t clever_fs_read_link(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *buf, uint64_t m) {
-  clv_fs_op(fs);
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return CLV_FAIL;
-  char target[4096];
-  ssize_t t = readlinkat(pfd, leaf, target, sizeof target);
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  if (t < 0 || (size_t)t >= sizeof target) return CLV_FAIL;
-  if (buf && m) memcpy(buf, target, (size_t)((uint64_t)t < m ? (uint64_t)t : m));
-  return (uint64_t)t;
-}
-
-uint64_t clever_fs_close(uint8_t *fs, uint64_t h) {
-  clv_fs_op(fs);
-  uint8_t m = clv_fdtbl_clear(clv_fs_mode_chunks, h);
-  if (!m) return CLV_FAIL;
-  if (m > 1) atomic_fetch_sub_explicit(&clv_fs_writers, 1, memory_order_relaxed);
-  return close((int)(h - 1)) == 0 ? 0 : CLV_FAIL;
-}
-
-/* Has this program the file of `st` open for writing? The caller holds clv_map_lock
- * exclusively, so no handle becomes one meanwhile. */
-static int clv_fs_writing(const struct stat *st) {
-  if (atomic_load_explicit(&clv_fs_writers, memory_order_relaxed) == 0) return 0;
-  for (size_t c = 0; c < CLV_FD_MAX_CHUNKS; c++) {
-    clv_fd_chunk_t *ch = atomic_load_explicit(&clv_fs_mode_chunks[c], memory_order_acquire);
-    if (!ch) continue;
-    for (size_t k = 0; k < CLV_FD_CHUNK_SIZE; k++) {
-      struct stat o;
-      if (atomic_load_explicit(&ch->entries[k], memory_order_acquire) > 1 &&
-          fstat((int)((c << CLV_FD_CHUNK_SHIFT) + k), &o) == 0 &&
-          o.st_dev == st->st_dev && o.st_ino == st->st_ino)
-        return 1;
-    }
-  }
-  return 0;
-}
-
-#ifndef CLEVER_SIM
-/* The header of an immortal `Bytes` block (SPEC-v3 §2.4): counts of at least 2^62 are never
- * changed, so drops leave it alone and every mutable view would copy first. */
-static void clv_map_header(uint8_t *block, uint64_t len) {
-  clv_io_st(block, UINT64_C(1) << 62);
-  clv_io_st(block + 8, len);
-  clv_io_st(block + 16, len);
-  clv_io_st(block + 24, 0);
-}
-#endif
-
-static void clv_map_release(clv_map_t *m) {
-  if (m->span) munmap(m->base, m->span);
-  else free(m->base);
-  if (m->fd >= 0) close(m->fd);
-}
-
-/* a file of up to this many bytes is read into memory: cheaper than mapping it */
-#ifndef CLV_MAP_MIN
-#define CLV_MAP_MIN 65536u
-#endif
-
-/* Fill in `m` for the open regular file `fd` (kept open on return only when m->fd == fd).
- * Returns 0 on success; on failure nothing is left mapped or allocated. */
-static int clv_map_make(clv_map_t *m, int fd) {
-  struct stat st;
-  if (fstat(fd, &st) != 0 || st.st_size < 0) return -1;
-  uint64_t len = (uint64_t)st.st_size;
-  m->len = len;
-#ifdef CLEVER_SIM
-  m->fd = fd; /* `mapDirect` answers 0: the program reads the file into its own heap */
-  return 0;
-#else
-  if (len <= CLV_MAP_MIN) {
-    uint8_t *b = malloc((size_t)len + 32);
-    if (!b) return -1;
-    uint64_t got = 0;
-    while (got < len) {
-      ssize_t r = pread(fd, b + 32 + got, (size_t)(len - got), (off_t)got);
-      if (r < 0 && errno == EINTR) continue;
-      if (r <= 0) break;
-      got += (uint64_t)r;
-    }
-    if (got != len) {
-      free(b);
-      return -1;
-    }
-    clv_map_header(b, len);
-    m->fd = fd;
-    m->base = b;
-    m->block = b;
-    return 0;
-  }
-  long ps = sysconf(_SC_PAGESIZE);
-  if (ps < 64 || len > (uint64_t)PTRDIFF_MAX - 2 * (uint64_t)ps) return -1;
-  size_t page = (size_t)ps;
-  size_t span = page + (((size_t)len + page - 1) & ~(page - 1));
-  uint8_t *base = mmap(0, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (base == MAP_FAILED) return -1;
-  struct stat st2;
-  /* the header ends the first page, so the file's bytes follow it */
-  if (mmap(base + page, (size_t)len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED ||
-      fstat(fd, &st2) != 0 || st2.st_size != st.st_size) {
-    munmap(base, span);
-    return -1;
-  }
-  m->base = base;
-  m->span = span;
-  m->block = base + page - 32;
-  clv_map_header(m->block, len);
-  return 0;
-#endif
-}
-
-uint64_t clever_fs_map_open(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return errno == ENOENT ? CLV_FAIL - 1 : CLV_FAIL;
-  int fd;
-  do fd = openat(pfd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  while (fd < 0 && errno == EINTR);
-  int err = errno;
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  if (fd < 0) return err == ENOENT ? CLV_FAIL - 1 : CLV_FAIL;
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-    close(fd);
-    return CLV_FAIL;
-  }
-  /* reserve the entry first: from then on this program does not open the file for writing */
-  pthread_rwlock_wrlock(&clv_map_lock);
-  size_t i = 0;
-  if (clv_maps_live == clv_maps_cap) {
-    size_t cap = clv_maps_cap ? 2 * clv_maps_cap : 8;
-    clv_map_t *a = cap > SIZE_MAX / sizeof *a ? 0 : realloc(clv_maps, cap * sizeof *a);
-    if (!a) {
-      pthread_rwlock_unlock(&clv_map_lock);
-      close(fd);
-      return CLV_FAIL;
-    }
-    memset(a + clv_maps_cap, 0, (cap - clv_maps_cap) * sizeof *a);
-    clv_maps = a;
-    i = clv_maps_cap;
-    clv_maps_cap = cap;
-  }
-  if (clv_fs_writing(&st)) {
-    pthread_rwlock_unlock(&clv_map_lock);
-    close(fd);
-    return CLV_FAIL;
-  }
-  while (clv_maps[i].used) i++;
-  clv_map_t m = {.used = 1, .fd = -1, .dev = st.st_dev, .ino = st.st_ino};
-  clv_maps[i] = m;
-  clv_maps_live++;
-  pthread_rwlock_unlock(&clv_map_lock);
-  int r = clv_map_make(&m, fd);
-  if (m.fd < 0) close(fd);
-  pthread_rwlock_wrlock(&clv_map_lock);
-  if (r == 0) clv_maps[i] = m;
-  else {
-    clv_maps[i].used = 0;
-    clv_maps_live--;
-  }
-  pthread_rwlock_unlock(&clv_map_lock);
-  return r == 0 ? (uint64_t)i + 1 : CLV_FAIL;
-}
-
-/* a copy of mapping `id` into `m`; 0 when there is none */
-static int clv_map_get(uint64_t id, clv_map_t *m) {
-  int ok = 0;
-  pthread_rwlock_rdlock(&clv_map_lock);
-  if (id >= 1 && id <= clv_maps_cap && clv_maps[id - 1].used) {
-    *m = clv_maps[id - 1];
-    ok = 1;
-  }
-  pthread_rwlock_unlock(&clv_map_lock);
-  return ok;
-}
-
-uint64_t clever_fs_map_len(uint8_t *fs, uint64_t id) {
-  clv_fs_op(fs);
-  clv_map_t m;
-  return clv_map_get(id, &m) ? m.len : CLV_FAIL;
-}
-
-uint64_t clever_fs_map_direct(uint8_t *fs, uint64_t id) {
-  clv_fs_op(fs);
-  clv_map_t m;
-  return clv_map_get(id, &m) && m.block ? 1 : 0;
-}
-
-/* called only after `clever_fs_map_direct` answered 1 for a live mapping */
-uint8_t *clever_fs_map_view(uint8_t *fs, uint64_t id, uint64_t len) {
-  clv_fs_op(fs);
-  clv_map_t m;
-  if (!clv_map_get(id, &m) || !m.block || m.len != len) abort();
-  return m.block;
-}
-
-uint64_t clever_fs_map_read(uint8_t *fs, uint64_t id, uint8_t *buf, uint64_t n) {
-  clv_fs_op(fs);
-  clv_map_t m;
-  if (!clv_map_get(id, &m) || n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  if (m.block) {
-    uint64_t k = n < m.len ? n : m.len;
-    if (k) memcpy(buf, m.block + 32, (size_t)k);
-    return k;
-  }
-  uint64_t got = 0;
-  while (got < n) {
-    ssize_t r = pread(m.fd, buf + got, (size_t)(n - got), (off_t)got);
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) return CLV_FAIL;
-    if (r == 0) break;
-    got += (uint64_t)r;
-  }
-  return got;
-}
-
-uint64_t clever_fs_map_close(uint8_t *fs, uint64_t id) {
-  clv_fs_op(fs);
-  pthread_rwlock_wrlock(&clv_map_lock);
-  if (id == 0 || id > clv_maps_cap || !clv_maps[id - 1].used) {
-    pthread_rwlock_unlock(&clv_map_lock);
-    return CLV_FAIL;
-  }
-  clv_map_t m = clv_maps[id - 1];
-  clv_map_release(&m);
-  clv_maps[id - 1].used = 0;
-  clv_maps_live--;
-  pthread_rwlock_unlock(&clv_map_lock);
-  return 0;
-}
-
-/* Stat a relative path strictly confined inside `base_fd` (consumed iff `own_base`).
- * Intermediate directories never follow symlinks. If the final component is a symlink
- * whose target is a valid downward-only relative path (no leading '/', no '.'/'..'),
- * resolve it recursively inside `parent_fd` (capped at depth 16). Sets *was_missing = 1
- * only if a real ENOENT occurred before encountering any symlink. Returns 0 or -1. */
-static int clv_fs_stat_confined_from(int base_fd, int own_base, const uint8_t *p, uint64_t n,
-                                     struct stat *st, int *was_missing, int depth) {
-  if (depth == 0) *was_missing = 0;
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent_from(base_fd, own_base, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) {
-    if (depth == 0 && errno == ENOENT) *was_missing = 1;
-    return -1;
-  }
-  if (fstatat(pfd, leaf, st, AT_SYMLINK_NOFOLLOW) != 0) {
-    int saved = errno;
-    if (leaf != lstack) free(leaf);
-    if (own_pfd) close(pfd);
-    if (depth == 0 && saved == ENOENT) *was_missing = 1;
-    errno = saved;
-    return -1;
-  }
-  if (S_ISLNK(st->st_mode)) {
-    if (depth >= 16) {
-      if (leaf != lstack) free(leaf);
-      if (own_pfd) close(pfd);
-      errno = ELOOP;
-      return -1;
-    }
-    char target[4096];
-    ssize_t tlen = readlinkat(pfd, leaf, target, sizeof target);
-    if (leaf != lstack) free(leaf);
-    if (tlen <= 0 || (size_t)tlen >= sizeof target ||
-        !clv_fs_valid_rel((const uint8_t *)target, (uint64_t)tlen)) {
-      if (own_pfd) close(pfd);
-      errno = ELOOP;
-      return -1;
-    }
-    /* Pass pfd (and its ownership flag) to the recursive confined lookup inside sandbox. */
-    return clv_fs_stat_confined_from(pfd, own_pfd, (const uint8_t *)target, (uint64_t)tlen,
-                                     st, was_missing, depth + 1);
-  }
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  return 0;
-}
-
-uint64_t clever_fs_size(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  if (!clv_fs_valid_rel(p, n)) return CLV_FAIL;
-  int base = clv_fs_pin_dirfd(clv_io_ld(fs));
-  if (base < 0) return CLV_FAIL;
-  struct stat st;
-  int missing = 0;
-  if (clv_fs_stat_confined_from(base, 0, p, n, &st, &missing, 0) == 0 &&
-      S_ISREG(st.st_mode) && st.st_size >= 0)
-    return (uint64_t)st.st_size;
-  return CLV_FAIL;
-}
-
-uint64_t clever_fs_file_size(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  if (!clv_fs_valid_rel(p, n)) return CLV_FAIL;
-  int base = clv_fs_pin_dirfd(clv_io_ld(fs));
-  if (base < 0) return CLV_FAIL;
-  struct stat st;
-  int missing = 0;
-  if (clv_fs_stat_confined_from(base, 0, p, n, &st, &missing, 0) == 0) {
-    if (S_ISREG(st.st_mode) && st.st_size >= 0) return (uint64_t)st.st_size;
-    return CLV_FAIL;
-  }
-  return missing ? CLV_FAIL - 1 : CLV_FAIL;
-}
-
-uint64_t clever_fs_is_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return 0;
-  struct stat st;
-  uint64_t r = fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode) ? 1 : 0;
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  return r;
-}
-
-uint64_t clever_fs_mkdir(uint8_t *fs, uint8_t *p, uint64_t n) {
-  uint64_t ro = clv_fs_op(fs);
-  if (ro) return CLV_FAIL;
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return CLV_FAIL;
-  uint64_t r = mkdirat(pfd, leaf, 0777) == 0 ? 0 : CLV_FAIL;
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  if (r == 0) clv_fs_dcache_invalidate();
-  return r;
-}
-
-uint64_t clever_fs_remove(uint8_t *fs, uint8_t *p, uint64_t n) {
-  uint64_t ro = clv_fs_op(fs);
-  if (ro) return CLV_FAIL;
-  char lstack[256], *leaf = 0;
-  int own_pfd = 0;
-  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-  if (pfd < 0) return CLV_FAIL;
-  struct stat st;
-  uint64_t r = CLV_FAIL;
-  if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISLNK(st.st_mode))
-    r = unlinkat(pfd, leaf, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0) == 0 ? 0 : CLV_FAIL;
-  if (leaf != lstack) free(leaf);
-  if (own_pfd) close(pfd);
-  if (r == 0) clv_fs_dcache_invalidate();
-  return r;
-}
-
-static int clv_fs_cmp(const void *a, const void *b) {
-  return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
-static void clv_fs_stat_times(const struct stat *st, int64_t *ms, int64_t *mn,
-                              int64_t *cs, int64_t *cn) {
-#ifdef __APPLE__
-  *ms = (int64_t)st->st_mtimespec.tv_sec; *mn = (int64_t)st->st_mtimespec.tv_nsec;
-  *cs = (int64_t)st->st_ctimespec.tv_sec; *cn = (int64_t)st->st_ctimespec.tv_nsec;
-#else
-  *ms = (int64_t)st->st_mtim.tv_sec; *mn = (int64_t)st->st_mtim.tv_nsec;
-  *cs = (int64_t)st->st_ctim.tv_sec; *cn = (int64_t)st->st_ctim.tv_nsec;
-#endif
-}
-
-static uint64_t clv_fs_dcache_answer(clv_fs_dir_cache_t *c, uint64_t k, uint8_t *name, uint64_t m) {
-  c->last_k = k;
-  if (k >= c->count) return CLV_FAIL;
-  uint64_t r = strlen(c->names[k]);
-  size_t cp = (size_t)(r < m ? r : m);
-  if (cp) memcpy(name, c->names[k], cp);
-  return r;
-}
 
-static int clv_fs_dcache_lookup(clv_fs_dir_cache_t *c, uint64_t gen, uint64_t dir,
-                                const uint8_t *p, size_t n, const struct stat *st,
-                                int64_t ms, int64_t mn, int64_t cs, int64_t cn,
-                                uint64_t k, uint8_t *name, uint64_t m, uint64_t *out) {
-  if (!c || !c->valid || c->gen != gen || c->dir != dir || c->path_len != n) return 0;
-  if (n && memcmp(c->path, p, n) != 0) return 0;
-  if (c->dev != st->st_dev || c->ino != st->st_ino ||
-      c->mtime_sec != ms || c->mtime_nsec != mn ||
-      c->ctime_sec != cs || c->ctime_nsec != cn)
-    return 0;
-  *out = clv_fs_dcache_answer(c, k, name, m);
-  return 1;
-}
-
-uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_t *name, uint64_t m) {
-  clv_fs_op(fs);
-  uint64_t dir = clv_io_ld(fs);
-  if (n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  /* Sample invalidation generation BEFORE scanning so concurrent writes invalidate this cache. */
-  uint64_t gen = atomic_load_explicit(&clv_fs_dcache_gen, memory_order_acquire);
-  clv_fs_dir_cache_t *c = clv_fs_dcache_tls();
-  int fd = -1;
-
-  if (n == 1 && p && p[0] == '.') {
-    int base = clv_fs_pin_dirfd(dir);
-    if (base < 0) return CLV_FAIL;
-    /* the next entry of the listing just read through this view's own handle (a listing
-     * loop, k = 0, 1, 2, ...) comes from it without checking the folder again: k = 0, any
-     * other k, and any write by this program (the generation) read the folder afresh */
-    if (k > 0 && c && c->valid && c->gen == gen && c->dir == dir && c->path_len == 1 &&
-        c->path[0] == '.' && k == c->last_k + 1)
-      return clv_fs_dcache_answer(c, k, name, m);
-    if (k > 0 && c && c->valid) {
-      struct stat st;
-      if (fstat(base, &st) == 0) {
-        int64_t ms = 0, mn = 0, cs = 0, cn = 0;
-        clv_fs_stat_times(&st, &ms, &mn, &cs, &cn);
-        uint64_t r;
-        if (clv_fs_dcache_lookup(c, gen, dir, p, (size_t)n, &st, ms, mn, cs, cn, k, name, m, &r))
-          return r;
-      }
-    }
-    /* Open a fresh file description outside any mutex so concurrent Fs.split() readers
-     * never share a directory seek offset during fdopendir/readdir. */
-    fd = openat(base, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) fd = fcntl(base, F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) return CLV_FAIL;
-  } else {
-    char lstack[256], *leaf = 0;
-    int own_pfd = 0;
-    int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
-    if (pfd < 0) return CLV_FAIL;
-    if (k > 0 && c && c->valid) {
-      struct stat st;
-      if (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
-        int64_t ms = 0, mn = 0, cs = 0, cn = 0;
-        clv_fs_stat_times(&st, &ms, &mn, &cs, &cn);
-        uint64_t r;
-        if (clv_fs_dcache_lookup(c, gen, dir, p, (size_t)n, &st, ms, mn, cs, cn, k, name, m, &r)) {
-          if (leaf != lstack) free(leaf);
-          if (own_pfd) close(pfd);
-          return r;
-        }
-      }
-    }
-    fd = openat(pfd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (leaf != lstack) free(leaf);
-    if (own_pfd) close(pfd);
-    if (fd < 0) return CLV_FAIL;
-  }
-
-  struct stat st;
-  int has_st = fstat(fd, &st) == 0;
-  int64_t ms = 0, mn = 0, cs = 0, cn = 0;
-  if (has_st) clv_fs_stat_times(&st, &ms, &mn, &cs, &cn);
-
-  DIR *d = fdopendir(fd);
-  if (!d) {
-    close(fd);
-    return CLV_FAIL;
-  }
-  char **names = 0;
-  size_t count = 0, cap = 0;
-  int oom = 0;
-  struct dirent *e;
-  while ((e = readdir(d))) {
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    if (count == cap) {
-      if (cap > SIZE_MAX / (2 * sizeof(char *))) { oom = 1; break; }
-      size_t ncap = cap ? cap * 2 : 32;
-      char **nn = realloc(names, ncap * sizeof(char *));
-      if (!nn) { oom = 1; break; }
-      names = nn;
-      cap = ncap;
-    }
-    char *copy = clv_io_strdup(e->d_name);
-    if (!copy) { oom = 1; break; }
-    names[count++] = copy;
-  }
-  closedir(d);
-  if (oom) {
-    for (size_t i = 0; i < count; i++) free(names[i]);
-    free(names);
-    return CLV_FAIL;
-  }
-  if (count > 1) qsort(names, count, sizeof(char *), clv_fs_cmp);
-  uint64_t r = CLV_FAIL;
-  if (k < count) {
-    r = strlen(names[k]);
-    size_t cp = (size_t)(r < m ? r : m);
-    if (cp) memcpy(name, names[k], cp);
-  }
-
-  if (has_st && c) {
-    char *pcopy = malloc((size_t)n + 1);
-    if (pcopy) {
-      if (n) memcpy(pcopy, p, (size_t)n);
-      pcopy[n] = 0;
-      clv_fs_dcache_clear(c);
-      c->valid = 1;
-      c->gen = gen;
-      c->dir = dir;
-      c->path = pcopy;
-      c->path_len = (size_t)n;
-      c->dev = st.st_dev;
-      c->ino = st.st_ino;
-      c->mtime_sec = ms;
-      c->mtime_nsec = mn;
-      c->ctime_sec = cs;
-      c->ctime_nsec = cn;
-      c->names = names;
-      c->count = count;
-      c->last_k = k;
-      return r;
-    }
-  }
-  for (size_t i = 0; i < count; i++) free(names[i]);
-  free(names);
-  return r;
-}
-
-/* The directories `openDir` (`under`, `withUnder`) holds, by (device, inode), under
- * clv_fs_mu: a directory opened again gives the handle it already has (one more view of it),
- * so a program that enters the same folders again and again (`withUnder` in a loop) holds one
- * descriptor per folder, not one per call. Only live handles are in the table: a handle's
- * entry goes when its last view is released, before its descriptor is closed, so (dev, ino)
- * names no other directory while it is in the table. */
-typedef struct { dev_t dev; ino_t ino; uint64_t id; } clv_fs_pin_t;
-static clv_fs_pin_t *clv_fs_pins;
-static size_t clv_fs_npins, clv_fs_cappins; /* cap: 0 or a power of two */
-static size_t clv_fs_pin_slot(dev_t dev, ino_t ino) {
-  uint64_t h = ((uint64_t)ino * 0x9E3779B97F4A7C15u) ^ ((uint64_t)dev * 0xC2B2AE3D27D4EB4Fu);
-  return (size_t)(h ^ (h >> 29)) & (clv_fs_cappins - 1);
-}
-/* the live handle of (dev, ino), with one more view of it */
-static int clv_fs_pin_take_locked(dev_t dev, ino_t ino, uint64_t *id) {
-  if (!clv_fs_cappins) return 0;
-  for (size_t i = clv_fs_pin_slot(dev, ino);; i = (i + 1) & (clv_fs_cappins - 1)) {
-    clv_fs_pin_t *e = &clv_fs_pins[i];
-    if (e->id == 0) return 0; /* id 0 is the root, never in the table: an empty slot */
-    if (e->dev == dev && e->ino == ino) {
-      size_t idx = (size_t)(e->id & 0xffffffffu);
-      clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-      if (!ch) return 0;
-      ch->views[idx & CLV_FD_CHUNK_MASK]++;
-      *id = e->id;
-      return 1;
-    }
-  }
-}
-static void clv_fs_pin_add_locked(dev_t dev, ino_t ino, uint64_t id) {
-  if (2 * (clv_fs_npins + 1) > clv_fs_cappins) {
-    size_t nc = clv_fs_cappins ? 2 * clv_fs_cappins : 64;
-    clv_fs_pin_t *nt = calloc(nc, sizeof *nt);
-    if (!nt) return; /* only the sharing is lost */
-    clv_fs_pin_t *old = clv_fs_pins;
-    size_t oc = clv_fs_cappins;
-    clv_fs_pins = nt;
-    clv_fs_cappins = nc;
-    for (size_t i = 0; i < oc; i++)
-      if (old[i].id) {
-        size_t j = clv_fs_pin_slot(old[i].dev, old[i].ino);
-        while (nt[j].id) j = (j + 1) & (nc - 1);
-        nt[j] = old[i];
-      }
-    free(old);
-  }
-  size_t j = clv_fs_pin_slot(dev, ino);
-  while (clv_fs_pins[j].id) j = (j + 1) & (clv_fs_cappins - 1);
-  clv_fs_pins[j] = (clv_fs_pin_t){dev, ino, id};
-  clv_fs_npins++;
-  size_t idx = (size_t)(id & 0xffffffffu);
-  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-  if (ch) {
-    size_t i = idx & CLV_FD_CHUNK_MASK;
-    ch->pinned[i] = 1;
-    ch->dev[i] = dev;
-    ch->ino[i] = ino;
-  }
-}
-/* the entry of handle `id` out of the table (backward shift: no tombstones) */
-static void clv_fs_pin_del_locked(dev_t dev, ino_t ino, uint64_t id) {
-  if (!clv_fs_cappins) return;
-  size_t mask = clv_fs_cappins - 1, i = clv_fs_pin_slot(dev, ino);
-  for (;; i = (i + 1) & mask) {
-    if (clv_fs_pins[i].id == 0) return;
-    if (clv_fs_pins[i].id == id) break;
-  }
-  for (;;) {
-    size_t j = i;
-    for (;;) {
-      j = (j + 1) & mask;
-      if (clv_fs_pins[j].id == 0) {
-        clv_fs_pins[i] = (clv_fs_pin_t){0, 0, 0};
-        clv_fs_npins--;
-        return;
-      }
-      size_t k = clv_fs_pin_slot(clv_fs_pins[j].dev, clv_fs_pins[j].ino);
-      /* entry j may stay when its home k lies cyclically in (i, j] */
-      if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
-      clv_fs_pins[i] = clv_fs_pins[j];
-      i = j;
-      break;
-    }
-  }
-}
-
-/* a handle neither alive nor used: its descriptor closed, its slot free for the next
- * generation */
-static void clv_fs_dir_free(uint64_t id) {
-  size_t idx = (size_t)(id & 0xffffffffu);
-  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-  if (!ch || idx == 0) return;
-  size_t i = idx & CLV_FD_CHUNK_MASK;
-  pthread_mutex_lock(&clv_fs_mu);
-  int v = atomic_exchange_explicit(&ch->fds[i], 0, memory_order_acq_rel);
-  if (clv_fs_ndir_free == clv_fs_capdir_free) {
-    size_t nc = clv_fs_capdir_free ? 2 * clv_fs_capdir_free : 64;
-    size_t *nf = realloc(clv_fs_dir_frees, nc * sizeof *nf);
-    if (nf) { clv_fs_dir_frees = nf; clv_fs_capdir_free = nc; }
-  }
-  /* without room the slot is not reused (its generation stays dead) */
-  if (clv_fs_ndir_free < clv_fs_capdir_free) clv_fs_dir_frees[clv_fs_ndir_free++] = idx;
-  pthread_mutex_unlock(&clv_fs_mu);
-  if (v > 0) close(v - 1);
-}
-
-static void clv_fs_raise_nofile_once(void);
-
-uint64_t clever_fs_open_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  clv_fs_raise_nofile_once(); /* a pinned directory holds a descriptor */
-  uint64_t dir = clv_io_ld(fs);
-  struct stat st;
-  uint64_t id;
-#if defined(__APPLE__) && defined(CLV_FS_BENEATH)
-  /* already pinned? one stat that follows no link (AT_SYMLINK_NOFOLLOW_ANY) and no descriptor */
-  if (n < 1024 && clv_fs_valid_rel(p, n) && clv_fs_beneath_avail()) {
-    int base = clv_fs_pin_dirfd(dir);
-    if (base < 0) return CLV_FAIL;
-    char path[1024];
-    memcpy(path, p, (size_t)n);
-    path[n] = 0;
-    if (fstatat(base, path, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) == 0 &&
-        S_ISDIR(st.st_mode)) {
-      pthread_mutex_lock(&clv_fs_mu);
-      int hit = clv_fs_pin_take_locked(st.st_dev, st.st_ino, &id);
-      pthread_mutex_unlock(&clv_fs_mu);
-      if (hit) return id;
-    }
-  }
-#endif
-  int fd = clv_fs_open_subdir_owned(dir, p, n);
-  if (fd < 0) return CLV_FAIL;
-  int has_st = fstat(fd, &st) == 0;
-  pthread_mutex_lock(&clv_fs_mu);
-  if (has_st && clv_fs_pin_take_locked(st.st_dev, st.st_ino, &id)) {
-    pthread_mutex_unlock(&clv_fs_mu);
-    close(fd);
-    return id;
-  }
-  size_t idx;
-  uint64_t gen = 0;
-  int reuse = clv_fs_ndir_free > 0;
-  if (reuse) {
-    idx = clv_fs_dir_frees[clv_fs_ndir_free - 1];
-    clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-    gen = ((atomic_load_explicit(&ch->st[idx & CLV_FD_CHUNK_MASK], memory_order_acquire) >> 32) + 1) &
-          0x7fffffffu;
-  } else {
-    idx = atomic_load_explicit(&clv_fs_ndirs, memory_order_relaxed);
-    if (idx > 0xffffffffu) {
-      pthread_mutex_unlock(&clv_fs_mu);
-      close(fd);
-      return CLV_FAIL;
-    }
-  }
-  if (!clv_fs_dir_set_locked(idx, fd, gen)) {
-    pthread_mutex_unlock(&clv_fs_mu);
-    close(fd);
-    return CLV_FAIL;
-  }
-  if (reuse) clv_fs_ndir_free--;
-  else atomic_store_explicit(&clv_fs_ndirs, idx + 1, memory_order_release);
-  id = (gen << 32) | (uint64_t)idx;
-  if (has_st) clv_fs_pin_add_locked(st.st_dev, st.st_ino, id);
-  pthread_mutex_unlock(&clv_fs_mu);
-  return id;
-}
-
-/* The view's directory handle released (`Fs.release`): one view less. When none is left the
- * handle fails from now on and its descriptor is closed as soon as no operation uses it. The
- * root (handle 0) is never released. 0, or fsFail (the root, or a handle already released). */
-uint64_t clever_fs_close_dir(uint8_t *fs) {
-  clv_fs_op(fs);
-  uint64_t dir = clv_io_ld(fs);
-  size_t idx = (size_t)(dir & 0xffffffffu);
-  uint64_t gen = dir >> 32;
-  if (idx == 0 || idx >= atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire)) return CLV_FAIL;
-  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
-  if (!ch) return CLV_FAIL;
-  size_t i = idx & CLV_FD_CHUNK_MASK;
-  pthread_mutex_lock(&clv_fs_mu);
-  uint64_t s = atomic_load_explicit(&ch->st[i], memory_order_acquire);
-  if ((s >> 32) != gen || !(s & CLV_DIR_ALIVE) || ch->views[i] == 0) {
-    pthread_mutex_unlock(&clv_fs_mu);
-    return CLV_FAIL;
-  }
-  if (--ch->views[i] > 0) {
-    pthread_mutex_unlock(&clv_fs_mu);
-    return 0;
-  }
-  if (ch->pinned[i]) {
-    clv_fs_pin_del_locked(ch->dev[i], ch->ino[i], dir);
-    ch->pinned[i] = 0;
-  }
-  uint64_t old = atomic_fetch_and_explicit(&ch->st[i], ~CLV_DIR_ALIVE, memory_order_acq_rel);
-  pthread_mutex_unlock(&clv_fs_mu);
-  clv_fs_dcache_invalidate(); /* no listing kept for a handle that is gone */
-  if ((old & CLV_DIR_USES) == 0) clv_fs_dir_free(dir);
-  return 0;
-}
-
-/* ---- directory scans (Fs.scanOpen / scanRead / scanClose) ---------------------------------
- * A scan handle is a directory opened one component at a time below a view, never following a
- * symbolic link, and tied to that view's directory: a handle is only usable through a view with
- * the same directory, so a handle cannot carry one view's reach into another. `scanRead` lists
- * many entries per call, each with its kind, sizes, inode, link count, device and mtime, which
- * is what a disk-usage walk needs without one `stat` per entry. Handles are (generation << 32 |
- * slot + 1), so a closed handle never names a reopened slot. */
-#if defined(__APPLE__)
-#include <sys/attr.h>
-#include <sys/vnode.h>
-#endif
-#define CLV_SCAN_ALIVE (1ull << 31)
-#define CLV_SCAN_USES  0x7fffffffull
-typedef struct {
-  int fd;            /* -1: free (immutable while CLV_SCAN_ALIVE) */
-  uint32_t gen;      /* bits 32..62 of st (1..0x7fffffff) */
-  uint64_t view;     /* the view directory id it was opened through (immutable while ALIVE) */
-  DIR *dir;          /* fallback listing (readdir + fstatat), opened on first use (under clv_scan_mu) */
-  int bulk;          /* macOS: 1 getattrlistbulk works, 0 untried, -1 unsupported here */
-  int done;
-} clv_scan_t;
-typedef struct {
-  _Atomic uint64_t st[CLV_FD_CHUNK_SIZE]; /* (gen << 32) | CLV_SCAN_ALIVE | busy */
-  clv_scan_t s[CLV_FD_CHUNK_SIZE];
-} clv_scan_chunk_t;
-static pthread_mutex_t clv_scan_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic(clv_scan_chunk_t *) clv_scan_chunks[CLV_FD_MAX_CHUNKS];
-static _Atomic size_t clv_nscans = 0;
-static size_t *clv_scan_free, clv_nfree, clv_capfree; /* under clv_scan_mu */
-
-static clv_scan_chunk_t *clv_scan_chunk(size_t idx) {
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return 0;
-  return atomic_load_explicit(&clv_scan_chunks[c], memory_order_acquire);
-}
-
-/* slot freed (clv_scan_mu held, CLV_SCAN_ALIVE == 0 and busy == 0): descriptor to close */
-static int clv_scan_free_locked(size_t slot, DIR **d) {
-  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
-  if (!ch) return -1;
-  clv_scan_t *e = &ch->s[slot & CLV_FD_CHUNK_MASK];
-  int fd = e->fd;
-  *d = e->dir;
-  e->fd = -1;
-  e->dir = 0;
-  if (clv_nfree == clv_capfree) {
-    size_t nc = clv_capfree ? clv_capfree * 2 : 256;
-    size_t *nf = realloc(clv_scan_free, nc * sizeof *nf);
-    if (nf) { clv_scan_free = nf; clv_capfree = nc; }
-  }
-  if (clv_nfree < clv_capfree) clv_scan_free[clv_nfree++] = slot;
-  return fd;
-}
-
-static void clv_scan_unuse(uint64_t slot) {
-  clv_scan_chunk_t *ch = clv_scan_chunk((size_t)slot);
-  if (!ch) return;
-  size_t i = (size_t)slot & CLV_FD_CHUNK_MASK;
-  uint64_t old = atomic_fetch_sub_explicit(&ch->st[i], 1, memory_order_acq_rel);
-  if ((old & CLV_SCAN_USES) != 1 || (old & CLV_SCAN_ALIVE)) return;
-  DIR *d = 0;
-  pthread_mutex_lock(&clv_scan_mu);
-  int fd = clv_scan_free_locked((size_t)slot, &d);
-  pthread_mutex_unlock(&clv_scan_mu);
-  if (d) closedir(d); else if (fd >= 0) close(fd);
-}
-
-/* Lock-free lookup of scan `h` through `view`: pins its descriptor until this thread's next
- * file operation (so it stays open whatever other threads close). Returns fd >= 0, or -1. */
-static int clv_scan_get_fd(uint64_t h, uint64_t view, size_t *slot) {
-  uint32_t sl = (uint32_t)h;
-  uint64_t g = h >> 32;
-  if (sl == 0 || g == 0 || g > 0x7fffffffu || !clv_fs_dir_live(view)) return -1;
-  size_t idx = (size_t)(sl - 1);
-  if (idx >= atomic_load_explicit(&clv_nscans, memory_order_acquire)) return -1;
-  clv_scan_chunk_t *ch = clv_scan_chunk(idx);
-  if (!ch) return -1;
-  size_t i = idx & CLV_FD_CHUNK_MASK;
-  uint64_t st = atomic_load_explicit(&ch->st[i], memory_order_acquire);
-  for (;;) {
-    if ((st >> 32) != g || !(st & CLV_SCAN_ALIVE) || (st & CLV_SCAN_USES) == CLV_SCAN_USES)
-      return -1;
-    if (atomic_compare_exchange_weak_explicit(&ch->st[i], &st, st + 1, memory_order_acq_rel,
-                                              memory_order_acquire))
-      break;
-  }
-  clv_scan_t *e = &ch->s[i];
-  if (e->view != view || e->fd < 0) {
-    clv_scan_unuse((uint64_t)idx);
-    return -1;
-  }
-  int fd = e->fd;
-  clv_fs_hold((uint64_t)idx, 1);
-  if (slot) *slot = idx;
-  return fd;
-}
-
-/* scan `h` through `view` with its mutable listing state (used by scanRead) */
-static int clv_scan_get(uint64_t h, uint64_t view, clv_scan_t *out, size_t *slot) {
-  size_t idx = 0;
-  int fd = clv_scan_get_fd(h, view, &idx);
-  if (fd < 0) return 0;
-  clv_scan_chunk_t *ch = clv_scan_chunk(idx);
-  pthread_mutex_lock(&clv_scan_mu);
-  *out = ch->s[idx & CLV_FD_CHUNK_MASK];
-  pthread_mutex_unlock(&clv_scan_mu);
-  *slot = idx;
-  return 1;
-}
-
-/* the listing state of a scan in use written back */
-static void clv_scan_put(size_t slot, const clv_scan_t *v) {
-  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
-  if (!ch) return;
-  size_t i = slot & CLV_FD_CHUNK_MASK;
-  pthread_mutex_lock(&clv_scan_mu);
-  ch->s[i].dir = v->dir;
-  ch->s[i].bulk = v->bulk;
-  ch->s[i].done = v->done;
-  pthread_mutex_unlock(&clv_scan_mu);
-}
-
-/* the directory `name` (one component) in the scan `h` (0: the view's own directory): a handle,
- * or fsFail */
-static pthread_once_t clv_scan_once = PTHREAD_ONCE_INIT;
-static void clv_scan_raise_nofile(void) { /* scans hold many directories open: as many as allowed */
-  struct rlimit rl;
-  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
-    rlim_t want = rl.rlim_max;
-#if defined(__APPLE__) && defined(OPEN_MAX)
-    if (want > 10240) want = 10240; /* setrlimit refuses more than OPEN_MAX-ish on macOS */
-#endif
-    if (want > rl.rlim_cur) { rl.rlim_cur = want; setrlimit(RLIMIT_NOFILE, &rl); }
-  }
-}
-static void clv_fs_raise_nofile_once(void) { pthread_once(&clv_scan_once, clv_scan_raise_nofile); }
-uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
-  clv_fs_raise_nofile_once();
-  clv_fs_op(fs);
-  uint64_t view = clv_io_ld(fs);
-  int base;
-  if (h == 0) {
-    base = clv_fs_pin_dirfd(view);
-    if (base < 0) return CLV_FAIL;
-  } else {
-    base = clv_scan_get_fd(h, view, 0);
-    if (base < 0) return CLV_FAIL;
-  }
-  int fd;
-  if (n == 1 && p[0] == '.') {
-    fd = openat(base, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  } else {
-    if (n == 0 || n > 1023 || memchr(p, '/', (size_t)n) || memchr(p, 0, (size_t)n) ||
-        (n == 2 && p[0] == '.' && p[1] == '.')) return CLV_FAIL;
-    char nm[1024];
-    memcpy(nm, p, (size_t)n); nm[n] = 0;
-    fd = openat(base, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  }
-  if (fd < 0) return (errno == EMFILE || errno == ENFILE) ? CLV_FAIL - 1 : CLV_FAIL;
-  pthread_mutex_lock(&clv_scan_mu);
-  size_t slot;
-  int fresh = 0;
-  if (clv_nfree) {
-    slot = clv_scan_free[--clv_nfree];
-  } else {
-    slot = atomic_load_explicit(&clv_nscans, memory_order_relaxed);
-    size_t c = slot >> CLV_FD_CHUNK_SHIFT;
-    if (c >= CLV_FD_MAX_CHUNKS) {
-      pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL;
-    }
-    clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[c], memory_order_relaxed);
-    if (!ch) {
-      ch = calloc(1, sizeof(clv_scan_chunk_t));
-      if (!ch) { pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL; }
-      for (size_t k = 0; k < CLV_FD_CHUNK_SIZE; k++) ch->s[k].fd = -1;
-      atomic_store_explicit(&clv_scan_chunks[c], ch, memory_order_release);
-    }
-    fresh = 1;
-  }
-  clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[slot >> CLV_FD_CHUNK_SHIFT], memory_order_relaxed);
-  size_t i = slot & CLV_FD_CHUNK_MASK;
-  clv_scan_t *s = &ch->s[i];
-  uint32_t gen = (s->gen + 1u) & 0x7fffffffu;
-  if (gen == 0) gen = 1;
-  s->fd = fd; s->gen = gen; s->view = view; s->dir = 0; s->bulk = 0; s->done = 0;
-  atomic_store_explicit(&ch->st[i], ((uint64_t)gen << 32) | CLV_SCAN_ALIVE, memory_order_release);
-  if (fresh) atomic_store_explicit(&clv_nscans, slot + 1, memory_order_release);
-  uint64_t r = ((uint64_t)gen << 32) | (uint64_t)(slot + 1);
-  pthread_mutex_unlock(&clv_scan_mu);
-  return r;
-}
-
-/* closed now, or by the last operation that uses it (another thread's, still working) */
-uint64_t clever_fs_scan_close(uint8_t *fs, uint64_t h) {
-  clv_fs_op(fs);
-  uint64_t view = clv_io_ld(fs);
-  uint32_t sl = (uint32_t)h;
-  uint64_t g = h >> 32;
-  if (sl == 0 || g == 0 || g > 0x7fffffffu) return CLV_FAIL;
-  size_t slot = (size_t)(sl - 1);
-  if (slot >= atomic_load_explicit(&clv_nscans, memory_order_acquire)) return CLV_FAIL;
-  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
-  if (!ch) return CLV_FAIL;
-  size_t i = slot & CLV_FD_CHUNK_MASK;
-  DIR *d = 0;
-  int fd = -1;
-  pthread_mutex_lock(&clv_scan_mu);
-  uint64_t st = atomic_load_explicit(&ch->st[i], memory_order_acquire);
-  if ((st >> 32) != g || !(st & CLV_SCAN_ALIVE) || ch->s[i].view != view) {
-    pthread_mutex_unlock(&clv_scan_mu);
-    return CLV_FAIL;
-  }
-  while (!atomic_compare_exchange_weak_explicit(&ch->st[i], &st, st & ~CLV_SCAN_ALIVE,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-    if ((st >> 32) != g || !(st & CLV_SCAN_ALIVE)) {
-      pthread_mutex_unlock(&clv_scan_mu);
-      return CLV_FAIL;
-    }
-  }
-  if ((st & CLV_SCAN_USES) == 0) fd = clv_scan_free_locked(slot, &d);
-  pthread_mutex_unlock(&clv_scan_mu);
-  if (d) closedir(d); else if (fd >= 0) close(fd);
-  return 0;
-}
-
-/* one record: kind u8 (1 file, 2 directory, 3 symbolic link, 4 other), name length u16, link
- * count u32, device u32, allocated bytes u64, length u64, inode u64, mtime ns u64, the name */
-#define CLV_SCAN_HDR 43u
-static void clv_io_st16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
-static void clv_io_st32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static uint64_t clv_scan_rec(uint8_t *o, unsigned kind, const char *nm, size_t nl, uint32_t nlink,
-                             uint32_t dev, uint64_t alloc, uint64_t len, uint64_t ino, uint64_t mt) {
-  o[0] = (uint8_t)kind;
-  clv_io_st16(o + 1, (uint16_t)nl);
-  clv_io_st32(o + 3, nlink); clv_io_st32(o + 7, dev);
-  clv_io_st(o + 11, alloc); clv_io_st(o + 19, len); clv_io_st(o + 27, ino); clv_io_st(o + 35, mt);
-  memcpy(o + CLV_SCAN_HDR, nm, nl);
-  return CLV_SCAN_HDR + nl;
-}
-static unsigned clv_scan_kind(mode_t m) {
-  return S_ISREG(m) ? 1 : S_ISDIR(m) ? 2 : S_ISLNK(m) ? 3 : 4;
-}
-
-/* records of the next entries of scan `h` into `buf` (`.` and `..` left out): how many bytes, 0
- * at the end, fsFail on failure. `buf` must hold at least 4096 bytes. */
-static int clv_fs_one_name(const uint8_t *p, uint64_t n, char *out) {
-  if (n == 0 || n > 1023 || memchr(p, '/', (size_t)n) || memchr(p, 0, (size_t)n) ||
-      (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return 0;
-  memcpy(out, p, (size_t)n);
-  out[n] = 0;
-  return 1;
-}
-
-uint64_t clever_fs_scan_unlink(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n, uint64_t dir) {
-  uint64_t ro = clv_fs_op(fs);
-  if (ro || dir > 1) return CLV_FAIL;
-  char nm[1024];
-  if (!clv_fs_one_name(p, n, nm)) return CLV_FAIL;
-  uint64_t view = clv_io_ld(fs);
-  int base;
-  if (h == 0) {
-    base = clv_fs_pin_dirfd(view);
-    if (base < 0) return CLV_FAIL;
-  } else {
-    base = clv_scan_get_fd(h, view, 0);
-    if (base < 0) return CLV_FAIL;
-  }
-  struct stat st;
-  if (fstatat(base, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) return CLV_FAIL;
-  if ((S_ISDIR(st.st_mode) ? 1u : 0u) != dir) return CLV_FAIL;
-  if (unlinkat(base, nm, dir ? AT_REMOVEDIR : 0) != 0) return CLV_FAIL;
-  clv_fs_dcache_invalidate();
-  return 0;
-}
-
-/* The file `name` (one component: no `/`, not `.` or `..`) in the directory of scan `h` (0: the
- * view's own) opened to read, never following a symbolic link (O_NOFOLLOW): one `openat` on
- * the scan's descriptor. A handle as `open` gives with mode 0 (read, readAt, seek, close),
- * in a read-only view too; only a regular file is opened. fsFail - 1: too many files open;
- * fsFail - 2: no such entry; fsFail - 3: a symbolic link; fsFail otherwise. */
-uint64_t clever_fs_scan_open_file(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
-  clv_fs_op(fs);
-  char nm[1024];
-  if (!clv_fs_one_name(p, n, nm)) return CLV_FAIL;
-  uint64_t view = clv_io_ld(fs);
-  int base;
-  if (h == 0) {
-    base = clv_fs_pin_dirfd(view);
-    if (base < 0) return CLV_FAIL;
-  } else {
-    base = clv_scan_get_fd(h, view, 0);
-    if (base < 0) return CLV_FAIL;
-  }
-  int fd;
-  do fd = openat(base, nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  while (fd < 0 && errno == EINTR);
-  if (fd < 0) {
-    switch (errno) {
-    case EMFILE: case ENFILE: return CLV_FAIL - 1;
-    case ENOENT: return CLV_FAIL - 2;
-    case ELOOP:
-#if defined(__FreeBSD__) || defined(__NetBSD__)
-    case EMLINK: /* their answer for O_NOFOLLOW on a link */
-#endif
-      return CLV_FAIL - 3;
-    default: return CLV_FAIL;
-    }
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !clv_fs_set_mode(fd, 1)) {
-    close(fd);
-    return CLV_FAIL;
-  }
-  return (uint64_t)fd + 1;
-}
-
-uint64_t clever_fs_move_to(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *to, uint8_t *q, uint64_t m) {
-  uint64_t ro = clv_fs_op(fs);
-  uint64_t ro2 = clv_fs_op(to);
-  if (ro || ro2) return CLV_FAIL;
-  char nm[1024];
-  if (!clv_fs_one_name(q, m, nm)) return CLV_FAIL;
-  int tdir = clv_fs_pin_dirfd(clv_io_ld(to));
-  if (tdir < 0) return CLV_FAIL;
-  char fstack[256], *fleaf = 0;
-  int own_fdir = 0;
-  int fdir = clv_fs_resolve_parent(clv_io_ld(fs), p, n, fstack, sizeof fstack, &fleaf, &own_fdir);
-  if (fdir < 0) return CLV_FAIL;
-  int r;
-#if defined(__APPLE__)
-  r = renameatx_np(fdir, fleaf, tdir, nm, RENAME_EXCL);
-#elif defined(__linux__) && defined(SYS_renameat2)
-  r = (int)syscall(SYS_renameat2, fdir, fleaf, tdir, nm, 1u /* RENAME_NOREPLACE */);
-#else
-  r = -1; errno = ENOSYS;
-#endif
-  int err = errno;
-  if (fleaf != fstack) free(fleaf);
-  if (own_fdir) close(fdir);
-  if (r == 0) { clv_fs_dcache_invalidate(); return 0; }
-  return err == EEXIST ? CLV_FAIL - 1 : err == EXDEV ? CLV_FAIL - 2 : CLV_FAIL;
-}
-
-uint64_t clever_fs_scan_read(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m) {
-  clv_fs_op(fs);
-  uint64_t view = clv_io_ld(fs);
-  clv_scan_t s; size_t slot;
-  if (!clv_scan_get(h, view, &s, &slot) || m < 4096) return CLV_FAIL;
-  if (s.done) return 0;
-  uint64_t w = 0;
-#if defined(__APPLE__)
-  if (s.bulk >= 0) {
-    struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
-                          .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID |
-                                        ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID,
-                          .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE};
-    /* a raw entry is longer than its record, so a raw batch that fits in m encodes into m */
-    size_t cap = m > (1u << 18) ? (1u << 18) : (size_t)m;
-    static _Thread_local char *raw;   /* one buffer per thread: no mmap per call */
-    if (!raw && !(raw = malloc(1u << 18))) return CLV_FAIL;
-    int got = getattrlistbulk(s.fd, &al, raw, cap, 0);
-    if (got < 0 && s.bulk == 0 && (errno == ENOTSUP || errno == EINVAL)) {
-      s.bulk = -1;
-    } else if (got < 0) {
-      return CLV_FAIL;
-    } else {
-      s.bulk = 1;
-      char *e = raw;
-      for (int i = 0; i < got; i++) {
-        uint32_t len; memcpy(&len, e, 4);
-        char *q = e + 4;
-        attribute_set_t rs; memcpy(&rs, q, sizeof rs); q += sizeof rs;
-        attrreference_t nr; memcpy(&nr, q, sizeof nr);
-        const char *nm = q + nr.attr_dataoffset; q += sizeof nr;
-        size_t nl = nr.attr_length ? strnlen(nm, nr.attr_length) : 0;
-        dev_t dev = 0; fsobj_type_t t = VNON; struct timespec mt = {0, 0}; uint64_t ino = 0;
-        if (rs.commonattr & ATTR_CMN_DEVID) { memcpy(&dev, q, sizeof dev); q += sizeof dev; }
-        if (rs.commonattr & ATTR_CMN_OBJTYPE) { memcpy(&t, q, sizeof t); q += sizeof t; }
-        if (rs.commonattr & ATTR_CMN_MODTIME) { memcpy(&mt, q, sizeof mt); q += sizeof mt; }
-        if (rs.commonattr & ATTR_CMN_FILEID) { memcpy(&ino, q, sizeof ino); q += sizeof ino; }
-        uint32_t nlink = 1; off_t tot = 0, alloc = 0;
-        if (rs.fileattr & ATTR_FILE_LINKCOUNT) { memcpy(&nlink, q, 4); q += 4; }
-        if (rs.fileattr & ATTR_FILE_TOTALSIZE) { memcpy(&tot, q, sizeof tot); q += sizeof tot; }
-        if (rs.fileattr & ATTR_FILE_ALLOCSIZE) { memcpy(&alloc, q, sizeof alloc); q += sizeof alloc; }
-        unsigned kind = t == VREG ? 1 : t == VDIR ? 2 : t == VLNK ? 3 : 4;
-        if (nl > 0xffff || w + CLV_SCAN_HDR + nl > m) return CLV_FAIL;
-        w += clv_scan_rec(buf + w, kind, nm, nl, nlink, (uint32_t)dev, (uint64_t)alloc,
-                          (uint64_t)tot, ino,
-                          (uint64_t)mt.tv_sec * 1000000000ull + (uint64_t)mt.tv_nsec);
-        e += len;
-      }
-      if (got == 0) { s.done = 1; clv_scan_put(slot, &s); }
-      else if (s.bulk == 1) clv_scan_put(slot, &s);
-      return w;
-    }
-  }
-#endif
-  if (!s.dir) {
-    /* the handle's own descriptor: still the base of `*at` calls below it (as `dirfd` would
-     * give), closed by `closedir` in clever_fs_scan_close. A `dup` here would hold a second
-     * descriptor for every open folder (and leak the first one at close). */
-    s.dir = fdopendir(s.fd);
-    if (!s.dir) return errno == EMFILE || errno == ENFILE ? CLV_FAIL - 1 : CLV_FAIL;
-  }
-  for (;;) {
-    if (w + CLV_SCAN_HDR + 1024 > m) break;
-    errno = 0;
-    struct dirent *d = readdir(s.dir);
-    if (!d) { if (errno) { clv_scan_put(slot, &s); return CLV_FAIL; } s.done = 1; break; }
-    if (d->d_name[0] == '.' && (d->d_name[1] == 0 || (d->d_name[1] == '.' && d->d_name[2] == 0)))
-      continue;
-    struct stat st;
-    size_t nl = strlen(d->d_name);
-    if (fstatat(s.fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-      w += clv_scan_rec(buf + w, 4, d->d_name, nl, 0, 0, 0, 0, (uint64_t)d->d_ino, 0);
-      continue;
-    }
-    int64_t ms = 0, mn = 0, cs = 0, cn = 0;
-    clv_fs_stat_times(&st, &ms, &mn, &cs, &cn);
-    w += clv_scan_rec(buf + w, clv_scan_kind(st.st_mode), d->d_name, nl, (uint32_t)st.st_nlink,
-                      (uint32_t)st.st_dev, (uint64_t)st.st_blocks * 512u, (uint64_t)st.st_size,
-                      (uint64_t)st.st_ino, (uint64_t)ms * 1000000000ull + (uint64_t)mn);
-  }
-  clv_scan_put(slot, &s);
-  return w;
-}
+#define CLV_IO_UNIT
+#include "clever_sys.c"
+#undef CLV_IO_UNIT
 
 /* ---- network ------------------------------------------------------------------------ */
 
@@ -2417,15 +283,16 @@ typedef struct {
   uint8_t *data;
   size_t len, pos;
   int open;
-  uint64_t watch, interest;
+  uint64_t subscription[3]; /* Locked<Subscription>: lock, poller, mask */
   size_t idx;
   int shut;
 } clv_net_h;
 
 static pthread_mutex_t clv_net_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int clv_net_mode = -1; /* -1 unknown, 0 sockets, 1 oracle */
-static uint8_t **clv_net_peers;
-static size_t *clv_net_peer_len, clv_net_npeers, clv_net_next;
+typedef struct { uint8_t *data; size_t len; } clv_peer;
+static clv_peer *clv_net_peers;
+static size_t clv_net_npeers, clv_net_next;
 static clv_net_h *clv_net_hs;
 static size_t clv_net_nhs;
 
@@ -2458,36 +325,19 @@ static inline int clv_net_fd_kind(uint64_t h) {
   return (int)(clv_net_fd_state(h) & CLV_FD_KIND_MASK);
 }
 
-static void clv_net_fd_set_flag(uint64_t h, uint8_t flag) {
-  if (h == 0 || h - 1 > (uint64_t)INT_MAX) return;
-  size_t idx = (size_t)(h - 1);
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return;
-  clv_fd_chunk_t *ch = atomic_load_explicit(&clv_net_chunks[c], memory_order_acquire);
-  if (!ch) return;
-  _Atomic uint8_t *slot = &ch->entries[idx & CLV_FD_CHUNK_MASK];
-  uint8_t cur = atomic_load_explicit(slot, memory_order_acquire);
-  while ((cur & CLV_FD_KIND_MASK) != 0 && !(cur & flag)) {
-    if (atomic_compare_exchange_weak_explicit(slot, &cur, (uint8_t)(cur | flag),
-                                              memory_order_acq_rel, memory_order_acquire))
-      break;
-  }
+static uint8_t *sysabi_slot(uint64_t h) {
+  if (h == 0 || h > CLV_FD_CHUNK_SIZE * CLV_FD_MAX_CHUNKS) return NULL;
+  size_t idx = h - 1;
+  clv_fd_chunk_t *ch = atomic_load_explicit(&clv_net_chunks[idx >> CLV_FD_CHUNK_SHIFT], memory_order_acquire);
+  return ch ? (uint8_t *)&ch->entries[idx & CLV_FD_CHUNK_MASK] : NULL;
 }
-
-static void clv_net_fd_clear_flag(uint64_t h, uint8_t flag) {
-  if (h == 0 || h - 1 > (uint64_t)INT_MAX) return;
-  size_t idx = (size_t)(h - 1);
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return;
-  clv_fd_chunk_t *ch = atomic_load_explicit(&clv_net_chunks[c], memory_order_acquire);
-  if (!ch) return;
-  _Atomic uint8_t *slot = &ch->entries[idx & CLV_FD_CHUNK_MASK];
-  uint8_t cur = atomic_load_explicit(slot, memory_order_acquire);
-  while ((cur & CLV_FD_KIND_MASK) != 0 && (cur & flag)) {
-    if (atomic_compare_exchange_weak_explicit(slot, &cur, (uint8_t)(cur & ~flag),
-                                              memory_order_acq_rel, memory_order_acquire))
-      break;
-  }
+static uint64_t sysabi_flags(uint8_t *p) {
+  return atomic_load_explicit((_Atomic uint8_t *)p, memory_order_acquire);
+}
+static bool sysabi_setFlags(uint8_t *p, uint64_t old, uint64_t next) {
+  uint8_t expected = (uint8_t)old;
+  return atomic_compare_exchange_weak_explicit((_Atomic uint8_t *)p, &expected, (uint8_t)next,
+                                               memory_order_acq_rel, memory_order_acquire);
 }
 
 /* Ensure fd of tracked handle `h` has O_NONBLOCK set, skipping fcntl when already tracked. */
@@ -2497,12 +347,23 @@ static int clv_net_ensure_nonblock(uint64_t h, uint8_t st) {
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl < 0) return 0;
   if (!(fl & O_NONBLOCK) && fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) return 0;
-  clv_net_fd_set_flag(h, CLV_FD_NONBLOCK);
+  sysio_changeFlags(h, CLV_FD_NONBLOCK, true);
   return 1;
 }
 
-static int clv_hexv(int c) {
-  return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0;
+static bool sysabi_line(uint8_t *file, uint8_t *buf) {
+  return fgets((char *)buf, 65536, (FILE *)file) != NULL;
+}
+static bool sysabi_appendPeer(uint8_t *buf, uint64_t n) {
+  if (clv_net_npeers >= SIZE_MAX / sizeof(clv_peer) - 1) return false;
+  clv_peer *a = realloc(clv_net_peers, (clv_net_npeers + 1) * sizeof *a);
+  if (!a) return false;
+  clv_net_peers = a;
+  uint8_t *data = malloc(n + 1);
+  if (!data) return false;
+  memcpy(data, buf, n);
+  a[clv_net_npeers++] = (clv_peer){data, n};
+  return true;
 }
 
 static int clv_net_init(void) {
@@ -2523,36 +384,8 @@ static int clv_net_init(void) {
   }
   FILE *in = fopen(f, "rb");
   if (in) {
-    char line[65536];
-    while (fgets(line, sizeof line, in)) {
-      size_t L = strlen(line);
-      if (L && line[L - 1] == '\n') line[--L] = 0;
-      if (!L) continue;
-      uint8_t *b = malloc(L + 1);
-      if (!b) break;
-      size_t m = 0;
-      for (size_t i = 0; i < L; i++) {
-        if (line[i] == '\\' && i + 1 < L) {
-          char c = line[i + 1];
-          if (c == 'n') { b[m++] = 10; i++; }
-          else if (c == 'x' && i + 3 < L) { b[m++] = (uint8_t)(clv_hexv(line[i + 2]) * 16 + clv_hexv(line[i + 3])); i += 3; }
-          else { b[m++] = (uint8_t)c; i++; }
-        } else b[m++] = (uint8_t)line[i];
-      }
-      if (clv_net_npeers >= SIZE_MAX / sizeof(uint8_t *) - 1 ||
-          clv_net_npeers >= SIZE_MAX / sizeof(size_t) - 1) {
-        free(b);
-        break;
-      }
-      uint8_t **np = realloc(clv_net_peers, (clv_net_npeers + 1) * sizeof(uint8_t *));
-      if (!np) { free(b); break; }
-      clv_net_peers = np;
-      size_t *nl = realloc(clv_net_peer_len, (clv_net_npeers + 1) * sizeof(size_t));
-      if (!nl) { free(b); break; }
-      clv_net_peer_len = nl;
-      clv_net_peers[clv_net_npeers] = b;
-      clv_net_peer_len[clv_net_npeers++] = m;
-    }
+    uint8_t line[65536];
+    sysio_peers((uint8_t *)in, line);
     fclose(in);
   }
   atomic_store_explicit(&clv_net_mode, 1, memory_order_release);
@@ -2575,18 +408,35 @@ static clv_net_h *clv_net_get_locked(uint64_t h) {
 
 static uint64_t clv_net_peer_locked(void) {
   if (clv_net_next >= clv_net_npeers) return 0;
-  clv_net_h h = {0, 0, clv_net_peers[clv_net_next], clv_net_peer_len[clv_net_next], 0, 1, 0, 0, clv_net_next, 0};
+  clv_net_h h = {0, 0, clv_net_peers[clv_net_next].data, clv_net_peers[clv_net_next].len, 0, 1, {0}, clv_net_next, 0};
   uint64_t id = clv_net_new_locked(h);
   if (id) clv_net_next++;
   return id;
 }
 
-static int clv_net_op(uint8_t *net) {
-  clv_io_st(net + 8, clv_io_ld(net + 8) + 1);
-  return clv_net_init();
-}
+static bool sysabi_oracle(void) { return clv_net_init() == 1; }
 
-static uint64_t clv_net_now_ms(void) {
+static void sysabi_lockNet(void) { pthread_mutex_lock(&clv_net_mu); }
+static void sysabi_unlockNet(void) { pthread_mutex_unlock(&clv_net_mu); }
+static uint64_t sysabi_peer(void) { return clv_net_peer_locked(); }
+static uint64_t sysabi_newHandle(uint64_t kind, uint64_t port) {
+  return clv_net_new_locked((clv_net_h){.listener = (int)kind, .port = port, .open = 1});
+}
+static uint64_t sysabi_kind(uint64_t id) {
+  clv_net_h *h = clv_net_get_locked(id);
+  return h ? (uint64_t)h->listener : CLV_FAIL;
+}
+static uint64_t sysabi_localPort(uint64_t id) { return clv_net_get_locked(id)->port; }
+static void sysabi_markClosed(uint64_t id, bool shut) {
+  clv_net_h *h = clv_net_get_locked(id);
+  if (shut) h->shut = 1;
+  else h->open = 0;
+}
+static bool sysabi_nonblock(uint64_t h, uint64_t state) {
+  return clv_net_ensure_nonblock(h, (uint8_t)state);
+}
+static uint64_t sysabi_socket(uint64_t h) { return clv_net_fd_state(h); }
+static uint64_t sysabi_nowMs(void) {
   struct timespec ts;
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return UINT64_MAX;
   return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
@@ -2605,23 +455,14 @@ static int clv_socket_cloexec(int domain, int type, int proto) {
 #endif
 }
 
-static int clv_net_wait_dial(int fd, uint64_t deadline) {
-  struct pollfd pf = {fd, POLLOUT, 0};
-  for (;;) {
-    int remaining = -1;
-    if (deadline != UINT64_MAX) {
-      uint64_t now = clv_net_now_ms();
-      if (now == UINT64_MAX) return -1;
-      remaining = now < deadline ? (int)(deadline - now) : 0;
-    }
-    int r = poll(&pf, 1, remaining);
-    if (r == 1) {
-      int err = 0;
-      socklen_t el = sizeof err;
-      return getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0 ? 0 : -1;
-    }
-    if (r == 0 || errno != EINTR || remaining == 0) return -1;
-  }
+static uint64_t sysabi_poll(uint64_t fd, bool writing, uint64_t ms) {
+  struct pollfd pf = {(int)fd, writing ? POLLOUT : POLLIN, 0};
+  return clv_sys_result(poll(&pf, 1, ms == CLV_FAIL ? -1 : (int)ms));
+}
+static bool sysabi_connected(uint64_t fd) {
+  int err;
+  socklen_t len = sizeof err;
+  return !getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &err, &len) && !err;
 }
 
 static int clv_net_dial_sa(int family, const struct sockaddr *sa, socklen_t sl, uint64_t deadline) {
@@ -2630,12 +471,12 @@ static int clv_net_dial_sa(int family, const struct sockaddr *sa, socklen_t sl, 
   int r = -1;
   if (deadline == UINT64_MAX) {
     r = connect(fd, sa, sl);
-    if (r != 0 && errno == EINTR) r = clv_net_wait_dial(fd, UINT64_MAX);
+    if (r != 0 && errno == EINTR) r = sysio_connected(fd, CLV_FAIL) ? 0 : -1;
   } else {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
       r = connect(fd, sa, sl);
-      if (r != 0 && (errno == EINPROGRESS || errno == EINTR)) r = clv_net_wait_dial(fd, deadline);
+      if (r != 0 && (errno == EINPROGRESS || errno == EINTR)) r = sysio_connected(fd, deadline) ? 0 : -1;
       if (r == 0) r = fcntl(fd, F_SETFL, flags);
     }
   }
@@ -2663,18 +504,17 @@ static int clv_net_parse_ip(const char *name, uint64_t port, struct sockaddr_sto
   return 0;
 }
 
-/* getaddrinfo(3) is synchronous (skipped for numeric IPv4/IPv6 via inet_pton). */
-static uint64_t clv_net_dial(const uint8_t *host, uint64_t n, uint64_t port, uint64_t ms) {
+static uint8_t *sysabi_next(uint8_t *a) { return (uint8_t *)((struct addrinfo *)a)->ai_next; }
+static uint64_t sysabi_dial(uint8_t *a, uint64_t deadline) {
+  struct addrinfo *addr = (struct addrinfo *)a;
+  return (uint64_t)clv_net_dial_sa(addr->ai_family, addr->ai_addr, addr->ai_addrlen, deadline);
+}
+static uint64_t sysabi_connect(uint8_t *host, uint64_t n, uint64_t port, uint64_t ms) {
   char name[256];
-  if (n == 0 || !host || n >= sizeof name || port > 65535 || memchr(host, 0, (size_t)n)) return 0;
   memcpy(name, host, (size_t)n);
   name[n] = 0;
-  uint64_t deadline = UINT64_MAX;
-  if (ms != UINT64_MAX) {
-    uint64_t now = clv_net_now_ms();
-    if (now == UINT64_MAX) return 0;
-    deadline = now + (ms > 1000000000 ? 1000000000 : ms);
-  }
+  uint64_t deadline = sysio_deadline(ms);
+  if (deadline == CLV_AGAIN) return 0;
   struct sockaddr_storage ss;
   socklen_t sl = 0;
   int fd = -1;
@@ -2682,28 +522,12 @@ static uint64_t clv_net_dial(const uint8_t *host, uint64_t n, uint64_t port, uin
     fd = clv_net_dial_sa(ss.ss_family, (const struct sockaddr *)&ss, sl, deadline);
   } else {
     char ps[16];
-    snprintf(ps, sizeof ps, "%llu", (unsigned long long)port);
+    sysio_service((uint8_t *)ps, port);
     struct addrinfo hints = {0}, *res = 0;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(name, ps, &hints, &res) != 0) return 0;
-    uint64_t left = 0;
-    if (ms != UINT64_MAX) {
-      for (const struct addrinfo *addr = res; addr; addr = addr->ai_next) left++;
-    }
-    for (const struct addrinfo *addr = res; addr; addr = addr->ai_next) {
-      uint64_t attempt_deadline = UINT64_MAX;
-      if (ms != UINT64_MAX) {
-        uint64_t now = clv_net_now_ms();
-        if (now == UINT64_MAX || (ms != 0 && now >= deadline)) break;
-        uint64_t remaining = now < deadline ? deadline - now : 0;
-        /* Reserve a share of the remaining budget for each subsequent address. */
-        attempt_deadline = now + remaining / left + (remaining % left != 0);
-        left--;
-      }
-      fd = clv_net_dial_sa(addr->ai_family, addr->ai_addr, addr->ai_addrlen, attempt_deadline);
-      if (fd >= 0) break;
-    }
+    fd = (int)sysio_addresses((uint8_t *)res, ms, deadline);
     freeaddrinfo(res);
   }
   if (fd < 0) return 0;
@@ -2714,22 +538,15 @@ static uint64_t clv_net_dial(const uint8_t *host, uint64_t n, uint64_t port, uin
   return (uint64_t)fd + 1;
 }
 
-uint64_t clever_net_connect_start(uint8_t *net, uint8_t *host, uint64_t n, uint64_t port) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_peer_locked();
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
+static uint64_t sysabi_start(uint8_t *host, uint64_t n, uint64_t port) {
   char name[256];
-  if (n == 0 || !host || n >= sizeof name || port > 65535 || memchr(host, 0, (size_t)n)) return 0;
   memcpy(name, host, (size_t)n);
   name[n] = 0;
   struct sockaddr_storage ss;
   socklen_t sl = 0;
   if (!clv_net_parse_ip(name, port, &ss, &sl)) {
     char ps[16];
-    snprintf(ps, sizeof ps, "%llu", (unsigned long long)port);
+    sysio_service((uint8_t *)ps, port);
     struct addrinfo hints = {0}, *res = 0;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -2774,17 +591,7 @@ uint64_t clever_net_connect_start(uint8_t *net, uint8_t *host, uint64_t n, uint6
   return (uint64_t)fd + 1;
 }
 
-uint64_t clever_net_connect_check(uint8_t *net, uint64_t c) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    uint64_t r = h && !h->listener ? 0 : CLV_FAIL;
-    pthread_mutex_unlock(&clv_net_mu);
-    return r;
-  }
-  uint8_t st = clv_net_fd_state(c);
-  if ((st & CLV_FD_KIND_MASK) != 1) return CLV_FAIL;
-  if (!(st & CLV_FD_CONNECTING)) return 0;
+static uint64_t sysabi_check(uint64_t c) {
   int fd = (int)(c - 1);
   struct pollfd pf = {fd, POLLOUT, 0};
   int pr = poll(&pf, 1, 0);
@@ -2795,75 +602,19 @@ uint64_t clever_net_connect_check(uint8_t *net, uint64_t c) {
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0) return CLV_FAIL;
   if (err == EINPROGRESS || err == EALREADY) return CLV_AGAIN;
   if (err != 0 || (pf.revents & (POLLERR | POLLNVAL))) return CLV_FAIL;
-  clv_net_fd_clear_flag(c, CLV_FD_CONNECTING);
   return 0;
 }
 
-uint64_t clever_net_connect(uint8_t *net, uint8_t *host, uint64_t n, uint64_t port) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_peer_locked();
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
+static uint64_t sysabi_bind(uint8_t *addr, uint64_t n, uint64_t port, bool reuseport, bool udp) {
+  char text[64] = "127.0.0.1";
+  if (n) {
+    memcpy(text, addr, (size_t)n);
+    text[n] = 0;
   }
-  return clv_net_dial(host, n, port, UINT64_MAX);
-}
-
-uint64_t clever_net_connect_timeout(uint8_t *net, uint8_t *host, uint64_t n, uint64_t port, uint64_t ms) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_peer_locked();
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
-  return clv_net_dial(host, n, port, ms);
-}
-
-uint64_t clever_net_listen(uint8_t *net, uint64_t port) {
-  if (clv_net_op(net) == 1) {
-    clv_net_h h = {1, port ? port : 40000, 0, 0, 0, 1, 0, 0, 0, 0};
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_new_locked(h);
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
-  if (port > 65535) return 0;
-  int fd = clv_socket_cloexec(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return 0;
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  struct sockaddr_in a = {0};
-  a.sin_family = AF_INET;
-  a.sin_port = htons((uint16_t)port);
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 4096) != 0) {
-    close(fd);
-    return 0;
-  }
-  if (!clv_net_track_fd(fd, 2)) {
-    close(fd);
-    return 0;
-  }
-  return (uint64_t)fd + 1;
-}
-
-static uint64_t clv_net_listen_impl(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port, int reuseport) {
-  if (clv_net_op(net) == 1) {
-    clv_net_h h = {1, port ? port : 40000, 0, 0, 0, 1, 0, 0, 0, 0};
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_new_locked(h);
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
-  char text[64];
-  if (n == 0 || !addr || n >= sizeof text || port > 65535 || memchr(addr, 0, (size_t)n)) return 0;
-  memcpy(text, addr, (size_t)n);
-  text[n] = 0;
   struct sockaddr_storage ss;
   socklen_t sl = 0;
   if (!clv_net_parse_ip(text, port, &ss, &sl)) return 0;
-  int fd = clv_socket_cloexec(ss.ss_family, SOCK_STREAM, 0);
+  int fd = clv_socket_cloexec(ss.ss_family, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
   if (fd < 0) return 0;
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -2879,36 +630,19 @@ static uint64_t clv_net_listen_impl(uint8_t *net, uint8_t *addr, uint64_t n, uin
 #endif
   }
   if (ss.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  if (bind(fd, (struct sockaddr *)&ss, sl) != 0 || listen(fd, 4096) != 0) {
+  if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  if (bind(fd, (struct sockaddr *)&ss, sl) != 0 || (!udp && listen(fd, 4096) != 0)) {
     close(fd);
     return 0;
   }
-  if (!clv_net_track_fd(fd, 2)) {
+  if (!clv_net_track_fd(fd, udp ? 4 : 2)) {
     close(fd);
     return 0;
   }
   return (uint64_t)fd + 1;
 }
 
-uint64_t clever_net_listen_on(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port) {
-  return clv_net_listen_impl(net, addr, n, port, 0);
-}
-
-uint64_t clever_net_listen_reuseport(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port) {
-  return clv_net_listen_impl(net, addr, n, port, 1);
-}
-
-uint64_t clever_net_port(uint8_t *net, uint64_t l) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(l);
-    uint64_t p = h && (h->listener == 1 || h->listener == 3) ? h->port : 0;
-    pthread_mutex_unlock(&clv_net_mu);
-    return p;
-  }
-  int kind = clv_net_fd_kind(l);
-  if (kind != 1 && kind != 2 && kind != 4) return 0;
+static uint64_t sysabi_port(uint64_t l) {
   struct sockaddr_storage a;
   socklen_t len = sizeof a;
   if (getsockname((int)(l - 1), (struct sockaddr *)&a, &len) != 0) return 0;
@@ -2917,27 +651,16 @@ uint64_t clever_net_port(uint8_t *net, uint64_t l) {
   return 0;
 }
 
-static uint64_t clv_net_accept_impl(uint8_t *net, uint64_t l, int report_again) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(l);
-    uint64_t id = h && h->listener == 1 ? clv_net_peer_locked() : 0;
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
-  uint8_t lst = clv_net_fd_state(l);
-  if ((lst & CLV_FD_KIND_MASK) != 2) return 0;
-  int want_nb = (lst & CLV_FD_NONBLOCK) != 0;
+static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
   int fd;
-  do {
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
     fd = accept4((int)(l - 1), 0, 0, SOCK_CLOEXEC | (want_nb ? SOCK_NONBLOCK : 0));
 #else
     fd = accept((int)(l - 1), 0, 0);
 #endif
-  } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
-    if (report_again && (errno == EAGAIN || errno == EWOULDBLOCK)) return CLV_AGAIN;
+    if (errno == EINTR) return CLV_FAIL - 2;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return CLV_AGAIN;
     return 0;
   }
 #if !(defined(__linux__) && defined(SOCK_CLOEXEC))
@@ -2971,30 +694,11 @@ static uint64_t clv_net_accept_impl(uint8_t *net, uint64_t l, int report_again) 
   return (uint64_t)fd + 1;
 }
 
-uint64_t clever_net_accept(uint8_t *net, uint64_t l) {
-  return clv_net_accept_impl(net, l, 0);
+static uint64_t clv_net_result(ssize_t r) {
+  return r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? CLV_AGAIN : clv_sys_result(r);
 }
-
-uint64_t clever_net_accept_nb(uint8_t *net, uint64_t l) {
-  return clv_net_accept_impl(net, l, 1);
-}
-
-uint64_t clever_net_set_nonblock(uint8_t *net, uint64_t h) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *x = clv_net_get_locked(h);
-    uint64_t r = (x && x->listener != 2) ? 0 : CLV_FAIL;
-    pthread_mutex_unlock(&clv_net_mu);
-    return r;
-  }
-  uint8_t st = clv_net_fd_state(h);
-  int k = st & CLV_FD_KIND_MASK;
-  if (k != 1 && k != 2 && k != 4) return CLV_FAIL;
-  return clv_net_ensure_nonblock(h, st) ? 0 : CLV_FAIL;
-}
-
-uint64_t clever_net_recv(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n) {
-  if (clv_net_op(net) == 1) {
+static uint64_t sysabi_recv(uint64_t c, uint8_t *buf, uint64_t n, bool oracle) {
+  if (oracle) {
     pthread_mutex_lock(&clv_net_mu);
     clv_net_h *h = clv_net_get_locked(c);
     if (!h || h->listener) {
@@ -3007,296 +711,86 @@ uint64_t clever_net_recv(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n) {
     pthread_mutex_unlock(&clv_net_mu);
     return k;
   }
-  if (clv_net_fd_kind(c) != 1 || n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  ssize_t r;
-  do r = recv((int)(c - 1), buf, (size_t)n, 0);
-  while (r < 0 && errno == EINTR);
-  if (r < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? CLV_AGAIN : CLV_FAIL;
-  return (uint64_t)r;
+  return clv_net_result(recv((int)(c - 1), buf, n, 0));
 }
 
-uint64_t clever_net_send(uint8_t *net, uint64_t c, uint8_t *src, uint64_t n) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    if (!h || h->listener || h->shut) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    fflush(stdout);
-    fprintf(stderr, "net %llu: ", (unsigned long long)c);
-    for (uint64_t i = 0; i < n; i++) {
-      uint8_t b = src[i];
-      if (b == 10) fputs("\\n", stderr);
-      else if (b == 92) fputs("\\\\", stderr);
-      else if (b >= 32 && b < 127) fputc(b, stderr);
-      else fprintf(stderr, "\\x%02x", b);
-    }
-    fputc('\n', stderr);
-    pthread_mutex_unlock(&clv_net_mu);
-    return n;
-  }
-  if (clv_net_fd_kind(c) != 1 || n > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  uint64_t put = 0;
-  while (put < n) {
-    ssize_t r = send((int)(c - 1), src + put, (size_t)(n - put), 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return put ? put : CLV_AGAIN;
-    if (r <= 0) return put ? put : CLV_FAIL;
-    put += (uint64_t)r;
-  }
-  return put;
+static bool sysabi_logBegin(uint64_t c) {
+  pthread_mutex_lock(&clv_net_mu);
+  clv_net_h *h = clv_net_get_locked(c);
+  if (!h || h->listener || h->shut) { pthread_mutex_unlock(&clv_net_mu); return false; }
+  fflush(stdout);
+  fprintf(stderr, "net %llu: ", (unsigned long long)c);
+  return true;
+}
+static void sysabi_put(uint64_t c) { fputc((int)c, stderr); }
+static void sysabi_logEnd(void) {
+  fputc('\n', stderr);
+  pthread_mutex_unlock(&clv_net_mu);
 }
 
-static void clv_net_oracle_log_bytes(const uint8_t *src, uint64_t n) {
-  for (uint64_t i = 0; i < n; i++) {
-    uint8_t b = src[i];
-    if (b == 10) fputs("\\n", stderr);
-    else if (b == 92) fputs("\\\\", stderr);
-    else if (b >= 32 && b < 127) fputc(b, stderr);
-    else fprintf(stderr, "\\x%02x", b);
-  }
+static uint64_t sysabi_send(uint64_t h, uint8_t *p, uint64_t n) {
+  return clv_net_result(send((int)(h - 1), p, n, 0));
 }
-
-uint64_t clever_net_send2(uint8_t *net, uint64_t c, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    if (!h || h->listener || h->shut) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    fflush(stdout);
-    fprintf(stderr, "net %llu: ", (unsigned long long)c);
-    clv_net_oracle_log_bytes(a, an);
-    clv_net_oracle_log_bytes(b, bn);
-    fputc('\n', stderr);
-    pthread_mutex_unlock(&clv_net_mu);
-    return an + bn;
-  }
-  uint8_t st = clv_net_fd_state(c);
-  if ((st & CLV_FD_KIND_MASK) != 1 || an > (uint64_t)SIZE_MAX || bn > (uint64_t)SIZE_MAX) return CLV_FAIL;
-  if (an == 0 && bn == 0) return 0;
-  uint64_t total = an + bn;
-  if (total < an) return CLV_FAIL;
-  int fd = (int)(c - 1);
-  int nb = (st & CLV_FD_NONBLOCK) != 0;
-  uint64_t put = 0;
-  while (put < total) {
-    struct iovec iov[2];
-    int niov = 0;
-    if (put < an) {
-      iov[niov].iov_base = a + put;
-      iov[niov].iov_len = (size_t)(an - put);
-      niov++;
-      if (bn > 0) {
-        iov[niov].iov_base = b;
-        iov[niov].iov_len = (size_t)bn;
-        niov++;
-      }
-    } else {
-      uint64_t boff = put - an;
-      iov[niov].iov_base = b + boff;
-      iov[niov].iov_len = (size_t)(bn - boff);
-      niov++;
-    }
-    ssize_t r;
-    do r = writev(fd, iov, niov);
-    while (r < 0 && errno == EINTR);
-    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return put ? put : CLV_AGAIN;
-    if (r <= 0) return put ? put : CLV_FAIL;
-    put += (uint64_t)r;
-    if (nb) break; /* 1 syscall on non-blocking sockets */
-  }
-  return put;
+static uint64_t sysabi_writev(uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn) {
+  struct iovec vec[2] = {{a, an}, {b, bn}};
+  return clv_net_result(writev((int)(h - 1), vec, bn ? 2 : 1));
 }
-
-uint64_t clever_net_send_file(uint8_t *net, uint64_t c, uint64_t fh, uint64_t off, uint64_t len) {
-  int fm = clv_fs_mode(fh);
-  if (clv_net_op(net) == 1) {
-    if (fm != 0 && fm != 3) return CLV_FAIL;
-    if (off > (uint64_t)INT64_MAX) return CLV_FAIL;
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    if (!h || h->listener || h->shut) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    uint8_t tmp[4096];
-    uint64_t sent = 0;
-    fflush(stdout);
-    fprintf(stderr, "net %llu: ", (unsigned long long)c);
-    while (sent < len) {
-      size_t want = (len - sent > sizeof tmp) ? sizeof tmp : (size_t)(len - sent);
-      ssize_t r;
-      do r = pread((int)(fh - 1), tmp, want, (off_t)(off + sent));
-      while (r < 0 && errno == EINTR);
-      if (r <= 0) break;
-      clv_net_oracle_log_bytes(tmp, (uint64_t)r);
-      sent += (uint64_t)r;
-    }
-    fputc('\n', stderr);
-    pthread_mutex_unlock(&clv_net_mu);
-    return sent;
-  }
-  if ((clv_net_fd_state(c) & CLV_FD_KIND_MASK) != 1) return CLV_FAIL;
-  if (fm != 0 && fm != 3) return CLV_FAIL;
-  if (off > (uint64_t)INT64_MAX) return CLV_FAIL;
-  if (len == 0) return 0;
-  int ffd = (int)(fh - 1);
-  int sfd = (int)(c - 1);
+static uint64_t sysabi_sendfile(uint64_t h, uint64_t file, uint64_t off, uint64_t n) {
 #ifdef __APPLE__
-  off_t slen = (len > (uint64_t)INT64_MAX) ? (off_t)INT64_MAX : (off_t)len;
-  int r;
-  do r = sendfile(ffd, sfd, (off_t)off, &slen, NULL, 0);
-  while (r < 0 && errno == EINTR);
-  if (slen > 0) return (uint64_t)slen;
-  if (r == 0) return 0;
-  return (errno == EAGAIN || errno == EWOULDBLOCK) ? CLV_AGAIN : CLV_FAIL;
+  off_t written = (off_t)n;
+  int r = sendfile((int)(file - 1), (int)(h - 1), (off_t)off, &written, NULL, 0);
+  if (!r || written > 0) return (uint64_t)written;
 #elif defined(__linux__)
-  off_t o = (off_t)off;
-  size_t count = (len > (uint64_t)0x7ffff000u) ? 0x7ffff000u : (size_t)len;
-  ssize_t r;
-  do r = sendfile(sfd, ffd, &o, count);
-  while (r < 0 && errno == EINTR);
-  if (r < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? CLV_AGAIN : CLV_FAIL;
-  return (uint64_t)r;
+  off_t pos = (off_t)off;
+  ssize_t r = sendfile((int)(h - 1), (int)(file - 1), &pos, n);
+  if (r >= 0) return (uint64_t)r;
 #else
-  uint8_t tmp[16384];
-  size_t want = len > sizeof tmp ? sizeof tmp : (size_t)len;
-  ssize_t rr;
-  do rr = pread(ffd, tmp, want, (off_t)off);
-  while (rr < 0 && errno == EINTR);
-  if (rr <= 0) return rr == 0 ? 0 : CLV_FAIL;
-  ssize_t sr;
-  do sr = send(sfd, tmp, (size_t)rr, 0);
-  while (sr < 0 && errno == EINTR);
-  if (sr < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? CLV_AGAIN : CLV_FAIL;
-  return (uint64_t)sr;
+  errno = ENOSYS;
 #endif
+  return errno == ENOSYS || errno == ENOTSUP || errno == EINVAL ? CLV_FAIL - 3 : clv_net_result(-1);
+}
+uint64_t clever_net_send_file(uint8_t *net, uint64_t h, uint64_t file, uint64_t off, uint64_t n) {
+  uint8_t buf[16384];
+  return sysio_sendFile(net, h, file, off, n, buf);
 }
 
-uint64_t clever_net_recv_timeout(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n, uint64_t ms) {
-  int mode = clv_net_init();
-  if (mode != 1 && ms != UINT64_MAX) {
-    if (clv_net_fd_kind(c) != 1) {
-      clv_net_op(net);
-      return CLV_FAIL;
-    }
-    uint64_t start = clv_net_now_ms();
-    if (start == UINT64_MAX) {
-      clv_net_op(net);
-      return CLV_FAIL;
-    }
-    uint64_t cap_ms = ms > 1000000000 ? 1000000000 : ms;
-    uint64_t deadline = start + cap_ms;
-    struct pollfd pf = {(int)(c - 1), POLLIN, 0};
-    for (;;) {
-      uint64_t now = clv_net_now_ms();
-      if (now == UINT64_MAX) {
-        clv_net_op(net);
-        return CLV_FAIL;
-      }
-      int rem = now < deadline ? (int)(deadline - now) : 0;
-      int r = poll(&pf, 1, rem);
-      if (r > 0) break;
-      if (r == 0) {
-        clv_net_op(net);
-        return CLV_AGAIN;
-      }
-      if (errno != EINTR) {
-        clv_net_op(net);
-        return CLV_FAIL;
-      }
-      if (rem == 0) {
-        clv_net_op(net);
-        return CLV_AGAIN;
-      }
-    }
-  }
-  return clever_net_recv(net, c, buf, n);
-}
-
-uint64_t clever_net_shutdown(uint8_t *net, uint64_t c) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    if (!h || h->listener) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    h->shut = 1;
-    pthread_mutex_unlock(&clv_net_mu);
-    return 0;
-  }
-  if (clv_net_fd_kind(c) != 1) return CLV_FAIL;
+static uint64_t sysabi_shutdown(uint64_t c) {
   return shutdown((int)(c - 1), SHUT_WR) == 0 ? 0 : CLV_FAIL;
 }
 
-uint64_t clever_net_set_nodelay(uint8_t *net, uint64_t c, uint64_t on) {
-  if (clv_net_op(net) == 1) {
-    if (on > 1) return CLV_FAIL;
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    uint64_t r = h && !h->listener ? 0 : CLV_FAIL;
-    pthread_mutex_unlock(&clv_net_mu);
-    return r;
-  }
-  if (on > 1 || clv_net_fd_kind(c) != 1) return CLV_FAIL;
+static uint64_t sysabi_nodelay(uint64_t c, uint64_t on) {
   int v = (int)on;
   return setsockopt((int)(c - 1), IPPROTO_TCP, TCP_NODELAY, &v, sizeof v) == 0 ? 0 : CLV_FAIL;
 }
 
-uint64_t clever_net_peer_addr(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n) {
-  char text[80];
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(c);
-    if (!h || h->listener) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    snprintf(text, sizeof text, "127.0.0.1:%llu", (unsigned long long)(50000 + h->idx));
-    pthread_mutex_unlock(&clv_net_mu);
-  } else {
-    if (clv_net_fd_kind(c) != 1) return CLV_FAIL;
-    struct sockaddr_storage a;
-    socklen_t len = sizeof a;
-    char host[INET6_ADDRSTRLEN];
-    if (getpeername((int)(c - 1), (struct sockaddr *)&a, &len) != 0) return CLV_FAIL;
-    if (a.ss_family == AF_INET6) {
-      struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&a;
-      if (!inet_ntop(AF_INET6, &a6->sin6_addr, host, sizeof host)) return CLV_FAIL;
-      snprintf(text, sizeof text, "[%s]:%u", host, ntohs(a6->sin6_port));
-    } else if (a.ss_family == AF_INET) {
-      struct sockaddr_in *a4 = (struct sockaddr_in *)&a;
-      if (!inet_ntop(AF_INET, &a4->sin_addr, host, sizeof host)) return CLV_FAIL;
-      snprintf(text, sizeof text, "%s:%u", host, ntohs(a4->sin_port));
-    } else if (a.ss_family == AF_UNIX) {
-      snprintf(text, sizeof text, "unix");
-    } else {
-      return CLV_FAIL;
-    }
-  }
-  uint64_t L = strlen(text);
-  size_t cp = (size_t)(L < n ? L : n);
-  if (cp) memcpy(buf, text, cp);
-  return L;
+static uint64_t clv_address(struct sockaddr_storage *addr, uint8_t *dst, uint64_t room) {
+  char host[INET6_ADDRSTRLEN];
+  if (addr->ss_family == AF_UNIX) return sysio_endpoint(dst, room, (uint8_t *)"unix", CLV_FAIL, false);
+  bool v6 = addr->ss_family == AF_INET6;
+  if (!v6 && addr->ss_family != AF_INET) return CLV_FAIL;
+  struct sockaddr_in *a4 = (struct sockaddr_in *)addr;
+  struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)addr;
+  const void *ip = v6 ? (const void *)&a6->sin6_addr : (const void *)&a4->sin_addr;
+  if (!inet_ntop(addr->ss_family, ip, host, sizeof host)) return CLV_FAIL;
+  return sysio_endpoint(dst, room, (uint8_t *)host, ntohs(v6 ? a6->sin6_port : a4->sin_port), v6);
 }
 
-uint64_t clever_net_close(uint8_t *net, uint64_t h) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *x = clv_net_get_locked(h);
-    if (!x) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    x->open = 0;
-    pthread_mutex_unlock(&clv_net_mu);
-    return 0;
+uint64_t clever_net_peer_addr(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n) {
+  if (sysio_netOp(net)) {
+    sysabi_lockNet();
+    clv_net_h *h = clv_net_get_locked(c);
+    uint64_t r = h && !h->listener ? sysio_endpoint(buf, n, (uint8_t *)"127.0.0.1", 50000 + h->idx, false) : CLV_FAIL;
+    sysabi_unlockNet();
+    return r;
   }
-  if (!clv_fdtbl_clear(clv_net_chunks, h)) return CLV_FAIL;
+  struct sockaddr_storage a;
+  socklen_t len = sizeof a;
+  if (clv_net_fd_kind(c) != 1 || getpeername((int)(c - 1), (struct sockaddr *)&a, &len)) return CLV_FAIL;
+  return clv_address(&a, buf, n);
+}
+
+static uint64_t sysabi_closeSocket(uint64_t h, bool udp) {
+  if (udp ? !sysio_changeFlags(h, 0, false) : !clv_fdtbl_clear(clv_net_chunks, h)) return CLV_FAIL;
 #if defined(CLV_TASKS_RUNTIME) && !defined(CLEVER_SIM) && !defined(CLEVER_RT_SEQUENTIAL)
   clv_tasks_fd_closed((int)(h - 1));
 #endif
@@ -3305,14 +799,7 @@ uint64_t clever_net_close(uint8_t *net, uint64_t h) {
 
 /* ---- readiness ---------------------------------------------------------------------- */
 
-uint64_t clever_net_poller(uint8_t *net) {
-  if (clv_net_op(net) == 1) {
-    clv_net_h h = {2, 0, 0, 0, 0, 1, 0, 0, 0, 0};
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_new_locked(h);
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
+static uint64_t sysabi_newPoller(void) {
 #ifdef __linux__
   int fd = epoll_create1(EPOLL_CLOEXEC);
 #else
@@ -3330,127 +817,60 @@ uint64_t clever_net_poller(uint8_t *net) {
   return (uint64_t)fd + 1;
 }
 
-uint64_t clever_net_watch(uint8_t *net, uint64_t p, uint64_t h, uint64_t interest) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *x = clv_net_get_locked(p), *y = clv_net_get_locked(h);
-    if (!x || x->listener != 2 || !y || y->listener == 2 || interest > 7) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    uint64_t rw = interest & 3u;
-    y->watch = rw ? p : 0;
-    y->interest = rw;
-    pthread_mutex_unlock(&clv_net_mu);
-    return 0;
-  }
-  uint8_t hst = clv_net_fd_state(h);
-  int hk = hst & CLV_FD_KIND_MASK;
-  if (clv_net_fd_kind(p) != 3 || (hk != 1 && hk != 2 && hk != 4) || interest > 7) return CLV_FAIL;
-  if (!clv_net_ensure_nonblock(h, hst)) return CLV_FAIL;
-  int fd = (int)(h - 1);
-  uint64_t rw = interest & 3u;
-  int edge = (interest & 4u) != 0;
 #ifdef __linux__
-  if (rw == 0) {
-    if (epoll_ctl((int)(p - 1), EPOLL_CTL_DEL, fd, 0) != 0 && errno != ENOENT) return CLV_FAIL;
-    return 0;
-  }
-  struct epoll_event ev = {0};
-  ev.events = (rw & 1 ? EPOLLIN | EPOLLRDHUP : 0) | (rw & 2 ? EPOLLOUT : 0) | (edge ? EPOLLET : 0);
-  ev.data.u64 = h;
-  if (epoll_ctl((int)(p - 1), EPOLL_CTL_MOD, fd, &ev) != 0) {
-    if (errno != ENOENT || epoll_ctl((int)(p - 1), EPOLL_CTL_ADD, fd, &ev) != 0) return CLV_FAIL;
-  }
+typedef struct epoll_event clv_event;
 #else
-  unsigned short efl = edge ? EV_CLEAR : 0;
-  struct kevent ch[2];
-  EV_SET(&ch[0], fd, EVFILT_READ, EV_ADD | efl | (rw & 1 ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)h);
-  EV_SET(&ch[1], fd, EVFILT_WRITE, EV_ADD | efl | (rw & 2 ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)h);
-  if (kevent((int)(p - 1), ch, 2, 0, 0, 0) != 0) return CLV_FAIL;
+typedef struct kevent clv_event;
 #endif
-  return 0;
+
+static bool sysabi_setWatch(uint8_t *scratch, uint64_t i, uint64_t p, uint64_t h, uint64_t interest, bool oracle) {
+  uint64_t rw = interest & 3;
+  if (oracle) {
+    clv_net_h *y = clv_net_get_locked(h);
+    if (!y || y->listener == 2) return false;
+    sysio_subscribe((uint8_t *)y->subscription, p, interest);
+    return true;
+  }
+  uint8_t st = clv_net_fd_state(h);
+  int k = st & CLV_FD_KIND_MASK;
+  if ((k != 1 && k != 2 && k != 4) || !clv_net_ensure_nonblock(h, st)) return false;
+  int fd = (int)(h - 1);
+#ifdef __linux__
+  (void)scratch; (void)i;
+  if (!rw) return !epoll_ctl((int)(p - 1), EPOLL_CTL_DEL, fd, NULL) || errno == ENOENT;
+  clv_event ev = {0};
+  ev.data.u64 = h;
+  ev.events = (rw & 1 ? EPOLLIN | EPOLLRDHUP : 0) | (rw & 2 ? EPOLLOUT : 0) | (interest & 4 ? EPOLLET : 0);
+  return !epoll_ctl((int)(p - 1), EPOLL_CTL_MOD, fd, &ev) ||
+    (errno == ENOENT && !epoll_ctl((int)(p - 1), EPOLL_CTL_ADD, fd, &ev));
+#else
+  clv_event *ch = (clv_event *)scratch + 2 * i;
+  unsigned short flags = EV_ADD | (interest & 4 ? EV_CLEAR : 0);
+  EV_SET(&ch[0], fd, EVFILT_READ, flags | (rw & 1 ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)h);
+  EV_SET(&ch[1], fd, EVFILT_WRITE, flags | (rw & 2 ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)h);
+  return true;
+#endif
+}
+static __attribute__((unused)) bool sysabi_flushWatch(uint8_t *scratch, uint64_t p, uint64_t count) {
+#ifdef __linux__
+  (void)scratch; (void)p; (void)count; return true;
+#else
+  return !kevent((int)(p - 1), (clv_event *)scratch, (int)(2 * count), NULL, 0, NULL);
+#endif
 }
 
-/* Batched watch: `changes` holds 16-byte (handle, interest) pairs; returns count applied or CLV_FAIL. */
+uint64_t clever_net_watch(uint8_t *net, uint64_t p, uint64_t h, uint64_t interest) {
+  clv_event ch[2];
+  return sysio_watch(net, p, h, interest, (uint8_t *)ch);
+}
+
 uint64_t clever_net_watch_batch(uint8_t *net, uint64_t p, uint8_t *changes, uint64_t n) {
-  uint64_t cnt = n / 16;
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *x = clv_net_get_locked(p);
-    if (!x || x->listener != 2) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    uint64_t applied = 0;
-    for (uint64_t i = 0; i < cnt; i++) {
-      uint64_t h = clv_io_ld(changes + 16 * i);
-      uint64_t interest = clv_io_ld(changes + 16 * i + 8);
-      clv_net_h *y = clv_net_get_locked(h);
-      if (!y || y->listener == 2 || interest > 7) continue;
-      uint64_t rw = interest & 3u;
-      y->watch = rw ? p : 0;
-      y->interest = rw;
-      applied++;
-    }
-    pthread_mutex_unlock(&clv_net_mu);
-    return applied;
-  }
-  if (clv_net_fd_kind(p) != 3) return CLV_FAIL;
-  if (cnt == 0) return 0;
-#ifdef __linux__
-  uint64_t applied = 0;
-  for (uint64_t i = 0; i < cnt; i++) {
-    uint64_t h = clv_io_ld(changes + 16 * i);
-    uint64_t interest = clv_io_ld(changes + 16 * i + 8);
-    uint8_t hst = clv_net_fd_state(h);
-    int hk = hst & CLV_FD_KIND_MASK;
-    if ((hk != 1 && hk != 2 && hk != 4) || interest > 7) continue;
-    if (!clv_net_ensure_nonblock(h, hst)) continue;
-    int fd = (int)(h - 1);
-    uint64_t rw = interest & 3u;
-    int edge = (interest & 4u) != 0;
-    if (rw == 0) {
-      if (epoll_ctl((int)(p - 1), EPOLL_CTL_DEL, fd, 0) == 0 || errno == ENOENT) applied++;
-      continue;
-    }
-    struct epoll_event ev = {0};
-    ev.events = (rw & 1 ? EPOLLIN | EPOLLRDHUP : 0) | (rw & 2 ? EPOLLOUT : 0) | (edge ? EPOLLET : 0);
-    ev.data.u64 = h;
-    if (epoll_ctl((int)(p - 1), EPOLL_CTL_MOD, fd, &ev) == 0 ||
-        (errno == ENOENT && epoll_ctl((int)(p - 1), EPOLL_CTL_ADD, fd, &ev) == 0))
-      applied++;
-  }
-  return applied;
-#else
-  struct kevent ch[256];
-  int nch = 0;
-  uint64_t applied = 0;
-  for (uint64_t i = 0; i < cnt; i++) {
-    uint64_t h = clv_io_ld(changes + 16 * i);
-    uint64_t interest = clv_io_ld(changes + 16 * i + 8);
-    uint8_t hst = clv_net_fd_state(h);
-    int hk = hst & CLV_FD_KIND_MASK;
-    if ((hk != 1 && hk != 2 && hk != 4) || interest > 7) continue;
-    if (!clv_net_ensure_nonblock(h, hst)) continue;
-    int fd = (int)(h - 1);
-    uint64_t rw = interest & 3u;
-    unsigned short efl = (interest & 4u) ? EV_CLEAR : 0;
-    EV_SET(&ch[nch++], fd, EVFILT_READ, EV_ADD | efl | (rw & 1 ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)h);
-    EV_SET(&ch[nch++], fd, EVFILT_WRITE, EV_ADD | efl | (rw & 2 ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)h);
-    applied++;
-    if (nch >= 256) {
-      if (kevent((int)(p - 1), ch, nch, 0, 0, 0) != 0) return CLV_FAIL;
-      nch = 0;
-    }
-  }
-  if (nch > 0 && kevent((int)(p - 1), ch, nch, 0, 0, 0) != 0) return CLV_FAIL;
-  return applied;
-#endif
+  clv_event ch[256];
+  return sysio_batch(net, p, changes, n, (uint8_t *)ch);
 }
 
 uint64_t clever_net_trap_signals(uint8_t *net) {
-  if (clv_net_op(net) == 1) return 0;
+  if (sysio_netOp(net)) return 0;
   atomic_store_explicit(&clv_net_sig_stopped, 0, memory_order_relaxed);
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
@@ -3463,100 +883,50 @@ uint64_t clever_net_trap_signals(uint8_t *net) {
 }
 
 uint64_t clever_net_stopped(uint8_t *net) {
-  if (clv_net_op(net) == 1) return 0;
+  if (sysio_netOp(net)) return 0;
   return atomic_load_explicit(&clv_net_sig_stopped, memory_order_relaxed) ? 1 : 0;
 }
 
-uint64_t clever_net_wait(uint8_t *net, uint64_t p, uint8_t *evs, uint64_t n, uint64_t ms) {
-  uint64_t max = n / 16;
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *x = clv_net_get_locked(p);
-    if (!x || x->listener != 2) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    if (max == 0) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return 0;
-    }
-    uint64_t k = 0;
-    for (size_t i = 0; i < clv_net_nhs && k < max; i++) {
-      clv_net_h *y = &clv_net_hs[i];
-      if (!y->open || y->watch != p || !y->interest) continue;
-      uint64_t fl = 0;
-      if (y->listener == 1) fl = (y->interest & 1) && clv_net_next < clv_net_npeers ? 1 : 0;
-      else if (y->listener == 3) fl = ((y->interest & 1) && clv_net_next < clv_net_npeers ? 1 : 0) | (y->interest & 2);
-      else fl = (y->interest & 1) | (y->interest & 2);
-      if (!fl) continue;
-      clv_io_st(evs + 16 * k, (uint64_t)i + 1);
-      clv_io_st(evs + 16 * k + 8, fl);
-      k++;
-    }
-    pthread_mutex_unlock(&clv_net_mu);
-    return k ? k : CLV_FAIL;
-  }
-  if (clv_net_fd_kind(p) != 3) return CLV_FAIL;
-  if (max == 0) return 0;
-  if (max > 1024) max = 1024;
-  uint64_t deadline = UINT64_MAX;
-  if (ms != UINT64_MAX) {
-    uint64_t start = clv_net_now_ms();
-    if (start == UINT64_MAX) return CLV_FAIL;
-    deadline = start + (ms > 1000000000 ? 1000000000 : ms);
-  }
-#ifdef __linux__
-  struct epoll_event ev[1024];
-  int r;
-  for (;;) {
-    int timeout = -1;
-    if (deadline != UINT64_MAX) {
-      uint64_t now = clv_net_now_ms();
-      if (now == UINT64_MAX) return CLV_FAIL;
-      timeout = now < deadline ? (int)(deadline - now) : 0;
-    }
-    r = epoll_wait((int)(p - 1), ev, (int)max, timeout);
-    if (r >= 0) break;
-    if (errno != EINTR) return CLV_FAIL;
-    if (timeout == 0 || atomic_load_explicit(&clv_net_sig_stopped, memory_order_relaxed)) { r = 0; break; }
-  }
-  for (int i = 0; i < r; i++) {
-    uint64_t fl = (ev[i].events & EPOLLIN ? 1 : 0) | (ev[i].events & EPOLLOUT ? 2 : 0) |
-      (ev[i].events & (EPOLLHUP | EPOLLRDHUP) ? 4 : 0) | (ev[i].events & EPOLLERR ? 8 : 0);
-    clv_io_st(evs + 16 * i, ev[i].data.u64);
-    clv_io_st(evs + 16 * i + 8, fl);
-  }
-#else
-  struct kevent ev[1024];
-  int r;
-  for (;;) {
-    struct timespec ts, *tp = 0;
-    uint64_t rem = 1;
-    if (deadline != UINT64_MAX) {
-      uint64_t now = clv_net_now_ms();
-      if (now == UINT64_MAX) return CLV_FAIL;
-      rem = now < deadline ? deadline - now : 0;
-      ts.tv_sec = (time_t)(rem / 1000);
-      ts.tv_nsec = (long)(rem % 1000) * 1000000;
-      tp = &ts;
-    }
-    r = kevent((int)(p - 1), 0, 0, ev, (int)max, tp);
-    if (r >= 0) break;
-    if (errno != EINTR) return CLV_FAIL;
-    if (rem == 0 || atomic_load_explicit(&clv_net_sig_stopped, memory_order_relaxed)) { r = 0; break; }
-  }
-  for (int i = 0; i < r; i++) {
-    uint64_t fl = (ev[i].filter == EVFILT_READ ? 1 : 0) | (ev[i].filter == EVFILT_WRITE ? 2 : 0) |
-      (ev[i].flags & EV_EOF ? 4 : 0) | (ev[i].flags & EV_ERROR ? 8 : 0);
-    clv_io_st(evs + 16 * i, (uint64_t)(uintptr_t)ev[i].udata);
-    clv_io_st(evs + 16 * i + 8, fl);
-  }
-#endif
-  return (uint64_t)r;
+static uint64_t sysabi_ready(uint64_t p, uint64_t i) {
+  clv_net_h *y = &clv_net_hs[i];
+  return y->open ? sysio_interest((uint8_t *)y->subscription, p, y->listener, clv_net_next < clv_net_npeers) : 0;
 }
+static bool sysabi_stopped(void) {
+  return atomic_load_explicit(&clv_net_sig_stopped, memory_order_relaxed) != 0;
+}
+static uint64_t sysabi_events(uint8_t *buf, uint64_t p, uint64_t cap, uint64_t ms) {
+#ifdef __linux__
+  return clv_sys_result(epoll_wait((int)(p - 1), (clv_event *)buf, (int)cap, ms == CLV_FAIL ? -1 : (int)ms));
+#else
+  struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+  return clv_sys_result(kevent((int)(p - 1), NULL, 0, (clv_event *)buf, (int)cap, ms == CLV_FAIL ? NULL : &ts));
+#endif
+}
+static uint64_t sysabi_eventHandle(uint8_t *buf, uint64_t i) {
+#ifdef __linux__
+  return ((clv_event *)buf)[i].data.u64;
+#else
+  return (uintptr_t)((clv_event *)buf)[i].udata;
+#endif
+}
+static uint64_t sysabi_eventBits(uint8_t *buf, uint64_t i) {
+  clv_event *ev = (clv_event *)buf + i;
+#ifdef __linux__
+  _Static_assert(EPOLLIN == 1 && EPOLLOUT == 4 && EPOLLERR == 8 && (EPOLLHUP | EPOLLRDHUP) == 0x2010, "epoll ABI");
+  return ev->events;
+#else
+  return (ev->filter == EVFILT_READ ? 1 : 0) | (ev->filter == EVFILT_WRITE ? 2 : 0) |
+    (ev->flags & EV_EOF ? 4 : 0) | (ev->flags & EV_ERROR ? 8 : 0);
+#endif
+}
+uint64_t clever_net_wait(uint8_t *net, uint64_t p, uint8_t *evs, uint64_t n, uint64_t ms) {
+  clv_event ev[1024];
+  return sysio_poll(net, p, evs, n, ms, (uint8_t *)ev);
+}
+static uint64_t sysabi_handleCount(void) { return clv_net_nhs; }
 
 uint64_t clever_net_pair(uint8_t *net) {
-  if (clv_net_op(net) == 1) return 0;
+  if (sysio_netOp(net)) return 0;
   int sv[2];
 #ifdef SOCK_CLOEXEC
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return 0;
@@ -3587,114 +957,26 @@ uint64_t clever_net_pair(uint8_t *net) {
 
 /* ---- UDP sockets -------------------------------------------------------------------- */
 
-uint64_t clever_net_udp_bind(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port) {
-  if (clv_net_op(net) == 1) {
-    if (port > 65535) return 0;
-    clv_net_h h = {3, port ? port : 40000, 0, 0, 0, 1, 0, 0, 0, 0};
-    pthread_mutex_lock(&clv_net_mu);
-    uint64_t id = clv_net_new_locked(h);
-    pthread_mutex_unlock(&clv_net_mu);
-    return id;
-  }
-  char text[64];
-  if (n == 0 || !addr || n >= sizeof text || port > 65535 || memchr(addr, 0, (size_t)n)) return 0;
-  memcpy(text, addr, (size_t)n);
-  text[n] = 0;
-  struct sockaddr_storage ss = {0};
-  socklen_t sl;
-  struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
-  struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
-  if (inet_pton(AF_INET, text, &a4->sin_addr) == 1) {
-    a4->sin_family = AF_INET;
-    a4->sin_port = htons((uint16_t)port);
-    sl = sizeof *a4;
-  } else if (inet_pton(AF_INET6, text, &a6->sin6_addr) == 1) {
-    a6->sin6_family = AF_INET6;
-    a6->sin6_port = htons((uint16_t)port);
-    sl = sizeof *a6;
-  } else return 0;
-  int fd = clv_socket_cloexec(ss.ss_family, SOCK_DGRAM, 0);
-  if (fd < 0) return 0;
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  if (ss.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-  if (bind(fd, (struct sockaddr *)&ss, sl) != 0) {
-    close(fd);
-    return 0;
-  }
-  if (!clv_net_track_fd(fd, 4)) {
-    close(fd);
-    return 0;
-  }
-  return (uint64_t)fd + 1;
+static void sysabi_logUdp(uint64_t s, uint8_t *host, uint64_t hn, uint64_t port) {
+  fflush(stdout);
+  fprintf(stderr, "udp %llu -> %.*s:%llu: ", (unsigned long long)s, (int)hn, (const char *)host,
+      (unsigned long long)port);
 }
 
-uint64_t clever_net_udp_port(uint8_t *net, uint64_t s) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(s);
-    uint64_t p = h && h->listener == 3 ? h->port : 0;
-    pthread_mutex_unlock(&clv_net_mu);
-    return p;
-  }
-  if (clv_net_fd_kind(s) != 4) return 0;
-  struct sockaddr_storage a;
-  socklen_t len = sizeof a;
-  if (getsockname((int)(s - 1), (struct sockaddr *)&a, &len) != 0) return 0;
-  if (a.ss_family == AF_INET) return ntohs(((struct sockaddr_in *)&a)->sin_port);
-  if (a.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6 *)&a)->sin6_port);
-  return 0;
-}
-
-uint64_t clever_net_udp_send_to(uint8_t *net, uint64_t s, uint8_t *host, uint64_t hn,
-    uint64_t port, uint8_t *src, uint64_t sn) {
-  if (clv_net_op(net) == 1) {
-    if (hn == 0 || !host || hn >= 256 || port > 65535 || memchr(host, 0, (size_t)hn)) return CLV_FAIL;
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(s);
-    if (!h || h->listener != 3) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    fflush(stdout);
-    fprintf(stderr, "udp %llu -> %.*s:%llu: ", (unsigned long long)s, (int)hn, (const char *)host,
-        (unsigned long long)port);
-    for (uint64_t i = 0; i < sn; i++) {
-      uint8_t b = src[i];
-      if (b == 10) fputs("\\n", stderr);
-      else if (b == 92) fputs("\\\\", stderr);
-      else if (b >= 32 && b < 127) fputc(b, stderr);
-      else fprintf(stderr, "\\x%02x", b);
-    }
-    fputc('\n', stderr);
-    pthread_mutex_unlock(&clv_net_mu);
-    return sn;
-  }
+static uint64_t sysabi_sendTo(uint64_t s, uint8_t *host, uint64_t hn, uint64_t port,
+    uint8_t *src, uint64_t sn) {
   char name[256];
-  if (clv_net_fd_kind(s) != 4 || hn == 0 || !host || hn >= sizeof name || port > 65535 ||
-      memchr(host, 0, (size_t)hn) || sn > (uint64_t)SIZE_MAX || (sn > 0 && !src)) return CLV_FAIL;
   memcpy(name, host, (size_t)hn);
   name[hn] = 0;
   struct sockaddr_storage ss = {0};
   socklen_t sl = 0;
-  struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
-  struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
-  const void *payload = sn ? (const void *)src : (const void *)"";
-  if (inet_pton(AF_INET, name, &a4->sin_addr) == 1) {
-    a4->sin_family = AF_INET;
-    a4->sin_port = htons((uint16_t)port);
-    sl = sizeof *a4;
-  } else if (inet_pton(AF_INET6, name, &a6->sin6_addr) == 1) {
-    a6->sin6_family = AF_INET6;
-    a6->sin6_port = htons((uint16_t)port);
-    sl = sizeof *a6;
-  } else {
+  if (!clv_net_parse_ip(name, port, &ss, &sl)) {
     struct sockaddr_storage local = {0};
     socklen_t ll = sizeof local;
     int fam = AF_UNSPEC;
     if (getsockname((int)(s - 1), (struct sockaddr *)&local, &ll) == 0) fam = local.ss_family;
     char ps[16];
-    snprintf(ps, sizeof ps, "%llu", (unsigned long long)port);
+    sysio_service((uint8_t *)ps, port);
     struct addrinfo hints = {0}, *res = 0;
     hints.ai_family = fam;
     hints.ai_socktype = SOCK_DGRAM;
@@ -3707,98 +989,34 @@ uint64_t clever_net_udp_send_to(uint8_t *net, uint64_t s, uint8_t *host, uint64_
     sl = res->ai_addrlen;
     freeaddrinfo(res);
   }
-  ssize_t r;
-  do r = sendto((int)(s - 1), payload, (size_t)sn, 0, (struct sockaddr *)&ss, sl);
-  while (r < 0 && errno == EINTR);
-  if (r < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? CLV_AGAIN : CLV_FAIL;
-  return (uint64_t)r;
+  const void *payload = sn ? (const void *)src : (const void *)"";
+  return clv_net_result(sendto((int)(s - 1), payload, (size_t)sn, 0, (struct sockaddr *)&ss, sl));
 }
 
-uint64_t clever_net_udp_recv_from(uint8_t *net, uint64_t s, uint8_t *buf, uint64_t bn,
-    uint8_t *peer, uint64_t pn) {
-  if (clv_net_op(net) == 1) {
-    if (bn > (uint64_t)SIZE_MAX || pn > (uint64_t)SIZE_MAX) return CLV_FAIL;
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *h = clv_net_get_locked(s);
-    if (!h || h->listener != 3) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    if (clv_net_next >= clv_net_npeers) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_AGAIN;
-    }
-    size_t idx = clv_net_next++;
-    size_t cp = clv_net_peer_len[idx] < bn ? clv_net_peer_len[idx] : (size_t)bn;
-    if (cp && buf) memcpy(buf, clv_net_peers[idx], cp);
-    char text[80];
-    snprintf(text, sizeof text, "127.0.0.1:%llu", (unsigned long long)(50000 + idx));
-    if (pn && peer) {
-      memset(peer, 0, (size_t)pn);
-      size_t L = strlen(text);
-      size_t pc = L < pn ? L : (size_t)pn;
-      if (pc) memcpy(peer, text, pc);
-    }
-    pthread_mutex_unlock(&clv_net_mu);
-    return (uint64_t)cp;
+static uint64_t sysabi_datagram(uint64_t s, uint8_t *buf, uint64_t bn, uint8_t *peer, uint64_t pn) {
+  (void)s;
+  if (clv_net_next >= clv_net_npeers) return CLV_AGAIN;
+  size_t idx = clv_net_next++;
+  size_t cp = clv_net_peers[idx].len < bn ? clv_net_peers[idx].len : (size_t)bn;
+  if (cp && buf) memcpy(buf, clv_net_peers[idx].data, cp);
+  if (pn) {
+    memset(peer, 0, (size_t)pn);
+    sysio_endpoint(peer, pn, (uint8_t *)"127.0.0.1", 50000 + idx, false);
   }
-  if (clv_net_fd_kind(s) != 4 || bn > (uint64_t)SIZE_MAX || pn > (uint64_t)SIZE_MAX ||
-      (bn > 0 && !buf) || (pn > 0 && !peer)) return CLV_FAIL;
+  return (uint64_t)cp;
+}
+
+static uint64_t sysabi_recvFrom(uint64_t s, uint8_t *buf, uint64_t bn, uint8_t *peer, uint64_t pn) {
   uint8_t dummy = 0;
   struct sockaddr_storage from = {0};
   socklen_t flen = sizeof from;
   ssize_t r;
-  do r = recvfrom((int)(s - 1), bn ? (void *)buf : (void *)&dummy, (size_t)bn, 0,
+  r = recvfrom((int)(s - 1), bn ? (void *)buf : (void *)&dummy, (size_t)bn, 0,
       (struct sockaddr *)&from, &flen);
-  while (r < 0 && errno == EINTR);
-  if (r < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? CLV_AGAIN : CLV_FAIL;
+  if (r < 0) return clv_net_result(r);
   if (pn) {
     memset(peer, 0, (size_t)pn);
-    char text[80] = {0};
-    char host[INET6_ADDRSTRLEN];
-    if (from.ss_family == AF_INET6) {
-      struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&from;
-      if (inet_ntop(AF_INET6, &a6->sin6_addr, host, sizeof host))
-        snprintf(text, sizeof text, "[%s]:%u", host, ntohs(a6->sin6_port));
-    } else if (from.ss_family == AF_INET) {
-      struct sockaddr_in *a4 = (struct sockaddr_in *)&from;
-      if (inet_ntop(AF_INET, &a4->sin_addr, host, sizeof host))
-        snprintf(text, sizeof text, "%s:%u", host, ntohs(a4->sin_port));
-    }
-    size_t L = strlen(text);
-    size_t pc = L < pn ? L : (size_t)pn;
-    if (pc) memcpy(peer, text, pc);
+    clv_address(&from, peer, pn);
   }
   return (uint64_t)r;
-}
-
-uint64_t clever_net_udp_close(uint8_t *net, uint64_t s) {
-  if (clv_net_op(net) == 1) {
-    pthread_mutex_lock(&clv_net_mu);
-    clv_net_h *x = clv_net_get_locked(s);
-    if (!x || x->listener != 3) {
-      pthread_mutex_unlock(&clv_net_mu);
-      return CLV_FAIL;
-    }
-    x->open = 0;
-    pthread_mutex_unlock(&clv_net_mu);
-    return 0;
-  }
-  if (s == 0 || s - 1 > (uint64_t)INT_MAX) return CLV_FAIL;
-  size_t idx = (size_t)(s - 1);
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return CLV_FAIL;
-  clv_fd_chunk_t *ch = atomic_load_explicit(&clv_net_chunks[c], memory_order_acquire);
-  if (!ch) return CLV_FAIL;
-  _Atomic uint8_t *slot = &ch->entries[idx & CLV_FD_CHUNK_MASK];
-  uint8_t cur = atomic_load_explicit(slot, memory_order_acquire);
-  for (;;) {
-    if ((cur & CLV_FD_KIND_MASK) != 4) return CLV_FAIL;
-    if (atomic_compare_exchange_weak_explicit(slot, &cur, 0, memory_order_acq_rel, memory_order_acquire))
-      break;
-  }
-#if defined(CLV_TASKS_RUNTIME) && !defined(CLEVER_SIM) && !defined(CLEVER_RT_SEQUENTIAL)
-  clv_tasks_fd_closed((int)idx);
-#endif
-  return close((int)idx) == 0 ? 0 : CLV_FAIL;
 }

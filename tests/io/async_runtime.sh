@@ -33,7 +33,7 @@ for threads in 1 4; do
   [[ $got == "runtime_gaps ok: lockfree+reuseport+send2+sendFile+connectStart+fsSplit+rngFill+signals" ]] \
     || { echo "FAIL runtime_gaps (threads=$threads): $got"; exit 1; }
 done
-# Recompile the retained C under ASan + UBSan.
+# Recompile the retained C (--keep-c) under ASan + UBSan.
 "$CC" -std=c11 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all \
   "$OUT/runtime_gaps.c" runtime/clever_rt.c -o "$OUT/runtime_gaps_asan" -lpthread
 rm -rf "$OUT/root_gaps_asan" && mkdir -p "$OUT/root_gaps_asan"
@@ -90,13 +90,13 @@ suspend fun main(io: Io): U8 {
   0u8
 }
 CLV
-CLEVER_ABS="$PWD/$CLEVER"
+CLEVER_ABS=$(cd "$(dirname "$CLEVER")" && pwd)/$(basename "$CLEVER")
 (cd "$OUT/async_pkg" && "$CLEVER_ABS" c src/main.clvr --exe -o use_std_async)
 got_pkg=$(CLEVER_THREADS=4 "$OUT/async_pkg/use_std_async")
 [[ $got_pkg == "28" ]] || { echo "FAIL lib/std/async.clvr: got $got_pkg"; exit 1; }
 "$CLEVER" runtime "$OUT/rt_export" > /dev/null
 [[ -f "$OUT/rt_export/std/src/async/async.clvr" ]] || { echo "FAIL clever runtime missing std/src/async/async.clvr"; exit 1; }
-grep -q "clever_net_listen_reuseport" "$OUT/rt_export/clever_io.c" || { echo "FAIL clever runtime stale clever_io.c"; exit 1; }
+grep -q "clever_net_listen_reuseport" "$OUT/rt_export/clever_sys.inc" || { echo "FAIL clever runtime stale clever_sys.inc"; exit 1; }
 grep -q "CLV_KEY_TIMER" "$OUT/rt_export/clever_rt.c" || { echo "FAIL clever runtime stale clever_rt.c"; exit 1; }
 echo "ok   lib/std/async.clvr + clever runtime export verified (sum=28)"
 

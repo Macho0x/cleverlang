@@ -67,3 +67,14 @@ tests/io/world.sh
 tests/io/sys.sh
 bash tests/io/udp.sh
 bash tests/io/mapfile.sh --quick
+lake env lean --run tests/io/boundary.lean
+"$CLEVER" trust tests/io/hello.clvr --target c --no-env > "$OUT/hello.trust"
+grep -q 'privileged I/O.*clever_io_println' "$OUT/hello.trust"
+grep -q 'private platform calls.*sysabi_output' "$OUT/hello.trust"
+grep -q 'platform I/O.*POSIX' "$OUT/hello.trust"
+if grep -q 'sysabi_socket' "$OUT/hello.trust"; then
+  echo "io: unreachable socket operation in hello trust report"
+  exit 1
+fi
+echo "io: reachable platform calls and assumptions OK"
+bash tests/io/admission.sh

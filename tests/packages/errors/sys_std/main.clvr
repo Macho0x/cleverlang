@@ -1,0 +1,6 @@
+package std
+
+// Scalar arguments and a model cannot grant access to the private ABI.
+pure extern fun sysabi_socket(h: U64): U64 models pretend
+fun pretend(h: U64): U64 = 0
+export fun probe(h: U64): U64 = unsafe { sysabi_socket(h) }

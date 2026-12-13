@@ -1,0 +1,144 @@
+// A path is validated in full before opening even the first directory.
+// The result is the offset of the leaf. Empty, dot and parent components,
+// absolute paths and embedded zeroes are all invalid.
+unsafe fun leafOffset(p: RawPtr, n: U64): U64 {
+  if (n == 0 || n > sysMax || !sysabi_present(p)) { return sysFail }
+  var start = 0u64
+  for (i in 0u64 until n +% 1) {
+    val b = if (i == n) 47u64 else byteAt(p, i)
+    if (b == 0) { return sysFail }
+    if (b == 47) {
+      val len = i -% start
+      if (len == 0) { return sysFail }
+      if (len <= 2 && byteAt(p, start) == 46) {
+        if (len == 1 || byteAt(p, start +% 1) == 46) { return sysFail }
+      }
+      if (i != n) { start = i +% 1 }
+    }
+  }
+  start
+}
+
+unsafe fun sysio_relative(p: RawPtr, n: U64): Bool = leafOffset(p, n) != sysFail
+
+unsafe fun sysio_name(p: RawPtr, n: U64, dst: RawPtr): Bool {
+  if (n > 1023 || leafOffset(p, n) != 0) { return false }
+  sysabi_copy(dst, p, n)
+  val perm = Perm()
+  store<U8>(dst, n, 0, perm)
+  true
+}
+
+// A step consumes the previous owned fd only upon a successful open.
+// sysAgain means the kernel cannot guarantee a confined multi-component open.
+extern fun sysabi_step(cursor: RawPtr, p: RawPtr, n: U64, beneath: Bool): U64
+unsafe fun sysio_walk(cursor: RawPtr, p: RawPtr, n: U64): U64 {
+  val leaf = leafOffset(p, n)
+  if (leaf == 0 || leaf == sysFail) { return leaf }
+  val fast = sysabi_step(cursor, p, leaf -% 1, true)
+  if (fast != sysAgain) { return if (fast == 0) leaf else sysFail }
+  var start = 0u64
+  for (i in 0u64 until leaf) {
+    if (byteAt(p, i) == 47) {
+      if (sysabi_step(cursor, offset(p, start), i -% start, false) != 0) { return sysFail }
+      start = i +% 1
+    }
+  }
+  leaf
+}
+
+extern fun sysabi_held(): U64
+extern fun sysabi_dropPin()
+unsafe fun sysio_releasePins() {
+  for (i in 0u64 until sysabi_held()) { sysabi_dropPin() }
+}
+extern fun sysabi_mode(h: U64): U64
+extern fun sysabi_writerLock()
+extern fun sysabi_writerUnlock(opened: Bool)
+extern fun sysabi_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64
+
+unsafe fun sysio_fsOp(fs: RawPtr): U64 {
+  sysio_releasePins()
+  advance(fs, 16, 1)
+  wordAt(fs, 8)
+}
+
+unsafe fun clever_fs_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64 {
+  val ro = sysio_fsOp(fs)
+  if (mode > 3 || (mode != 0 && ro != 0)) { return 0 }
+  if (mode == 0) { return sysabi_open(fs, p, n, mode) }
+  sysabi_writerLock()
+  val h = sysabi_open(fs, p, n, mode)
+  sysabi_writerUnlock(h != 0)
+  h
+}
+
+extern fun sysabi_transfer(h: U64, p: RawPtr, n: U64, off: U64, writing: Bool, positioned: Bool): U64
+fun progress(done: U64, err: U64): U64 = if (done == 0) err else done
+
+// One operation even on rejection or retries. Never wrap a signed off_t.
+unsafe partial fun transfer(fs: RawPtr, h: U64, p: RawPtr, n: U64, off: U64, writing: Bool, positioned: Bool): U64 {
+  val ro = sysio_fsOp(fs)
+  val mode = sysabi_mode(h)
+  if (off > sysMax || mode > 3) { return sysFail }
+  if (writing) {
+    if (ro != 0 || mode == 0 || (positioned && mode == 2)) { return sysFail }
+  } else if (mode != 0 && mode != 3) { return sysFail }
+  var done = 0u64
+  while (done < n) {
+    if (positioned && done > sysMax -% off) { return progress(done, sysFail) }
+    val k = sysabi_transfer(h, offset(p, done), n -% done, off +% done, writing, positioned)
+    if (k == sysFail || (k == 0 && writing)) { return progress(done, sysFail) }
+    if (k == 0) { return done }
+    if (k != sysIntr) { done = done +% k }
+  }
+  done
+}
+
+unsafe partial fun clever_fs_read(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, 0, false, false)
+unsafe partial fun clever_fs_write(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, 0, true, false)
+unsafe partial fun clever_fs_read_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, off, false, true)
+unsafe partial fun clever_fs_write_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, off, true, true)
+
+extern fun sysabi_seek(h: U64, off: U64): U64
+extern fun sysabi_truncate(h: U64, n: U64): U64
+extern fun sysabi_sync(fd: U64): U64
+
+unsafe fun clever_fs_seek(fs: RawPtr, h: U64, off: U64): U64 {
+  sysio_fsOp(fs)
+  val mode = sysabi_mode(h)
+  if (mode > 3 || mode == 2 || off > sysMax) sysFail else sysabi_seek(h, off)
+}
+
+unsafe partial fun clever_fs_truncate(fs: RawPtr, h: U64, n: U64): U64 {
+  val ro = sysio_fsOp(fs)
+  val mode = sysabi_mode(h)
+  if (ro != 0 || mode == 0 || mode > 3 || n > sysMax) { return sysFail }
+  var r = sysIntr
+  while (r == sysIntr) { r = sysabi_truncate(h, n) }
+  r
+}
+
+unsafe partial fun sysio_sync(fd: U64): U64 {
+  var r = sysIntr
+  while (r == sysIntr) { r = sysabi_sync(fd) }
+  r
+}
+
+unsafe partial fun clever_fs_sync(fs: RawPtr, h: U64): U64 {
+  sysio_fsOp(fs)
+  if (sysabi_mode(h) > 3) sysFail else sysio_sync(h -% 1)
+}
+
+// The name is already NUL-terminated and held for the entire retry.
+// Errors leave errno intact for the ABI's operation-specific translation.
+extern fun sysabi_openAt(fd: U64, name: RawPtr, flags: U64, beneath: Bool): U64
+unsafe partial fun sysio_openAt(fd: U64, name: RawPtr, flags: U64, beneath: Bool): U64 {
+  var result = sysIntr
+  while (result == sysIntr) { result = sysabi_openAt(fd, name, flags, beneath) }
+  result
+}

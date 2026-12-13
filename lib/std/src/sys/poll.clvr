@@ -1,0 +1,105 @@
+// Host-independent watch and readiness records are pairs of little-endian words.
+// The OS buffer is borrowed for a single batch. Darwin needs two slots per watch.
+extern fun sysabi_setWatch(scratch: RawPtr, i: U64, p: U64, h: U64, interest: U64, oracle: Bool): Bool
+extern fun sysabi_flushWatch(scratch: RawPtr, p: U64, count: U64): Bool
+extern fun sysabi_events(scratch: RawPtr, p: U64, cap: U64, ms: U64): U64
+extern fun sysabi_stopped(): Bool
+extern fun sysabi_eventHandle(scratch: RawPtr, i: U64): U64
+extern fun sysabi_eventBits(scratch: RawPtr, i: U64): U64
+extern fun sysabi_ready(p: U64, i: U64): U64
+
+unsafe fun sysio_changes(p: U64, src: RawPtr, n: U64, scratch: RawPtr, oracle: Bool): U64 {
+  var applied = 0u64
+  var pending = 0u64
+  for (i in 0u64 until n / 16) {
+    val h = wordAt(src, i *% 16)
+    val interest = wordAt(src, i *% 16 +% 8)
+    if (interest <= 7 && sysabi_setWatch(scratch, pending, p, h, interest, oracle)) {
+      applied = applied +% 1
+      if (!oracle && targetOs() == "darwin") {
+        pending = pending +% 1
+        if (pending == 128) {
+          if (!sysabi_flushWatch(scratch, p, pending)) { return sysFail }
+          pending = 0
+        }
+      }
+    }
+  }
+  if (pending != 0 && !sysabi_flushWatch(scratch, p, pending)) sysFail else applied
+}
+
+unsafe fun event(dst: RawPtr, i: U64, h: U64, flags: U64) {
+  putWord(dst, i *% 16, h)
+  putWord(dst, i *% 16 +% 8, flags)
+}
+
+unsafe fun sysio_ready(p: U64, dst: RawPtr, cap: U64, count: U64): U64 {
+  var k = 0u64
+  for (i in 0u64 until count) {
+    if (k == cap) { return k }
+    val flags = sysabi_ready(p, i)
+    if (flags != 0) {
+      event(dst, k, i +% 1, flags)
+      k = k +% 1
+    }
+  }
+  if (k == 0 && cap != 0) sysFail else k
+}
+
+unsafe partial fun sysio_wait(p: U64, dst: RawPtr, cap: U64, ms: U64, scratch: RawPtr): U64 {
+  if (cap == 0) { return 0 }
+  val deadline = sysio_deadline(ms)
+  if (deadline == sysAgain) { return sysFail }
+  var n = sysIntr
+  while (n == sysIntr) {
+    val timeout = remaining(deadline)
+    if (timeout == sysAgain) { return sysFail }
+    n = sysabi_events(scratch, p, smaller(cap, 1024), timeout)
+    if (n == sysIntr && (timeout == 0 || sysabi_stopped())) { return 0 }
+  }
+  if (n == sysFail) { return sysFail }
+  for (i in 0u64 until n) {
+    val bits = sysabi_eventBits(scratch, i)
+    // epoll bits are IN, OUT, HUP/RDHUP and ERR. kqueue's signed filters
+    // and flags are normalized by the ABI accessor.
+    val flags = if (targetOs() == "linux") {
+      (bits & 1) | ((bits & 4) >> 1) | (if (bits & 0x2010 != 0) 4u64 else 0u64) | (bits & 8)
+    } else { bits }
+    event(dst, i, sysabi_eventHandle(scratch, i), flags)
+  }
+  n
+}
+
+extern fun sysabi_handleCount(): U64
+unsafe fun sysio_watch(net: RawPtr, p: U64, h: U64, interest: U64, scratch: RawPtr): U64 {
+  val oracle = sysio_netOp(net)
+  if (interest > 7) { return sysFail }
+  if (oracle) {
+    sysabi_lockNet()
+    val ok = sysabi_kind(p) == 2 && sysabi_setWatch(scratch, 0, p, h, interest, true)
+    sysabi_unlockNet()
+    return if (ok) 0u64 else sysFail
+  }
+  if (sysabi_socket(p) & 15 != 3 || !sysabi_setWatch(scratch, 0, p, h, interest, false)) { return sysFail }
+  if (sysabi_flushWatch(scratch, p, 1)) 0u64 else sysFail
+}
+
+unsafe fun sysio_batch(net: RawPtr, p: U64, src: RawPtr, n: U64, scratch: RawPtr): U64 {
+  if (sysio_netOp(net)) {
+    sysabi_lockNet()
+    val r = if (sysabi_kind(p) == 2) sysio_changes(p, src, n, scratch, true) else sysFail
+    sysabi_unlockNet()
+    return r
+  }
+  if (sysabi_socket(p) & 15 == 3) sysio_changes(p, src, n, scratch, false) else sysFail
+}
+
+unsafe partial fun sysio_poll(net: RawPtr, p: U64, dst: RawPtr, n: U64, ms: U64, scratch: RawPtr): U64 {
+  if (sysio_netOp(net)) {
+    sysabi_lockNet()
+    val r = if (sysabi_kind(p) == 2) sysio_ready(p, dst, n / 16, sysabi_handleCount()) else sysFail
+    sysabi_unlockNet()
+    return r
+  }
+  if (sysabi_socket(p) & 15 == 3) sysio_wait(p, dst, n / 16, ms, scratch) else sysFail
+}

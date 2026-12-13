@@ -102,9 +102,10 @@ for h in $hosts; do
   diff -r "$OUT/want" "$d" > "$OUT/$h.diff" || { cat "$OUT/$h.diff"; fail "mapfile ($h): files differ"; }
   n=$((n + 1))
 done
+"$CLEVER" runtime "$OUT/runtime" >/dev/null
 rt() {  # rt <name> <flags>: the runtime alone
   local name=$1; shift
-  "$CC" -std=c11 -Wall -Wextra -Werror "$@" tests/io/mapfile_rt.c runtime/clever_io.c -o "$OUT/rt_$name" -lpthread
+  "$CC" -std=c11 -Wall -Wextra -Werror "$@" tests/io/mapfile_rt.c "$OUT/runtime/clever_io.c" -o "$OUT/rt_$name" -lpthread
   tree "$OUT/rt.$name" posix
   [ "$("$OUT/rt_$name" "$OUT/rt.$name")" = "mapfile_rt ok" ] || fail "mapfile_rt ($name)"
   chmod u+rw "$OUT/rt.$name/noperm.bin"

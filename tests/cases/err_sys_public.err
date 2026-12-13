@@ -1,0 +1,1 @@
+a RawPtr cannot cross an export or extern boundary

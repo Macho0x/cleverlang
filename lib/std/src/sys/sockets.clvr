@@ -1,0 +1,238 @@
+// All public socket handles are tracked fd+1 values, or oracle indices.
+// Neither the OS descriptor nor its mutable flags cross the world boundary.
+extern fun sysabi_accept(h: U64, nb: Bool): U64
+extern fun sysabi_connect(host: RawPtr, n: U64, port: U64, ms: U64): U64
+extern fun sysabi_start(host: RawPtr, n: U64, port: U64): U64
+extern fun sysabi_check(h: U64): U64
+extern fun sysabi_bind(host: RawPtr, n: U64, port: U64, reuse: Bool, udp: Bool): U64
+extern fun sysabi_port(h: U64): U64
+extern fun sysabi_shutdown(h: U64): U64
+extern fun sysabi_nodelay(h: U64, on: U64): U64
+extern fun sysabi_nonblock(h: U64, state: U64): Bool
+extern fun sysabi_newPoller(): U64
+extern fun sysabi_closeSocket(h: U64, udp: Bool): U64
+extern fun sysabi_sendTo(h: U64, host: RawPtr, hn: U64, port: U64, src: RawPtr, n: U64): U64
+extern fun sysabi_recvFrom(h: U64, dst: RawPtr, n: U64, peer: RawPtr, cap: U64): U64
+
+// Oracle table changes hold the host mutex across lookup and mutation.
+// Kinds are connection = 0, listener = 1, poller = 2 and datagram = 3.
+extern fun sysabi_lockNet()
+extern fun sysabi_unlockNet()
+extern fun sysabi_peer(): U64
+extern fun sysabi_newHandle(kind: U64, port: U64): U64
+extern fun sysabi_kind(h: U64): U64
+extern fun sysabi_localPort(h: U64): U64
+extern fun sysabi_markClosed(h: U64, shutdown: Bool)
+extern fun sysabi_datagram(h: U64, dst: RawPtr, n: U64, peer: RawPtr, cap: U64): U64
+extern fun sysabi_logUdp(h: U64, host: RawPtr, n: U64, port: U64)
+
+unsafe fun newHandle(kind: U64, port: U64): U64 {
+  sysabi_lockNet()
+  val h = sysabi_newHandle(kind, port)
+  sysabi_unlockNet()
+  h
+}
+
+unsafe fun nextPeer(): U64 {
+  sysabi_lockNet()
+  val h = sysabi_peer()
+  sysabi_unlockNet()
+  h
+}
+
+unsafe fun oracleKind(h: U64): U64 {
+  sysabi_lockNet()
+  val kind = sysabi_kind(h)
+  sysabi_unlockNet()
+  kind
+}
+
+unsafe fun clever_net_connect_timeout(net: RawPtr, host: RawPtr, n: U64, port: U64, ms: U64): U64 {
+  if (sysio_netOp(net)) { return nextPeer() }
+  if (port > 65535 || !validEnv(host, n)) { return 0 }
+  sysabi_connect(host, n, port, ms)
+}
+
+unsafe fun clever_net_connect(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  clever_net_connect_timeout(net, host, n, port, sysFail)
+
+unsafe fun clever_net_connect_start(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 {
+  if (sysio_netOp(net)) { return nextPeer() }
+  if (port > 65535 || !validEnv(host, n)) { return 0 }
+  sysabi_start(host, n, port)
+}
+
+unsafe partial fun clever_net_connect_check(net: RawPtr, h: U64): U64 {
+  if (sysio_netOp(net)) { return if (oracleKind(h) == 0) 0u64 else sysFail }
+  val state = sysabi_socket(h)
+  if (state & 15 != 1) { return sysFail }
+  if (state & 32 == 0) { return 0 }
+  val r = sysabi_check(h)
+  if (r == 0) { sysio_changeFlags(h, 32, false) }
+  r
+}
+
+unsafe fun bindSocket(net: RawPtr, host: RawPtr, n: U64, port: U64, reuse: Bool, udp: Bool, local: Bool): U64 {
+  if (sysio_netOp(net)) {
+    if (udp && port > 65535) { return 0 }
+    return newHandle(if (udp) 3u64 else 1u64, if (port == 0) 40000u64 else port)
+  }
+  if (port > 65535 || (!local && (n >= 64 || !validEnv(host, n)))) { return 0 }
+  sysabi_bind(host, n, port, reuse, udp)
+}
+
+unsafe fun clever_net_listen(net: RawPtr, port: U64): U64 =
+  bindSocket(net, net, 0, port, false, false, true)
+unsafe fun clever_net_listen_on(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  bindSocket(net, host, n, port, false, false, false)
+unsafe fun clever_net_listen_reuseport(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  bindSocket(net, host, n, port, true, false, false)
+unsafe fun clever_net_udp_bind(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  bindSocket(net, host, n, port, false, true, false)
+
+unsafe fun localPort(net: RawPtr, h: U64, udp: Bool): U64 {
+  if (sysio_netOp(net)) {
+    sysabi_lockNet()
+    val kind = sysabi_kind(h)
+    val port = if (kind == 3 || (!udp && kind == 1)) sysabi_localPort(h) else 0u64
+    sysabi_unlockNet()
+    return port
+  }
+  val kind = sysabi_socket(h) & 15
+  if (kind == 4 || (!udp && (kind == 1 || kind == 2))) sysabi_port(h) else 0u64
+}
+
+unsafe fun clever_net_port(net: RawPtr, h: U64): U64 = localPort(net, h, false)
+unsafe fun clever_net_udp_port(net: RawPtr, h: U64): U64 = localPort(net, h, true)
+
+unsafe partial fun acceptSocket(net: RawPtr, h: U64, reportAgain: Bool): U64 {
+  if (sysio_netOp(net)) {
+    sysabi_lockNet()
+    val peer = if (sysabi_kind(h) == 1) sysabi_peer() else 0u64
+    sysabi_unlockNet()
+    return peer
+  }
+  val state = sysabi_socket(h)
+  if (state & 15 != 2) { return 0 }
+  var r = sysIntr
+  while (r == sysIntr) { r = sysabi_accept(h, state & 16 != 0) }
+  if (!reportAgain && r == sysAgain) 0u64 else r
+}
+
+unsafe partial fun clever_net_accept(net: RawPtr, h: U64): U64 = acceptSocket(net, h, false)
+unsafe partial fun clever_net_accept_nb(net: RawPtr, h: U64): U64 = acceptSocket(net, h, true)
+
+unsafe fun clever_net_set_nonblock(net: RawPtr, h: U64): U64 {
+  if (sysio_netOp(net)) {
+    val k = oracleKind(h)
+    return if (k == 0 || k == 1 || k == 3) 0u64 else sysFail
+  }
+  val state = sysabi_socket(h)
+  val k = state & 15
+  if ((k == 1 || k == 2 || k == 4) && sysabi_nonblock(h, state)) 0u64 else sysFail
+}
+
+unsafe fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
+  val oracle = sysio_netOp(net)
+  if (on > 1) { return sysFail }
+  if (oracle) { return if (oracleKind(h) == 0) 0u64 else sysFail }
+  if (sysabi_socket(h) & 15 == 1) sysabi_nodelay(h, on) else sysFail
+}
+
+unsafe fun closeSocket(net: RawPtr, h: U64, udp: Bool, shutdown: Bool): U64 {
+  if (sysio_netOp(net)) {
+    sysabi_lockNet()
+    val k = sysabi_kind(h)
+    val valid = k != sysFail && (!udp || k == 3) && (!shutdown || k == 0)
+    if (valid) { sysabi_markClosed(h, shutdown) }
+    sysabi_unlockNet()
+    return if (valid) 0u64 else sysFail
+  }
+  if (shutdown) { return if (sysabi_socket(h) & 15 == 1) sysabi_shutdown(h) else sysFail }
+  sysabi_closeSocket(h, udp)
+}
+
+unsafe fun clever_net_shutdown(net: RawPtr, h: U64): U64 = closeSocket(net, h, false, true)
+unsafe fun clever_net_close(net: RawPtr, h: U64): U64 = closeSocket(net, h, false, false)
+unsafe fun clever_net_udp_close(net: RawPtr, h: U64): U64 = closeSocket(net, h, true, false)
+unsafe fun clever_net_poller(net: RawPtr): U64 =
+  if (sysio_netOp(net)) newHandle(2, 0) else sysabi_newPoller()
+
+unsafe partial fun clever_net_udp_send_to(net: RawPtr, h: U64, host: RawPtr, hn: U64, port: U64, src: RawPtr, n: U64): U64 {
+  val oracle = sysio_netOp(net)
+  if (port > 65535 || !validEnv(host, hn) || (n > 0 && !sysabi_present(src))) { return sysFail }
+  if (oracle) {
+    sysabi_lockNet()
+    val ok = sysabi_kind(h) == 3
+    if (ok) {
+      sysabi_logUdp(h, host, hn, port)
+      sysio_log(src, n)
+      sysabi_put(10)
+    }
+    sysabi_unlockNet()
+    return if (ok) n else sysFail
+  }
+  if (sysabi_socket(h) & 15 != 4) { return sysFail }
+  var r = sysIntr
+  while (r == sysIntr) { r = sysabi_sendTo(h, host, hn, port, src, n) }
+  r
+}
+
+unsafe partial fun clever_net_udp_recv_from(net: RawPtr, h: U64, dst: RawPtr, n: U64, peer: RawPtr, cap: U64): U64 {
+  val oracle = sysio_netOp(net)
+  if ((n > 0 && !sysabi_present(dst)) || (cap > 0 && !sysabi_present(peer))) { return sysFail }
+  if (oracle) {
+    sysabi_lockNet()
+    val r = if (sysabi_kind(h) == 3) sysabi_datagram(h, dst, n, peer, cap) else sysFail
+    sysabi_unlockNet()
+    return r
+  }
+  if (sysabi_socket(h) & 15 != 4) { return sysFail }
+  var r = sysIntr
+  while (r == sysIntr) { r = sysabi_recvFrom(h, dst, n, peer, cap) }
+  r
+}
+
+// The returned length describes the entire address, even for a short
+// destination. UDP zero-fills its unused suffix, TCP leaves it alone.
+unsafe fun putChar(p: RawPtr, room: U64, at: U64, c: U64) {
+  if (at < room) {
+    val perm = Perm()
+    store<U8>(p, at, c.truncU8(), perm)
+  }
+}
+
+unsafe partial fun decimalAt(p: RawPtr, room: U64, at: U64, x: U64): U64 {
+  var divisor = 1u64
+  while (x / divisor >= 10) { divisor = divisor *% 10 }
+  var i = at
+  while (divisor > 0) {
+    putChar(p, room, i, 48u64 +% ((x / divisor) % 10))
+    i = i +% 1
+    divisor = divisor / 10
+  }
+  i
+}
+
+unsafe partial fun sysio_service(p: RawPtr, port: U64) {
+  val end = decimalAt(p, 15, 0, port)
+  putChar(p, 16, end, 0)
+}
+
+unsafe partial fun sysio_endpoint(dst: RawPtr, room: U64, host: RawPtr, port: U64, v6: Bool): U64 {
+  var i = 0u64
+  if (v6) {
+    putChar(dst, room, 0, 91)
+    i = 1
+  }
+  val len = sysabi_length(host)
+  if (room > i) { sysabi_copy(offset(dst, i), host, smaller(len, room -% i)) }
+  i = i +% len
+  if (v6) {
+    putChar(dst, room, i, 93)
+    i = i +% 1
+  }
+  if (port == sysFail) { return i }
+  putChar(dst, room, i, 58)
+  decimalAt(dst, room, i +% 1, port)
+}

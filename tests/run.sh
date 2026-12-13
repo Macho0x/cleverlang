@@ -349,7 +349,7 @@ inputs: tests/heap/
 tests/heap/reset/run.sh
 
 @@ --sandbox: the kernel enforces main's reachable capabilities (macOS Seatbelt; Backend/Sandbox.lean)
-inputs: tests/sandbox/ Clever/Backend/Sandbox.lean runtime/clever_io.c
+inputs: tests/sandbox/ Clever/Backend/Sandbox.lean runtime/clever_io.c runtime/clever_sys.c lib/std/src/sys/ Clever/Prelude/System.lean
 tests/sandbox/run.sh
 
 @@ generic code shares borrowed heap values: keyList, toBuf, lambdas, ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.13)
@@ -369,7 +369,7 @@ inputs: tests/interop/ tests/heap/
 tests/interop/run.sh
 
 @@ main(io: Io): interpreter, native and wasm hosts, the end-to-end example (SPEC-v3 §4.5)
-inputs: tests/io/ runtime/clever_io.c Clever/Prelude/io.clvr lib/std/src/io/io.clvr lib/std/src/log/log.clvr lib/std/src/path/path.clvr
+inputs: tests/io/ runtime/clever_io.c runtime/clever_sys.c lib/std/src/sys/ Clever/Prelude/System.lean Clever/Prelude/io.clvr lib/std/src/io/io.clvr lib/std/src/log/log.clvr lib/std/src/path/path.clvr
 tests/io/run.sh
 
 @@ targetOs()/targetArch(): this machine's, wasm's and JS's answers, one branch compiled (SPEC-v3 §7.3)

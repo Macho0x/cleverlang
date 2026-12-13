@@ -373,6 +373,7 @@ structure LoopInv where
 /-- `[export|extern|inline] fun name(params): ret contract* body`. `ret = none` means `Unit`
 for block bodies; for expression bodies Elab may infer it from the expression. -/
 structure FunDecl where
+  origin : ModuleOrigin := .user
   pos      : Pos
   name     : String
   params   : List Param
