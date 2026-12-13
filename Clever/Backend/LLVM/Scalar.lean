@@ -83,7 +83,9 @@ def scalar (op : ScalarPrim) (args : List String) : M (List String) := do
     return [← intrinsic s!"bswap.{w}" (toString w) [(toString w,a)]]
   | .clz w | .ctz w =>
     let fn := if op == .clz w then "ctlz" else "cttz"
-    return [← intrinsic s!"{fn}.{w}" (toString w) [(toString w,a),("i1","false")]]
+    let md := if w.bits < 2 then "" else
+      ", !range !{" ++ s!"{w} 0, {w} {w.bits+1}" ++ "}"
+    return [← intrinsic s!"{fn}.{w}" (toString w) [(toString w,a),("i1","false")] md]
   | .expect _ => return [a]
   | .select t => return [← bindVal s!"select i1 {a}, {ty t} {b}, {ty t} {d}"]
   | .limb p => throw s!"LLVM: unexpanded limb operation {repr p}"

@@ -29,6 +29,7 @@ structure Pointer where
   deriving Inhabited
 
 structure Context where
+  multiples : Std.HashMap LocalId Nat := {}
   bounds : Std.HashMap LocalId Nat := {}
   pointers : Std.HashMap LocalId Pointer := {}
   dataAlign : Std.HashMap String Nat := {}
@@ -89,12 +90,12 @@ def label (target : String) : M Unit := do
 
 def declare (s : String) : M Unit := modify fun st => { st with decls := st.decls.insert s }
 
-def intrinsic (name ret : String) (args : List (String × String)) : M String := do
+def intrinsic (name ret : String) (args : List (String × String)) (metadata := "") : M String := do
   declare s!"declare {ret} @llvm.{name}({", ".intercalate (args.map Prod.fst)})"
   let params := ", ".intercalate (args.map fun (t, v) => t ++ " " ++ v)
   let call := s!"call {ret} @llvm.{name}({params})"
   if ret == "void" then emit call; return ""
-  bindVal call
+  bindVal (call ++ metadata)
 
 def weights (firstCold : Bool) : M String := do
   let (a,b) := if firstCold then ("!0", "1, i32 2000") else ("!1", "2000, i32 1")

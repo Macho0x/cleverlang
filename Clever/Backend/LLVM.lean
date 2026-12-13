@@ -232,7 +232,7 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
         assign c d v
         flags := flags.insert k ov
       else
-        let attr := arithmeticFlags facts k w a b
+        let attr := arithmeticFlags c facts k w a b
         if attr.isEmpty then simple c i
         else assign c d (← bindVal s!"{k.mnemonic}{attr} {w} {← value c a}, {← value c b}")
     | .brIf cond _ =>
@@ -240,7 +240,7 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
       assumeEdge c facts cond false
     | _ => simple c i
     facts := record c facts i
-    c := withPointer c i
+    c := withMultiple (withPointer c i) i
 
 private def validName (s : String) : Bool :=
   !s.isEmpty && !s.toList.head!.isDigit &&

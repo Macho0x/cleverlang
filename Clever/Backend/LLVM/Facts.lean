@@ -48,15 +48,32 @@ private def signed (w : W) (r : Optimize.Range) : Int × Int :=
   else if r.lo >= w.minBits then ((r.lo : Int) - w.modulus,(r.hi : Int) - w.modulus)
   else (-(w.minBits : Int), (w.minBits : Int)-1)
 
-def arithmeticFlags (s : Facts) (k : BinOp) (w : W) (a b : Operand) : String := Id.run do
+/-- A constant mask or left shift proves divisibility by a power of
+two even if the high bits wrapped. Only retain these proofs for SSA. -/
+def withMultiple (c : Context) (i : Inst) : Context := Id.run do
+  let .bin d k w a b := i | return c
+  if (c.locals.get? d).any (·.mutable) then return c
+  let n := match k, a, b with
+    | .shl, _, .imm _ s => if s < w.bits then 2^s else 1
+    | .and, _, .imm _ m | .and, .imm _ m, _ |
+      .mul, _, .imm _ m | .mul, .imm _ m, _ => Nat.gcd m w.modulus
+    | _,_,_ => 1
+  if n == 1 then return c
+  return { c with multiples := c.multiples.insert d n }
+
+def arithmeticFlags (c : Context) (s : Facts) (k : BinOp) (w : W) (a b : Operand) : String := Id.run do
   if !(k matches .add | .sub | .mul | .lshr | .udiv) then return ""
   let x := range s w a
   let y := range s w b
   if k == .udiv || k == .lshr then
-    if y.lo != y.hi || x.lo != x.hi then return ""
+    if y.lo != y.hi || (k == .udiv && w == .w128) then return ""
     if k == .lshr && y.lo >= w.bits then return ""
     let divisor := if k == .lshr then 2^y.lo else y.lo
-    return if divisor > 0 && x.lo % divisor == 0 then " exact" else ""
+    let multiple := match a with
+      | .local id => c.multiples.getD id 1
+      | _ => 1
+    let proven := multiple % divisor == 0 || (x.lo == x.hi && x.lo % divisor == 0)
+    return if divisor > 0 && proven then " exact" else ""
   let nuw : Bool := match k with
     | .sub => y.hi <= x.lo || (s.fs.holds .le b a).isSome
     | .add => x.hi + y.hi <= w.mask ||
