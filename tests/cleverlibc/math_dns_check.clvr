@@ -1,0 +1,76 @@
+import std.math.*
+
+fun closeTo(x: F64, expected: F64): Bool = (x - expected).fabs() < 0.00000000000001f64
+
+fun mathOK(x: F64): Bool {
+  if (!closeTo(x.sin(), 0.8414709848078965f64) ||
+      !closeTo(x.cos(), 0.5403023058681398f64) ||
+      !closeTo(x.exp(), 2.718281828459045f64) ||
+      !closeTo((x + x).log(), 0.6931471805599453f64) ||
+      !closeTo((x + x).sqrt(), 1.4142135623730951f64)) { return false }
+  val y = x - 2.25f64
+  y.floor() == -2.0f64 && y.ceil() == -1.0f64 && y.fabs() == 1.25f64 &&
+    F64.fromBits(1u64).sqrt().toBits() == 0x1e60000000000000u64
+}
+
+// Authoritative one-question test peer. Docker --dns 127.0.0.1 supplies
+// the real resolver configuration. Check the query, echo its random ID,
+// and return a compressed A answer mapping race.test to loopback.
+partial fun answer(net: &mut Net, socket: U64): Bool {
+  val pol = net.poller()
+  var event = Bytes.zeros(16)
+  if (net.watch(pol, socket, 1) != 0 || net.wait(pol, event, 3000) != 1) { return false }
+  var q = Bytes.zeros(512)
+  var peer = Bytes.zeros(32)
+  val n = net.udpRecvFrom(socket, q, peer)
+  if (n != 27 || q[2] != 1u8 || q[5] != 1u8 || q[12] != 4u8 || q[17] != 4u8 ||
+      q[22] != 0u8 || q[24] != 1u8 || q[26] != 1u8) { return false }
+  var labels = Bytes()
+  labels.append(q.sub(13, 4))
+  labels.append(q.sub(18, 4))
+  if (labels != b"racetest") { return false }
+  var port = 0u64
+  for (i in 10u64 until peer.len) {
+    if (peer[i] == 0u8) { break }
+    port = port * 10 + (peer[i] - 48u8).toU64()
+  }
+  q[2] = 129u8
+  q[3] = 128u8
+  q[7] = 1u8
+  q[27] = 192u8
+  q[28] = 12u8
+  q[30] = 1u8
+  q[32] = 1u8
+  q[36] = 30u8
+  q[38] = 4u8
+  q[39] = 127u8
+  q[42] = 1u8
+  val sent = net.udpSendTo(socket, b"127.0.0.1", port, q.sub(0, 43))
+  net.close(pol)
+  net.udpClose(socket)
+  sent == 43
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (!mathOK((args.len() + 1u64).toF64())) { return 31u8 }
+  val (client, server) = net.split()
+  val dns = server.udpBind(b"127.0.0.1", 53)
+  if (dns == 0) { return 32u8 }
+  val listener = client.listen(0)
+  val port = client.port(listener)
+  val ok = Atomic<U64>(0u64)
+  scope {
+    spawn {
+      if (answer(server, dns)) { ok.fetchAdd(1u64) }
+    }
+    spawn {
+      val c = client.connectTimeout(b"race.test", port, 2000)
+      if (c != 0) { ok.fetchAdd(1u64); client.close(c) }
+      client.close(listener)
+    }
+  }
+  if (ok.load() != 2) { return 33u8 }
+  out.println(b"math ok, DNS race.test -> 127.0.0.1")
+  0u8
+}

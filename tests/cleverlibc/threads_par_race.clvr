@@ -1,0 +1,40 @@
+locked class Counter(var total: U64) {
+  fun add(i: U64) { total = total + i }
+  fun read(): U64 = total
+}
+
+fun update(a: &Atomic<U64>, b: &Locked<Counter>, k: U64) {
+  for (i in 0u64 until 25000u64) {
+    val v = k * 25000u64 + i + 1u64
+    a.fetchAdd(v)
+    b.add(v)
+  }
+}
+
+suspend fun race(): U64 {
+  val a = Atomic<U64>(0u64)
+  val b = Counter(0u64).share()
+  scope {
+    spawn { update(a, b, 0) }
+    spawn { update(a, b, 1) }
+    spawn { update(a, b, 2) }
+    spawn { update(a, b, 3) }
+  }
+  if (a.load() == b.read()) a.load() else 0u64
+}
+
+fun parallelSum(): U64 {
+  var buf = Buf<U64>.zeros(100000)
+  par for (i, x in buf.elements()) { x = i + 1u64 }
+  var sum = 0u64
+  for (x in buf) { sum = sum + x }
+  sum
+}
+
+suspend fun main(io: Io): U8 {
+  val a = parallelSum()
+  val b = race()
+  io.out.printU64(a)
+  io.out.printU64(b)
+  if (a == 5000050000u64 && b == a) 0u8 else 1u8
+}

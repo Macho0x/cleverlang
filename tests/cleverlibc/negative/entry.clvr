@@ -1,0 +1,2 @@
+@entry("_start")
+fun main(io: Io) {}

@@ -1,0 +1,2 @@
+fun raw(): I64 = @syscall(0, 0, 0, 0, 0, 0, 0)
+fun main(io: Io) {}
