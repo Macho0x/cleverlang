@@ -65,7 +65,8 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   match name with
   | "sysabi_addr" => cast "ptrtoint" "ptr" "i64" args[0]!
   | "sysabi_ptr" => cast "inttoptr" "i64" "ptr" args[0]!
-  | "sysabi_tls" => tls c.arm
+  | "sysabi_tls" =>
+    if c.single then bindVal "load ptr, ptr @clv.local, align 8" else tls c.arm
   | "sysabi_raw" | "sysabi_clone" => syscall c.arm (name == "sysabi_clone") args
   | "sysabi_install" =>
     if c.arm then
@@ -73,6 +74,9 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
     else
       let p ← cast "ptrtoint" "ptr" "i64" args[0]!
       discard <| syscall false false ["158","4098",p,"0","0","0","0"]
+    -- Materialize the installed pointer once if no worker can be
+    -- launched. LLVM can now reuse it across independent memory accesses.
+    if c.single then emit s!"store ptr {← tls c.arm}, ptr @clv.local, align 8"
     return ""
   | "sysabi_main" => bindVal "call i64 @sysabi_main()"
   | "sysabi_invoke" =>

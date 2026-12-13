@@ -78,6 +78,7 @@ def checkBoundary (p : Core.Program) : Except String Unit := do
 for a path, package name, or user-selected target source. Storage accessors
 and intrinsics go through the same RawPtr and unsafe checks as the host ABI. -/
 structure LinuxUnit where
+  sharedHeap : Bool
   ast : Syntax.Program
   globals : List (String × Nat × Nat)
   entry : String
@@ -140,7 +141,7 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) : Except String 
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
-  return { ast := { decls := limit.decls ++ ds.reverse }, globals := globals.reverse, entry }
+  return { sharedHeap, ast := { decls := limit.decls ++ ds.reverse }, globals := globals.reverse, entry }
 
 private def atomicInstructions (bits suffix : String) : String :=
   let code := r#"

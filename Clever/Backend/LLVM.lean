@@ -161,10 +161,12 @@ private def simple (c : Context) : Inst → M Unit
   | .copyBytes dst src n => do copy "memcpy" (← addr c dst) (← addr c src) (← value c n)
   | .fillBytes dst b n => do fill (← addr c dst) (← value c b) (← value c n)
   | .halloc d n align => do
-    assign c d (← bindVal s!"call ptr @sysio_alloc(i64 {← value c n}, i32 {align})")
+    let attrs := if c.bare then "align 16 " else ""
+    assign c d (← bindVal s!"call {attrs}ptr @sysio_alloc(i64 {← value c n}, i32 {align})")
   | .hrealloc d p n => do
     let ptr ← match p with | none => pure "null" | some a => value c a
-    assign c d (← bindVal s!"call ptr @sysio_resize(ptr {ptr}, i64 {← value c n})")
+    let attrs := if c.bare then "align 16 " else ""
+    assign c d (← bindVal s!"call {attrs}ptr @sysio_resize(ptr {ptr}, i64 {← value c n})")
   | .hfree p => do emit s!"call void @sysio_free(ptr {← value c p})"
   | .arenaEnter d => do assign c d (← bindVal "call i32 @sysio_enter()")
   | .arenaExit a => do emit s!"call void @sysio_leave(i32 {← value c a})"
@@ -316,7 +318,7 @@ private def conventions (m : Flow.Module) (arm system : Bool) :
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
-private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List String) : M Unit := do
+private def unit (m : Flow.Module) (arm system bare single : Bool) (globals : List String) : M Unit := do
   let (cc,coldFns) := conventions m arm system
   let tag := if system then "os" else "app"
   let mut names := {}
@@ -339,13 +341,14 @@ private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List Stri
     if !bare && im.fixed.isSome then some (im.name, im) else none)
   for f in m.funcs do
     let c : Context := {
-      arm, system, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
+      arm, system, single, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
     try function c m f
     catch e => throw s!"in {f.name}: {e}"
 
 structure Runtime where
+  single : Bool := false
   flow : Flow.Module
   globals : List (String × Nat × Nat)
   args : List (Array UInt8)
@@ -364,7 +367,8 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
         line "@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\""
       for (name, bytes, _) in rt.globals do
         line s!"@{name} = internal global [{bytes} x i8] zeroinitializer, align 64"
-      unit rt.flow arm true true (rt.globals.map Prod.fst)
+      if rt.single then line "@clv.local = internal global ptr null, align 8"
+      unit rt.flow arm true true rt.single (rt.globals.map Prod.fst)
       let some (_,main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
       entry arm rt.args main.results
     else
@@ -374,7 +378,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
                   "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
         declare ("declare " ++ sig)
-    unit app arm false runtime.isSome []
+    unit app arm false runtime.isSome false []
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

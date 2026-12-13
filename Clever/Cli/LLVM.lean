@@ -18,7 +18,7 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   if !o.exe then return ← emitLLVM app arm
   let (u,sm) ← Driver.linuxModules core m o.host platform (specializeHeap := true)
   let args ← Driver.initialCapabilities core
-  emitLLVM app arm (some { flow := Backend.C.dropUnreachable sm, globals := u.globals, args })
+  emitLLVM app arm (some { single := !u.sharedHeap, flow := Backend.C.dropUnreachable sm, globals := u.globals, args })
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
