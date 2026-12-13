@@ -1906,17 +1906,87 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
+/-- Lower the two separately elaborated modules into one freestanding TU.
+The compiler supplies the Io invocation and typed parallel dispatch callbacks. -/
+def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) : Except String String := do
+  if core.netPolicy.isSome || host.sandbox then throw "cleverlibc cannot install a host sandbox"
+  if platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch then
+    throw "cleverlibc requires a supported Linux target"
+  let arm := platform.arch == "aarch64"
+  let u ← SystemIO.linuxProgram arm m.limits.heap
+  let pre ← Syntax.Parser.parseProgram unsafePrelude
+  let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
+  let funcs := sys.funcs.map fun f =>
+    if f.origin.isSystem && !f.isExtern &&
+       (["sysio_", "clever_", "ioArg", "ioEnv", "ioCpu"].any (f.name.startsWith ·))
+    then { f with isExport := true } else f
+  let sm ← toFlow { sys with funcs } .c
+  -- Check actual foreign call sites after coroutine lowering. Compiler
+  -- generated spawn/await declarations have been resolved by this point.
+  let roots := sm.funcs.filterMap (·.export_)
+  for f in (Backend.C.dropUnreachable m).funcs do
+    for i in Backend.C.flatInsts f.body do
+      if let .call .extern _ name _ := i then
+        unless roots.contains name && !name.startsWith "sysio_" do
+          throw s!"cleverlibc: unavailable foreign import {name}"
+  let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true)
+  let code ← Backend.C.emitCWith .native m false host (linuxBare := true)
+  let some main := core.findFunc? "clever_main" | throw "missing main"
+  let args ← mainArgs core
+  let mut init := ["static uint64_t sysabi_main(void) {"]
+  let mut names := []
+  for (q, k) in main.params.zipIdx do
+    let name := s!"clv_arg{k}"
+    let size := Ty.sizeOf core.recordEnv q.ty
+    let bytes := Flow.Lower.writeValue core.recordEnv (Array.replicate size 0) 0 ((args[k]?).getD .unit)
+    init := init ++ [s!"  static _Alignas(16) uint8_t {name}[{max size 1}] = \{" ++
+      ", ".intercalate (bytes.toList.map (toString ·.toNat)) ++ "};"]
+    names := names ++ [name]
+  let call := "clever_main(" ++ ", ".intercalate names ++ ");"
+  init := init ++ [if main.ret.isUnit then call ++ " return 0;" else "return " ++ call, "}"]
+  let defs := r#"
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INT8_TYPE__ int8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+#define bool _Bool
+#define true 1
+#define false 0
+#define NULL ((void *)0)
+#define UINT8_C(x) x##U
+#define UINT16_C(x) x##U
+#define UINT32_C(x) x##U
+#define UINT64_C(x) x##ULL
+#define UINT32_MAX __UINT32_MAX__
+#define UINT64_MAX __UINT64_MAX__
+#define SIZE_MAX __SIZE_MAX__
+"#
+  let lines := [defs] ++ Backend.C.runtimePrelude.drop 3 ++
+    [SystemIO.linuxInstructions u arm, rt, code] ++ init
+  let c := "\n".intercalate lines
+  if (c.splitOn "\n").any (fun line => line.trimAsciiStart.startsWith "#include") then throw "cleverlibc: unsupported instruction requiring headers"
+  return c
+
 /-- A native executable's C (`clever c F --exe`): the program's C, the standard
 capabilities' C host, and `main`, which builds the run's `Io` and the zero model value of
 every other capability parameter, calls `clever_main`, and exits 0. -/
 def compileExeCore (core : Core.Program) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
-    (platform := Core.Platform.host) : Except String String := do
+    (platform := Core.Platform.host) (cleverlibc := false) : Except String String := do
   -- the checks of `main` come before the build, as they always did
   exeMainCheck core
   let m ← toFlow core .c optimize proven opts
   if noabort then checkNoAbortBuild core m
+  if cleverlibc then return ← linuxExe core m host platform
   let c ← Backend.C.emitCWith .native m false host
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
   pure (ioPreamble platform ++ c ++ "
@@ -1928,8 +1998,8 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
 def compileExe (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
-    (platform : Core.Platform := Core.Platform.host) : Except String String := do
-  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort platform
+    (platform : Core.Platform := Core.Platform.host) (cleverlibc := false) : Except String String := do
+  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort platform cleverlibc
 
 /-- `clever lean F --calls CALLS`: the Lean model followed by one `#eval` pair per call line
 `fn arg...` of `calls` (blank lines skipped): the first prints `>>> fn arg...`, the second

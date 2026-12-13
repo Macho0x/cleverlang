@@ -78,6 +78,7 @@ def usage : String :=
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
+  clever c F --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] -o prog
       [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
@@ -381,7 +382,7 @@ the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `
 source is an intermediate file, removed after `$CC` runs, unless `keepC` (`--keep-c`) or `-g`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) (platform : Option String := none) (keepC : Bool := false) :
+    (noabort verify : Bool := false) (platform : Option String := none) (keepC cleverlibc release : Bool := false) :
     IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
@@ -391,14 +392,14 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
       | some pl =>
         if let some why := Cross.unsupported links then
           IO.eprintln s!"clever c --exe --platform {pl}: {why}"; return 2
-        try pure (some (← Cross.load pl (← Pkg.Build.cacheRoot)))
+        try pure (some (← (if cleverlibc then Cross.linuxBare else Cross.load) pl (← Pkg.Build.cacheRoot)))
         catch e => IO.eprintln s!"clever c --exe: {e}"; return 2
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
     -- `targetOs()` / `targetArch()` answer for the `--platform` machine (`Core.Platform`)
     let pf := (platform.bind Core.Platform.ofCross?).getD Core.Platform.host
-    match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort pf with
+    match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort pf cleverlibc with
     | .error e => reportError file e
     | .ok csrc =>
       let envCC := ((← IO.getEnv "CC").filter (· != "")).getD "cc"
@@ -410,7 +411,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
         IO.FS.writeFile cfile csrc
         -- `par for` and the task executor need the parallel runtime, beside the compiler's
         -- build tree
-        let rt ← if (csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1 then do
+        let rt ← if !cleverlibc && ((csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1) then do
             -- the runtime embedded in this compiler (`clever runtime`), written beside the C
             IO.FS.createDirAll rtDir
             for (n, t) in Cli.Runtime.files do
@@ -421,7 +422,8 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
           else pure []
         -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
         let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O3"]
-        let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
+        let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
+          (if cleverlibc then (if release then #["-Wl,-s"] else #[]) else #["-lpthread"])
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
           | none => ccArgs
@@ -528,7 +530,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.keepC && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
     return 2
-  if o.keepC && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+  if o.cleverlibc && (pos.head? != some "c" || !o.exe || o.platform.isNone ||
+      !o.links.isEmpty || o.splitUnits || o.cache || o.host.trapReturn || o.host.heapHost ||
+      o.host.dit || o.host.sandbox || o.profile.any (· != "release")) then
+    IO.eprintln "use clever c FILE --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] [--keep-c] without host runtime options or links"
+    return 2
+  if o.keepC && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
     IO.eprintln "clever c --exe: --keep-c is not an option of the incremental build (--split-units, --cache, --dev, --release, --asan), whose C units stay in its cache; CLEVER_BUILD_DUMP=DIR writes them to DIR"
     return 2
   if o.host.freestanding && countChecks then
@@ -582,11 +589,11 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     cmdRun file fnName args target optimize useProofs opts engine o.stats
   | ["c", file] =>
     if o.checkStack then cmdCheckStack file
-    else if o.exe && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+    else if o.exe && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
         o.platform
-    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC
+    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC o.cleverlibc (o.profile == some "release")
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1

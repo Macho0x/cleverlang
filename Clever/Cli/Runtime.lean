@@ -15,7 +15,7 @@ compiler was built with:
     cc -O3 -I$(RT) out.c $(RT)/clever_cuda.c -lcuda -lnvrtc -lm -lpthread
 
 Lake does not track `include_str`: after editing a runtime or `lib/std` file, edit this
-comment too (rev 39) so the binary is rebuilt with it.
+comment too (rev 40) so the binary is rebuilt with it.
 -/
 
 namespace Clever.Cli.Runtime
@@ -41,6 +41,8 @@ def files : List (String × String) := [
 
 /-- `(relative path, contents)` of package `std` (`lib/std`, directory modules under `src/`). -/
 def stdFiles : List (String × String) :=
+  (SystemIO.linuxSources.filterMap fun (name, src) =>
+    if SystemIO.sources.any (·.1 == name) then none else some ("src/sys/cleverlibc/" ++ name, src)) ++
   (SystemIO.sources.map fun entry => ("src/sys/" ++ entry.1, entry.2)) ++ [
   ("src/sys/clever.toml", include_str "../../lib/std/src/sys/clever.toml"),
   ("clever.toml", include_str "../../lib/std/clever.toml"),

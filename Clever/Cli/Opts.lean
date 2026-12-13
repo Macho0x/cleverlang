@@ -94,6 +94,7 @@ structure Opts where
   profile : Option String := none
   /-- `--platform P` (with `--exe`): build the executable for another machine (`Cross`). -/
   platform : Option String := none
+  cleverlibc : Bool := false
   /-- `--print-sandbox` (with `--exe`): print the capabilities the build can exercise and the
   kernel sandbox `--sandbox` derives from them, instead of building. -/
   printSandbox : Bool := false
@@ -139,6 +140,7 @@ where
     | "--dev" :: rest, pos, o => go rest pos { o with profile := some "dev" }
     | "--release" :: rest, pos, o => go rest pos { o with profile := some "release" }
     | "--asan" :: rest, pos, o => go rest pos { o with profile := some "asan" }
+    | "--cleverlibc" :: rest, pos, o => go rest pos { o with cleverlibc := true }
     | "--platform" :: p :: rest, pos, o => go rest pos { o with platform := some p }
     | "--root" :: d :: rest, pos, o => go rest pos { o with root := some d }
     | "--net" :: f :: rest, pos, o => go rest pos { o with net := some f }
