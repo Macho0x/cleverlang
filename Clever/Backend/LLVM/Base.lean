@@ -29,6 +29,7 @@ structure Context where
   names : Std.HashMap String String
   data : Std.HashMap String String
   globals : List String := []
+  variadic : Std.HashMap String Import := {}
   locals : Std.HashMap LocalId Local := {}
   labels : List (String × String) := []
   tail : List String := []

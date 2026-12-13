@@ -27,6 +27,25 @@ private def target (c : Context) (name : String) : M String := do
   let some sym := c.names.get? name | throw s!"LLVM: unknown function {name}"
   return sym
 
+private def prototype (im : Import) : String :=
+  let params := im.params.map ty
+  let types := match im.fixed with
+    | none => params
+    | some n => params.take n ++ ["..."]
+  "(" ++ ", ".intercalate types ++ ")"
+
+/-- The native variadic ABI promotes narrow trailing arguments to int.
+Flow retains signedness explicitly for just these parameters. -/
+private def varArgs (c : Context) (im : Import) (args : List Operand) : M (List String) := do
+  let fixed := im.fixed.getD args.length
+  args.zipIdx.mapM fun (a, i) => do
+    if i >= fixed then
+      if let .bv w ← operandTy c a then
+        if w.bits < 32 then
+          let op := if im.varSigned.getD (i-fixed) false then "sext" else "zext"
+          return s!"i32 {← cast op (toString w) "i32" (← value c a)}"
+    typed c a
+
 private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : String)
     (args : List Operand) : M Unit := do
   if c.system && kind == .extern then
@@ -35,8 +54,10 @@ private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : Str
     return
   let fn ← if kind == .direct then target c name else pure (symbol name)
   let r ← returnType c ds
-  let actual := ", ".intercalate (← args.mapM (typed c))
-  let instr := s!"call {r} {fn}({actual})"
+  let (sig, vs) ← match kind, c.variadic.get? name with
+    | .extern, some im => do pure (prototype im ++ " ", ← varArgs c im args)
+    | _, _ => do pure ("", ← args.mapM (typed c))
+  let instr := s!"call {r} {sig}{fn}({", ".intercalate vs})"
   if kind == .direct && c.tail.contains name then
     wipe c
     if ds.isEmpty then
@@ -253,9 +274,11 @@ private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List Stri
     data := Std.HashMap.insert data d.name n
   let recs := CallGraph.recursive m
   let secretFns := Std.HashSet.ofList m.secretFns
+  let variadic := Std.HashMap.ofList (m.imports.filterMap fun im =>
+    if !bare && im.fixed.isSome then some (im.name, im) else none)
   for f in m.funcs do
     let c : Context := {
-      arm, system, names, data, globals, bare,
+      arm, system, names, data, globals, bare, variadic,
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
     try function c m f
@@ -280,8 +303,8 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       entry arm rt.args main.results
     else
       for im in app.imports do
-        unless validName im.name && im.fixed.isNone do throw s!"LLVM: unsupported import {im.name}"
-        declare s!"declare {resultTy im.results} @{im.name}({", ".intercalate (im.params.map ty)})"
+        unless validName im.name do throw s!"LLVM: unsupported import {im.name}"
+        declare s!"declare {resultTy im.results} @{im.name}{prototype im}"
       for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
                   "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
         declare ("declare " ++ sig)
