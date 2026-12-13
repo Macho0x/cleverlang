@@ -83,6 +83,7 @@ def usage : String :=
   clever c F --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] -o prog
       [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
+  clever run --jit|--natir|--clang F [--calls FILE] [--jit-bench N] [-- ARGS]
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
       [--root DIR] [--net FILE] [-- ARGS...]       its file system, network oracle, arguments
       [--env NAME=VALUE ...]                       its environment (nothing else is visible)
@@ -487,8 +488,12 @@ def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
     let some text ← readSource cf | return 2
     emitWith file out (Driver.compileLeanWithCalls · name (text.splitOn "\n"))
 
+@[extern "clever_nat_run"]
+opaque runNatJit (ir : @& String) (args : @& Array String) (repeatCount rows : UInt32) : BaseIO UInt32
+
 /-- Direct native compilation. The only subprocess is the NatIR image writer. -/
-def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options) : IO UInt32 :=
+def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
+    (jit : Option (Array String × UInt32 × Bool) := none) : IO UInt32 :=
   withSource file fun src => do
     let host := Core.Platform.host
     let arch := if host.arch == "aarch64" then "arm64" else host.arch
@@ -512,6 +517,16 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options) : IO UInt
     match build with
     | .error e => reportError file e
     | .ok ir =>
+      if let some (args, count, allRows) := jit then
+        let rows := if allRows then ((calls.getD []).filter (!·.trimAscii.isEmpty)).length else 0
+        if allRows && (rows == 0 || rows >= 2^32) then
+          IO.eprintln "expected a nonempty call file with fewer than 2^32 rows"
+          return 2
+        let rc ← runNatJit ir args count rows.toUInt32
+        if rc == 256 then
+          IO.eprintln "clever: build the ARM64 JIT with sh tools/build-natir-jit.sh"
+          return 2
+        return rc
       unless o.exe do return ← writeText o.out ir
       let some out := o.out | IO.eprintln "clever c --exe: -o prog is required"; return 2
       let compile (path : String) : IO UInt32 := do
@@ -736,7 +751,54 @@ def mainCompiler (argv : List String) : IO UInt32 := do
               IO.eprintln ("  " ++ l)
             return 2
 
+/-- Explicit native execution modes leave the interpreter's run syntax intact. -/
+def runNative (mode file : String) (rest : List String) : IO UInt32 := do
+  let flags := rest.takeWhile (· != "--")
+  let args := (rest.drop (flags.length + 1)).toArray
+  let mut calls := none
+  let mut count := 0
+  let mut allRows := false
+  let mut fs := flags
+  while !fs.isEmpty do
+    match fs with
+    | "--calls" :: path :: tail =>
+      if mode == "--clang" then
+        IO.eprintln "use --calls with --jit or --natir"
+        return 2
+      calls := some path
+      fs := tail
+    | "--jit-all" :: tail =>
+      allRows := true
+      fs := tail
+    | "--jit-bench" :: n :: tail =>
+      count := n.toNat?.getD 0
+      unless mode == "--jit" && count > 0 && count < 2^32 do
+        IO.eprintln "--jit-bench needs --jit and a positive UInt32 count"
+        return 2
+      fs := tail
+    | _ =>
+      IO.eprintln "expected [--calls FILE] [--jit-bench N] [-- ARGS]"
+      return 2
+  Driver.loadMemoOn.set true
+  if allRows && (mode != "--jit" || calls.isNone || !args.isEmpty || count != 0) then
+    IO.eprintln "use --jit-all with --jit --calls FILE and no program arguments or repeats"
+    return 2
+  let o : Opts := { exe := true, natir := true, calls }
+  let opts := o.flow (← o.tvMode)
+  if mode == "--jit" then
+    return ← cmdNatIR file o opts (some (#[file] ++ (if allRows then #["0"] else args), count.toUInt32, allRows))
+  IO.FS.withTempDir fun d => do
+    let cmd := (d / "program").toString
+    let rc ← if mode == "--natir" then cmdNatIR file { o with out := some cmd } opts
+             else cmdExe file (some cmd) true none opts {} []
+    if rc != 0 then return rc
+    let child ← IO.Process.spawn { cmd, args }
+    child.wait
+
 def main (argv0 : List String) : IO UInt32 := do
+  if let "run" :: mode :: file :: rest := argv0 then
+    if ["--jit", "--natir", "--clang"].contains mode then
+      return ← runNative mode file rest
   if argv0 == ["--version"] || argv0 == ["version"] || argv0 == ["-V"] then
     IO.println (← Toolchain.versionLine)
     return 0
