@@ -7,11 +7,18 @@ case "$(uname -sm)" in
   'Darwin arm64'|'Linux aarch64') ;;
   *) echo "NatIR JIT requires Darwin or Linux ARM64" >&2; exit 1 ;;
 esac
-nat=${1:-../clever-nat-04}
+source_dir=${1:-../clever-nat-04}
+# jit-source.sh writes out/jit beside its sources. Keep the paired
+# checkout read-only, including when several builds share it.
+mkdir -p .lake/natir
+nat=$(mktemp -d "$PWD/.lake/natir/source.XXXXXX")
+trap 'rm -rf "$nat"' EXIT
+mkdir "$nat/scripts"
+cp "$source_dir/scripts/jit-source.sh" "$nat/scripts/"
+cp -R "$source_dir/src" "$source_dir/host" "$source_dir/rt" "$nat/"
 lake build clever
 export CLEVER=$PWD/.lake/build/bin/clever
 sh "$nat/scripts/jit-source.sh"
-mkdir -p .lake/natir
 ln -sfn "$(lean --print-prefix)/include" .lake/natir/include
 xxd -i -n runtime "$nat/rt/natrt.clvr" >"$nat/out/jit/runtime.inc"
 for unit in compiler run; do
