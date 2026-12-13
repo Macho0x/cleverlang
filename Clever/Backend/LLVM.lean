@@ -1,3 +1,4 @@
+import Clever.Backend.LLVM.Crypto
 import Clever.Backend.LLVM.Facts
 import Clever.Backend.LLVM.Borrow
 import Clever.Backend.LLVM.Scalar
@@ -277,9 +278,14 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
     else if f.alwaysInline then "alwaysinline" else ""
   let attr := if c.system then attr ++ " \"no-builtins\"" else attr
   let attr := if !c.arm && usesFma f.body then attr ++ " \"target-features\"=\"+fma\"" else attr
+  let native := c.crypto && !c.system && Crypto.supported f
+  if native then Crypto.leaf c.arm (← target c f.name) params f names
   line s!"define {link}{c.cc.getD f.name ""}{resultTy f.results} {← target c f.name}({params}) {attr} \{"
   line "entry:"
   modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
+  if native then Crypto.dispatch (← target c f.name) f names
+  if c.crypto && c.system && f.export_ == some "sysio_boot" then
+    emit s!"call void @clv.detect(ptr {names[0]!})"
   if !(← runtimeBody c f names) then
     for decl in info.declarations do emit decl
     for l in f.locals do
@@ -318,7 +324,7 @@ private def conventions (m : Flow.Module) (arm system : Bool) :
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
-private def unit (m : Flow.Module) (arm system bare single : Bool) (globals : List String) : M Unit := do
+private def unit (m : Flow.Module) (arm system bare single crypto : Bool) (globals : List String) : M Unit := do
   let (cc,coldFns) := conventions m arm system
   let tag := if system then "os" else "app"
   let mut names := {}
@@ -341,7 +347,7 @@ private def unit (m : Flow.Module) (arm system bare single : Bool) (globals : Li
     if !bare && im.fixed.isSome then some (im.name, im) else none)
   for f in m.funcs do
     let c : Context := {
-      arm, system, single, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
+      arm, system, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
     try function c m f
@@ -359,6 +365,8 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
     Except String String := do
   let render : M Unit := do
     line s!"target triple = \"{triple arm}\""
+    let crypto := runtime.isSome && app.funcs.any Crypto.supported
+    if crypto then Crypto.probe arm
     if let some rt := runtime then
       -- Rosetta rejects a non-page-aligned, entirely zero-file-size
       -- writable PT_LOAD. Keep one file-backed byte next to .bss.
@@ -368,7 +376,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       for (name, bytes, _) in rt.globals do
         line s!"@{name} = internal global [{bytes} x i8] zeroinitializer, align 64"
       if rt.single then line "@clv.local = internal global ptr null, align 8"
-      unit rt.flow arm true true rt.single (rt.globals.map Prod.fst)
+      unit rt.flow arm true true rt.single crypto (rt.globals.map Prod.fst)
       let some (_,main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
       entry arm rt.args main.results
     else
@@ -378,7 +386,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
                   "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
         declare ("declare " ++ sig)
-    unit app arm false runtime.isSome false []
+    unit app arm false runtime.isSome false crypto []
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

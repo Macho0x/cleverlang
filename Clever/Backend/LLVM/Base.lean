@@ -34,6 +34,7 @@ structure Context where
   dataAlign : Std.HashMap String Nat := {}
   arm : Bool
   system : Bool
+  crypto : Bool := false
   single : Bool := false
   cc : Std.HashMap String String := {}
   coldFns : Std.HashSet String := {}
