@@ -25,7 +25,7 @@ for arch in arm64 x86_64; do
     test "$(wc -l <"$bin.log")" -eq 3
     grep -F 'opt -O3 ' "$bin.log" >/dev/null
     grep -F 'llc -O3 -mtriple=' "$bin.log" >/dev/null
-    grep -F 'ld.lld --gc-sections -static -z noexecstack -e _start -s ' "$bin.log" >/dev/null
+    grep -F 'ld.lld --gc-sections -static -pie --no-dynamic-linker -z noexecstack -z relro -z now -e _start -s ' "$bin.log" >/dev/null
     if grep -Ei 'clang|\.c([[:space:]]|$)|\.a([[:space:]]|$)' "$bin.log"; then exit 1; fi
     if grep -E '#include|source_filename.*\.c"' "$bin.ll"; then exit 1; fi
     for pattern in 'define void @_start() naked' "$instruction" "$tls" 'load atomic' 'store atomic' cmpxchg 'atomicrmw add' 'atomicrmw xchg' 'getelementptr i8, ptr'; do
@@ -34,14 +34,18 @@ for arch in arm64 x86_64; do
     llvm-as "$bin.ll" -o /dev/null >"$bin.diagnostics" 2>&1
     test ! -s "$bin.diagnostics"
     file "$bin" | tee "$bin.file"
-    grep -q "ELF .* $machine,.*statically linked, stripped" "$bin.file"
+    grep -q "ELF .* $machine,.*static-pie linked, stripped" "$bin.file"
     llvm-readobj --dynamic-table "$bin" >"$bin.dynamic"
-    llvm-readelf -ld "$bin" >"$bin.headers"
+    llvm-readelf -hld "$bin" >"$bin.headers"
+    grep -Eq 'Type:.*DYN' "$bin.headers"
+    grep -q GNU_RELRO "$bin.headers"
+    grep -q BIND_NOW "$bin.headers"
+    grep -Eq 'FLAGS_1.*PIE' "$bin.headers"
     grep -Eq 'GNU_STACK .* RW ' "$bin.headers"
-    if grep -E 'NEEDED|INTERP|DYNAMIC' "$bin.headers" "$bin.dynamic"; then exit 1; fi
+    if grep -E 'NEEDED|INTERP|TEXTREL' "$bin.headers" "$bin.dynamic"; then exit 1; fi
     # Verify the captured object reproduces the stripped artifact exactly.
     # Keep symbols on a second link for a meaningful nm check.
-    flags=(--gc-sections -static -z noexecstack -e _start)
+    flags=(--gc-sections -static -pie --no-dynamic-linker -z noexecstack -z relro -z now -e _start)
     ld.lld "${flags[@]}" -s "$bin.audit.o" -o "$audit/relink"
     cmp "$bin" "$audit/relink"
     ld.lld "${flags[@]}" "$bin.audit.o" -o "$bin.raw"

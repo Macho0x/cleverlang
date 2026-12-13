@@ -12,10 +12,13 @@ c=.lake/build/bin/clever
 
 The first command writes library IR. Imports, including any live heap or
 parallel runtime hooks, are the embedder's responsibility. The second writes
-a stripped static Linux ELF and `hello.ll`. Use `linux-x86_64` for AMD64.
+a stripped static PIE Linux ELF and `hello.ll`. Use `linux-x86_64` for AMD64.
 Omit `--release` to retain symbols. Fused floating-point operations on
-AMD64 require FMA-capable hardware. The driver uses opt, llc and ld.lld. When
-opt or llc is missing it can compile the IR with `clang -x ir`. Set
+AMD64 require FMA-capable hardware. Both Linux targets seal GNU_RELRO and support
+`--sandbox` with Landlock and seccomp. Use `darwin-arm64` on Apple Silicon
+for a native Mach-O executable. The driver requires opt and llc and links
+directly with ld.lld on Linux targets or /usr/bin/ld against libSystem on
+macOS. Set SDKROOT if the macOS SDK is in a custom location. Set
 `CLEVER_TRACE_EXEC=1` to see the tool arguments.
 
 ## Reproduction

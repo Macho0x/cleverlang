@@ -3,7 +3,8 @@
 # x86_64 Linux kernel under TCG in an unprivileged Docker container.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-dir=$PWD/out/race/guest
+base=${1:-out/race}
+dir=$PWD/$base/guest
 mkdir -p "$dir"
 if [ ! -s "$dir/boot/vmlinuz-virt" ] || [ ! -x "$dir/bin/busybox.static" ]; then
   docker run --rm --platform linux/amd64 -v "$dir:/w" alpine:3.22 sh -ec '
@@ -14,7 +15,7 @@ if [ ! -s "$dir/boot/vmlinuz-virt" ] || [ ! -x "$dir/bin/busybox.static" ]; then
     test -s boot/vmlinuz-virt && test -x bin/busybox.static'
 fi
 docker run --rm --platform linux/arm64 -v "$dir:/guest:ro" \
-  -v "$PWD/out/race/x86_64:/t:ro" -v "$PWD/tests/cleverlibc:/src:ro" alpine:3.22 sh -ec '
+  -v "$PWD/$base/x86_64:/t:ro" -v "$PWD/tests/cleverlibc:/src:ro" alpine:3.22 sh -ec '
   apk add --no-cache qemu-system-x86_64 >/dev/null
   mkdir -p root/bin root/proc root/dev root/tmp
   cp /guest/bin/busybox.static root/bin/busybox

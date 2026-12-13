@@ -31,6 +31,11 @@ for a in arm64 x86_64; do
     grep -Fq "$op" "$dst/view_alias.ll"
   done
   b=$p/$a/pr5
+  basic=out/llvm/$a/llvm
+  if [ -n "${UNIFIED:-}" ]; then
+    b=$UNIFIED/$a
+    basic=$b/cleverlibc
+  fi
   for op in 'writeonly' 'nonnull dereferenceable(' 'add nuw' ' nsw ' ' exact ' 'call void @llvm.assume' \
             'cold noinline noreturn nounwind' '!prof !' '!"branch_weights", i32 1, i32 2000' \
             '!range !{i64 '; do
@@ -45,8 +50,8 @@ for a in arm64 x86_64; do
   else
     grep -Fq 'coldcc void @clv.trap' "$b/zstd.ll"
   fi
-  grep -Fq '@clv.local' "out/llvm/$a/llvm/mem_arena_stress.ll"
-  if grep -Fq '@clv.local' "out/llvm/$a/llvm/threads_par_race.ll"; then exit 1; fi
+  grep -Fq '@clv.local' "$basic/mem_arena_stress.ll"
+  if grep -Fq '@clv.local' "$basic/threads_par_race.ll"; then exit 1; fi
   plat=arm64
   if [ "$a" = x86_64 ]; then plat=amd64; fi
   "$c" c tests/llvm/perf/crypto.clvr --llvm --cleverlibc --exe --release --keep-ll --platform linux-$a -o "$dst/crypto"
@@ -60,7 +65,9 @@ for a in arm64 x86_64; do
     llvm-as "$b/$f.ll" -o /dev/null >"$dst/$f.diagnostics" 2>&1
     test ! -s "$dst/$f.diagnostics"
     llvm-readelf -ld "$b/$f" >"$dst/$f.headers"
-    if grep -E 'NEEDED|INTERP|DYNAMIC' "$dst/$f.headers"; then exit 1; fi
+    if grep -E 'NEEDED|INTERP|TEXTREL' "$dst/$f.headers"; then exit 1; fi
+    grep -q GNU_RELRO "$dst/$f.headers"
+    grep -q PIE "$dst/$f.headers"
     shasum -a 256 "$b/$f"
   done
   echo "PASS $a metadata, conventions, constants, selection and heavy ELF checks"

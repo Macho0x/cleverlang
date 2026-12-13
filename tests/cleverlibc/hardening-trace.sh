@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-docker run --rm --platform linux/arm64 -v "$PWD/out/race/arm64:/t:ro" \
+base=${1:-out/race}
+docker run --rm --platform linux/arm64 -v "$PWD/$base/arm64:/t:ro" \
   -v "$PWD/tests/cleverlibc:/src:ro" alpine:3.22 sh -ec '
   apk add --no-cache strace >/dev/null
   cd /tmp
@@ -10,6 +11,8 @@ docker run --rm --platform linux/arm64 -v "$PWD/out/race/arm64:/t:ro" \
   grep -E "landlock_|prctl|mprotect|EACCES" land
   grep -q "openat(AT_FDCWD, \"/\", .*EACCES" land
   grep -q "landlock_restrict_self.*= 0" land
+  grep -q "PR_SET_NO_NEW_PRIVS.*= 0" land
+  grep -q "PR_SET_SECCOMP, SECCOMP_MODE_FILTER.*= 0" land
   grep -q "mprotect.*PROT_READ) *= 0" land
   CLEVER_THREADS=1 strace -o timers -e timerfd_create,timerfd_settime,epoll_pwait /t/regression/async_tcp_1000
   for op in timerfd_create timerfd_settime epoll_pwait; do
