@@ -78,6 +78,7 @@ def checkBoundary (p : Core.Program) : Except String Unit := do
 for a path, package name, or user-selected target source. Storage accessors
 and intrinsics go through the same RawPtr and unsafe checks as the host ABI. -/
 structure LinuxUnit where
+  /-- False only when no kernel worker can access the Linux heap. -/
   sharedHeap : Bool
   ast : Syntax.Program
   globals : List (String × Nat × Nat)

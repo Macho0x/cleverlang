@@ -119,7 +119,28 @@ unsafe partial fun allocBlock(n: U64, owner: U64, refund: U64): RawPtr {
   val base = if (owner == 0) slab(cost) else bump(ptr(owner), cost)
   putWord(base, 0, n)
   putWord(base, 8, owner)
-  sysio_memset(offset(base, 16), 0, n)
+  val payload = offset(base, 16)
+  // Large non-arena slabs always come from a fresh anonymous mapping.
+  // Reused blocks own their 16-byte padding. Clear the entire payload
+  // in full lanes, avoiding a second loop over an arbitrary byte tail.
+  if (owner == 0 && cost > 8192) { return payload }
+  val bytes = cost -% 16
+  for (i in 0u64 until bytes / 64) {
+    val at = i *% 64
+    putWord(payload, at, 0)
+    putWord(payload, at +% 8, 0)
+    putWord(payload, at +% 16, 0)
+    putWord(payload, at +% 24, 0)
+    putWord(payload, at +% 32, 0)
+    putWord(payload, at +% 40, 0)
+    putWord(payload, at +% 48, 0)
+    putWord(payload, at +% 56, 0)
+  }
+  for (j in bytes / 64 *% 4 until bytes / 16) {
+    putWord(payload, j *% 16, 0)
+    putWord(payload, j *% 16 +% 8, 0)
+  }
+  payload
 }
 
 unsafe partial fun sysio_alloc(n: U64, alignment: U32): RawPtr {
