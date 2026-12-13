@@ -1915,7 +1915,7 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
   let arm := platform.arch == "aarch64"
-  -- The closed Linux ABI can create kernel workers only via .par or
+  -- The closed platform ABI can create kernel workers only via .par or
   -- the coroutine scheduler. Include every reachable callback here.
   let app := Backend.C.dropUnreachable m
   let sharedHeap := !specializeHeap || app.funcs.any fun f =>

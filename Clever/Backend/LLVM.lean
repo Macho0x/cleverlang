@@ -283,7 +283,7 @@ private def external (c : Context) (f : Func) : Bool :=
   match f.export_ with
   | none => false
   | some n => !c.system || ["sysio_boot","sysio_worker","sysio_memcpy","sysio_memmove",
-      "sysio_memset","sysio_memcmp","sysio_strlen"].contains n
+      "sysio_memset","sysio_memcmp","sysio_strlen","sysio_bzero"].contains n
 
 /-- A generic x86-64 target turns llvm.fma into an external libm call.
 Request FMA only for functions that actually use fused arithmetic. -/

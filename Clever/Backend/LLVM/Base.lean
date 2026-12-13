@@ -19,7 +19,7 @@ def resultTy : List VTy → String
 def symbol (name : String) : String :=
   match name with
   | "sysio_boot" => "@clever_entry"
-  | "sysio_memcpy" | "sysio_memmove" | "sysio_memset" | "sysio_memcmp" | "sysio_strlen" =>
+  | "sysio_memcpy" | "sysio_memmove" | "sysio_memset" | "sysio_memcmp" | "sysio_strlen" | "sysio_bzero" =>
     "@" ++ (name.drop 6).toString
   | _ => "@" ++ name
 

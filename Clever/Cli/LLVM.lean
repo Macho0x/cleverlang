@@ -1,3 +1,4 @@
+import Lean.Data.Json
 import Clever.Backend.LLVM
 import Clever.Cli.Opts
 
@@ -23,8 +24,10 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
       let caps := Backend.Sandbox.capsOf m
       some (caps.fs, caps.net)
     else none
-  emitLLVM app arm (some { sandbox, single := !u.sharedHeap,
-    flow := Backend.C.dropUnreachable sm, globals := u.globals, args }) darwin
+  let rt : Runtime := {
+    sandbox, single := !u.sharedHeap
+    flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
+  emitLLVM app arm (some rt) darwin
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
