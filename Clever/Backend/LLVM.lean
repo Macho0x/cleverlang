@@ -310,7 +310,11 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
     else if f.alwaysInline then "alwaysinline" else ""
   let attr := if c.exits then attr ++ " noreturn nounwind" else attr
-  let attr := if c.system then attr ++ " \"no-builtins\"" else attr
+  -- Darwin loop idiom recognition can otherwise introduce a libSystem
+  -- pattern fill even though the checked module supplies the byte routines.
+  let attr := if c.system then attr ++ " \"no-builtins\""
+    else if c.darwin && c.bare then attr ++ " \"no-builtin-memset_pattern16\""
+    else attr
   let attr := if !c.arm && usesFma f.body then attr ++ " \"target-features\"=\"+fma\"" else attr
   let native := c.crypto && !c.system && Crypto.supported f
   if native then Crypto.leaf c.arm (← target c f.name) params f names
