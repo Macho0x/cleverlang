@@ -285,7 +285,7 @@ def required : List Name := [
   `Clever.Flow.MemSem.expandInlined_refinesMod,
   -- the bounds of primitive results the validator, the optimizer and the linear engine use
   `Clever.Prim.Bounds.resultMax_sound, `Clever.Prim.Bounds.ctz_le,
-  `Clever.Prim.Bounds.clz_le, `Clever.Prim.Bounds.compress_count_le,
+  `Clever.Prim.Bounds.clz_le, `Clever.Prim.Bounds.evalCompress_count_le,
   `Clever.Prim.Bounds.laneMask_lt]
 
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]

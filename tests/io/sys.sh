@@ -102,6 +102,8 @@ for addr in 127.0.0.1 ::1; do
   ok=0
   for attempt in 1 2 3 4 5; do
     port=$((20000 + RANDOM % 20000))
+    # Clear the previous listener's readiness before the background redirect races our grep.
+    : > "$OUT/s.err"
     "$OUT/sysnet" server $port $addr > "$OUT/s.out" 2> "$OUT/s.err" &
     server=$!
     for _ in $(seq 100); do
@@ -110,6 +112,8 @@ for addr in 127.0.0.1 ::1; do
       sleep 0.05
     done
     if grep -q listening "$OUT/s.err"; then ok=1; break; fi
+    # A late listener would otherwise wait forever for a client we never start.
+    kill "$server" 2>/dev/null || true
     wait $server || true
   done
   if [ $ok = 0 ]; then

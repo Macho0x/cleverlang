@@ -2,11 +2,13 @@
 # SHA512 extension: 40 SHA512H and 40 SHA512H2 (two rounds each), 32 SHA512SU0 and 32
 # SHA512SU1 (two schedule words each), straight-line, with no call and no branch. clang
 # keeps the block function out of line at -O3 (the export is a single tail call), so the
-# inline threshold is raised to look at it inside the export.
+# inline threshold is raised to look at it inside the export. Clang 21–23 also
+# need a higher unroll budget to expose all 40 pairs of rounds in the assembly.
 source = "tests/hw/sha512_kernel.clvr"
 function = "sha512_block"
 arch = "arm64"
-flags = ["-O3", "-march=armv8.2-a+sha2+sha3", "-mllvm", "-inline-threshold=10000"]
+flags = ["-O3", "-march=armv8.2-a+sha2+sha3", "-mllvm", "-inline-threshold=10000",
+         "-mllvm", "-unroll-threshold=1000"]
 no_branches = true
 forbid = ["bl"]
 report = ["sha512h", "sha512h2", "sha512su0", "sha512su1", "ext", "ldr", "ldp", "ld1", "add"]

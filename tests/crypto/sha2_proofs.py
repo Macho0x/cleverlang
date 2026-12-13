@@ -48,8 +48,8 @@ MUTANTS = {
         ("    11,\n    8,\n    9,\n    10,\n", "    11,\n    9,\n    8,\n    10,\n"),
     ],
     "sha256": [
-        ("= z ^ (x & (y ^ z))", "= z ^ (x | (y ^ z))"),
-        ("= (x & y) | (z & (x | y))", "= (x & y) | (z & (x & y))"),
+        ("z ^ (x & (y ^ z))", "z ^ (x | (y ^ z))"),
+        ("(x & y) | (z & (x | y))", "(x & y) | (z & (x & y))"),
         ("rotr(x, 2) ^ rotr(x, 13)", "rotr(x, 2) ^ rotr(x, 14)"),
         ("rotr(x, 6) ^ rotr(x, 11)", "rotr(x, 7) ^ rotr(x, 11)"),
         ("rotr(x, 18) ^ (x >> 3)", "rotr(x, 18) ^ (x >> 4)"),
@@ -68,8 +68,8 @@ MUTANTS = {
         ("(efgh0 +% efgh).store(st, 4)", "(efgh0 +% abcd).store(st, 4)"),
     ],
     "sha512": [
-        ("= z ^ (x & (y ^ z))", "= z ^ (x | (y ^ z))"),
-        ("= (x & y) | (z & (x | y))", "= (x & y) | (z & (x & y))"),
+        ("z ^ (x & (y ^ z))", "z ^ (x | (y ^ z))"),
+        ("(x & y) | (z & (x | y))", "(x & y) | (z & (x & y))"),
         ("rotr(x, 28) ^ rotr(x, 34)", "rotr(x, 28) ^ rotr(x, 35)"),
         ("rotr(x, 14) ^ rotr(x, 18)", "rotr(x, 15) ^ rotr(x, 18)"),
         ("rotr(x, 8) ^ (x >> 7)", "rotr(x, 8) ^ (x >> 6)"),
