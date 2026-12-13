@@ -1,11 +1,21 @@
 // One outstanding UDP request per resolver call. A connected UDP socket
 // restricts replies to the configured resolver. Buffers are per thread.
 fun white(c: U64): Bool = c == 32 || c == 9 || c == 13
-unsafe partial fun nameserver(): U64 {
-  val path = tls(1536)
+unsafe fun resolverPath(path: RawPtr, hosts: Bool) {
+  if (hosts) {
+    putWord(path, 0, 0x736f682f6374652f)
+    putWord(path, 8, 0x7374)
+    return
+  }
   putWord(path, 0, 0x7365722f6374652f)
   putWord(path, 8, 0x666e6f632e766c6f)
   putByte(path, 16, 0)
+}
+unsafe partial fun nameserver(): U64 {
+  val custom = setting(0x445f524556454c43, 0x534e, 10)
+  if (sysabi_present(custom)) { return literalIp(custom, sysabi_length(custom)) }
+  val path = tls(1536)
+  resolverPath(path, false)
   val fd = openAt(cwd, path, 0x80000)
   if (failed(fd)) { return sysFail }
   val buf = tls(8192)
@@ -21,7 +31,7 @@ unsafe partial fun nameserver(): U64 {
       while (i < n && white(byteAt(buf, i))) { i = i +% 1 }
       val start = i
       while (i < n && byteAt(buf, i) > 32 && byteAt(buf, i) != 35) { i = i +% 1 }
-      val ip = ipv4(offset(buf, start), i -% start)
+      val ip = literalIp(offset(buf, start), i -% start)
       if (ip != sysFail) { return ip }
     }
     while (i < n && byteAt(buf, i) != 10) { i = i +% 1 }
@@ -83,7 +93,7 @@ unsafe fun dnsName(pkt: RawPtr, n: U64, start: U64, dst: RawPtr): U64 {
 }
 
 unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
-  if (n < qn || n > 4096 || get16(pkt, 0) != get16(q, 0) ||
+  if (n < qn || n > 65535 || get16(pkt, 0) != get16(q, 0) ||
       readBE(pkt, 2) & 0xfa0f != 0x8000 || readBE(pkt, 4) != 1 ||
       sysio_memcmp(offset(q, 12), offset(pkt, 12), qn -% 12) != 0i32) { return sysFail }
   val wanted = tls(22016)
@@ -99,7 +109,12 @@ unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
     at = at +% 10
     if (n -% at < len) { return sysFail }
     if (cls == 1 && sysio_memcmp(wanted, owner, sysabi_length(wanted) +% 1) == 0i32) {
-      if (typ == 1 && len == 4) { return get32(pkt, at) }
+      val question = readBE(q, qn -% 4)
+      if (typ == question && typ == 1 && len == 4) { return get32(pkt, at) }
+      if (typ == question && typ == 28 && len == 16) {
+        sysio_memcpy(tls(1568), offset(pkt, at), 16)
+        return ip6
+      }
       if (typ == 5 && dnsName(pkt, n, at, wanted) != at +% len) { return sysFail }
     }
     at = at +% len
@@ -107,24 +122,134 @@ unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
   sysFail
 }
 
-unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
-  val ip = ipv4(host, n)
-  if (ip != sysFail) { return ip }
-  if (n == 9 && wordAt(host, 0) == 0x736f686c61636f6c && byteAt(host, 8) == 116) { return 0x0100007f }
-  val server = nameserver()
-  if (server == sysFail) { return sysFail }
-  val q = tls(16384)
-  val reply = tls(17408)
-  val qn = dnsQuery(q, host, n)
-  if (qn == 0) { return sysFail }
-  val fd = socketFd(true)
+// Host aliases are case insensitive. Keep the incomplete final line
+// across reads and skip overlong lines without treating suffixes as names.
+unsafe partial fun hostsFile(host: RawPtr, n: U64): U64 {
+  val path = tls(1536)
+  resolverPath(path, true)
+  val fd = openAt(cwd, path, 0x80000)
   if (failed(fd)) { return sysFail }
-  var result = sysFail
-  if (k3(nr(203, 42), fd, addr(endpoint(server, 53)), 16) == 0 &&
-      socketData(fd, q, qn, true, 0, 0) == qn && waitFd(fd, 1, 2000) == 1) {
-    val got = socketData(fd, reply, 4096, false, 0, 0)
-    result = dnsAnswer(q, qn, reply, got)
+  val buf = tls(131072)
+  var used = 0u64
+  var skip = false
+  var found = sysFail
+  while (true) {
+    var r = interrupted
+    while (r == interrupted) { r = k3(nr(63, 0), fd, addr(buf) +% used, 65535u64 -% used) }
+    if (failed(r)) { break }
+    val end = used +% r
+    var start = 0u64
+    for (i in 0u64 until end +% 1) {
+      if ((i == end && r == 0) || (i < end && byteAt(buf, i) == 10)) {
+        var at = start
+        if (!skip) {
+          while (at < i && white(byteAt(buf, at))) { at = at +% 1 }
+          val ipStart = at
+          while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
+          val len = at -% ipStart
+          while (at < i) {
+            while (at < i && byteAt(buf, at) <= 32) { at = at +% 1 }
+            if (at == i || byteAt(buf, at) == 35) { break }
+            val name = at
+            while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
+            if (at -% name == n) {
+              var matchName = true
+              for (j in 0u64 until n) {
+                if (asciiLower(byteAt(buf, name +% j)) != asciiLower(byteAt(host, j))) { matchName = false; break }
+              }
+              if (matchName) {
+                found = literalIp(offset(buf, ipStart), len)
+                if (found != sysFail) { break }
+              }
+            }
+          }
+        }
+        if (found != sysFail) { break }
+        skip = false
+        start = i +% 1
+      }
+    }
+    if (r == 0 || found != sysFail) { break }
+    used = end -% start
+    if (used == 65535) { skip = true; used = 0 }
+    sysio_memmove(buf, offset(buf, start), used)
   }
   closeFd(fd)
-  result
+  found
+}
+fun asciiLower(c: U64): U64 = if (c >= 65 && c <= 90) c +% 32 else c
+
+unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: U64): Bool {
+  var done = 0u64
+  while (done < n) {
+    val now = sysabi_clock(false)
+    if (now >= limit || waitFd(fd, if (send) 4u64 else 1u64, (limit -% now) / 1000000 +% 1) != 1) { return false }
+    val k = socketData(fd, offset(buf, done), n -% done, send, 0, 0)
+    if (k == 0 || k > n -% done) { return false }
+    done = done +% k
+  }
+  true
+}
+
+unsafe partial fun dnsTcp(server: U64, port: U64, q: RawPtr, n: U64, reply: RawPtr): U64 {
+  val fd = socketFd(false, server)
+  if (failed(fd)) { return sysFail }
+  val limit = sysabi_clock(false) +% 2000000000
+  val frame = tls(16382)
+  be16(frame, 0, n)
+  var answer = sysFail
+  if (nonblock(fd, true)) {
+    val r = k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server))
+    if ((r == 0 || (r == 0xffffffffffffff8d && waitFd(fd, 4, 2000) == 1 && connectionOk(fd))) &&
+        dnsTransfer(fd, frame, n +% 2, true, limit) && dnsTransfer(fd, reply, 2, false, limit)) {
+      val len = readBE(reply, 0)
+      if (len >= n && dnsTransfer(fd, reply, len, false, limit)) { answer = dnsAnswer(q, n, reply, len) }
+    }
+  }
+  closeFd(fd)
+  answer
+}
+
+unsafe fun dnsPort(): U64 {
+  val p = setting(0x445f524556454c43, 0x54524f505f534e, 15)
+  if (!sysabi_present(p)) { return 53 }
+  var port = 0u64
+  for (i in 0u64 until 6u64) {
+    val c = byteAt(p, i)
+    if (c == 0 && port > 0 && port <= 65535) { return port }
+    if (c < 48 || c > 57) { break }
+    port = port *% 10 +% c -% 48
+  }
+  53
+}
+
+unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
+  if (n == 0 || n > 254) { return sysFail }
+  val ip = literalIp(host, n)
+  if (ip != sysFail) { return ip }
+  val local = hostsFile(host, n)
+  if (local != sysFail) { return local }
+  val server = nameserver()
+  if (server == sysFail) { return sysFail }
+  val port = dnsPort()
+  val q = tls(16384)
+  val reply = tls(131072)
+  for (attempt in 0u64 until 2u64) {
+    val qn = dnsQuery(q, host, n)
+    if (qn == 0) { return sysFail }
+    if (attempt == 1) { be16(q, qn -% 4, 28) }
+    val fd = socketFd(true, server)
+    if (failed(fd)) { return sysFail }
+    var answer = sysFail
+    if (k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server)) == 0 &&
+        socketData(fd, q, qn, true, 0, 0) == qn && waitFd(fd, 1, 2000) == 1) {
+      val got = socketData(fd, reply, 4096, false, 0, 0)
+      if (got >= 12 && got <= 4096 && get16(reply, 0) == get16(q, 0) && readBE(reply, 2) & 0xfa00 == 0x8200) {
+        answer = dnsTcp(server, port, q, qn, reply)
+      } else { answer = dnsAnswer(q, qn, reply, got) }
+    }
+    closeFd(fd)
+    if (answer != sysFail) { return answer }
+  }
+  sysFail
 }

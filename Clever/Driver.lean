@@ -1909,16 +1909,18 @@ def ioPreamble (platform : Core.Platform) : String :=
 /-- Both native backends share the checked platform module and foreign-call boundary. -/
 def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) (specializeHeap := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
-  if core.netPolicy.isSome || host.sandbox then throw "cleverlibc cannot install a host sandbox"
-  if platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch then
-    throw "cleverlibc requires a supported Linux target"
+  if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
+  let darwin := platform.os == "darwin" && platform.arch == "aarch64"
+  if darwin && host.sandbox then throw "cleverlibc --sandbox requires Linux Landlock"
+  if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
+    throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
   let arm := platform.arch == "aarch64"
   -- The closed Linux ABI can create kernel workers only via .par or
   -- the coroutine scheduler. Include every reachable callback here.
   let app := Backend.C.dropUnreachable m
   let sharedHeap := !specializeHeap || app.funcs.any fun f =>
     f.name == "clv$sched$run" || (Backend.C.flatInsts f.body).any (· matches .par ..)
-  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
@@ -1948,10 +1950,14 @@ def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) : Except String String := do
   let (u, sm) ← linuxModules core m host platform
   let arm := platform.arch == "aarch64"
-  let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true)
+  let darwin := platform.os == "darwin"
+  let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true) (darwinBare := darwin)
   let code ← Backend.C.emitCWith .native m false host (linuxBare := true)
   let some main := core.findFunc? "clever_main" | throw "missing main"
   let mut init := ["static uint64_t sysabi_main(void) {"]
+  if host.sandbox then
+    let caps := Backend.Sandbox.capsOf m
+    init := init ++ [s!"  sysio_sandbox({if caps.fs then 1 else 0}, {if caps.net then 1 else 0});"]
   let mut names := []
   for (bytes, k) in (← initialCapabilities core).zipIdx do
     let name := s!"clv_arg{k}"
@@ -1985,8 +1991,10 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
 #define UINT64_MAX __UINT64_MAX__
 #define SIZE_MAX __SIZE_MAX__
 "#
+  if darwin then
+    init := init ++ ["int main(int argc, char **argv, char **env) { return (int)sysio_boot(argc, (uintptr_t)argv, (uintptr_t)env); }"]
   let lines := [defs] ++ Backend.C.runtimePrelude.drop 3 ++
-    [SystemIO.linuxInstructions u arm, rt, code] ++ init
+    [SystemIO.linuxInstructions u arm darwin, rt, code] ++ init
   let c := "\n".intercalate lines
   if (c.splitOn "\n").any (fun line => line.trimAsciiStart.startsWith "#include") then throw "cleverlibc: unsupported instruction requiring headers"
   return c

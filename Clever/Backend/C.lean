@@ -2641,7 +2641,7 @@ wasm names need not be C identifiers. Export names must be distinct and not `mem
 Errors if the module was not legalized for the dialect's target, or is ill-formed (see the
 module doc). -/
 def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
-    (host : HostOpts := {}) (systemUnit := false) (linuxBare := false) : Except String String := do
+    (host : HostOpts := {}) (systemUnit := false) (linuxBare := false) (darwinBare := false) : Except String String := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if freestanding && wasm then throw "C backend: --freestanding is for `clever c`, not wasm32"
@@ -2756,12 +2756,12 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         protos := protos ++ [s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"]
         exportSigs := exportSigs ++ [s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else "")]
       else
-        let linkage := if linuxBare && systemUnit && (e == "sysio_boot" || e == "sysio_worker" ||
+        let linkage := if linuxBare && systemUnit && (e == "sysio_boot" || e == "sysio_worker" || e == "sysio_thread" || e == "sysio_bzero" ||
               ["sysio_memcpy", "sysio_memmove", "sysio_memset", "sysio_memcmp", "sysio_strlen"].contains e)
             then "__attribute__((used)) "
             else if systemUnit && e.startsWith "sysio_" then "static __attribute__((unused)) " else ""
-        let asmName := if linuxBare && systemUnit && (e.startsWith "sysio_mem" || e == "sysio_strlen")
-            then " __asm__(\"" ++ (e.drop 6).toString ++ "\")" else ""
+        let asmName := if linuxBare && systemUnit && (e.startsWith "sysio_mem" || e == "sysio_strlen" || e == "sysio_bzero")
+            then " __asm__(\"" ++ (if darwinBare then "_" else "") ++ (e.drop 6).toString ++ "\")" else ""
         protos := protos ++ [linkage ++ fsAttr ++ sig ++ asmName ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
         exportSigs := exportSigs ++ [sig ++ ";" ++ (if f.sret then "  (sret)" else "")]
     | none =>
@@ -2801,7 +2801,15 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       (if extImports.any (·.fixed.isSome) then variadicImportPrelude else []) ++
       (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
         | some k => variadicImportDecl im k
-        | none => (if systemUnit then "static " else "extern ") ++ sig ++ ";")
+        | none =>
+          if darwinBare && systemUnit && im.name.startsWith "sysabi_darwin_" then
+            let symbol := (im.name.drop 14).toString
+            let decl := if ["openat", "fcntl"].contains symbol then
+              let parts := sig.splitOn ", "
+              ", ".intercalate parts.dropLast ++ ", ...)"
+            else sig
+            "extern " ++ decl ++ " __asm__(\"_" ++ symbol ++ "\");"
+          else (if systemUnit then "static " else "extern ") ++ sig ++ ";")
   let importDoc := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
     else extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with

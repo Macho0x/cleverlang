@@ -9,7 +9,7 @@ for arch in arm64 x86_64; do
   dir=out/race/$arch
   echo "$name"
   "$llvm/bin/clang" --target=$name-linux-gnu -std=c11 -w -O3 -ffreestanding -nostdinc \
-    -fno-builtin -fno-stack-protector -fno-pie -ffunction-sections -DCLEVER_NO_HW \
+    -fno-builtin -fno-stack-protector -fPIE -ffunction-sections -DCLEVER_NO_HW \
     -c "$dir/cleverlibc/hello_args.c" -o "$dir/byte.o"
   llvm-nm "$dir/byte.o" >"$dir/byte.nm"
   for op in memcpy memmove memset memcmp strlen; do

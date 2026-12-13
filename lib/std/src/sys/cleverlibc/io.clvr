@@ -42,45 +42,10 @@ unsafe fun initOracle(p: RawPtr, base: U64) {
 unsafe fun sysabi_fixed(seed: Bool): Bool = wordAt(sysabi_process(), if (seed) 40u64 else 24u64) != 0
 unsafe fun sysabi_value(seed: Bool): U64 = wordAt(sysabi_process(), if (seed) 48u64 else 32u64)
 
-unsafe fun sysio_boot(stack: RawPtr) {
-  val argc = wordAt(stack, 0)
-  val proc = sysabi_process()
-  putWord(proc, 0, if (argc == 0) 0u64 else argc -% 1)
-  putWord(proc, 8, addr(stack) +% 16)
-  putWord(proc, 16, addr(stack) +% 16 +% argc *% 8)
-  val t = mapPages(tlsSize)
-  putWord(t, 0, addr(t))
-  putWord(t, 32, addr(stack) -% 7340032)
-  sysabi_install(t)
-  initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
-  initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
-  val code = sysabi_main()
-  if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
-  die(code)
-}
-
-unsafe fun sysabi_cpus(): U64 {
-  val buf = tls(512)
-  val n = k3(nr(123, 204), 0, 512, addr(buf))
-  if (n > 512) { return 1 }
-  var count = 0u64
-  for (i in 0u64 until n) {
-    val b = byteAt(buf, i)
-    for (j in 0u64 until 8u64) { count = count +% ((b >> j) & 1) }
-  }
-  if (count == 0) 1u64 else count
-}
-
 unsafe fun sysabi_clock(wall: Bool): U64 {
   val ts = tls(80)
   if (k3(nr(113, 228), if (wall) 0u64 else 1u64, addr(ts), 0) != 0) { return 0 }
   wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
-}
-unsafe partial fun sysio_sleep(ns: U64) {
-  val ts = tls(96)
-  putWord(ts, 0, ns / 1000000000)
-  putWord(ts, timespec_nsec, ns % 1000000000)
-  while (k3(nr(101, 35), addr(ts), addr(ts), 0) == 0xfffffffffffffffc) { }
 }
 unsafe fun sysabi_entropy(dst: RawPtr, n: U64) {
   var done = 0u64
@@ -110,26 +75,8 @@ unsafe partial fun clever_io_read_byte(log: RawPtr): U64 = sysio_readByte(log, t
 unsafe fun clever_io_term(log: RawPtr): U64 =
   if (k3(nr(29, 16), wordAt(log, 0), 0x5401, addr(tls(160))) == 0) 1u64 else 0u64
 
-// Linux termios. Save once for the process and restore on normal exit.
-unsafe fun ttySet(raw: Bool): U64 {
-  val saved = sysabi_terminal()
-  if (wordAt(saved, 0) == 0) {
-    if (k3(nr(29, 16), 0, 0x5401, addr(saved) +% 8) != 0) { return sysFail }
-    putWord(saved, 0, 1)
-  }
-  val t = sysio_memcpy(tls(160), offset(saved, 8), 36)
-  if (raw) {
-    put32(t, 0, get32(t, 0) & ~0x532u64)
-    put32(t, 4, get32(t, 4) & ~1u64)
-    put32(t, 8, get32(t, 8) | 48)
-    put32(t, 12, get32(t, 12) & ~0x800bu64)
-    putByte(t, 22, 0)
-    putByte(t, 23, 1)
-  }
-  if (k3(nr(29, 16), 0, 0x5404, addr(t)) == 0) 0u64 else sysFail
-}
 unsafe partial fun clever_io_raw(log: RawPtr, on: U64): U64 {
-  val lk = offset(sysabi_terminal(), 48)
+  val lk = offset(sysabi_terminal(), 112)
   sysio_lock(lk)
   val r = ttySet(on != 0)
   sysio_unlock(lk)

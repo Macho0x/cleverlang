@@ -1,17 +1,3 @@
-// A mutex occupies one aligned atomic word. Futex compares its low 32 bits.
-// 0 free, 1 held, 2 held with potential waiters. Retry on EINTR/EAGAIN.
-unsafe fun park(p: RawPtr, expected: U64) { k3(nr(98, 202), addr(p), 128, expected) }
-unsafe fun wake(p: RawPtr, n: U64) { k3(nr(98, 202), addr(p), 129, n) }
-
-unsafe partial fun sysio_lock(p: RawPtr) {
-  if (sysabi_cas(p, 0, 1, acquire)) { return }
-  while (sysabi_xchg(p, 2, acquire) != 0) { park(p, 2) }
-}
-
-unsafe fun sysio_unlock(p: RawPtr) {
-  if (sysabi_xchg(p, 0, release) == 2) { wake(p, 1) }
-}
-
 // The winner initializes, then publishes with onceDone. Every loser waits
 // for the release before using the initialized data.
 unsafe partial fun onceBegin(p: RawPtr): Bool {

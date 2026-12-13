@@ -3,10 +3,16 @@
 unsafe fun conflicts(mapping: Bool): Bool {
   val ino = wordAt(tls(1024), 32)
   val dev = wordAt(tls(1024), 136)
-  for (fd in 0u64 until 2048u64) {
-    val k = kindOf(fd)
-    if ((mapping && k >= 2 && k <= 4) || (!mapping && k == 11)) {
-      if (!statFd(fd) || (wordAt(tls(1024), 32) == ino && wordAt(tls(1024), 136) == dev)) { return true }
+  for (i in 0u64 until fdLimit / 256) {
+    val base = sysabi_load(chunkCell(i *% 256), acquire)
+    if (base != 0) {
+      for (j in 0u64 until 256u64) {
+        val fd = i *% 256 +% j
+        val k = kindOf(fd)
+        if ((mapping && k >= 2 && k <= 4) || (!mapping && k == 11)) {
+          if (!statFd(fd) || (wordAt(tls(1024), 32) == ino && wordAt(tls(1024), 136) == dev)) { return true }
+        }
+      }
     }
   }
   false

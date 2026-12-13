@@ -36,11 +36,11 @@ for i in $(seq 1 10); do
 done
 # A separate run checks real kernel tasks before the process returns.
 timeout 15 sh -ec '
-  /t/cleverlibc/threads_par_race >observed &
+  CLEVER_THREADS=8 /t/cleverlibc/threads_par_race >observed &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     set -- /proc/$pid/task/*
-    if [ "$#" -ge 4 ]; then echo "kernel threads=$#"; wait "$pid"; exit 0; fi
+    if [ "$#" -eq 8 ]; then echo "kernel threads=$#"; wait "$pid"; exit 0; fi
   done
   exit 1'
 cmp want observed

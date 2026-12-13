@@ -55,7 +55,7 @@ suspend fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net, args) = io
   if (!mathOK((args.len() + 1u64).toF64())) { return 31u8 }
   val (client, server) = net.split()
-  val dns = server.udpBind(b"127.0.0.1", 53)
+  val dns = server.udpBind(b"127.0.0.1", if (targetOs() == "darwin") 15353u64 else 53u64)
   if (dns == 0) { return 32u8 }
   val listener = client.listen(0)
   val port = client.port(listener)

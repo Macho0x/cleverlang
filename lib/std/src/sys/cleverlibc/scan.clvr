@@ -80,7 +80,7 @@ unsafe partial fun scanBatch(fs: RawPtr, h: U64, buf: RawPtr, room: U64, full: B
         if (full || detail || t == 0) {
           if (statAt(fd, name, 256) != 0) { return sysFail }
           kind = statKind()
-          if (full || (kind == 1 && detail)) { size = wordAt(st, statx_bytes) }
+          if ((full && kind != 2) || (kind == 1 && detail)) { size = wordAt(st, statx_bytes) }
         }
         val dst = offset(buf, used)
         val header = if (full) 43u64 else 11u64
