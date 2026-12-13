@@ -347,6 +347,12 @@ structure Func where
   both write), borrows of a `Locked<A>` (a member call writes through `&`) and the pointers of
   the runtime helpers. The C printer declares them neither `restrict` nor `const`. -/
   aliased : List LocalId := []
+  /-- Parameter storage as (pointer, element count, stride). A dynamic
+  count may be zero. Even a typed slice can be unaligned at the ABI. -/
+  extents : List (LocalId × Operand × Nat) := []
+  /-- Exclusive unsigned upper bounds for specific typed loads. Never
+  attach to the unchecked load that validates a foreign input. -/
+  loadBounds : List (LocalId × Nat) := []
   /-- `inline fun` (v1 §4.7): the optimized pipeline replaces every call by the body. -/
   inline_ : Bool := false
   /-- Never inlined: a backend calls this function by name (the lane body of a GPU warp
