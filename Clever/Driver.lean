@@ -1908,12 +1908,17 @@ def ioPreamble (platform : Core.Platform) : String :=
 
 /-- Both native backends share the checked platform module and foreign-call boundary. -/
 def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+    (platform : Core.Platform) (specializeHeap := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
   if core.netPolicy.isSome || host.sandbox then throw "cleverlibc cannot install a host sandbox"
   if platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch then
     throw "cleverlibc requires a supported Linux target"
   let arm := platform.arch == "aarch64"
-  let u ← SystemIO.linuxProgram arm m.limits.heap
+  -- The closed Linux ABI can create kernel workers only via .par or
+  -- the coroutine scheduler. Include every reachable callback here.
+  let app := Backend.C.dropUnreachable m
+  let sharedHeap := !specializeHeap || app.funcs.any fun f =>
+    f.name == "clv$sched$run" || (Backend.C.flatInsts f.body).any (· matches .par ..)
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
@@ -1924,7 +1929,7 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
   -- Check actual foreign call sites after coroutine lowering. Compiler
   -- generated spawn/await declarations have been resolved by this point.
   let roots := sm.funcs.filterMap (·.export_)
-  for f in (Backend.C.dropUnreachable m).funcs do
+  for f in app.funcs do
     for i in Backend.C.flatInsts f.body do
       if let .call .extern _ name _ := i then
         unless roots.contains name && !name.startsWith "sysio_" do

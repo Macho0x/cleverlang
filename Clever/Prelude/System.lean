@@ -101,7 +101,7 @@ def linuxSources : List (String × String) := [
   ("clock.clvr", include_str "../../lib/std/src/sys/clock.clvr"),
   ("args.clvr", include_str "../../lib/std/src/sys/args.clvr")]
 
-def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
+def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) : Except String LinuxUnit := do
   let mut ds := []
   let mut globals := []
   let mut entry := ""
@@ -138,7 +138,7 @@ def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
       if let .func f := d then
         if f.isExtern && file != "abi.clvr" then continue
       ds := mark (.system file) d :: ds
-  let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64"
+  let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
   return { ast := { decls := limit.decls ++ ds.reverse }, globals := globals.reverse, entry }
 

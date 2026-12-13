@@ -16,7 +16,7 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   if !o.exe then return ← emitLLVM app arm
-  let (u,sm) ← Driver.linuxModules core m o.host platform
+  let (u,sm) ← Driver.linuxModules core m o.host platform (specializeHeap := true)
   let args ← Driver.initialCapabilities core
   emitLLVM app arm (some { flow := Backend.C.dropUnreachable sm, globals := u.globals, args })
 

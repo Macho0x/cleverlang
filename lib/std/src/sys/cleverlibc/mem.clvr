@@ -14,7 +14,11 @@ unsafe partial fun charge(n: U64, refund: U64) {
   while (true) {
     val before = sysabi_load(h, relaxed)
     if (n > heapLimit || before -% refund > heapLimit -% n) { die(125) }
-    if (sysabi_cas(h, before, before -% refund +% n, relaxed)) { return }
+    // Whole-program lowering can rule out a competing writer. Preserve
+    // both the budget check and the exact accounting in that case.
+    val next = before -% refund +% n
+    if (!sharedHeap) { sysabi_store(h, next, relaxed); return }
+    if (sysabi_cas(h, before, next, relaxed)) { return }
   }
 }
 
@@ -24,7 +28,7 @@ unsafe partial fun slab(cost: U64): RawPtr {
   if (cost > 8192) { return mapPages(cost) }
   val k = classOf(cost)
   val list = offset(sysabi_heap(), k *% 32)
-  sysio_lock(list)
+  if (sharedHeap) { sysio_lock(list) }
   var p = wordAt(list, 8)
   if (p != 0) {
     putWord(list, 8, wordAt(ptr(p), 0))
@@ -36,17 +40,17 @@ unsafe partial fun slab(cost: U64): RawPtr {
     }
     putWord(list, 16, p +% (1u64 << k))
   }
-  sysio_unlock(list)
+  if (sharedHeap) { sysio_unlock(list) }
   ptr(p)
 }
 
 unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
   if (cost > 8192) { unmap(p, cost); return }
   val list = offset(sysabi_heap(), classOf(cost) *% 32)
-  sysio_lock(list)
+  if (sharedHeap) { sysio_lock(list) }
   putWord(p, 0, wordAt(list, 8))
   putWord(list, 8, addr(p))
-  sysio_unlock(list)
+  if (sharedHeap) { sysio_unlock(list) }
 }
 
 // Chunk header {previous, extent}. First chunk also holds the arena
