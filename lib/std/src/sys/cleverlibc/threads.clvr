@@ -2,18 +2,33 @@
 // Epoch, completion count and next range are shared atomic words. Calls from
 // within a range execute locally, avoiding recursive acquisition of the team.
 unsafe fun team(i: U64): RawPtr = offset(sysabi_pool(), i)
-unsafe fun participants(): U64 {
+unsafe fun configureTeam() {
   val p = setting(0x545f524556454c43, 0x534441455248, 14)
   if (sysabi_present(p)) {
     var v = 0u64
     for (i in 0u64 until 3u64) {
       val c = byteAt(p, i)
-      if (c == 0 && v > 0) { return smaller(v, 64) }
+      if (c == 0 && v > 0) {
+        putWord(team(80), 0, smaller(v, 64))
+        growTeam(64, sysabi_load(team(16), acquire))
+        return
+      }
       if (c < 48 || c > 57) { break }
       v = v *% 10 +% c -% 48
     }
   }
-  smaller(sysabi_cpus(), 64)
+  putWord(team(80), 0, smaller(sysabi_cpus(), 64))
+}
+
+// The submission lock serializes batches. During a Flow batch the task
+// lock also protects growth until task zero completes. Start each worker
+// at the epoch preceding its first batch, even if it starts running late.
+unsafe fun growTeam(demand: U64, previous: U64) {
+  val size = wordAt(team(72), 0)
+  val target = smaller(demand, wordAt(team(80), 0))
+  if (target <= size) { return }
+  putWord(team(72), 0, target)
+  for (i in size until target) { launch(i, previous) }
 }
 
 unsafe partial fun runRanges() {
@@ -35,24 +50,27 @@ unsafe partial fun runRanges() {
 
 unsafe partial fun sysio_worker() {
   initStack()
-  var epoch = 0u64
+  // The wait-key slot carries the starting epoch until the first poll.
+  var epoch = wordAt(tls(56), 0)
+  putWord(tls(56), 0, 0)
   while (true) {
     while (sysabi_load(team(16), acquire) == epoch) { park(team(16), epoch) }
     epoch = sysabi_load(team(16), acquire)
     runRanges()
-    if (sysabi_fetchAdd(team(24), 1, acqRel) == wordAt(team(72), 0) -% 2) { wake(team(24), 1) }
+    val last = wordAt(team(72), 0) -% 2
+    if (sysabi_fetchAdd(team(24), 1, acqRel) == last) { wake(team(24), 1) }
   }
 }
 
 unsafe partial fun sysio_parallel(n: U64, ctx: U64, fn: U64) {
   if (n == 0) { return }
   if (fn != 0 && (n < 4 || wordAt(tls(40), 0) != 0)) { sysabi_invoke(fn, ctx, 0, n); return }
-  if (onceBegin(sysabi_once())) {
-    putWord(team(72), 0, participants())
-    for (i in 1u64 until wordAt(team(72), 0)) { launch(i) }
-    onceDone(sysabi_once())
-  }
   sysio_lock(team(8))
+  if (wordAt(team(72), 0) == 0) {
+    putWord(team(72), 0, 1)
+    configureTeam()
+  }
+  growTeam(if (fn == 0) 4u64 else n, sysabi_load(team(16), acquire))
   val size = wordAt(team(72), 0)
   val step = if (fn == 0) 1u64 else (n -% 1) / (size *% 16) +% 1
   putWord(team(40), 0, n)
@@ -64,8 +82,9 @@ unsafe partial fun sysio_parallel(n: U64, ctx: U64, fn: U64) {
   sysabi_fetchAdd(team(16), 1, release)
   wake(team(16), size -% 1)
   runRanges()
+  val expected = wordAt(team(72), 0) -% 1
   var done = sysabi_load(team(24), acquire)
-  while (done != size -% 1) {
+  while (done != expected) {
     park(team(24), done)
     done = sysabi_load(team(24), acquire)
   }
@@ -132,6 +151,9 @@ unsafe partial fun pollTasks(s: RawPtr, cb: U64, ep: U64, deadline: U64): U64 {
     if (wordAt(tab, 24) == 2) { sysio_taskUnlock(s); return 0 }
     if (wordAt(team(136), 0) != 0) { drainTimers(tab, 0) }
     val n = wordAt(s, 8)
+    if (n > wordAt(team(72), 0) && wordAt(team(72), 0) < wordAt(team(80), 0)) {
+      growTeam(n, sysabi_load(team(16), acquire) -% 1)
+    }
     var id = wordAt(team(96), 0) % n
     for (k in 0u64 until n) {
       if (wordAt(tab, id *% 32 +% 24) == 0) { break }

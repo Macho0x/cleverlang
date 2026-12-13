@@ -11,10 +11,12 @@ lake build clever
 ```
 
 Use `linux-x86_64` for AMD64 or `darwin-arm64` on an Apple Silicon Mac.
-Both paths compile one generated translation unit without system includes
-or handwritten C runtime files. The Linux linker emits a static PIE with
+The C backend compiles one generated translation unit without system
+includes or handwritten C runtime files. The direct backend uses
+`--llvm --keep-ll` in place of `--keep-c`. It runs opt and llc, followed by
+ld.lld on Linux or Apple ld on macOS. The Linux linker emits a static PIE with
 no interpreter. Startup applies relative relocations and seals GNU_RELRO
-with mprotect. The native Mac target uses Apple clang and libSystem.
+with mprotect. The native Mac target links only libSystem.
 
 On Linux, `--sandbox` restricts access before calling the program. Grant
 filesystem access beneath `CLEVER_ROOT` (default working directory) only
@@ -85,7 +87,10 @@ in ordinary packages, including copies of the source files.
 
 The pool includes the caller and uses the Linux affinity mask or Darwin
 `hw.activecpu`, capped at 64. `CLEVER_THREADS=1` through `64` override it.
-Nested parallel loops execute locally. Flow timer waits park a task until
+By default the team grows to accommodate the parallel range, with four
+initial participants for the Flow scheduler (subject to the CPU cap).
+More workers can join a running batch as the task table grows. Threads
+persist until exit. Nested parallel loops execute locally. Flow timer waits park a task until
 its timerfd or kqueue event arrives. During a finite socket wait a Flow worker can
 dispatch other frames, with separate TLS for each nested call. At 64 nested
 calls it waits on the OS instead to bound stack usage. Ordinary synchronous

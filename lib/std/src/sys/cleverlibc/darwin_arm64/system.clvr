@@ -29,10 +29,11 @@ unsafe fun initStack() {
   val t = sysabi_darwin_pthread_self()
   putWord(tls(32), 0, sysabi_darwin_pthread_get_stackaddr_np(t) -% sysabi_darwin_pthread_get_stacksize_np(t) +% 65536)
 }
-unsafe fun launch(id: U64) {
+unsafe fun launch(id: U64, epoch: U64) {
   val t = mapPages(tlsSize)
   putWord(t, 0, addr(t))
   putWord(t, 8, id)
+  putWord(t, 56, epoch)
   val attr = tls(512)
   if (sysabi_darwin_pthread_attr_init(attr) != 0 || sysabi_darwin_pthread_attr_setstacksize(attr, 8388608) != 0 ||
       sysabi_darwin_pthread_create(team(192u64 +% id *% 8), addr(attr), sysabi_callback(), t) != 0) { die(126) }

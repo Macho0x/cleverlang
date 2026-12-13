@@ -133,13 +133,14 @@ unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
   installFilter(net != 0)
 }
 
-unsafe fun launch(id: U64) {
+unsafe fun launch(id: U64, epoch: U64) {
   val base = mapPages(8454144u64 +% tlsSize)
   val t = offset(base, 8454144)
   // 64 KiB inaccessible guard below the 8 MiB child stack.
   if (k3(nr(226, 10), addr(base), 65536, 0) != 0) { die(126) }
   putWord(t, 0, addr(t))
   putWord(t, 8, id)
+  putWord(t, 56, epoch)
   // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
   val tid = sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t))
   if (tid < 0i64) { die(126) }

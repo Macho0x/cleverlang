@@ -1,0 +1,19 @@
+// Grow a running pool after several complete epochs. Every lane must be
+// visited exactly once, including when there are fewer lanes than workers.
+fun fill(n: U64): Bool {
+  var buf = Buf<U64>.zeros(n)
+  par for (i, x in buf.elements()) { x = x + i + 1u64 }
+  for (i in 0u64 until n) {
+    if (buf[i] != i + 1u64) { return false }
+  }
+  true
+}
+
+fun main(io: Io): U8 {
+  for (round in 0u64 until 20u64) {
+    if (!fill(4) || !fill(7) || !fill(12) || !fill(64) || !fill(5)) { return 1u8 }
+  }
+  io.out.println(b"100 batches ok")
+  0u8
+}
+
