@@ -357,6 +357,11 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
   let render : M Unit := do
     line s!"target triple = \"{triple arm}\""
     if let some rt := runtime then
+      -- Rosetta rejects a non-page-aligned, entirely zero-file-size
+      -- writable PT_LOAD. Keep one file-backed byte next to .bss.
+      unless arm do
+        line "@clv.writable = internal global i8 1"
+        line "@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\""
       for (name, bytes, _) in rt.globals do
         line s!"@{name} = internal global [{bytes} x i8] zeroinitializer, align 64"
       unit rt.flow arm true true (rt.globals.map Prod.fst)
