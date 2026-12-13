@@ -1,3 +1,5 @@
+import Clever.Backend.LLVM.Facts
+import Clever.Backend.LLVM.Borrow
 import Clever.Backend.LLVM.Scalar
 import Clever.Backend.LLVM.Vector
 import Clever.Backend.LLVM.Linux
@@ -109,7 +111,12 @@ private def unlikely (c : Context) (xs : List Inst) : Bool :=
 
 private def condBr (c : Context) (cond : Operand) (yes no : String)
     (coldYes coldNo := false) : M Unit := do
-  let hint ← if coldYes != coldNo then weights coldYes else pure ""
+  let hint ← if coldYes != coldNo then weights coldYes
+    else if let .local d := cond then
+      match (← lookup c d).hint with
+      | some yes => weights (!yes)
+      | none => pure ""
+    else pure ""
   terminate s!"br i1 {← value c cond}, label %{yes}, label %{no}{hint}"
 
 /-- Recognize the checked add/sub idioms of Lower.binScheme when still
@@ -145,10 +152,10 @@ private def simple (c : Context) : Inst → M Unit
     assign c d p
   | .addr d a => do assign c d (← addr c a)
   | .load d _ a | .vload d _ _ a => do
-    let t := ty (← lookup c d).ty
-    assign c d (← bindVal s!"load {t}, ptr {← addr c a}, align 1")
+    let t := (← lookup c d).ty
+    assign c d (← bindVal s!"load {ty t}, ptr {← addr c a true}{memoryAttrs c a}{loadRange c d t}")
   | .store _ a x | .vstore _ _ a x => do
-    emit s!"store {← typed c x}, ptr {← addr c a}, align 1"
+    emit s!"store {← typed c x}, ptr {← addr c a true}{memoryAttrs c a}"
   | .memcpy dst src n => do copy "memmove" (← addr c dst) (← addr c src) (toString n)
   | .memset dst b n => do fill (← addr c dst) (toString b) (toString n)
   | .copyBytes dst src n => do copy "memcpy" (← addr c dst) (← addr c src) (← value c n)
@@ -168,7 +175,7 @@ private def simple (c : Context) : Inst → M Unit
     let p ← cast "ptrtoint" "ptr" "i64" (← value c ctx)
     emit s!"call void @sysio_parallel(i64 {← value c count}, i64 {p}, i64 ptrtoint (ptr {fn} to i64))"
   | .call kind ds name args => call c kind ds name args
-  | .trap .. => trap
+  | .trap .. => trap c.arm
   | .ret vs => ret c vs
   | .br l => do jump (← destLabel c l)
   | .brIf cond l => do
@@ -179,7 +186,10 @@ private def simple (c : Context) : Inst → M Unit
 
 /-- Flatten structured control without conflating the exit of a block
 with the back edge of a loop. A musttail call terminates its own block. -/
-private partial def instructions (c : Context) (xs : List Inst) : M Unit := do
+private partial def instructions (ctx : Context) (xs : List Inst) (initial : Optimize.Facts := {}) :
+    M Unit := do
+  let mut c := ctx
+  let mut facts := initial
   let mut rest := xs
   let mut flags : Std.HashMap LocalId String := {}
   for i in xs do
@@ -189,24 +199,28 @@ private partial def instructions (c : Context) (xs : List Inst) : M Unit := do
     match i with
     | .block l body =>
       let exit ← fresh "bb"
-      instructions { c with labels := (l,exit) :: c.labels } body
+      instructions { c with labels := (l,exit) :: c.labels } body facts
       label exit
     | .loop l body =>
       let top ← fresh "bb"
       label top
-      instructions { c with labels := (l,top) :: c.labels } body
+      instructions { c with labels := (l,top) :: c.labels } body (forgetWrites c facts body)
     | .ite cond t e =>
       let yes ← fresh "bb"
       let no ← fresh "bb"
       let done ← fresh "bb"
       condBr c cond yes no (unlikely c t) (unlikely c e)
       label yes
-      instructions c t
+      instructions c t (onEdge facts cond true)
       jump done
       label no
-      instructions c e
+      instructions c e (onEdge facts cond false)
       label done
-    | .bin d .. =>
+      if endsInTrapOrRet t && e.isEmpty then
+        assumeEdge c facts cond false
+      else if endsInTrapOrRet e && !endsInTrapOrRet t && t.isEmpty then
+        assumeEdge c facts cond true
+    | .bin d k w a b =>
       if let some x := flags.get? d then
         assign c d x
         flags := flags.erase d
@@ -214,8 +228,16 @@ private partial def instructions (c : Context) (xs : List Inst) : M Unit := do
         let (v,ov) ← overflow op w (← value c a) (← value c b)
         assign c d v
         flags := flags.insert k ov
-      else simple c i
+      else
+        let attr := arithmeticFlags facts k w a b
+        if attr.isEmpty then simple c i
+        else assign c d (← bindVal s!"{k.mnemonic}{attr} {w} {← value c a}, {← value c b}")
+    | .brIf cond _ =>
+      simple c i
+      assumeEdge c facts cond false
     | _ => simple c i
+    facts := record c facts i
+    c := withPointer c i
 
 private def validName (s : String) : Bool :=
   !s.isEmpty && !s.toList.head!.isDigit &&
@@ -245,7 +267,9 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   let locals := f.locals.foldl (fun (h : Std.HashMap LocalId Local) l => h.insert l.id l) {}
   let c := { ctx with locals, tail }
   let names := f.params.map fun i => s!"%a{i}"
-  let params := ", ".intercalate ((f.paramTys.zip names).map fun (t,n) => ty t ++ " " ++ n)
+  let info ← borrows c f
+  let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
+  let params := ", ".intercalate info.params
   let link := if external c f then (if c.bare then "hidden " else "") else "internal "
   let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
     else if f.alwaysInline then "alwaysinline" else ""
@@ -255,6 +279,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   line "entry:"
   modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
   if !(← runtimeBody c f names) then
+    for decl in info.declarations do emit decl
     for l in f.locals do
       if l.mutable then
         emit s!"%slot{l.id} = alloca {ty l.ty}"
@@ -263,7 +288,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
     if c.guarded && c.bare then stackCheck c.arm
     instructions c f.body
     unless ← getTheState (·.closed) do
-      if f.results.isEmpty then ret c [] else trap
+      if f.results.isEmpty then ret c [] else trap c.arm
   line "}\n"
 
 /-- Parallel thunks and the coroutine dispatcher escape through raw pointers.
@@ -276,7 +301,7 @@ private partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
   | .ite _ t e => callbacks t ++ callbacks e
   | _ => []
 
-private def conventions (m : Flow.Module) (system : Bool) :
+private def conventions (m : Flow.Module) (arm system : Bool) :
     Std.HashMap String String × Std.HashSet String := Id.run do
   let cb := Std.HashSet.ofList ("clv$dispatch" :: m.funcs.flatMap (callbacks ·.body))
   let abi (f : Func) := f.export_.isSome || cb.contains f.name
@@ -287,12 +312,12 @@ private def conventions (m : Flow.Module) (system : Bool) :
     let slow := f.cold || (system && ["die", "mapPages", "unmap"].contains f.name)
     if slow then cold := Std.HashSet.insert cold f.name
     let conv := if abi f then "" else if f.musttail then (if preserve then "cc 21 " else "")
-      else if slow then "coldcc " else "fastcc "
+      else if slow then coldCC arm else "fastcc "
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
 private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List String) : M Unit := do
-  let (cc,coldFns) := conventions m system
+  let (cc,coldFns) := conventions m arm system
   let tag := if system then "os" else "app"
   let mut names := {}
   for (f,i) in m.funcs.zipIdx do
@@ -307,13 +332,14 @@ private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List Stri
     let n := s!"@{tag}.d{i}"
     line s!"{n} = private unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
     data := Std.HashMap.insert data d.name n
+  let dataAlign := Std.HashMap.ofList (m.datas.map fun d => (d.name, max 1 d.align))
   let recs := CallGraph.recursive m
   let secretFns := Std.HashSet.ofList m.secretFns
   let variadic := Std.HashMap.ofList (m.imports.filterMap fun im =>
     if !bare && im.fixed.isSome then some (im.name, im) else none)
   for f in m.funcs do
     let c : Context := {
-      arm, system, names, data, globals, bare, variadic, cc, coldFns,
+      arm, system, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
     try function c m f

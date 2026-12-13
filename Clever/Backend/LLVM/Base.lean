@@ -23,7 +23,15 @@ def symbol (name : String) : String :=
     "@" ++ (name.drop 6).toString
   | _ => "@" ++ name
 
+structure Pointer where
+  alignment : Nat := 1
+  metadata : String := ""
+  deriving Inhabited
+
 structure Context where
+  bounds : Std.HashMap LocalId Nat := {}
+  pointers : Std.HashMap LocalId Pointer := {}
+  dataAlign : Std.HashMap String Nat := {}
   arm : Bool
   system : Bool
   cc : Std.HashMap String String := {}
@@ -44,6 +52,7 @@ structure State where
   decls : Std.HashSet String := {}
   values : Std.HashMap LocalId String := {}
   next : Nat := 0
+  nextScope : Nat := 2
   closed : Bool := false
   buffers : List (String × Nat) := []
   deriving Inhabited
@@ -90,10 +99,14 @@ def weights (firstCold : Bool) : M String := do
   declare (a ++ " = !{!\"branch_weights\", i32 " ++ b ++ "}")
   return ", !prof " ++ a
 
-def trap : M Unit := do
+/-- AArch64 llc rejects coldcc, including LLVM 23. Keep the cold layout
+attribute there and use its supported internal calling convention. -/
+def coldCC (arm : Bool) := if arm then "fastcc " else "coldcc "
+
+def trap (arm : Bool) : M Unit := do
   declare "declare void @llvm.trap()"
-  declare "define internal coldcc void @clv.trap() cold noinline noreturn nounwind {\n  call void @llvm.trap()\n  unreachable\n}"
-  emit "call coldcc void @clv.trap()"
+  declare ("define internal " ++ coldCC arm ++ "void @clv.trap() cold noinline noreturn nounwind {\n  call void @llvm.trap()\n  unreachable\n}")
+  emit ("call " ++ coldCC arm ++ "void @clv.trap()")
   terminate "unreachable"
 
 def lookup (c : Context) (i : LocalId) : M Local := do
@@ -126,15 +139,25 @@ def cast (op src dst x : String) : M String :=
 def resize (a b : Nat) (x : String) : M String :=
   cast (if a > b then "trunc" else "zext") s!"i{a}" s!"i{b}" x
 
-def addr (c : Context) (a : Addr) : M String := do
+def pointer (c : Context) (a : Addr) : Option Pointer := do
+  let .local id := a.base | none
+  let info ← c.pointers.get? id
+  let stride := if a.index.isSome then a.scale else 0
+  return { info with alignment := Nat.gcd info.alignment (Nat.gcd stride a.offset) }
+
+/-- Only actual memory accesses through known storage qualify. Raw offset
+arithmetic and formation of empty subviews may be outside an allocation. -/
+def addr (c : Context) (a : Addr) (access := false) : M String := do
+  let bounded := access && (pointer c a).isSome && a.offset < 2^63 && a.scale < 2^63
+  let gep := if bounded then "getelementptr inbounds" else "getelementptr"
   let mut p ← value c a.base
   if let some idx := a.index then
     let .bv w ← operandTy c idx | throw "LLVM: expected integer index"
     let ix ← resize w.bits 64 (← value c idx)
     let ix ← if a.scale == 1 then pure ix else bindVal s!"mul i64 {ix}, {a.scale % 2^64}"
-    p ← bindVal s!"getelementptr i8, ptr {p}, i64 {ix}"
+    p ← bindVal s!"{gep} i8, ptr {p}, i64 {ix}"
   if a.offset != 0 then
-    p ← bindVal s!"getelementptr i8, ptr {p}, i64 {a.offset % 2^64}"
+    p ← bindVal s!"{gep} i8, ptr {p}, i64 {a.offset % 2^64}"
   return p
 
 def fill (p b n : String) (wipe := false) : M Unit := do

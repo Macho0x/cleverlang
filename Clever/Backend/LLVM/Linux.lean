@@ -132,7 +132,7 @@ def stackCheck (arm : Bool) : M Unit := do
   let ok ← bindVal s!"icmp uge ptr {frame}, {low}"
   terminate s!"br i1 {ok}, label %body, label %overflow{← weights false}"
   label "overflow"
-  trap
+  trap arm
   label "body"
 
 /-- Precomputed byte images for the initial Io and capability records. -/
