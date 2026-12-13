@@ -138,6 +138,21 @@ private def checked? (xs : List Inst) : Option (String × W × Operand × Operan
     else none
   | _ => none
 
+/-- Limb.wordChain emits *both* sums before the two comparisons.
+Recover both flags while keeping each intermediate available to Flow.
+Match only fresh SSA destinations, so moving the second arithmetic
+instruction before a comparison cannot change its inputs. -/
+private def limbPair? (c : Context) (xs : List Inst) :
+    Option (String × Operand × Operand × Operand × LocalId × LocalId × LocalId) := do
+  let .bin d op .w64 a b :: .bin e op' .w64 (.local x) carry ::
+      .bin lo .ult .w64 u v :: .bin hi .ult .w64 p q :: _ := xs | none
+  guard (op == op' && d == x && [d,e,lo,hi].all fun i => (c.locals.get? i).any (!·.mutable))
+  if op == .add && u == .local d && v == a && p == .local e && q == .local d then
+    return ("uadd",a,b,carry,e,lo,hi)
+  if op == .sub && u == a && v == b && p == .local d && q == carry then
+    return ("usub",a,b,carry,e,lo,hi)
+  none
+
 private def simple (c : Context) : Inst → M Unit
   | .bin d op w a b => do assign c d (← binary op w (← value c a) (← value c b))
   | .not d w a => do assign c d (← bindVal s!"xor {w} {← value c a}, -1")
@@ -230,6 +245,11 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
       if let some x := flags.get? d then
         assign c d x
         flags := flags.erase d
+      else if let some (op,x,y,carry,e,lo,hi) := limbPair? c here then
+        let (sum,c0) ← overflow op .w64 (← value c x) (← value c y)
+        assign c d sum
+        let (r,c1) ← overflow op .w64 sum (← value c carry)
+        flags := ((flags.insert e r).insert lo c0).insert hi c1
       else if let some (op,w,a,b,k) := checked? here then
         let (v,ov) ← overflow op w (← value c a) (← value c b)
         assign c d v
