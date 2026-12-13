@@ -1,7 +1,7 @@
 #!/bin/sh
 # Generate a deterministic workload on the container's own filesystem.
 set -eu
-sh /src/cleverlibc/tree.sh
+sh "${SRC:-/src}"/cleverlibc/tree.sh
 awk 'BEGIN {for (i=1;i<=200000;i++) print i ",sample," i ",ok"}' >numbers.csv
 mkdir -p corpus
 : >find.want

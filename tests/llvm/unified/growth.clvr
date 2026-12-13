@@ -16,4 +16,3 @@ fun main(io: Io): U8 {
   io.out.println(b"100 batches ok")
   0u8
 }
-
