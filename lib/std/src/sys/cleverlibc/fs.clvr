@@ -11,12 +11,25 @@ unsafe fun openAt(fd: U64, path: RawPtr, flags: U64): U64 =
 
 // Each descriptor belongs to exactly one class. Scan tokens include a
 // generation to reject stale references after close + descriptor reuse.
-unsafe fun slot(fd: U64): RawPtr = offset(sysabi_handles(), fd *% 32)
-unsafe fun kindOf(fd: U64): U64 =
-  if (fd >= 2048) 0u64 else sysabi_load(slot(fd), acquire)
+// 8192 immutable chunk pointers x 256 slots. Never reclaim published
+// chunks: readers need only acquire loads, including during FD reuse.
+const fdLimit: U64 = 2097152
+unsafe fun chunkCell(fd: U64): RawPtr = offset(sysabi_handles(), (fd >> 8) *% 8)
+unsafe fun slot(fd: U64): RawPtr =
+  offset(ptr(sysabi_load(chunkCell(fd), acquire)), (fd & 255) *% 32)
+unsafe fun kindOf(fd: U64): U64 {
+  if (fd >= fdLimit) { return 0 }
+  val base = sysabi_load(chunkCell(fd), acquire)
+  if (base == 0) 0u64 else sysabi_load(offset(ptr(base), (fd & 255) *% 32), acquire)
+}
 unsafe fun track(fd: U64, kind: U64, view: U64): U64 {
   if (failed(fd)) { return 0 }
-  if (fd >= 2048) { closeFd(fd); return 0 }
+  if (fd >= fdLimit) { closeFd(fd); return 0 }
+  val cell = chunkCell(fd)
+  if (sysabi_load(cell, acquire) == 0) {
+    val chunk = mapPages(8192)
+    if (!sysabi_cas(cell, 0, addr(chunk), acqRel)) { unmap(chunk, 8192) }
+  }
   val s = slot(fd)
   putWord(s, 8, view)
   val gen = (wordAt(s, 16) +% 1) & 0x7fffffff
@@ -25,7 +38,7 @@ unsafe fun track(fd: U64, kind: U64, view: U64): U64 {
   fd +% 1
 }
 unsafe fun dropFd(fd: U64, kind: U64): U64 {
-  if (fd >= 2048 || kind == 0 || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }
+  if (kind == 0 || kindOf(fd) != kind || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }
   if (closeFd(fd) == 0) 0u64 else sysFail
 }
 
