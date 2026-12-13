@@ -1,0 +1,547 @@
+data Digest(val lo: U64, val hi: U64)
+fun zeroHash(): Digest = Digest(0, 0)
+fun putHash(b: &mut Buf<U8>, h: Digest) {
+  b.pushLe64(h.lo)
+  b.pushLe64(h.hi)
+}
+fun readHash(b: &Bytes, i: U64): Digest = Digest(b.loadLe64(i), b.loadLe64(i + 8))
+
+// The optional chain prefix is two complete words. Feed it directly so
+// both append and replay can hash the record in its original buffer.
+fun hash(b: &Bytes, start: U64, end: U64, chain: Bool, prev: Digest): Digest {
+  var a = 0x6A09E667F3BCC908u64
+  var v = 0xBB67AE8584CAA73Bu64
+  var c = 0x3C6EF372FE94F82Bu64
+  var d = 0xA54FF53A5F1D36F1u64
+  val prefix = if (chain) { 2u64 } else { 0u64 }
+  val n = end - start + prefix * 8
+  val words = n / 8
+  for (i in 0u64 until words + 4) {
+    if (i < words + 2) {
+      var w = n
+      if (i < prefix) {
+        w = if (i == 0) { prev.lo } else { prev.hi }
+      } else if (i < words) {
+        w = b.loadLe64(start + (i - prefix) * 8)
+      } else if (i == words) {
+        w = 128
+        for (j in 0u64 until n % 8) {
+          w = (w << 8) | b[end - 1 - j].toU64()
+        }
+      }
+      a = a ^ w
+      v = v +% (w *% 0x9E3779B97F4A7C15u64)
+    } else if (i == words + 2) {
+      c = c ^ 255
+    }
+    for (r in 0u64 until 2u64) {
+      a = a +% v
+      d = rotl(d ^ a, 32u64)
+      c = c +% d
+      v = rotl(v ^ c, 24u64)
+      a = a +% v
+      d = rotl(d ^ a, 16u64)
+      c = c +% d
+      v = rotl(v ^ c, 63u64)
+    }
+  }
+  Digest(a ^ c, v ^ d)
+}
+
+fun crcTable(): Buf<U32> {
+  var t = Buf<U32>()
+  for (i in 0u64 until 256u64) {
+    var x = i.truncU32()
+    for (j in 0u64 until 8u64) {
+      x = (x >> 1) ^ ((0u32 -% (x & 1)) & 0x82f63b78u32)
+    }
+    t.push(x)
+  }
+  t
+}
+fun crc(t: &Buf<U32>, b: &Bytes, start: U64, end: U64): U32 {
+  var x = 0xffffffffu32
+  for (i in start until end) {
+    x = (x >> 8) ^ t[(x.truncU8() ^ b[i]).toU64()]
+  }
+  ~x
+}
+
+partial fun leb(b: &mut Buf<U8>, n: U64) {
+  var x = n
+  while (x >= 128) {
+    b.push(x.truncU8() | 128)
+    x = x >> 7
+  }
+  b.push(x.truncU8())
+}
+data Cursor(val pos: U64)
+fun length(b: &Bytes, p: &mut Cursor): U64? {
+  var x = 0u64
+  for (i in 0u64 until 10u64) {
+    if (p.pos >= b.len) { return null }
+    val y = b[p.pos]
+    p.pos = p.pos + 1
+    if (i == 9 && y > 1) { return null }
+    x = x | ((y & 127).toU64() << (i * 7))
+    if (y < 128) {
+      if (i > 0 && y == 0) { return null }
+      return x
+    }
+  }
+  null
+}
+fun header(): Bytes = x"4d57414c010000000000000000000000"
+data Log(val fd: U64, val seq: U64, val size: U64, val chain: Digest)
+
+partial fun payload(b: &mut Buf<U8>, kind: U8, k: &Bytes, v: &Bytes) {
+  leb(b, k.len)
+  if (kind == 1) { leb(b, v.len) }
+  b.append(k)
+  if (kind == 1) { b.append(v) }
+}
+partial fun frame(log: &mut Log, b: &mut Buf<U8>, t: &Buf<U32>, kind: U8, k: &Bytes, v: &Bytes, count: U64) {
+  val start = b.len
+  b.push(160u8 + kind)
+  b.pushLe64(log.seq + 1)
+  if (kind == 3) {
+    leb(b, count)
+    b.append(k)
+  } else {
+    payload(b, kind, k, v)
+  }
+  val h = hash(b, start, b.len, true, log.chain)
+  putHash(b, log.chain)
+  putHash(b, h)
+  val check = crc(t, b, start, b.len)
+  b.pushLe32(check)
+  log.chain = h
+  log.seq = log.seq + 1
+  log.size = log.size + (b.len - start)
+}
+
+fun change(m: &mut Map<Bytes,Bytes>, kind: U8, k: Bytes, v: Bytes) {
+  if (kind == 1) { m.set(k, v) } else { m.remove(k) }
+}
+
+// First walk the payload without allocating. Replay the same bytes into
+// the live map only after all checks, including the batch trailer, pass.
+fun walk(m: &mut Map<Bytes,Bytes>, b: &Bytes, start: U64, tag: U8, count: U64, apply: Bool): U64? {
+  var p = Cursor(start)
+  if (count == 0 || count > b.len - start) { return null }
+  for (i in 0u64 until count) {
+    var kind = tag
+    if (tag == 3) {
+      if (p.pos >= b.len) { return null }
+      kind = b[p.pos]
+      p.pos = p.pos + 1
+      if (kind != 1 && kind != 2) { return null }
+    }
+    val nk = length(b, p) ?: return null
+    var nv = 0u64
+    if (kind == 1) { nv = length(b, p) ?: return null }
+    if (nk > b.len - p.pos || nv > b.len - p.pos - nk) { return null }
+    if (apply) {
+      val key = b.copyRange(p.pos, nk) ?: return null
+      val value = b.copyRange(p.pos + nk, nv) ?: return null
+      change(m, kind, key, value)
+    }
+    p.pos = p.pos + nk + nv
+  }
+  p.pos
+}
+
+fun replay(m: &mut Map<Bytes,Bytes>, log: &mut Log, b: &Bytes, t: &Buf<U32>): Bool {
+  val start = log.size
+  if (b.len - start < 46 || b[start] < 161 || b[start] > 163) { return false }
+  if (b.loadLe64(start + 1) != log.seq + 1) { return false }
+  val tag = b[start] - 160
+  var p = Cursor(start + 9)
+  var count = 1u64
+  if (tag == 3) { count = length(b, p) ?: return false }
+  val end = walk(m, b, p.pos, tag, count, false) ?: return false
+  if (b.len - end < 36 || readHash(b, end) != log.chain) { return false }
+  val h = hash(b, start, end, true, log.chain)
+  if (readHash(b, end + 16) != h || crc(t, b, start, end + 32) != b.loadLe32(end + 32)) { return false }
+  walk(m, b, p.pos, tag, count, true)
+  log.size = end + 36
+  log.seq = log.seq + 1
+  log.chain = h
+  true
+}
+
+partial fun recover(fs: &mut Fs, path: &Bytes, log: &mut Log, m: &mut Map<Bytes,Bytes>, t: &Buf<U32>): U8 {
+  val n = fs.size(path)
+  if (n == fsFail) { return 2u8 }
+  if (n == 0) {
+    if (fs.writeAt(log.fd, 0, header()) != 16) { return 2u8 }
+    return 0u8
+  }
+  if (n < 16) { return 1u8 }
+  var b = Bytes.zeros(n)
+  if (fs.readAt(log.fd, 0, b) != n) { return 2u8 }
+  if (b.loadLe64(0) != 0x000000014c41574du64) { return 1u8 }
+  while (log.size < n) {
+    if (!replay(m, log, b, t)) {
+      if (fs.truncate(log.fd, log.size) != 0) { return 2u8 }
+      return 0u8
+    }
+  }
+  0u8
+}
+
+fun flushLog(fs: &mut Fs, log: &Log, b: &mut Buf<U8>): Bool {
+  if (b.len == 0) { return true }
+  if (fs.writeAt(log.fd, log.size - b.len, b) != b.len) { return false }
+  b.clear()
+  true
+}
+
+partial fun compact(fs: &mut Fs, path: &Bytes, log: &mut Log, m: &Map<Bytes,Bytes>, t: &Buf<U32>): Bool {
+  var tmp = Bytes()
+  tmp.append(path)
+  tmp.append(b".compact.tmp")
+  val fd = fs.open(tmp, 1)
+  if (fd == 0) { return false }
+  var fresh = Log(fd, 0, 16, zeroHash())
+  var buf = header()
+  for ((k,v) in m) {
+    frame(fresh, buf, t, 1, k, v, 0)
+    if (buf.len >= 65536 && !flushLog(fs, fresh, buf)) { return false }
+  }
+  if (!flushLog(fs, fresh, buf) || fs.sync(fd) != 0 || fs.rename(tmp, path) != 0) { return false }
+  fs.close(log.fd)
+  log = fresh
+  true
+}
+
+fun digit(c: U8): U8 {
+  if (c >= 48 && c <= 57) { return c - 48 }
+  val lower = c | 32
+  if (lower >= 97 && lower <= 102) { return lower - 87 }
+  255u8
+}
+fun decode(s: &Bytes): Bytes? {
+  if (s.len == 1 && s[0] == 45) { return Bytes() }
+  if (s.len == 0 || s.len % 2 != 0) { return null }
+  var b = Bytes.zeros(s.len / 2)
+  for (i in 0u64 until b.len) {
+    val hi = digit(s[i * 2])
+    val lo = digit(s[i * 2 + 1])
+    if ((hi | lo) > 15) { return null }
+    b[i] = (hi << 4) | lo
+  }
+  b
+}
+fun hex(dst: &mut Buf<U8>, b: &Bytes) {
+  val digits = b"0123456789abcdef"
+  if (b.len == 0) { dst.push(45) }
+  for (i in 0u64 until b.len) {
+    val x = b[i].toU64()
+    dst.push(digits[x >> 4])
+    dst.push(digits[x & 15])
+  }
+}
+fun digestLine(dst: &mut Buf<U8>, h: Digest) {
+  var b = Bytes()
+  putHash(b, h)
+  hex(dst, b)
+  dst.push(10)
+}
+
+fun leaf(b: &mut Buf<U8>, k: &Bytes, v: &Bytes): Digest {
+  b.clear()
+  b.push(1)
+  b.pushLe32(k.len.truncU32())
+  b.append(k)
+  b.pushLe32(v.len.truncU32())
+  b.append(v)
+  hash(b, 0, b.len, false, zeroHash())
+}
+fun parent(b: &mut Buf<U8>, tree: &Buf<Digest>, start: U64, n: U64, i: U64): Digest {
+  val idx = start + 2 * i
+  b.clear()
+  b.push(2)
+  putHash(b, tree[idx])
+  putHash(b, tree[if (2 * i + 1 < n) { idx + 1 } else { idx }])
+  hash(b, 0, b.len, false, zeroHash())
+}
+
+// Levels packed consecutively, with odd siblings duplicated implicitly.
+partial fun buildTree(m: &Map<Bytes,Bytes>, tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>) {
+  if (tree.len != 0) { return }
+  keys.clear()
+  var b = Bytes()
+  for ((k,v) in m) {
+    tree.push(leaf(b, k, v))
+    keys.push(k.share())
+  }
+  var n = m.len
+  var start = 0u64
+  while (n > 1) {
+    for (i in 0u64 until (n + 1) / 2) {
+      val h = parent(b, tree, start, n, i)
+      tree.push(h)
+    }
+    start = start + n
+    n = (n + 1) / 2
+  }
+}
+partial fun position(keys: &Buf<Bytes>, k: Bytes): U64 {
+  var idx = 0u64
+  var hi = keys.len
+  while (idx < hi) {
+    val mid = (idx + hi) / 2
+    if (keys[mid] < k) { idx = mid + 1 } else { hi = mid }
+  }
+  idx
+}
+
+// An overwrite preserves every sorted index. Only its ancestors change.
+// Inserting or removing a key can shift the entire suffix, so rebuild lazily.
+partial fun updateTree(tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>, kind: U8, k: Bytes, v: &Bytes) {
+  if (tree.len == 0) { return }
+  var n = keys.len
+  var idx = position(keys, k.share())
+  val exists = idx < n && keys[idx] == k
+  if (!exists && kind == 2) { return }
+  if (!exists || kind == 2) {
+    tree.clear()
+    keys.clear()
+    return
+  }
+  var b = Bytes()
+  tree[idx] = leaf(b, k, v)
+  var start = 0u64
+  while (n > 1) {
+    idx = idx / 2
+    val h = parent(b, tree, start, n, idx)
+    start = start + n
+    tree[start + idx] = h
+    n = (n + 1) / 2
+  }
+}
+
+partial fun proof(dst: &mut Buf<U8>, tree: &Buf<Digest>, keys: &Buf<Bytes>, k: Bytes, v: &Bytes) {
+  var n = keys.len
+  var idx = position(keys, k)
+  val depth = 64u64 - clz(n - 1)
+  dst.append(b"PROOF ")
+  hex(dst, v)
+  dst.append(" $depth\n".utf8)
+  var start = 0u64
+  while (n > 1) {
+    val sib = idx ^ 1
+    dst.append(if (sib < idx) { b"L " } else { b"R " })
+    digestLine(dst, tree[start + (if (sib < n) { sib } else { idx })])
+    start = start + n
+    n = (n + 1) / 2
+    idx = idx / 2
+  }
+}
+
+fun row(dst: &mut Buf<U8>, k: &Bytes, v: &Bytes) {
+  hex(dst, k)
+  dst.push(32)
+  hex(dst, v)
+  dst.push(10)
+}
+fun scan(dst: &mut Buf<U8>, m: &Map<Bytes,Bytes>, lo: Bytes, hi: Bytes, openEnd: Bool, limit: U64) {
+  var rows = Bytes()
+  var n = 0u64
+  var upper = hi
+  if (openEnd && m.len > 0) {
+    // Appending a zero gives the immediate successor of the largest key.
+    val last = m.last()!!
+    upper = last
+    upper.push(0)
+  }
+  if (lo < upper) {
+    for ((k,v) in m.range(lo, upper)) {
+      row(rows, k, v)
+      n = n + 1
+      if (n == limit) { break }
+    }
+  }
+  dst.append("SCAN $n\n".utf8)
+  dst.append(rows)
+}
+
+fun decimal(s: &Bytes): U64? {
+  if (s.len == 0) { return null }
+  var n = 0u64
+  for (i in 0u64 until s.len) {
+    val x = digit(s[i]).toU64()
+    if (x > 9) { return null }
+    if (n <= (0xffffffffffffffffu64 - x) / 10) { n = n * 10 + x }
+    else { n = 0xffffffffffffffffu64 }
+  }
+  n
+}
+fun space(x: U8): Bool = x == 32 || (x >= 9 && x <= 13)
+partial fun token(line: &Bytes, p: &mut Cursor): Bytes {
+  while (p.pos < line.len && space(line[p.pos])) { p.pos = p.pos + 1 }
+  val start = p.pos
+  while (p.pos < line.len && !space(line[p.pos])) { p.pos = p.pos + 1 }
+  line.copyRange(start, p.pos - start) ?: Bytes()
+}
+
+data Txn(val active: Bool, val count: U64)
+fun badHex(dst: &mut Buf<U8>): U8 {
+  dst.append(b"ERR BAD_HEX\n")
+  0u8
+}
+
+// Return 0 to continue, 1 for QUIT, 2 on a storage error.
+partial fun command(line: &Bytes, dst: &mut Buf<U8>, fs: &mut Fs, path: &Bytes,
+    log: &mut Log, wal: &mut Buf<U8>, t: &Buf<U32>, m: &mut Map<Bytes,Bytes>,
+    txn: &mut Txn, ops: &mut Buf<U8>, tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>): U8 {
+  var p = Cursor(0)
+  val cmd = token(line, p)
+  if (cmd.len == 0) { return 0u8 }
+  if (cmd == b"QUIT") {
+    dst.append(b"BYE\n")
+    return 1u8
+  }
+  val n = m.len
+  if (cmd == b"COUNT") {
+    dst.append("COUNT $n\n".utf8)
+  } else if (cmd == b"STATS") {
+    val seq = log.seq
+    val size = log.size
+    dst.append("STATS $seq $n $size\n".utf8)
+  } else if (cmd == b"CHAIN_HASH") {
+    dst.append(b"CHAIN ")
+    digestLine(dst, log.chain)
+  } else if (cmd == b"STATE_HASH") {
+    buildTree(m, tree, keys)
+    dst.append(b"STATE ")
+    digestLine(dst, if (n == 0) { zeroHash() } else { tree[tree.len - 1] })
+  } else if (cmd == b"BEGIN" || cmd == b"COMPACT") {
+    if (txn.active) { dst.append(b"ERR TXN_ACTIVE\n") }
+    else if (cmd == b"BEGIN") {
+      txn.active = true
+      dst.append(b"OK\n")
+    } else {
+      if (!flushLog(fs, log, wal) || !compact(fs, path, log, m, t)) { return 2u8 }
+      val size = log.size
+      dst.append("OK $n $size\n".utf8)
+    }
+  } else if (cmd == b"COMMIT" || cmd == b"ROLLBACK") {
+    if (!txn.active) { dst.append(b"ERR NO_TXN\n") }
+    else {
+      if (cmd == b"COMMIT" && txn.count > 0) {
+        frame(log, wal, t, 3, ops, b"", txn.count)
+        walk(m, ops, 0, 3, txn.count, true)
+        tree.clear()
+        keys.clear()
+      }
+      txn = Txn(false, 0)
+      ops.clear()
+      dst.append(b"OK\n")
+    }
+  } else if (cmd == b"GET" || cmd == b"PROOF" || cmd == b"PUT" || cmd == b"DEL" || cmd == b"SCAN") {
+    val k = decode(token(line, p)) ?: return badHex(dst)
+    if (cmd == b"GET" || cmd == b"PROOF") {
+      val found = m.get(k)
+      if (found == null) { dst.append(b"NONE\n") }
+      else if (cmd == b"GET") {
+        dst.append(b"VAL ")
+        hex(dst, found)
+        dst.push(10)
+      } else {
+        buildTree(m, tree, keys)
+        proof(dst, tree, keys, k, found)
+      }
+    } else if (cmd == b"SCAN") {
+      val bound = token(line, p)
+      val openEnd = bound == b"*"
+      var hi = Bytes()
+      if (!openEnd) { hi = decode(bound) ?: return badHex(dst) }
+      val limit = decimal(token(line, p)) ?: return badHex(dst)
+      scan(dst, m, k, hi, openEnd, limit)
+    } else {
+      var v = Bytes()
+      val kind = if (cmd == b"PUT") { 1u8 } else { 2u8 }
+      if (kind == 1) { v = decode(token(line, p)) ?: return badHex(dst) }
+      if (txn.active) {
+        ops.push(kind)
+        payload(ops, kind, k, v)
+        txn.count = txn.count + 1
+      } else {
+        frame(log, wal, t, kind, k, v, 0)
+        updateTree(tree, keys, kind, k.share(), v)
+        change(m, kind, k, v)
+      }
+      dst.append(b"OK\n")
+    }
+  } else { dst.append(b"ERR UNKNOWN_CMD\n") }
+  0u8
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, inp, fs, _, _, _, args) = io
+  val path = args.bytes(0)
+  val fd = fs.open(path, 3)
+  if (fd == 0) { return 1u8 }
+  var log = Log(fd, 0, 16, zeroHash())
+  var m = Map<Bytes,Bytes>()
+  val t = crcTable()
+  val status = recover(fs, path, log, m, t)
+  if (status != 0) {
+    if (status == 1) { out.println(b"ERR CORRUPT_HEADER") }
+    fs.close(fd)
+    return 1u8
+  }
+
+  var tree = Buf<Digest>()
+  var keys = Buf<Bytes>()
+  var ops = Bytes()
+  var txn = Txn(false, 0)
+  var wal = Bytes()
+  var dst = Bytes()
+  // In.read fills its buffer before returning. On a terminal, read just
+  // one line at a time so a user can wait for the reply before typing.
+  val interactive = out.isTty()
+  var chunk = Bytes.zeros(65536)
+  var line = Bytes()
+  var result = 0u8
+  while (result == 0) {
+    var n = 0u64
+    if (interactive) {
+      while (n < chunk.len) {
+        val x = inp.readByte()
+        if (x == 256) { break }
+        chunk[n] = x.truncU8()
+        n = n + 1
+        if (x == 10) { break }
+      }
+    } else {
+      n = inp.read(chunk)
+    }
+    if (n > chunk.len) { return 1u8 }
+    if (n == 0) {
+      result = command(line, dst, fs, path, log, wal, t, m, txn, ops, tree, keys)
+      if (result == 0) { result = 1 }
+    } else {
+      for (i in 0u64 until n) {
+        if (chunk[i] == 10) {
+          result = command(line, dst, fs, path, log, wal, t, m, txn, ops, tree, keys)
+          line.clear()
+          if (result != 0) { break }
+          if (dst.len >= 65536 || wal.len >= 65536) {
+            if (!flushLog(fs, log, wal)) { return 1u8 }
+            out.write(dst)
+            dst.clear()
+          }
+        } else { line.push(chunk[i]) }
+      }
+    }
+    // Publish all frames before acknowledging them or blocking for input.
+    if (result == 2 || !flushLog(fs, log, wal)) { return 1u8 }
+    out.write(dst)
+    dst.clear()
+  }
+  fs.close(log.fd)
+  0u8
+}
