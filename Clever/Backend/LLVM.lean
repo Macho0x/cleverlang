@@ -57,7 +57,8 @@ private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : Str
   let (sig, vs) ← match kind, c.variadic.get? name with
     | .extern, some im => do pure (prototype im ++ " ", ← varArgs c im args)
     | _, _ => do pure ("", ← args.mapM (typed c))
-  let instr := s!"call {r} {sig}{fn}({", ".intercalate vs})"
+  let cc := if kind == .direct then c.cc.getD name "" else ""
+  let instr := s!"call {cc}{r} {sig}{fn}({", ".intercalate vs})"
   if kind == .direct && c.tail.contains name then
     wipe c
     if ds.isEmpty then
@@ -100,8 +101,16 @@ private def destLabel (c : Context) (name : String) : M String := do
   let some l := c.labels.lookup name | throw s!"LLVM: unknown label {name}"
   return l
 
-private def condBr (c : Context) (cond : Operand) (yes no : String) : M Unit := do
-  terminate s!"br i1 {← value c cond}, label %{yes}, label %{no}"
+private def unlikely (c : Context) (xs : List Inst) : Bool :=
+  xs.any fun
+    | .trap .. => true
+    | .call .direct _ f _ => c.coldFns.contains f
+    | _ => false
+
+private def condBr (c : Context) (cond : Operand) (yes no : String)
+    (coldYes coldNo := false) : M Unit := do
+  let hint ← if coldYes != coldNo then weights coldYes else pure ""
+  terminate s!"br i1 {← value c cond}, label %{yes}, label %{no}{hint}"
 
 /-- Recognize the checked add/sub idioms of Lower.binScheme when still
 adjacent. Keep the intermediate definitions (an optimizer may reuse them)
@@ -190,7 +199,7 @@ private partial def instructions (c : Context) (xs : List Inst) : M Unit := do
       let yes ← fresh "bb"
       let no ← fresh "bb"
       let done ← fresh "bb"
-      condBr c cond yes no
+      condBr c cond yes no (unlikely c t) (unlikely c e)
       label yes
       instructions c t
       jump done
@@ -238,11 +247,11 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   let names := f.params.map fun i => s!"%a{i}"
   let params := ", ".intercalate ((f.paramTys.zip names).map fun (t,n) => ty t ++ " " ++ n)
   let link := if external c f then (if c.bare then "hidden " else "") else "internal "
-  let attr := if f.cold then "cold noinline" else if f.noinline then "noinline"
+  let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
     else if f.alwaysInline then "alwaysinline" else ""
   let attr := if c.system then attr ++ " \"no-builtins\"" else attr
   let attr := if !c.arm && usesFma f.body then attr ++ " \"target-features\"=\"+fma\"" else attr
-  line s!"define {link}{resultTy f.results} {← target c f.name}({params}) {attr} \{"
+  line s!"define {link}{c.cc.getD f.name ""}{resultTy f.results} {← target c f.name}({params}) {attr} \{"
   line "entry:"
   modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
   if !(← runtimeBody c f names) then
@@ -257,7 +266,33 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
       if f.results.isEmpty then ret c [] else trap
   line "}\n"
 
+/-- Parallel thunks and the coroutine dispatcher escape through raw pointers.
+Their caller uses the platform ABI. cc 21 is preserve_nonecc, in numeric
+syntax so older assemblers can also read the module. An exported tail
+group needs the platform ABI throughout its cycle. -/
+private partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
+  | .par n .. => [n]
+  | .block _ b | .loop _ b => callbacks b
+  | .ite _ t e => callbacks t ++ callbacks e
+  | _ => []
+
+private def conventions (m : Flow.Module) (system : Bool) :
+    Std.HashMap String String × Std.HashSet String := Id.run do
+  let cb := Std.HashSet.ofList ("clv$dispatch" :: m.funcs.flatMap (callbacks ·.body))
+  let abi (f : Func) := f.export_.isSome || cb.contains f.name
+  let preserve := !m.funcs.any (fun f => f.musttail && abi f)
+  let mut cc := {}
+  let mut cold := {}
+  for f in m.funcs do
+    let slow := f.cold || (system && ["die", "mapPages", "unmap"].contains f.name)
+    if slow then cold := Std.HashSet.insert cold f.name
+    let conv := if abi f then "" else if f.musttail then (if preserve then "cc 21 " else "")
+      else if slow then "coldcc " else "fastcc "
+    cc := Std.HashMap.insert cc f.name conv
+  return (cc,cold)
+
 private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List String) : M Unit := do
+  let (cc,coldFns) := conventions m system
   let tag := if system then "os" else "app"
   let mut names := {}
   for (f,i) in m.funcs.zipIdx do
@@ -270,7 +305,7 @@ private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List Stri
   let mut data := {}
   for (d,i) in m.datas.zipIdx do
     let n := s!"@{tag}.d{i}"
-    line s!"{n} = private constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
+    line s!"{n} = private unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
     data := Std.HashMap.insert data d.name n
   let recs := CallGraph.recursive m
   let secretFns := Std.HashSet.ofList m.secretFns
@@ -278,7 +313,7 @@ private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List Stri
     if !bare && im.fixed.isSome then some (im.name, im) else none)
   for f in m.funcs do
     let c : Context := {
-      arm, system, names, data, globals, bare, variadic,
+      arm, system, names, data, globals, bare, variadic, cc, coldFns,
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
     try function c m f

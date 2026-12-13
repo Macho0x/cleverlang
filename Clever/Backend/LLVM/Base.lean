@@ -26,6 +26,8 @@ def symbol (name : String) : String :=
 structure Context where
   arm : Bool
   system : Bool
+  cc : Std.HashMap String String := {}
+  coldFns : Std.HashSet String := {}
   names : Std.HashMap String String
   data : Std.HashMap String String
   globals : List String := []
@@ -83,8 +85,15 @@ def intrinsic (name ret : String) (args : List (String × String)) : M String :=
   if ret == "void" then emit call; return ""
   bindVal call
 
+def weights (firstCold : Bool) : M String := do
+  let (a,b) := if firstCold then ("!0", "1, i32 2000") else ("!1", "2000, i32 1")
+  declare (a ++ " = !{!\"branch_weights\", i32 " ++ b ++ "}")
+  return ", !prof " ++ a
+
 def trap : M Unit := do
-  discard <| intrinsic "trap" "void" []
+  declare "declare void @llvm.trap()"
+  declare "define internal coldcc void @clv.trap() cold noinline noreturn nounwind {\n  call void @llvm.trap()\n  unreachable\n}"
+  emit "call coldcc void @clv.trap()"
   terminate "unreachable"
 
 def lookup (c : Context) (i : LocalId) : M Local := do

@@ -130,7 +130,7 @@ def stackCheck (arm : Bool) : M Unit := do
   let limit ← bindVal s!"getelementptr i8, ptr {← tls arm}, i64 32"
   let low ← bindVal s!"load ptr, ptr {limit}, align 8"
   let ok ← bindVal s!"icmp uge ptr {frame}, {low}"
-  terminate s!"br i1 {ok}, label %body, label %overflow"
+  terminate s!"br i1 {ok}, label %body, label %overflow{← weights false}"
   label "overflow"
   trap
   label "body"
