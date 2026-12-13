@@ -111,6 +111,14 @@ abbrev ExternFn := String → List Val → ByteArray → Except String (Outcome 
 def noHost : ExternFn := fun n _ _ =>
   .error s!"Interp: call of extern `{n}` (no host function provided)"
 
+/-- A directory entry which can be listed but whose contents the interpreter
+must never open (a link, special file, or inaccessible file/directory). -/
+structure OpaqueEntry where
+  path : String
+  kind : Nat
+  size : Nat
+  deriving Inhabited
+
 /-- The world a run of `main` sees (SPEC-v3 §4.4, §4.9): the standard input, and the seeds
 of the deterministic clock and randomness (`clever run --clock T --seed S`). The members of
 the standard capabilities are the interpreter's host functions over it (`ioCall`). -/
@@ -120,6 +128,10 @@ structure World where
   seed  : Nat := 0
   /-- The program's arguments (`Io.args`). -/
   args  : Array ByteArray := #[]
+  /-- Online logical processors, fixed for this run. -/
+  cpus : Nat := 1
+  opaqueEntries : Array OpaqueEntry := #[]
+  links : Array (String × Nat) := #[]
   /-- The files and directories under the run's root (`clever run --root DIR` loads them;
   without it the file system starts empty), by relative path (`a/b.txt`). -/
   files : Array (String × ByteArray) := #[]
@@ -148,6 +160,15 @@ inductive NetH where
   | udp (port : Nat)
   deriving Inhabited
 
+/-- A scan belongs to the opening view. Closing only requires its identity,
+but every operation that uses the directory requires a live view. -/
+structure ScanHandle where
+  view : Nat
+  path : String
+  pos : Nat := 0
+  done : Bool := false
+  deriving Inhabited
+
 /-- What the standard capabilities changed in the world during a run: the file system (from
 the world's, on the first file operation), the open files and directories, the network. -/
 structure WState where
@@ -158,9 +179,8 @@ structure WState where
   dirH   : Array (Option String) := #[some ""]
   /-- File handle `k + 1` ↦ (path, position, mode), `none` once closed. -/
   fileH  : Array (Option (String × Nat × Nat)) := #[]
-  /-- Listing `k + 1` (`Fs.scanOpen`) ↦ (the folder's path, how many of its entries were
-  read), `none` once closed. -/
-  scanH  : Array (Option (String × Nat)) := #[]
+  /-- Listing `k + 1` (`Fs.scanOpen`), `none` once closed. -/
+  scanH : Array (Option ScanHandle) := #[]
   /-- Mapping `k + 1` ↦ (path, contents) (`Fs.withMappedFile`), `none` once released; the path
   is `""` once the file has no name any more. -/
   mapH   : Array (Option (String × ByteArray)) := #[]
@@ -1083,6 +1103,38 @@ def netEscape (bs : ByteArray) : String :=
       let hex := "0123456789abcdef".toList
       ((acc ++ "\\x").push hex[b.toNat / 16]!).push hex[b.toNat % 16]!) ""
 
+/-- The model uses the portable layout. Keep whole records together, and
+distinguish the legacy zero-length EOF from the new final-batch flag. -/
+private def scanBatch (w : World) (ws : WState) (scan : ScanHandle)
+    (m : Nat) (slim withSize withTime : Bool) : ByteArray × ScanHandle := Id.run do
+  if scan.done then return (.empty, scan)
+  let mut entries : Array (String × Nat × Nat × Nat) := #[]
+  for p in ws.dirs, i in [:ws.dirs.size] do
+    if !p.isEmpty && fsParent p == scan.path then entries := entries.push (p, 2, 0, i + 1)
+  for (p, b) in ws.files, i in [:ws.files.size] do
+    if fsParent p == scan.path then entries := entries.push (p, 1, b.size, ws.dirs.size + i + 1)
+  for e in w.opaqueEntries, i in [:w.opaqueEntries.size] do
+    if fsParent e.path == scan.path then
+      entries := entries.push (e.path, e.kind, e.size, ws.dirs.size + ws.files.size + i + 1)
+  entries := entries.qsort fun a b => a.1 < b.1
+  let mut out := ByteArray.empty
+  let mut k := scan.pos
+  for (q, kind, len, ino) in entries[scan.pos:] do
+    let nm := (if scan.path.isEmpty then q else (q.drop (scan.path.length + 1)).toString).toUTF8
+    if nm.size > 65535 || out.size + (if slim then 11 else 43) + nm.size > m then break
+    out := out.push kind.toUInt8 ++ (le64Bytes nm.size).extract 0 2
+    if slim then
+      out := out ++ le64Bytes (if withSize && kind == 1 then len else 0)
+    else
+      let mt := if withTime then ((ws.mtimes.find? (·.1 == q)).map (·.2)).getD (w.clock % 2 ^ 64) else 0
+      let links := ((w.links.find? (·.1 == q)).map (·.2)).getD 1
+      -- As in scanRead, the in-memory device is 1 and files occupy their length.
+      out := out ++ (le64Bytes links).extract 0 4 ++ (le64Bytes 1).extract 0 4 ++
+        le64Bytes len ++ le64Bytes len ++ le64Bytes ino ++ le64Bytes mt
+    out := out ++ nm
+    k := k + 1
+  return (out, { scan with pos := k, done := k >= entries.size })
+
 /-- The file system of the interpreter (SPEC-v3 §4.4): the members of `Fs` over the files
 and directories of `WState`, loaded from the world at the first operation. Each member
 receives the address of its `FsAt {dir, ro, ops}` and counts the operation. -/
@@ -1103,6 +1155,20 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
   let base? : Option String := (ws.dirH[dir]?).join
   let isDir (ws : WState) (p : String) : Bool := p.isEmpty || ws.dirs.contains p
   let fileAt (ws : WState) (p : String) : Option ByteArray := (ws.files.find? (·.1 == p)).map (·.2)
+  let extra (p : String) := w.opaqueEntries.find? (·.path == p)
+  let scanAt (h : Nat) : Option ScanHandle := do
+    guard (h != 0)
+    let s ← (ws.scanH[h - 1]?).join
+    guard (s.view == dir)
+    return s
+  let scanPath (h : Nat) (raw : ByteArray) (dot : Bool) : Option String := do
+    let base ← base?
+    let b ← if h == 0 then some base else (scanAt h).map (·.path)
+    if dot && raw.toList == [46] then return b
+    guard (raw.size <= 1023 && !raw.toList.contains 47)
+    fsJoin b raw
+  let emptyDir (p : String) := !ws.files.any (fsParent ·.1 == p) &&
+    !ws.dirs.any (fsParent · == p) && !w.opaqueEntries.any (fsParent ·.path == p)
   let touch (ws : WState) (p : String) : WState :=
     { ws with mtimes := (ws.mtimes.filter (·.1 != p)).push (p, w.clock % 2 ^ 64) }
   let setFile (ws : WState) (p : String) (b : ByteArray) : WState :=
@@ -1120,7 +1186,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
   match name, rest with
   | "clever_fs_open", [.ptr x, .bv _ n, .bv _ mode] =>
     let some p ← path x n | ret M ws 0
-    if isDir ws p then return ← ret M ws 0
+    if isDir ws p || (extra p).isSome then return ← ret M ws 0
     -- a mapped file is not opened for writing (SPEC-v3 §4.13)
     if mode != 0 && mapped p then return ← ret M ws 0
     match mode, fileAt ws p with
@@ -1176,7 +1242,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     ret M ws (if ws.dirs.contains p then 1 else 0)
   | "clever_fs_mkdir", [.ptr x, .bv _ n] =>
     let some p ← path x n | ret M ws fsFail
-    if ro || isDir ws p || (fileAt ws p).isSome || !isDir ws (fsParent p) then ret M ws fsFail
+    if ro || isDir ws p || (extra p).isSome || (fileAt ws p).isSome || !isDir ws (fsParent p) then ret M ws fsFail
     else ret M { ws with dirs := ws.dirs.push p } 0
   | "clever_fs_remove", [.ptr x, .bv _ n] =>
     let some p ← path x n | ret M ws fsFail
@@ -1184,7 +1250,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     if (fileAt ws p).isSome then
       ret M { ws with files := ws.files.filter (·.1 != p)
                       mapH := ws.mapH.map (·.map fun (r, c) => (if r == p then "" else r, c)) } 0
-    else if ws.dirs.contains p && !ws.files.any (fsParent ·.1 == p) && !ws.dirs.any (fsParent · == p) then
+    else if ws.dirs.contains p && emptyDir p then
       ret M { ws with dirs := ws.dirs.filter (· != p) } 0
     else ret M ws fsFail
   | "clever_fs_entry", [.ptr x, .bv _ n, .bv _ k, .ptr y, .bv _ m] =>
@@ -1193,7 +1259,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     let p? ← if raw.toList == [46] then pure base? else path x n
     let some p := p? | ret M ws fsFail
     if !isDir ws p then return ← ret M ws fsFail
-    let names := ((ws.files.map (·.1)) ++ ws.dirs).filter (fsParent · == p) |>.map fun q =>
+    let names := ((ws.files.map (·.1)) ++ ws.dirs ++ w.opaqueEntries.map (·.path)).filter (fsParent · == p) |>.map fun q =>
       if p.isEmpty then q else (q.drop (p.length + 1)).toString
     let sorted := names.qsort (fun a b => compareOfLessAndEq a.toUTF8.toList b.toUTF8.toList == .lt)
     match sorted[k]? with
@@ -1202,20 +1268,22 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
       let bs := nm.toUTF8
       let M ← wr M y (bs.extract 0 (min m bs.size))
       ret M ws bs.size
-  -- `Fs.stat`: the tree has files (mode 0o644) and directories (0o755, size 0), no links
+  -- `Fs.stat`: include the link itself, without resolving its target.
   | "clever_fs_stat", [.ptr x, .bv _ n, .ptr y, .bv _ m] =>
     let raw ← rd x n
     let p? ← if raw.toList == [46] then pure base? else path x n
     let some p := p? | ret M ws fsFail
     let (kind, size, mode) ← match fileAt ws p with
       | some c => pure (1, c.size, 0o644)
-      | none => if isDir ws p then pure (2, 0, 0o755) else return ← ret M ws fsFail
+      | none =>
+        if let some e := extra p then pure (e.kind, e.size, if e.kind == 3 then 0o777 else 0)
+        else if isDir ws p then pure (2, 0, 0o755) else return ← ret M ws fsFail
     let t := ((ws.mtimes.find? (·.1 == p)).map (·.2)).getD (w.clock % 2 ^ 64)
     let r := (ByteArray.empty.push kind.toUInt8 |>.push 0 |>.push 0 |>.push 0) ++
       (le64Bytes mode).extract 0 4 ++ le64Bytes size ++ le64Bytes t
     let M ← wr M y (r.extract 0 (min m r.size))
     ret M ws r.size
-  -- `Fs.readLink`: the tree has no symbolic links
+  -- The model stores no link targets.
   | "clever_fs_read_link", [.ptr _, .bv _ _, .ptr _, .bv _ _] => ret M ws fsFail
   | "clever_fs_open_dir", [.ptr x, .bv _ n] =>
     let some p ← path x n | ret M ws fsFail
@@ -1225,79 +1293,53 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
   | "clever_fs_close_dir", [] =>
     if dir != 0 && base?.isSome then ret M { ws with dirH := ws.dirH.set! dir none } 0
     else ret M ws fsFail
-  -- listings (`Fs.scanOpen`/`scanRead`/`scanClose`): the entries in name order, each a record
-  -- kind u8 (1 file, 2 folder), name length u16, links u32 (1), device u32 (1), allocated
-  -- bytes u64 (the length), length u64, inode u64 (1 + the path's place in the world), mtime
-  -- u64, the name; as many whole records as fit in one read
   | "clever_fs_scan_open", [.bv _ h, .ptr x, .bv _ n] =>
-    let raw ← rd x n
-    let base : Option String := if h == 0 then base? else ((ws.scanH[h - 1]?).join).map (·.1)
-    let some b := base | ret M ws fsFail
-    let p? : Option String :=
-      if raw.toList == [46] then some b else if raw.toList.contains 47 then none else fsJoin b raw
-    let some p := p? | ret M ws fsFail
+    let some p := scanPath h (← rd x n) true | ret M ws fsFail
     if !isDir ws p then return ← ret M ws fsFail
-    ret M { ws with scanH := ws.scanH.push (some (p, 0)) } (ws.scanH.size + 1)
-  | "clever_fs_scan_read", [.bv _ h, .ptr x, .bv _ m] =>
-    if h == 0 then return ← ret M ws fsFail
-    match (ws.scanH[h - 1]?).join with
-    | some (p, pos) =>
-      let names := (((ws.files.map (·.1)) ++ ws.dirs).filter (fun q => fsParent q == p && !q.isEmpty)).qsort
-        (fun a b => compareOfLessAndEq a.toUTF8.toList b.toUTF8.toList == .lt)
-      let all := ws.dirs ++ ws.files.map (·.1)
-      let mut out := ByteArray.empty
-      let mut k := pos
-      let mut full := false
-      for q in names.extract pos names.size do
-        if !full then
-          let nm := (if p.isEmpty then q else (q.drop (p.length + 1)).toString).toUTF8
-          let dir := ws.dirs.contains q
-          let len := if dir then 0 else ((fileAt ws q).map (·.size)).getD 0
-          let ino := 1 + (all.findIdx? (· == q)).getD all.size
-          let mt := ((ws.mtimes.find? (·.1 == q)).map (·.2)).getD (w.clock % 2 ^ 64)
-          let r := (ByteArray.empty.push (if dir then 2 else 1)) ++ (le64Bytes nm.size).extract 0 2 ++
-            (le64Bytes 1).extract 0 4 ++ (le64Bytes 1).extract 0 4 ++ le64Bytes len ++ le64Bytes len ++
-            le64Bytes ino ++ le64Bytes mt ++ nm
-          if out.size + r.size > m then full := true
-          else
-            out := out ++ r
-            k := k + 1
-      if out.isEmpty && k < names.size then return ← ret M ws fsFail
-      let M ← wr M x out
-      ret M { ws with scanH := ws.scanH.set! (h - 1) (some (p, k)) } out.size
-    | none => ret M ws fsFail
+    ret M { ws with scanH := ws.scanH.push (some { view := dir, path := p }) } (ws.scanH.size + 1)
+  | "clever_fs_scan_read", [.bv _ h, .ptr x, .bv _ m]
+  | "clever_fs_scan_read_names", [.bv _ h, .ptr x, .bv _ m]
+  | "clever_fs_scan_read_full", [.bv _ h, .ptr x, .bv _ m, .bv _ _]
+  | "clever_fs_scan_read_slim", [.bv _ h, .ptr x, .bv _ m, .bv _ _] =>
+    if m < 4096 || base?.isNone then return ← ret M ws fsFail
+    let some scan := scanAt h | ret M ws fsFail
+    let legacy := name == "clever_fs_scan_read"
+    let slim := !legacy && name != "clever_fs_scan_read_full"
+    let flag := match rest with
+      | [_, _, _, .bv _ mode] => mode != 0
+      | _ => false
+    let (out, next) := scanBatch w ws scan m slim flag (legacy || flag)
+    if out.isEmpty && !next.done then return ← ret M ws fsFail
+    let M ← wr M x out
+    let eof := if next.done && !legacy then 2 ^ 62 else 0
+    ret M { ws with scanH := ws.scanH.set! (h - 1) (some next) } (out.size + eof)
   | "clever_fs_scan_close", [.bv _ h] =>
-    if h ≥ 1 && ((ws.scanH[h - 1]?).join).isSome then
+    if (scanAt h).isSome then
       ret M { ws with scanH := ws.scanH.set! (h - 1) none } 0
     else ret M ws fsFail
   | "clever_fs_scan_unlink", [.bv _ h, .ptr x, .bv _ n, .bv _ dir] =>
     if ro || dir > 1 then return ← ret M ws fsFail
-    let raw ← rd x n
-    if raw.toList.contains 47 then return ← ret M ws fsFail
-    let base : Option String := if h == 0 then base? else ((ws.scanH[h - 1]?).join).map (·.1)
-    let some b := base | ret M ws fsFail
-    let some q := fsJoin b raw | ret M ws fsFail
+    let some q := scanPath h (← rd x n) false | ret M ws fsFail
     if dir == 1 then
-      if ws.dirs.contains q && !ws.files.any (fsParent ·.1 == q) && !ws.dirs.any (fsParent · == q) then
+      if ws.dirs.contains q && emptyDir q then
         ret M { ws with dirs := ws.dirs.filter (· != q) } 0
       else ret M ws fsFail
     else if (fileAt ws q).isSome then
       ret M { ws with files := ws.files.filter (·.1 != q)
                       mapH := ws.mapH.map (·.map fun (r, c) => (if r == q then "" else r, c)) } 0
     else ret M ws fsFail
-  -- `Fs.scanOpenFile`: the file `name` (one component) in the folder of scan `h` (0: the
-  -- view's) opened to read, as `open` with mode 0; fsFail - 2 when there is no such entry
-  -- (the world has no links, and no limit on open files)
-  | "clever_fs_scan_open_file", [.bv _ h, .ptr x, .bv _ n] =>
-    let raw ← rd x n
-    if raw.toList.contains 47 then return ← ret M ws fsFail
-    let base : Option String := if h == 0 then base? else ((ws.scanH[h - 1]?).join).map (·.1)
-    let some b := base | ret M ws fsFail
-    let some q := fsJoin b raw | ret M ws fsFail
-    if (fileAt ws q).isSome then
-      ret M { ws with fileH := ws.fileH.push (some (q, 0, 0)) } (ws.fileH.size + 1)
-    else if isDir ws q then ret M ws fsFail
-    else ret M ws (fsFail - 2)
+  | "clever_fs_scan_open_file", [.bv _ h, .ptr x, .bv _ n]
+  | "clever_fs_scan_read_file", [.bv _ h, .ptr x, .bv _ n, .ptr _, .bv _ _] =>
+    let some q := scanPath h (← rd x n) false | ret M ws fsFail
+    let fused := name == "clever_fs_scan_read_file"
+    if let some e := extra q then
+      return ← ret M ws (if e.kind == 3 || (fused && e.kind == 2) then fsFail - 3 else fsFail)
+    if isDir ws q then return ← ret M ws (if fused then fsFail - 3 else fsFail)
+    let some b := fileAt ws q | ret M ws (fsFail - 2)
+    if let [_, _, _, .ptr y, .bv _ m] := rest then
+      let bs := b.extract 0 (min b.size m)
+      ret (← wr M y bs) ws bs.size
+    else ret M { ws with fileH := ws.fileH.push (some (q, 0, 0)) } (ws.fileH.size + 1)
   -- `Fs.moveTo`: the entry `from` of this view into the folder of the view at `t` as `name`;
   -- one device, so never fsFail - 2
   | "clever_fs_move_to", [.ptr x, .bv _ n, .ptr t, .ptr y, .bv _ m] =>
@@ -1309,9 +1351,9 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     let some tb := (ws.dirH[le64 tst 0]?).join | ret M ws fsFail
     let some q := fsJoin tb raw | ret M ws fsFail
     let some p ← path x n | ret M ws fsFail
-    if (fileAt ws q).isSome || isDir ws q then return ← ret M ws (fsFail - 1)
+    if (fileAt ws q).isSome || (extra q).isSome || isDir ws q then return ← ret M ws (fsFail - 1)
     if (fileAt ws p).isNone && !ws.dirs.contains p then return ← ret M ws fsFail
-    if q.startsWith (p ++ "/") then return ← ret M ws fsFail
+    if q.startsWith (p ++ "/") || w.opaqueEntries.any (·.path.startsWith (p ++ "/")) then return ← ret M ws fsFail
     let mv (r : String) : String :=
       if r == p then q else if r.startsWith (p ++ "/") then q ++ (r.drop p.length).toString else r
     let ws := { ws with files := ws.files.map fun (r, c) => (mv r, c)
@@ -1319,7 +1361,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
                         mtimes := ws.mtimes.map fun (r, v) => (mv r, v)
                         fileH := ws.fileH.map fun e => e.map fun (r, pos, md) => (mv r, pos, md)
                         mapH := ws.mapH.map (·.map fun (r, c) => (mv r, c))
-                        scanH := ws.scanH.map (·.map fun (r, k) => (mv r, k)) }
+                        scanH := ws.scanH.map (·.map fun s => { s with path := mv s.path }) }
     ret M ws 0
   | "clever_fs_read_at", [.bv _ h, .bv _ off, .ptr x, .bv _ n] =>
     match handle h with
@@ -1361,7 +1403,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     let some p ← path x n | ret M ws fsFail
     let some q ← path y m | ret M ws fsFail
     let some c := fileAt ws p | ret M ws fsFail
-    if ro || isDir ws q || !isDir ws (fsParent q) then return ← ret M ws fsFail
+    if ro || isDir ws q || (extra q).isSome || !isDir ws (fsParent q) then return ← ret M ws fsFail
     if p == q then return ← ret M ws 0
     let t := ((ws.mtimes.find? (·.1 == p)).map (·.2)).getD 0
     let ws := { ws with files := (ws.files.filter fun (r, _) => r != p && r != q).push (q, c)
@@ -1727,6 +1769,7 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   -- the interpreter's output and input are not terminals (the model's `OutLog.term`, `InPos.raw`)
   | "clever_io_term", [.ptr _] => some (pure (.returned [.bv .w64 0], M))
   | "clever_io_raw", [.ptr _, .bv _ _] => some (pure (.returned [.bv .w64 fsFail], M))
+  | "ioCpuCount", [] => some (pure (.returned [.bv .w64 (max 1 w.cpus)], M))
   | "ioArgCount", [] => some (pure (.returned [.bv .w64 w.args.size], M))
   | "ioArgLen", [.bv _ i] => some (pure (.returned [.bv .w64 ((w.args[i]?).map (·.size) |>.getD 0)], M))
   | "ioArgByte", [.bv _ i, .bv _ k] =>

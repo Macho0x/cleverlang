@@ -270,6 +270,20 @@ fun FsAt.entry(&mut this, path: &Bytes, k: U64, name: &mut Bytes): U64 = this.an
 fun FsAt.openDir(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.scanOpen(&mut this, h: U64, name: &Bytes): U64 = this.answer()
 fun FsAt.scanRead(&mut this, h: U64, buf: &mut Bytes): U64 = this.answerInto(buf)
+// The high bits encode errors, the layout and EOF, never bytes to copy.
+fun FsAt.scanAnswer(&mut this, buf: &mut Bytes): U64 {
+  val r = ioFsAnswer(this.stream, this.ops)
+  val n = if (r >> 63 != 0u64) { 0u64 } else { r & 0x1fffffffffffffffu64 }
+  for (k in 0u64 until buf.len) {
+    if (k < n) { buf[k] = ioFsByte(this.stream, this.ops, k).truncU8() }
+  }
+  this = FsAt(this.dir, this.ro, this.ops + 1, this.stream)
+  r
+}
+fun FsAt.scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 = this.scanAnswer(buf)
+fun FsAt.scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 = this.scanAnswer(buf)
+fun FsAt.scanReadNames(&mut this, h: U64, buf: &mut Bytes): U64 = this.scanAnswer(buf)
+fun FsAt.scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 = this.scanAnswer(buf)
 fun FsAt.scanClose(&mut this, h: U64): U64 = this.answer()
 fun FsAt.scanUnlink(&mut this, h: U64, name: &Bytes, dir: U64): U64 = this.answer()
 fun FsAt.scanOpenFile(&mut this, h: U64, name: &Bytes): U64 = this.answer()
@@ -342,6 +356,19 @@ cap class Fs models FsAt {
   // allocated bytes u64, length u64, inode u64, mtime ns u64, the name. How many bytes, 0 at
   // the end, fsFail on failure.
   extern fun scanRead(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read"
+  // As scanRead, with bit 62 set at EOF (the final batch may contain records).
+  // withMtime = 0 leaves the timestamp field zero. Check bit 63 for errors first.
+  extern fun scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 = "clever_fs_scan_read_full"
+  // Same flags as scanReadFull. Each name follows kind u8, length u16 and
+  // size u64 (zero unless withSize != 0 and the entry is a regular file).
+  extern fun scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 = "clever_fs_scan_read_slim"
+  // Read names and types without fetching file sizes. Pass a buffer of at least
+  // 4096 bytes. Check fsFail first. Bit 62 signals EOF, bit 61 selects the native
+  // layout for scanNameEntry, and the low 61 bits give the initialized byte count.
+  extern fun scanReadNames(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read_names"
+  // Read up to buf.len bytes of one regular file, starting at byte zero.
+  // As scanOpenFile, but directories also return fsFail - 3. No handle escapes.
+  extern fun scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 = "clever_fs_scan_read_file"
   extern fun scanClose(&mut this, h: U64): U64 = "clever_fs_scan_close"
   // the entry `name` in the directory of scan handle `h` (0: the view's own directory) removed:
   // a directory (empty) when `dir` is 1, else anything but a directory (a symbolic link
@@ -778,6 +805,7 @@ suspend fun Net.sendAllAsync(&mut this, c: U64, src: &Bytes): U64 {
 
 // the run's arguments: how many, the length of the `i`-th and its byte `k`
 pure extern fun ioArgCount(): U64
+pure extern fun ioCpuCount(): U64
 pure extern fun ioArgLen(i: U64): U64
 pure extern fun ioArgByte(i: U64, k: U64): U64
 
@@ -790,6 +818,8 @@ pure extern fun ioEnvByte(name: &Bytes, k: U64): U64
 data Args(val unused: U64)
 
 fun Args.len(&this): U64 = ioArgCount()
+// online logical CPU count (POSIX sysconf(_SC_NPROCESSORS_ONLN), >= 1)
+fun Args.cpus(&this): U64 = ioCpuCount()
 // the `i`-th argument's bytes (empty past the last)
 fun Args.bytes(&this, i: U64): Bytes {
   var b = Bytes()
@@ -816,3 +846,31 @@ fun Args.env(&this, name: &Bytes): Bytes? {
 // what `main` receives
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
+
+// Decode a borrowed entry from Fs.scanReadNames. Only offsets escape the borrow.
+// Pass the byte count without flags as end. Darwin stores an aligned record length
+// and a trailing NUL; the portable format packs each name directly after its header.
+// (next, kind, name offset, name length). next = 0 rejects an invalid record.
+// kind = 0 skips deleted entries and dot directories. The view expires on refill.
+fun scanNameEntry(m: &Bytes, k: U64, end: U64, native: Bool): (U64, U8, U64, U64) {
+  if (end > m.len || k >= end) { return (0u64, 0u8, 0u64, 0u64) }
+  val left = end - k
+  if (native) {
+    if (left < 22u64) { return (0u64, 0u8, 0u64, 0u64) }
+    val rec = m[k + 16u64].toU64() | (m[k + 17u64].toU64() << 8)
+    val n = m[k + 18u64].toU64() | (m[k + 19u64].toU64() << 8)
+    val kind = m[k + 20u64]
+    if (rec > left || rec < 22u64 + n || (rec & 3u64) != 0u64 || kind > 4u8 || (kind == 0u8) != (n == 0u64) ||
+        m[k + 21u64 + n] != 0u8) {
+      return (0u64, 0u8, 0u64, 0u64)
+    }
+    return (k + rec, kind, k + 21u64, n)
+  }
+  if (left < 11u64) { return (0u64, 0u8, 0u64, 0u64) }
+  val n = m[k + 1u64].toU64() | (m[k + 2u64].toU64() << 8)
+  val kind = m[k]
+  if (n == 0u64 || n > left - 11u64 || kind == 0u8 || kind > 4u8) {
+    return (0u64, 0u8, 0u64, 0u64)
+  }
+  (k + 11u64 + n, kind, k + 11u64, n)
+}

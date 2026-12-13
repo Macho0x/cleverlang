@@ -2,6 +2,8 @@
 // time: compiled by `clever c` with tests/std/textcheck.c (tests/std/run.sh runs a sample;
 // `textcheck all` the exhaustive F32 and digit sweeps). Each export returns the number of
 // inputs on which the two disagree.
+import std.base64.{base64Encode, base64Canonical}
+import std.json.{jsonNumTextAsRef}
 import std.math.*
 import std.strings.*
 

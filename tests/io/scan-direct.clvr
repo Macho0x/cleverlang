@@ -1,0 +1,140 @@
+// Differential probe. Compare decoded data since order, record layout, batch
+// boundaries and filesystem identities are host-specific.
+
+fun rejects(b: &Bytes, at: U64, end: U64, native: Bool): Bool {
+  val (next, kind, off, len) = scanNameEntry(b, at, end, native)
+  next == 0u64 && kind == 0u8 && off == 0u64 && len == 0u64
+}
+
+fun malformed(bad: U64): Bool {
+  var b = Bytes.zeros(32)
+  if (!rejects(b, bad, 32, false) || !rejects(b, 0, 33, true) ||
+      !rejects(b, 0, 21, true) || !rejects(b, 0, 10, false)) { return false }
+  b[0] = 1u8
+  if (!rejects(b, 0, 11, false)) { return false }
+  b[1] = 22u8
+  if (!rejects(b, 0, 32, false)) { return false }
+  b[1] = 1u8
+  b[0] = 5u8
+  if (!rejects(b, 0, 32, false)) { return false }
+  b[16] = 32u8
+  b[18] = 1u8
+  b[21] = 97u8
+  if (!rejects(b, 0, 32, true)) { return false }
+  b[20] = 1u8
+  b[22] = 1u8
+  if (!rejects(b, 0, 32, true)) { return false }
+  b[22] = 0u8
+  if (!rejects(b, 0, 31, true)) { return false }
+  val (next, kind, off, len) = scanNameEntry(b, 0, 32, true)
+  if (next != 32u64 || kind != 1u8 || off != 21u64 || len != 1u64) { return false }
+  b[16] = 31u8
+  if (!rejects(b, 0, 32, true)) { return false }
+  b[16] = 0u8
+  rejects(b, 0, 32, true)
+}
+
+// 0 names, 1 slim without sizes, 2 slim with sizes, 3 full without
+// timestamps, 4 full with timestamps.
+fun project(fs: &mut Fs, mode: U64, buf: &mut Bytes, out: &mut Out): Bool {
+  val h = fs.scanOpen(0u64, b"data")
+  if (h >> 63 != 0u64) { return false }
+  var files = 0u64
+  var links = 0u64
+  var dirs = 0u64
+  var size = 0u64
+  var mt = 0u64
+  var bytes = 0u64
+  var done = false
+  for (batch in 0u64 until 1000u64) {
+    val r = if (mode == 0u64) { fs.scanReadNames(h, buf) }
+            else if (mode <= 2u64) { fs.scanReadSlim(h, buf, mode -% 1u64) }
+            else { fs.scanReadFull(h, buf, mode -% 3u64) }
+    if (r >> 63 != 0u64) { return false }
+    val n = r & 0x1fffffffffffffffu64
+    if (n > buf.len) { return false }
+    val native = (r & 0x2000000000000000u64) != 0u64
+    var k = 0u64
+    while (k < n) decreases (n - k) {
+      var kind = 0u8
+      var off = 0u64
+      var len = 0u64
+      var next = 0u64
+      if (mode >= 3u64) {
+        if (n - k < 43u64) { return false }
+        kind = buf[k]
+        len = buf[k + 1u64].toU64() | (buf[k + 2u64].toU64() << 8)
+        off = k + 43u64
+        if (len == 0u64 || len > n - off) { return false }
+        next = off + len
+        if (kind == 1u8) {
+          if (buf.loadLe64(k + 27u64) == 0u64) { return false }
+          size = size +% buf.loadLe64(k + 19u64)
+          mt = mt +% buf.loadLe64(k + 35u64)
+        }
+      } else {
+        val (after, t, start, l) = scanNameEntry(buf, k, n, native)
+        next = after
+        kind = t
+        off = start
+        len = l
+        if (mode != 0u64) {
+          if (n - k < 11u64) { return false }
+          size = size +% buf.loadLe64(k + 3u64)
+        }
+      }
+      if (next <= k || next > n || off > next || len > next - off) { return false }
+      if (kind == 1u8) { files = files +% 1u64 }
+      if (kind == 2u8) { dirs = dirs +% 1u64 }
+      if (kind == 3u8) { links = links +% 1u64 }
+      if (len != 0u64) { bytes = bytes +% len +% buf[off].toU64() }
+      k = next
+    }
+    if ((r & 0x4000000000000000u64) != 0u64) {
+      done = true
+      break
+    }
+  }
+  if (fs.scanReadFull(h, buf, 0u64) != 0x4000000000000000u64 || fs.scanClose(h) != 0u64) { return false }
+  if (fs.scanReadNames(h, buf) != fsFail) { return false }
+  out.printU64(bytes)
+  out.printU64(size)
+  out.printU64(mt)
+  val expected = if (mode >= 2u64) { 1547u64 } else { 0u64 }
+  done && files == 514u64 && dirs == 1u64 && links == 2u64 && size == expected &&
+    ((mt == 0u64) == (mode != 4u64))
+}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs0, clock, rng, net, args) = io
+  val (a, b) = fs0.split()
+  var fs = a.readOnly()
+  var other = b.under(b"empty")
+  if (!malformed(fsFail -% args.len()) || args.cpus() == 0u64) { return 11u8 }
+  out.printU64(args.cpus())
+  var buf = Bytes.zeros(4096)
+  for (mode in 0u64 until 5u64) {
+    if (!project(fs, mode, buf, out)) { return 12u8 }
+  }
+  val h = fs.scanOpen(0u64, b"data")
+  var small = Bytes.zeros(4)
+  if (fs.scanReadFull(h, small, 1u64) != fsFail || fs.scanReadSlim(h, small, 0u64) != fsFail ||
+      fs.scanReadNames(h, small) != fsFail) { return 13u8 }
+  if (other.scanReadNames(h, buf) != fsFail || other.scanReadFile(h, b"other", small) != fsFail ||
+      other.scanClose(h) != fsFail) { return 14u8 }
+  if (fs.scanReadFile(h, b"other", small) != 4u64 || small != b"excl") { return 15u8 }
+  out.println(small)
+  if (fs.scanReadFile(h, b"missing", small) != fsFail - 2u64 ||
+      fs.scanReadFile(h, b"adir", small) != fsFail - 3u64 ||
+      fs.scanReadFile(h, b"alink", small) != fsFail - 3u64 ||
+      fs.scanReadFile(h, b"broken", small) != fsFail - 3u64 ||
+      fs.scanReadFile(h, b"../outside", small) != fsFail ||
+      fs.scanReadFile(h, b"adir/b", small) != fsFail) { return 16u8 }
+  if (fs.scanClose(h) != 0u64 || fs.scanReadFile(h, b"other", small) != fsFail) { return 17u8 }
+  if (fs.scanReadFile(0u64, b"big", small) != 4u64 || small != b"1234") { return 18u8 }
+  out.println(small)
+  if (fs.scanOpen(0u64, b"escape") != fsFail ||
+      fs.scanReadFile(0u64, b"escape", small) != fsFail - 3u64 ||
+      fs.scanReadFile(0u64, b"escape/secret", small) != fsFail) { return 19u8 }
+  0u8
+}

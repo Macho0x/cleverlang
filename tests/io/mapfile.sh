@@ -77,7 +77,7 @@ print("small.txt", digest(rd("small.txt")))
 # the mid file's length, 1 for the missing file, 2 for the directory
 print("reopened", len(mid) + 3)
 PY
-"$CLEVER" c tests/io/mapfile.clvr --exe -o "$OUT/mapfile"
+"$CLEVER" c tests/io/mapfile.clvr --exe --keep-c -o "$OUT/mapfile"
 "$CLEVER" wasm tests/io/mapfile.clvr -o "$OUT/mapfile.wasm"
 grep -q 'extern uint8_t \* clever_fs_map_view' "$OUT/mapfile.c" || fail "the native program does not map"
 RT=(); [ -f runtime/clever_rt.c ] && RT=(runtime/clever_rt.c)
