@@ -172,7 +172,11 @@ def withReport (argv : List String) (k : List String → IO UInt32) : IO UInt32 
   let some path := path
     | IO.eprintln "clever: --trust-report needs a path"; return 2
   let route ← match (parseOpts rest).1.head? with
-    | some "c" => pure Route.c
+    | some "c" =>
+      if (parseOpts rest).2.llvm then
+        IO.eprintln "clever c --llvm: the trust report covers only c and wasm-c"
+        return 2
+      pure Route.c
     | some "wasm" =>
       if (parseOpts rest).2.direct then
         IO.eprintln "clever wasm --direct: --trust-report needs the C route (the report covers c and wasm-c)"
@@ -233,11 +237,14 @@ def checkBudget (argv : List String) (k : List String → IO UInt32) : IO UInt32
       match wasmCodeSize (← IO.FS.readBinFile out) with
       | some n => pure (Except.ok n)
       | none => pure (.error "no code section in the wasm module")
+    else if o.llvm then
+      if !o.exe then pure (.error "LLVM code budgets require --exe")
+      else pure (.ok (← IO.FS.readBinFile out).size)
     else cCodeSize out
   match size with
   | .error e => IO.eprintln s!"clever: @budget: {e}"; return 2
   | .ok n =>
-    let what := if wasm then "wasm code section" else "C object text"
+    let what := if wasm then "wasm code section" else if o.llvm then "LLVM executable" else "C object text"
     if n > budget then
       IO.eprintln s!"clever: code size {n} B ({what}) exceeds the budget of {budget} B (@budget, SPEC-v3 §6.7)"
       return 1

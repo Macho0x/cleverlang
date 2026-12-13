@@ -1,4 +1,5 @@
 import Clever
+import Clever.Cli.LLVM
 
 /-!
 # `clever` CLI
@@ -78,7 +79,8 @@ def usage : String :=
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
-  clever c F --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] -o prog
+  clever c F --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--llvm [--keep-ll]] [--release] -o prog
+  clever c F --backend llvm [-o module.ll]          emit LLVM IR directly (--llvm is equivalent)
       [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
@@ -527,6 +529,16 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.host.freestanding && o.exe then
     IO.eprintln "clever c: --freestanding cannot be combined with --exe"
     return 2
+  if o.keepLL && !(o.llvm && o.exe) then
+    IO.eprintln "clever: --keep-ll requires --llvm --exe"
+    return 2
+  if o.llvm && (pos.head? != some "c" || o.keepC || o.checkStack || countChecks ||
+      o.checkElisions || o.host.freestanding || o.host.trapReturn || o.host.heapHost ||
+      o.host.dit || o.host.sandbox || o.printSandbox || o.debug || !o.links.isEmpty ||
+      o.splitUnits || o.cache || o.profile.any (· != "release") || (o.exe && !o.cleverlibc) ||
+      o.platform.any (!Cross.platforms.contains ·)) then
+    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] [--keep-ll] -o prog"
+    return 2
   if o.keepC && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
     return 2
@@ -541,7 +553,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.host.freestanding && countChecks then
     IO.eprintln "clever c: --freestanding cannot be combined with --count-checks"
     return 2
-  if o.platform.isSome && !(pos.head? == some "c" && o.exe) then
+  if o.platform.isSome && !(pos.head? == some "c" && (o.exe || o.llvm)) then
     IO.eprintln "clever: --platform is an option of `clever c F --exe` (and `clever build`): it builds an executable for another machine"
     return 2
   if o.platform.isSome && o.debug then
@@ -588,7 +600,18 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | "run" :: file :: fnName :: args =>
     cmdRun file fnName args target optimize useProofs opts engine o.stats
   | ["c", file] =>
-    if o.checkStack then cmdCheckStack file
+    if o.llvm then withSource file fun src => do
+      let platform := (o.platform.bind Core.Platform.ofCross?).getD { Core.Platform.host with os := "linux" }
+      let proven ← match ← provenOf file src useProofs o.verify with
+        | .ok p => pure p
+        | .error e => IO.eprintln e; return 1
+      match Cli.LLVM.compile src o opts platform proven with
+      | .error e => reportError file e
+      | .ok ir =>
+        if !o.exe then return ← writeText out ir
+        let some path := out | IO.eprintln "clever LLVM: -o prog is required"; return 2
+        Cli.LLVM.build ir path (platform.arch == "aarch64") o.keepLL (o.profile == some "release")
+    else if o.checkStack then cmdCheckStack file
     else if o.exe && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
