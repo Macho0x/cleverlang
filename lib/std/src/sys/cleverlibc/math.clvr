@@ -1,0 +1,29 @@
+// std.math supplies the pure Clever range reduction and polynomials for
+// sin, cos, exp, ln, floor and ceil. Implement square root directly on the
+// IEEE significand. Normalize subnormals before halving the exponent.
+// For X = r^2 + rem the halfway point is r^2 + r + 1/4; rem is integral,
+// so rounding to nearest increments exactly when rem > r.
+fun sysio_sqrt(bits: U64): U64 {
+  val absBits = bits & 0x7fffffffffffffff
+  if (absBits == 0 || bits == 0x7ff0000000000000) { return bits }
+  if (bits >> 63 != 0 || absBits > 0x7ff0000000000000) { return 0x7ff8000000000000 }
+  val e = bits >> 52
+  var m = bits & 0xfffffffffffff
+  var exp = e +% 1023
+  if (e == 0) {
+    val shift = clz(m).toU64() -% 11
+    m = m << shift
+    exp = 1024u64 -% shift
+  } else { m = m | 0x10000000000000 }
+  val x = m.toU128() << (52u64 +% (exp & 1))
+  var rem = 0u64
+  var root = 0u64
+  for (i in 0u64 until 53u64) {
+    rem = (rem << 2) | ((x >> (104u64 -% i *% 2)).truncU64() & 3)
+    val trial = (root << 2) | 1
+    root = root << 1
+    if (rem >= trial) { rem = rem -% trial; root = root +% 1 }
+  }
+  if (rem > root) { root = root +% 1 }
+  (((exp >> 1) -% 1) << 52) +% root
+}

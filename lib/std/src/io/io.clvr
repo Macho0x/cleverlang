@@ -393,3 +393,23 @@ fun ioWriteAll(bs: &Bytes, chunk: U64): Bool {
   var s = memStream(b"", chunk)
   writeAll(s, 0u64, bs) == bs.len && s.bytes == bs
 }
+
+// Read to EOF through one open handle, including files that grow while read.
+// Close on every path. A failed open/read/close is distinct from an empty file.
+fun Fs.readFile(&mut this, path: &Bytes): Bytes? {
+  val h = this.open(path, 0)
+  if (h == 0) { return null }
+  var result = Bytes()
+  var chunk = Bytes.zeros(4096)
+  for (i in 0u64 until fsFail) {
+    val n = this.read(h, chunk)
+    if (n == 0 || n > chunk.len) {
+      val status = this.close(h)
+      if (n != 0 || status != 0) { return null }
+      return result
+    }
+    result.append(chunk.sub(0, n))
+  }
+  this.close(h)
+  null
+}

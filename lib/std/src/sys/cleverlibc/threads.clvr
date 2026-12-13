@@ -1,0 +1,132 @@
+// One process-wide team, three persistent workers plus the submitting thread.
+// Epoch, completion count and next range are shared atomic words. Calls from
+// within a range execute locally, avoiding recursive acquisition of the team.
+unsafe fun team(i: U64): RawPtr = offset(sysabi_pool(), i)
+unsafe fun launch(id: U64) {
+  val base = mapPages(8454144u64 +% tlsSize)
+  val t = offset(base, 8454144)
+  // 64 KiB inaccessible guard below the 8 MiB child stack.
+  if (k3(nr(226, 10), addr(base), 65536, 0) != 0) { die(126) }
+  putWord(t, 0, addr(t))
+  putWord(t, 8, id)
+  putWord(t, 32, addr(base) +% 131072)
+  // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
+  val tid = sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t))
+  if (tid < 0i64) { die(126) }
+  putWord(team(128), id *% 8, tid.truncU64())
+}
+
+unsafe partial fun runRanges() {
+  putWord(tls(40), 0, 1)
+  val count = wordAt(team(40), 0)
+  val step = wordAt(team(48), 0)
+  val fn = wordAt(team(56), 0)
+  val ctx = wordAt(team(64), 0)
+  // Each participant owns one initial range, then claims more dynamically.
+  var lo = wordAt(tls(8), 0) *% step
+  while (lo < count) {
+    val hi = lo +% smaller(step, count -% lo)
+    if (fn == 0) { pollTasks(ptr(ctx), wordAt(team(112), 0)) }
+    else { sysabi_invoke(fn, ctx, lo, hi) }
+    lo = sysabi_fetchAdd(team(32), step, relaxed)
+  }
+  putWord(tls(40), 0, 0)
+}
+
+unsafe partial fun sysio_worker() {
+  var epoch = 0u64
+  while (true) {
+    while (sysabi_load(team(16), acquire) == epoch) { park(team(16), epoch) }
+    epoch = sysabi_load(team(16), acquire)
+    runRanges()
+    if (sysabi_fetchAdd(team(24), 1, acqRel) == 2) { wake(team(24), 1) }
+  }
+}
+
+unsafe partial fun sysio_parallel(n: U64, ctx: U64, fn: U64) {
+  if (n == 0) { return }
+  if (n < 4 || wordAt(tls(40), 0) != 0) { sysabi_invoke(fn, ctx, 0, n); return }
+  if (onceBegin(sysabi_once())) {
+    for (i in 1u64 until 4u64) { launch(i) }
+    onceDone(sysabi_once())
+  }
+  sysio_lock(team(8))
+  val step = n / 64 +% 1
+  putWord(team(40), 0, n)
+  putWord(team(48), 0, step)
+  putWord(team(56), 0, fn)
+  putWord(team(64), 0, ctx)
+  sysabi_store(team(32), step *% 4, relaxed)
+  sysabi_store(team(24), 0, relaxed)
+  sysabi_fetchAdd(team(16), 1, release)
+  wake(team(16), 3)
+  runRanges()
+  var done = sysabi_load(team(24), acquire)
+  while (done != 3) {
+    park(team(24), done)
+    done = sysabi_load(team(24), acquire)
+  }
+  sysio_unlock(team(8))
+}
+
+// The Flow scheduler uses a relocatable table of 32-byte entries. Claim
+// status 0 as 1 under the same mutex used by the spawn/scope helpers.
+// A poll may grow the table, so recompute the entry on return. Advance a
+// cursor for fairness when a channel or join needs repeated polls.
+unsafe partial fun sysio_taskLock(s: RawPtr) { sysio_lock(team(88)) }
+unsafe fun sysio_taskUnlock(s: RawPtr) { sysio_unlock(team(88)) }
+unsafe fun sysio_signal(key: U64) {
+  sysabi_fetchAdd(team(104), 1, release)
+  wake(team(104), 4)
+}
+unsafe fun sysio_waitKey(key: U64) { putWord(tls(56), 0, key) }
+
+unsafe partial fun pollTasks(s: RawPtr, cb: U64) {
+  while (true) {
+    sysio_taskLock(s)
+    val tab = getPtr(s, 24)
+    if (wordAt(tab, 24) == 2) { sysio_taskUnlock(s); return }
+    val n = wordAt(s, 8)
+    var id = wordAt(team(96), 0) % n
+    for (k in 0u64 until n) {
+      if (wordAt(tab, id *% 32 +% 24) == 0) { break }
+      id = (id +% 1) % n
+    }
+    val entry = offset(tab, id *% 32)
+    val epoch = sysabi_load(team(104), acquire)
+    var idle = true
+    if (wordAt(entry, 24) == 0) {
+      putWord(entry, 24, 1)
+      putWord(team(96), 0, id +% 1)
+      val fn = wordAt(entry, 8)
+      val frame = getPtr(entry, 0)
+      sysio_taskUnlock(s)
+      sysio_waitKey(0)
+      val result = sysabi_dispatch(cb, fn, frame, s)
+      val key = wordAt(tls(56), 0)
+      if (result == 3 && key >> 60 == 7) {
+        val now = sysabi_clock(false)
+        val deadline = key & 0xfffffffffffffff
+        if (deadline > now) { sysio_sleep(deadline -% now) }
+      }
+      sysio_taskLock(s)
+      putWord(getPtr(s, 24), id *% 32 +% 24, if (result == 0) 2u64 else 0u64)
+      idle = result == 2
+      if (!idle) { sysio_signal(id) }
+    }
+    sysio_taskUnlock(s)
+    if (idle) {
+      // Bounded wait also covers changes made outside the signal hooks.
+      val ts = tls(96)
+      putWord(ts, 0, 0)
+      putWord(ts, 8, 50000)
+      kernel(nr(98, 202), addr(team(104)), 128, epoch, addr(ts), 0, 0)
+    }
+  }
+}
+
+unsafe partial fun sysio_tasks(s: RawPtr, cb: U64) {
+  putWord(team(96), 0, 0)
+  putWord(team(112), 0, cb)
+  sysio_parallel(4, addr(s), 0)
+}

@@ -1,0 +1,305 @@
+// Slot classes 7 stream, 8 listener, 9 epoll, 10 datagram.
+unsafe fun netOp(net: RawPtr) { advance(net, 8, 1) }
+unsafe fun socketFd(udp: Bool): U64 = k3(nr(198, 41), 2, if (udp) 0x80002u64 else 0x80001u64, 0)
+unsafe fun sockOpt(fd: U64, level: U64, option: U64, x: U64): U64 {
+  put32(tls(1408), 0, x)
+  kernel(nr(208, 54), fd, level, option, addr(tls(1408)), 4, 0)
+}
+unsafe fun nonblock(fd: U64, on: Bool): Bool =
+  k3(nr(25, 72), fd, 4, if (on) 2048u64 else 0u64) == 0
+
+unsafe fun ipv4(host: RawPtr, n: U64): U64 {
+  if (n < 7 || n > 15) { return sysFail }
+  var ip = 0u64
+  var part = 0u64
+  var digits = 0u64
+  var shift = 0u64
+  for (i in 0u64 until n +% 1) {
+    val c = if (i == n) 46u64 else byteAt(host, i)
+    if (c == 46) {
+      if (digits == 0 || shift > 24 || part > 255) { return sysFail }
+      ip = ip | (part << shift)
+      shift = shift +% 8
+      part = 0
+      digits = 0
+    } else {
+      if (c < 48 || c > 57 || digits == 3) { return sysFail }
+      part = part *% 10 +% c -% 48
+      digits = digits +% 1
+    }
+  }
+  if (shift == 32) ip else sysFail
+}
+
+unsafe fun be16(p: RawPtr, i: U64, x: U64) {
+  putByte(p, i, x >> 8)
+  putByte(p, i +% 1, x)
+}
+unsafe fun readBE(p: RawPtr, i: U64): U64 = (byteAt(p, i) << 8) | byteAt(p, i +% 1)
+unsafe fun endpoint(ip: U64, port: U64): RawPtr {
+  val p = tls(1344)
+  putWord(p, 0, 2)
+  putWord(p, 8, 0)
+  be16(p, sockaddr_in_port, port)
+  put32(p, sockaddr_in_addr, ip)
+  p
+}
+
+unsafe fun bindSocket(net: RawPtr, ip: U64, port: U64, udp: Bool, reuse: Bool): U64 {
+  netOp(net)
+  if (ip == sysFail || port > 65535) { return 0 }
+  val fd = socketFd(udp)
+  if (failed(fd)) { return 0 }
+  if (!udp) { sockOpt(fd, 1, 2, 1) }
+  if ((reuse && sockOpt(fd, 1, 15, 1) != 0) ||
+      k3(nr(200, 49), fd, addr(endpoint(ip, port)), sockaddr_in_size) != 0 ||
+      (!udp && k3(nr(201, 50), fd, 256, 0) != 0)) { closeFd(fd); return 0 }
+  track(fd, if (udp) 10u64 else 8u64, 0)
+}
+unsafe fun clever_net_listen(net: RawPtr, port: U64): U64 = bindSocket(net, 0x0100007f, port, false, false)
+unsafe fun clever_net_listen_on(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, ipv4(host, n), port, false, false)
+unsafe fun clever_net_listen_reuseport(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, ipv4(host, n), port, false, true)
+unsafe fun clever_net_udp_bind(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, ipv4(host, n), port, true, false)
+unsafe fun clever_net_port(net: RawPtr, h: U64): U64 {
+  netOp(net)
+  val fd = h -% 1
+  val k = kindOf(fd)
+  if (k != 7 && k != 8 && k != 10) { return 0 }
+  put32(tls(1376), 0, 16)
+  if (k3(nr(204, 51), fd, addr(tls(1344)), addr(tls(1376))) != 0) { return 0 }
+  readBE(tls(1344), sockaddr_in_port)
+}
+unsafe fun clever_net_udp_port(net: RawPtr, h: U64): U64 =
+  if (kindOf(h -% 1) == 10) clever_net_port(net, h) else 0u64
+
+unsafe partial fun acceptFd(net: RawPtr, h: U64, report: Bool): U64 {
+  netOp(net)
+  val fd = h -% 1
+  if (kindOf(fd) != 8) { return 0 }
+  val flags = k3(nr(25, 72), fd, 3, 0) & 2048
+  var c = interrupted
+  while (c == interrupted) { c = kernel(nr(242, 288), fd, 0, 0, flags | 0x80000, 0, 0) }
+  if (c == wouldBlock && report) { return sysAgain }
+  if (failed(c)) { return 0 }
+  sockOpt(c, 6, 1, 1)
+  track(c, 7, 0)
+}
+unsafe partial fun clever_net_accept(net: RawPtr, h: U64): U64 = acceptFd(net, h, false)
+unsafe partial fun clever_net_accept_nb(net: RawPtr, h: U64): U64 = acceptFd(net, h, true)
+
+unsafe fun epollNew(): U64 = k3(nr(20, 291), 0x80000, 0, 0)
+unsafe fun epollCtl(ep: U64, fd: U64, mask: U64, op: U64): U64 {
+  val ev = tls(1440)
+  put32(ev, 0, mask)
+  putWord(ev, epoll_event_data, fd +% 1)
+  kernel(nr(21, 233), ep, op, fd, addr(ev), 0, 0)
+}
+unsafe partial fun epollWait(ep: U64, count: U64, ms: U64): U64 {
+  val timeout = if (ms == sysFail) sysFail else smaller(ms, 2147483647)
+  var n = interrupted
+  while (n == interrupted) {
+    n = kernel(nr(22, 281), ep, addr(tls(32768)), count, timeout, 0, 8)
+  }
+  if (failed(n)) sysFail else n
+}
+unsafe partial fun waitFd(fd: U64, mask: U64, ms: U64): U64 {
+  val ep = epollNew()
+  if (failed(ep)) { return sysFail }
+  val r = if (epollCtl(ep, fd, mask, 1) == 0) epollWait(ep, 1, ms) else sysFail
+  closeFd(ep)
+  r
+}
+unsafe fun clever_net_poller(net: RawPtr): U64 {
+  netOp(net)
+  track(epollNew(), 9, 0)
+}
+unsafe fun clever_net_set_nonblock(net: RawPtr, h: U64): U64 {
+  netOp(net)
+  val k = kindOf(h -% 1)
+  if ((k == 7 || k == 8 || k == 10) && nonblock(h -% 1, true)) 0u64 else sysFail
+}
+unsafe fun clever_net_watch(net: RawPtr, p: U64, h: U64, flags: U64): U64 {
+  val ep = p -% 1
+  val fd = h -% 1
+  if (kindOf(ep) != 9 || flags > 7 || clever_net_set_nonblock(net, h) != 0) { return sysFail }
+  val mask = (flags & 1) | ((flags & 2) << 1) | ((flags & 4) << 29) | 0x2000
+  if (flags & 3 == 0) {
+    val r = epollCtl(ep, fd, 0, 2)
+    return if (r == 0 || r == missing) 0u64 else sysFail
+  }
+  val r = epollCtl(ep, fd, mask, 1)
+  if (r == 0 || (r == 0xffffffffffffffef && epollCtl(ep, fd, mask, 3) == 0)) 0u64 else sysFail
+}
+unsafe fun clever_net_watch_batch(net: RawPtr, p: U64, changes: RawPtr, n: U64): U64 {
+  var count = 0u64
+  for (i in 0u64 until n / 16) {
+    if (clever_net_watch(net, p, wordAt(changes, i *% 16), wordAt(changes, i *% 16 +% 8)) == 0) { count = count +% 1 }
+  }
+  count
+}
+unsafe partial fun clever_net_wait(net: RawPtr, p: U64, dst: RawPtr, n: U64, ms: U64): U64 {
+  netOp(net)
+  if (kindOf(p -% 1) != 9) { return sysFail }
+  if (n < 16) { return 0 }
+  val got = epollWait(p -% 1, smaller(n / 16, 1024), ms)
+  if (got == sysFail) { return sysFail }
+  for (i in 0u64 until got) {
+    val ev = tls(32768u64 +% i *% epoll_event_size)
+    val bits = get32(ev, 0)
+    putWord(dst, i *% 16, wordAt(ev, epoll_event_data))
+    putWord(dst, i *% 16 +% 8, (bits & 9) | ((bits & 4) >> 1) | (if (bits & 0x2010 == 0) 0u64 else 4u64))
+  }
+  got
+}
+
+unsafe fun connectionOk(fd: U64): Bool {
+  put32(tls(1376), 0, 4)
+  kernel(nr(209, 55), fd, 1, 4, addr(tls(1408)), addr(tls(1376)), 0) == 0 && get32(tls(1408), 0) == 0
+}
+unsafe partial fun dial(net: RawPtr, host: RawPtr, n: U64, port: U64, ms: U64, async: Bool): U64 {
+  netOp(net)
+  if (port > 65535 || n == 0 || n > 254) { return 0 }
+  val ip = resolve(host, n)
+  if (ip == sysFail) { return 0 }
+  val fd = socketFd(false)
+  if (failed(fd)) { return 0 }
+  if (!nonblock(fd, true)) { closeFd(fd); return 0 }
+  val r = k3(nr(203, 42), fd, addr(endpoint(ip, port)), 16)
+  if (r != 0 && (r != 0xffffffffffffff8d || (!async && (waitFd(fd, 4, ms) != 1 || !connectionOk(fd))))) {
+    closeFd(fd)
+    return 0
+  }
+  if (!async && !nonblock(fd, false)) { closeFd(fd); return 0 }
+  track(fd, 7, 0)
+}
+unsafe partial fun clever_net_connect(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = dial(net, host, n, port, sysFail, false)
+unsafe partial fun clever_net_connect_timeout(net: RawPtr, host: RawPtr, n: U64, port: U64, ms: U64): U64 = dial(net, host, n, port, ms, false)
+unsafe partial fun clever_net_connect_start(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = dial(net, host, n, port, 0, true)
+unsafe partial fun clever_net_connect_check(net: RawPtr, h: U64): U64 {
+  netOp(net)
+  val fd = h -% 1
+  if (kindOf(fd) != 7) { return sysFail }
+  if (waitFd(fd, 4, 0) == 0) { return sysAgain }
+  if (connectionOk(fd)) 0u64 else sysFail
+}
+unsafe partial fun socketData(fd: U64, buf: RawPtr, n: U64, send: Bool, peer: U64, len: U64): U64 {
+  var r = interrupted
+  while (r == interrupted) {
+    r = if (send) kernel(nr(206, 44), fd, addr(buf), n, 0x4000, peer, len)
+      else kernel(nr(207, 45), fd, addr(buf), n, 0, peer, len)
+  }
+  if (r == wouldBlock) sysAgain else if (failed(r)) sysFail else r
+}
+unsafe partial fun clever_net_send(net: RawPtr, h: U64, p: RawPtr, n: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) != 7) sysFail else socketData(h -% 1, p, n, true, 0, 0)
+}
+unsafe partial fun clever_net_recv(net: RawPtr, h: U64, p: RawPtr, n: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) != 7) sysFail else socketData(h -% 1, p, n, false, 0, 0)
+}
+unsafe partial fun clever_net_recv_timeout(net: RawPtr, h: U64, p: RawPtr, n: U64, ms: U64): U64 {
+  if (kindOf(h -% 1) != 7) { return sysFail }
+  if (waitFd(h -% 1, 1, ms) == 1) clever_net_recv(net, h, p, n) else sysAgain
+}
+unsafe fun clever_net_shutdown(net: RawPtr, h: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) == 7 && k3(nr(210, 48), h -% 1, 1, 0) == 0) 0u64 else sysFail
+}
+unsafe fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) == 7 && on < 2 && sockOpt(h -% 1, 6, 1, on) == 0) 0u64 else sysFail
+}
+unsafe fun clever_net_close(net: RawPtr, h: U64): U64 {
+  netOp(net)
+  val k = kindOf(h -% 1)
+  if (k < 7 || k > 10) sysFail else dropFd(h -% 1, k)
+}
+unsafe fun clever_net_udp_close(net: RawPtr, h: U64): U64 {
+  netOp(net)
+  dropFd(h -% 1, 10)
+}
+
+unsafe partial fun clever_net_udp_send_to(net: RawPtr, h: U64, host: RawPtr, len: U64, port: U64, src: RawPtr, n: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) != 10 || port > 65535) { return sysFail }
+  val ip = resolve(host, len)
+  if (ip == sysFail) sysFail else socketData(h -% 1, src, n, true, addr(endpoint(ip, port)), 16)
+}
+unsafe fun peerText(dst: RawPtr, cap: U64): U64 {
+  val peer = tls(1344)
+  var at = 0u64
+  for (i in 0u64 until 5u64) {
+    val x = if (i == 4) readBE(peer, 2) else byteAt(peer, i +% 4)
+    if (i != 0) {
+      if (at < cap) { putByte(dst, at, if (i == 4) 58u64 else 46u64) }
+      at = at +% 1
+    }
+    var div = 10000u64
+    for (j in 0u64 until 5u64) {
+      if (x >= div || div == 1) {
+        if (at < cap) { putByte(dst, at, 48u64 +% x / div % 10) }
+        at = at +% 1
+      }
+      div = div / 10
+    }
+  }
+  at
+}
+unsafe partial fun clever_net_udp_recv_from(net: RawPtr, h: U64, buf: RawPtr, n: U64, dst: RawPtr, cap: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) != 10) { return sysFail }
+  put32(tls(1376), 0, 16)
+  val k = socketData(h -% 1, buf, n, false, addr(tls(1344)), addr(tls(1376)))
+  if (k <= n) {
+    sysio_memset(dst, 0, cap)
+    peerText(dst, cap)
+  }
+  k
+}
+unsafe fun clever_net_peer_addr(net: RawPtr, h: U64, dst: RawPtr, cap: U64): U64 {
+  netOp(net)
+  put32(tls(1376), 0, 16)
+  if (kindOf(h -% 1) != 7 || k3(nr(205, 52), h -% 1, addr(tls(1344)), addr(tls(1376))) != 0) { return sysFail }
+  peerText(dst, cap)
+}
+
+// sendmsg with two iovecs retains short-write semantics and MSG_NOSIGNAL.
+unsafe partial fun clever_net_send2(net: RawPtr, h: U64, a: RawPtr, n: U64, b: RawPtr, m: U64): U64 {
+  netOp(net)
+  if (kindOf(h -% 1) != 7) { return sysFail }
+  val v = tls(2304)
+  putWord(v, 0, addr(a))
+  putWord(v, 8, n)
+  putWord(v, 16, addr(b))
+  putWord(v, 24, m)
+  val msg = sysio_memset(tls(2336), 0, 56)
+  putWord(msg, 16, addr(v))
+  putWord(msg, 24, 2)
+  var r = interrupted
+  while (r == interrupted) { r = k3(nr(211, 46), h -% 1, addr(msg), 0x4000) }
+  if (r == wouldBlock) sysAgain else if (failed(r)) sysFail else r
+}
+
+unsafe fun clever_net_pair(net: RawPtr): U64 {
+  netOp(net)
+  val p = tls(1408)
+  if (kernel(nr(199, 53), 1, 0x80001, 0, addr(p), 0, 0) != 0) { return 0 }
+  val a = track(get32(p, 0), 7, 0)
+  val b = track(get32(p, 4), 7, 0)
+  if (a == 0 || b == 0) {
+    if (a != 0) { dropFd(a -% 1, 7) }
+    if (b != 0) { dropFd(b -% 1, 7) }
+    return 0
+  }
+  (a << 32) | b
+}
+
+unsafe fun clever_net_send_file(net: RawPtr, h: U64, file: U64, off: U64, n: U64): U64 {
+  netOp(net)
+  val mode = kindOf(file -% 1)
+  if (kindOf(h -% 1) != 7 || (mode != 1 && mode != 4) || off > sysMax) { return sysFail }
+  putWord(tls(1408), 0, off)
+  val k = kernel(nr(71, 40), h -% 1, file -% 1, addr(tls(1408)), n, 0, 0)
+  if (k == wouldBlock) sysAgain else if (failed(k)) sysFail else k
+}
