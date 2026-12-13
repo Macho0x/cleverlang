@@ -33,9 +33,12 @@ for name, args, status, expected in [
     ("high_fd", [], 0, "4096"),
     ("async_sim", [], 0, "288"),
     ("async_tcp_1000", [], 0, "async_tcp_1000 ok: 1024 conns, 64 timers"),
+    ("timeout_progress", [], 0, "timeout progress ok"),
     ("sysudp", ["loopback", "127.0.0.1"], 0, "udp loopback ok"),
 ]:
     env = dict(os.environ, CLEVER_DNS="127.0.0.1", CLEVER_DNS_PORT="15353")
+    if name == "timeout_progress":
+        env["CLEVER_THREADS"] = "1"
     p = subprocess.run([pathlib.Path(sys.argv[1])/name, *args], env=env,
                        text=True, capture_output=True, timeout=30)
     print(name, p.returncode, p.stdout.strip())

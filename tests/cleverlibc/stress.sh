@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 c=${CLEVER:-.lake/build/bin/clever}
 for arch in arm64 x86_64; do
   dir=out/race/$arch
-  for name in high_fd ipv6 sandbox; do
+  for name in high_fd ipv6 timeout_progress sandbox; do
     src=$name
     opts=()
     if [ "$name" = sandbox ]; then src=fs_scan_walk; opts=(--sandbox); fi
@@ -31,6 +31,7 @@ for arch in arm64 x86_64; do
     wait "$pid"
     echo "kernel threads=$peak held=$(cat result)"
     test "$peak" = 8 && test "$(cat result)" = 65540 || exit 1
+    CLEVER_THREADS=1 timeout 5 /t/timeout_progress
     CLEVER_THREADS=1 timeout 45 /t/regression/async_tcp_1000
     apk add --no-cache python3 >/dev/null
     python3 /src/dns-peer.py /t/ipv6 ALIAS.pr3

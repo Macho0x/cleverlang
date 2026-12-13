@@ -172,7 +172,7 @@ unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 {
   val timer = createTimer(sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000)
   if (failed(timer)) { return sysFail }
   var result = sysFail
-  if (epollCtl(ep, timer, 1, 1) == 0 && epollWait(ep, 1, sysFail) == 1) {
+  if (epollCtl(ep, timer, 1, 1) == 0 && waitEvent(ep, sysFail) == 1) {
     result = if (wordAt(tls(32768), epoll_event_data) == fd +% 1) 1u64 else 0u64
   }
   closeFd(timer)

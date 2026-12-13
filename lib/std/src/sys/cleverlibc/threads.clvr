@@ -26,7 +26,7 @@ unsafe partial fun runRanges() {
   var lo = wordAt(tls(8), 0) *% step
   while (lo < count) {
     val hi = lo +% smaller(step, count -% lo)
-    if (fn == 0) { pollTasks(ptr(ctx), wordAt(team(112), 0)); break }
+    if (fn == 0) { pollTasks(ptr(ctx), wordAt(team(112), 0), sysFail, sysFail); break }
     else { sysabi_invoke(fn, ctx, lo, hi) }
     lo = sysabi_fetchAdd(team(32), step, relaxed)
   }
@@ -84,11 +84,52 @@ unsafe fun sysio_signal(key: U64) {
 }
 unsafe fun sysio_waitKey(key: U64) { putWord(tls(56), 0, key) }
 
-unsafe partial fun pollTasks(s: RawPtr, cb: U64) {
+// A synchronous call from a Flow frame keeps that frame claimed. While
+// waiting for its socket, dispatch other ready frames on this worker. A
+// fresh TLS block isolates the suspended call's resolver buffers, wait key
+// and arena. Carry over the worker's spare arena list on return.
+unsafe partial fun serviceWait(ep: U64, deadline: U64): U64 {
+  val prev = sysabi_tls()
+  val next = mapPages(tlsSize)
+  putWord(next, 0, addr(next))
+  putWord(next, 8, wordAt(prev, 8))
+  putWord(next, 24, wordAt(prev, 24))
+  putWord(next, 32, wordAt(prev, 32))
+  putWord(next, 40, wordAt(prev, 40) +% 1)
+  putWord(next, 360, wordAt(prev, 360))
+  sysabi_install(next)
+  val n = pollTasks(getPtr(team(64), 0), wordAt(team(112), 0), ep, deadline)
+  sysabi_install(prev)
+  putWord(prev, 24, wordAt(next, 24))
+  putWord(prev, 360, wordAt(next, 360))
+  if (n == 1) { sysio_memcpy(tls(32768), offset(next, 32768), epoll_event_size) }
+  unmap(next, tlsSize)
+  n
+}
+
+unsafe partial fun waitEvent(ep: U64, ms: U64): U64 {
+  val depth = wordAt(tls(40), 0)
+  // Only the task runner owns a scheduler. Bound nested synchronous calls
+  // on the native stack. Parallel ranges and ordinary main have no frames.
+  if (ms == 0 || depth == 0 || depth >= 64 || wordAt(team(56), 0) != 0) {
+    return epollWait(ep, 1, ms)
+  }
+  val n = epollWait(ep, 1, 0)
+  if (n != 0) { return n }
+  val deadline = if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
+  serviceWait(ep, deadline)
+}
+
+unsafe partial fun pollTasks(s: RawPtr, cb: U64, ep: U64, deadline: U64): U64 {
   while (true) {
+    if (ep != sysFail) {
+      val n = epollWait(ep, 1, 0)
+      if (n != 0) { return n }
+      if (deadline != sysFail && sysabi_clock(false) >= deadline) { return 0 }
+    }
     sysio_taskLock(s)
     val tab = getPtr(s, 24)
-    if (wordAt(tab, 24) == 2) { sysio_taskUnlock(s); return }
+    if (wordAt(tab, 24) == 2) { sysio_taskUnlock(s); return 0 }
     if (wordAt(team(136), 0) != 0) { drainTimers(tab, 0) }
     val n = wordAt(s, 8)
     var id = wordAt(team(96), 0) % n
@@ -132,6 +173,7 @@ unsafe partial fun pollTasks(s: RawPtr, cb: U64) {
       kernel(nr(98, 202), addr(team(104)), 128, epoch, addr(ts), 0, 0)
     }
   }
+  0
 }
 
 unsafe partial fun sysio_tasks(s: RawPtr, cb: U64) {

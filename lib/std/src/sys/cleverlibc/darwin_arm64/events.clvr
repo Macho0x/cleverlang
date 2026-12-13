@@ -127,4 +127,4 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   sysFail
 }
 
-unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 = epollWait(ep, 1, ms)
+unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 = waitEvent(ep, ms)

@@ -86,8 +86,10 @@ in ordinary packages, including copies of the source files.
 The pool includes the caller and uses the Linux affinity mask or Darwin
 `hw.activecpu`, capped at 64. `CLEVER_THREADS=1` through `64` override it.
 Nested parallel loops execute locally. Flow timer waits park a task until
-its timerfd or kqueue event arrives. Synchronous socket timeout APIs still
-wait for readiness or expiry on the calling thread. Use the async methods
+its timerfd or kqueue event arrives. During a finite socket wait a Flow worker can
+dispatch other frames, with separate TLS for each nested call. At 64 nested
+calls it waits on the OS instead to bound stack usage. Ordinary synchronous
+main and parallel ranges have no task scheduler. Use the async methods
 for concurrent traffic.
 
 The two-level descriptor table covers 2,097,152 slots. Chunks are allocated
