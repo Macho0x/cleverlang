@@ -78,7 +78,7 @@ def usage : String :=
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
-  clever c F --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] -o prog
+  clever c F --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] -o prog
       [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
@@ -423,7 +423,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
         -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
         let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O3"]
         let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
-          (if cleverlibc then (if release then #["-Wl,-s"] else #[]) else #["-lpthread"])
+          (if cleverlibc then (if release && pf.os == "linux" then #["-Wl,-s"] else #[]) else #["-lpthread"])
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
           | none => ccArgs
@@ -532,8 +532,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     return 2
   if o.cleverlibc && (pos.head? != some "c" || !o.exe || o.platform.isNone ||
       !o.links.isEmpty || o.splitUnits || o.cache || o.host.trapReturn || o.host.heapHost ||
-      o.host.dit || o.host.sandbox || o.profile.any (· != "release")) then
-    IO.eprintln "use clever c FILE --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] [--keep-c] without host runtime options or links"
+      o.host.dit || o.profile.any (· != "release")) then
+    IO.eprintln "use clever c FILE --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-c] without host runtime options or links"
     return 2
   if o.keepC && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
     IO.eprintln "clever c --exe: --keep-c is not an option of the incremental build (--split-units, --cache, --dev, --release, --asan), whose C units stay in its cache; CLEVER_BUILD_DUMP=DIR writes them to DIR"

@@ -1,12 +1,12 @@
 // Only the compiler's embedded Linux unit can declare storage or enter the kernel.
 // Atomic<T> slots use the Linux LP64 word ABI. Offsets are bytes.
 @sys_global Atomic<U64> 64 sysabi_process
-@sys_global Atomic<U64> 64 sysabi_terminal
+@sys_global Atomic<U64> 128 sysabi_terminal
 @sys_global Atomic<U64> 512 sysabi_heap
-@sys_global Atomic<U64> 256 sysabi_pool
+@sys_global Atomic<U64> 768 sysabi_pool
 @sys_global Atomic<U32> 8 sysabi_once
 @sys_global Atomic<U64> 65536 sysabi_handles
-@sys_tls 131072 sysabi_tls
+@sys_tls 262144 sysabi_tls
 @entry("_start") sysio_boot
 
 extern fun sysabi_addr(p: RawPtr): U64
@@ -55,8 +55,6 @@ const acqRel: U64 = 4
 @repr(C) open_how resolve 16 16
 
 fun nr(arm: U64, x86: U64): U64 = if (targetArch() == "aarch64") arm else x86
-unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 =
-  @syscall(id, a, b, c, d, e, f).truncU64()
 unsafe fun k3(id: U64, a: U64, b: U64, c: U64): U64 = kernel(id, a, b, c, 0, 0, 0)
 unsafe fun addr(p: RawPtr): U64 = sysabi_addr(p)
 unsafe fun ptr(x: U64): RawPtr = sysabi_ptr(x)

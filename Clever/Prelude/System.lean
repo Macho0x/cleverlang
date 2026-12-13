@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 9). -/
+Keep in sync with the embedded files (include_str revision 13). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -82,7 +82,12 @@ structure LinuxUnit where
   storage : String
   entry : String
 
+def darwinSources : List (String × String) := [
+  ("darwin_arm64/system.clvr", include_str "../../lib/std/src/sys/cleverlibc/darwin_arm64/system.clvr"),
+  ("darwin_arm64/events.clvr", include_str "../../lib/std/src/sys/cleverlibc/darwin_arm64/events.clvr")]
+
 def linuxSources : List (String × String) := [
+  ("linux.clvr", include_str "../../lib/std/src/sys/cleverlibc/linux.clvr"),
   ("abi.clvr", include_str "../../lib/std/src/sys/cleverlibc/abi.clvr"),
   ("bytes.clvr", include_str "../../lib/std/src/sys/cleverlibc/bytes.clvr"),
   ("sync.clvr", include_str "../../lib/std/src/sys/cleverlibc/sync.clvr"),
@@ -101,11 +106,12 @@ def linuxSources : List (String × String) := [
   ("clock.clvr", include_str "../../lib/std/src/sys/clock.clvr"),
   ("args.clvr", include_str "../../lib/std/src/sys/args.clvr")]
 
-def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
+def linuxProgram (arm : Bool) (heap : Nat) (darwin := false) : Except String LinuxUnit := do
   let mut ds := []
   let mut storage := ""
   let mut entry := ""
-  for (file, src) in linuxSources do
+  let files := if darwin then darwinSources ++ linuxSources.filter (·.1 != "linux.clvr") else linuxSources
+  for (file, src) in files do
     let mut lines := #[]
     for line in src.splitOn "\n" do
       match line.splitOn " " with
@@ -137,7 +143,7 @@ def linuxProgram (arm : Bool) (heap : Nat) : Except String LinuxUnit := do
       -- Shared world routines declare the host adapters as externs. On Linux
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
-        if f.isExtern && file != "abi.clvr" then continue
+        if f.isExtern && file != "abi.clvr" && !file.startsWith "darwin_arm64/" then continue
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
@@ -159,8 +165,16 @@ static inline uintBITS_t sysabi_fetchAddSUFFIX(uint8_t *p,uintBITS_t v,uint64_t 
 /-- Instruction selection for the embedded unit. The clone variant of syscall
 must transfer directly to a fresh call frame before any compiler spill/reload.
 No child returns through the parent's frame. -/
-def linuxInstructions (u : LinuxUnit) (arm : Bool) : String :=
-  let arch := if arm then
+def linuxInstructions (u : LinuxUnit) (arm : Bool) (darwin := false) : String :=
+  let arch := if darwin then
+    r#"
+static _Thread_local uint8_t *sysabi_local;
+static inline uint8_t *sysabi_tls(void) { return sysabi_local; }
+static inline void sysabi_install(uint8_t *p) { sysabi_local=p; }
+uint8_t *sysio_thread(uint8_t *);
+static inline uint64_t sysabi_callback(void) { return (uintptr_t)sysio_thread; }
+"#
+    else if arm then
     r#"
 static inline uint8_t *sysabi_tls(void) { uint8_t *p; __asm__ volatile("mrs %0,tpidr_el0":"=r"(p)::"memory"); return p; }
 static inline void sysabi_install(uint8_t *p) { __asm__ volatile("msr tpidr_el0,%0"::"r"(p):"memory"); }
