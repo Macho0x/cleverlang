@@ -79,6 +79,9 @@ private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : Str
     for (d, i) in ds.zipIdx do assign c d (← bindVal s!"extractvalue {r} {x}, {i}")
 
 private def ret (c : Context) (vs : List Operand) : M Unit := do
+  -- If the kernel rejects exit_group, fail closed instead of returning
+  -- into the successful arm of an allocation or bounds check.
+  if c.exits then return ← trap c.arm
   let args ← vs.mapM (typed c)
   wipe c
   match args with
@@ -276,6 +279,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   let link := if external c f then (if c.bare then "hidden " else "") else "internal "
   let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
     else if f.alwaysInline then "alwaysinline" else ""
+  let attr := if c.exits then attr ++ " noreturn nounwind" else attr
   let attr := if c.system then attr ++ " \"no-builtins\"" else attr
   let attr := if !c.arm && usesFma f.body then attr ++ " \"target-features\"=\"+fma\"" else attr
   let native := c.crypto && !c.system && Crypto.supported f
@@ -348,6 +352,7 @@ private def unit (m : Flow.Module) (arm system bare single crypto : Bool) (globa
   for f in m.funcs do
     let c : Context := {
       arm, system, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
+      exits := system && f.name == "die",
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
     try function c m f

@@ -46,6 +46,7 @@ structure Context where
   locals : Std.HashMap LocalId Local := {}
   labels : List (String × String) := []
   tail : List String := []
+  exits : Bool := false
   guarded : Bool := false
   secret : Bool := false
   bare : Bool := false
