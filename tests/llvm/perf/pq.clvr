@@ -1,0 +1,15 @@
+import pq.*
+
+fun main(io: Io): U8 {
+  var ek: Array<U8, 1184> = [0; 1184]
+  var dk: Array<Secret<U8>, 2400> = [0; 2400]
+  var d: Array<Secret<U8>, 32> = [0; 32]
+  var z: Array<Secret<U8>, 32> = [7; 32]
+  for (i in 0u64 until 32) {
+    d[0] = i.truncU8()
+    pq_mlkem768_keygen_internal(ek, dk, d, z)
+    if (!pq_mlkem768_check_ek(ek)) { return 3u8 }
+    io.out.printU64(ek[i].toU64())
+  }
+  0u8
+}

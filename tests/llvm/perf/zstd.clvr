@@ -1,0 +1,22 @@
+import std.io.*
+import zstd.*
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() == 0) {
+    val src = fs.readFile(b"book.zst") ?: return 2u8
+    var dst = Bytes.zeros(clever_zstd_get_frame_content_size(src))
+    var ws = Bytes.zeros(clever_zstd_dctx_size())
+    val n = clever_zstd_decompress_ws(dst, src, ws)
+    if (clever_zstd_is_error(n)) { return 3u8 }
+    out.write(dst.sub(0,n))
+  } else {
+    val src = fs.readFile(b"book") ?: return 4u8
+    var dst = Bytes.zeros(clever_zstd_compress_bound(src.len))
+    var ws = Bytes.zeros(clever_zstd_cctx_size(3i32, src.len))
+    val n = clever_zstd_compress_ws(dst, src, 3i32, false, ws)
+    if (clever_zstd_is_error(n)) { return 5u8 }
+    out.write(dst.sub(0,n))
+  }
+  0u8
+}

@@ -1,0 +1,14 @@
+import std.io.*
+import markdown.*
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val src = fs.readFile(b"spec") ?: return 2u8
+  var ws = Buf<U32>.zeros(clever_md_ws_size(src.len))
+  var arenaBuf = Bytes.zeros(clever_md_arena_size(src.len))
+  var dst = Bytes.zeros(8 * src.len + 65536)
+  val n = clever_md_to_html(src, dst, arenaBuf, ws, 0u32)
+  if (clever_md_is_error(n)) { return 3u8 }
+  out.write(dst.sub(0,n))
+  0u8
+}
