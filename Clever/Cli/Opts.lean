@@ -56,6 +56,8 @@ structure Opts where
   that is removed once `$CC` has run. `-g` keeps them too: its debug information names the C
   file. -/
   keepC : Bool := false
+  natir : Bool := false
+  keepNatir : Bool := false
   /-- `--link F` (with `--exe`): more C sources or objects for `$CC`, such as the host of a
   `--caps=host` capability. -/
   links : List String := []
@@ -134,6 +136,10 @@ where
     | "--clock" :: s :: rest, pos, o =>
       go rest pos { o with clock := (Driver.parseNat? s).getD o.clock }
     | "--exe" :: rest, pos, o => go rest pos { o with exe := true }
+    | "--backend" :: "natir" :: rest, pos, o
+    | "--backend=natir" :: rest, pos, o
+    | "--natir" :: rest, pos, o => go rest pos { o with natir := true }
+    | "--keep-natir" :: rest, pos, o => go rest pos { o with keepNatir := true }
     | "--keep-c" :: rest, pos, o => go rest pos { o with keepC := true }
     | "--split-units" :: rest, pos, o => go rest pos { o with splitUnits := true }
     | "--cache" :: rest, pos, o => go rest pos { o with cache := true }
