@@ -218,6 +218,9 @@ static inline uint64_t sysabi_dispatch(uint64_t cb,uint64_t fn,uint8_t *frame,ui
 #define clv_hrealloc sysio_resize
 #define clv_arena_enter sysio_enter
 #define clv_arena_exit sysio_leave
+/* Reserve the word between the arena counter and stat scratch for
+   measured stack erasure. The raw Linux ABI has no ELF TLS block. */
+#define CLV_SCRUB_SLOT ((uintptr_t *)(sysabi_tls()+368))
 #define clv_stack_limit() clv_ld64(sysabi_tls()+32)
 #define CLV_STACK_LOW(limit) ((uintptr_t)__builtin_frame_address(0)<(limit))
 "#
