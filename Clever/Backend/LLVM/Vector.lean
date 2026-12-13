@@ -58,13 +58,29 @@ private def vshift (op : VShift) (l : W) (n k : Nat) (a : String) : M String := 
     bindVal s!"{instr} {t} {a}, {amt}"
 
 /-- On the little-endian targets lane zero corresponds to the low bit. -/
-private def mask64 (n : Nat) (bits : String) : M String := do
+private def mask64 (arm : Bool) (n : Nat) (bits : String) : M String := do
+  if arm && [16,32,64].contains n then
+    -- Repeated pairwise sums pack a group of eight disjoint bits per
+    -- byte. Consume two registers per step while there is a pair.
+    let t := vec .w8 16
+    let x ← cast "sext" s!"<{n} x i1>" (vec .w8 n) bits
+    let y ← vbin .and .w8 n x (lanes 8 n fun i => 2^(i%8))
+    let mut chunks ← (List.range (n/16)).mapM fun i =>
+      shuffle (vec .w8 n) y "poison" ((List.range 16).map (· + 16*i))
+    for _ in [:3] do
+      chunks ← (List.range ((chunks.length+1)/2)).mapM fun i => do
+        let a := chunks[2*i]!
+        intrinsic "aarch64.neon.addp.v16i8" t [(t,a),(t,chunks.getD (2*i+1) a)]
+    let pair ← cast "bitcast" t "<2 x i64>" chunks[0]!
+    let lo ← bindVal s!"extractelement <2 x i64> {pair}, i32 0"
+    if n == 64 then return lo
+    return ← bindVal s!"and i64 {lo}, {2^n-1}"
   resize n 64 (← cast "bitcast" s!"<{n} x i1>" s!"i{n}" bits)
 
-private def reduce (op : VRed) (l : W) (n : Nat) (a : String) : M String := do
+private def reduce (arm : Bool) (op : VRed) (l : W) (n : Nat) (a : String) : M String := do
   let t := vec l n
   match op with
-  | .mask => mask64 n (← bindVal s!"icmp slt {t} {a}, zeroinitializer")
+  | .mask => mask64 arm n (← bindVal s!"icmp slt {t} {a}, zeroinitializer")
   | .any | .all =>
     let cmp ← bindVal s!"icmp ne {t} {a}, zeroinitializer"
     let fn := if op == .any then "or" else "and"
@@ -73,7 +89,22 @@ private def reduce (op : VRed) (l : W) (n : Nat) (a : String) : M String := do
     let fn := if op == .max then "umax" else if op == .min then "umin" else "or"
     intrinsic s!"vector.reduce.{fn}.v{n}{l}" (toString l) [(t,a)]
 
-private def table (tn n : Nat) (a b : String) : M String := do
+private def table (arm : Bool) (tn n : Nat) (a b : String) : M String := do
+  -- A TBL zeroes out-of-range indices, matching public lookup exactly.
+  -- Each chunk of indices addresses the entire table, even for TBL4.
+  if arm && [16,32,48,64].contains tn && [16,32,64].contains n then
+    let t := vec .w8 16
+    let parts (v : String) (size : Nat) := (List.range (size/16)).mapM fun i =>
+      shuffle (vec .w8 size) v "poison" ((List.range 16).map (· + 16*i))
+    let tbl ← parts a tn
+    let idx ← parts b n
+    let lanes ← idx.mapM fun v =>
+      intrinsic s!"aarch64.neon.tbl{tn/16}.v16i8" t ((tbl ++ [v]).map (t, ·))
+    if n == 16 then return lanes[0]!
+    let lo ← shuffle t lanes[0]! lanes[1]! (List.range 32)
+    if n == 32 then return lo
+    let hi ← shuffle t lanes[2]! lanes[3]! (List.range 32)
+    return ← shuffle (vec .w8 32) lo hi (List.range 64)
   let t := vec .w8 n
   let mut out := "poison"
   for i in [:n] do
@@ -171,7 +202,7 @@ def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) :=
   | .bcax n =>
     let inv ← vbin .xor .w64 n c (splat .w64 n W.w64.mask)
     return [← vbin .xor .w64 n a (← vbin .and .w64 n b inv)]
-  | .lookup tn n => return [← table tn n a b]
+  | .lookup tn n => return [← table arm tn n a b]
   | .tbl16 => return [← tbl16 arm a b]
   | .deinterleave3 | .deinterleave4 =>
     let k := op.flowSig.results.length
@@ -184,7 +215,7 @@ def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) :=
       let x ← bindVal s!"extractelement <16 x i8> {args[i%k]!}, i32 {i/k}"
       out ← bindVal s!"insertelement <{16*k} x i8> {out}, i8 {x}, i32 {i}"
     return [out]
-  | .reduce r l n => return [← reduce r l n a]
+  | .reduce r l n => return [← reduce arm r l n a]
   | .blend l n =>
     let diff ← vbin .xor l n b c
     return [← vbin .xor l n c (← vbin .and l n a diff)]
@@ -195,6 +226,6 @@ def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) :=
   | .compressWide l n => compress l n a b
   | .maskBits n =>
     let v ← vbin .and .w8 n a (lanes 8 n fun i => 2^(i%8))
-    return [← mask64 n (← bindVal s!"icmp ne {vec .w8 n} {v}, zeroinitializer")]
+    return [← mask64 arm n (← bindVal s!"icmp ne {vec .w8 n} {v}, zeroinitializer")]
 
 end Clever.Backend.LLVM
