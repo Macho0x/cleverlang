@@ -121,6 +121,8 @@ done
   rel=${rel#./}
   [ -f "$emb/std/$rel" ] || { echo "pack: bin/clever does not embed std/$rel: update Clever/Cli/Runtime.lean" >&2; exit 1; }
 done
+# The private I/O implementation is generated for this platform by the compiler.
+cp "$emb/clever_sys.inc" "$T/lib/runtime/"
 for f in "$emb"/*; do
   [ -f "$f" ] || continue
   cmp -s "$f" "$T/lib/runtime/$(basename "$f")" || { echo "pack: bin/clever embeds a different runtime/$(basename "$f"): rebuild it" >&2; exit 1; }

@@ -2,6 +2,19 @@
  * clever_io.c after the compiler-generated sys unit. The descriptor tables,
  * thread-local pins and mapping lock share a lifetime with the process. */
 #ifdef CLV_IO_UNIT
+/* A run's processor count is fixed, like its arguments. Sandboxed executables
+ * initialize it before the kernel restricts sysctl and /proc access. */
+static pthread_once_t clv_cpu_once = PTHREAD_ONCE_INIT;
+static uint64_t clv_cpu_count;
+static void clv_cpu_init(void) {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  clv_cpu_count = n > 0 ? (uint64_t)n : 1u;
+}
+static uint64_t sysabi_cpus(void) {
+  pthread_once(&clv_cpu_once, clv_cpu_init);
+  return clv_cpu_count;
+}
+
 /* ---- files -------------------------------------------------------------------------- */
 
 #define CLV_FAIL UINT64_MAX
@@ -80,6 +93,10 @@ typedef struct {
   dev_t dev[CLV_FD_CHUNK_SIZE];       /* under clv_fs_mu: the directory, for the pin table */
   ino_t ino[CLV_FD_CHUNK_SIZE];
   uint8_t pinned[CLV_FD_CHUNK_SIZE];  /* under clv_fs_mu: in the pin table */
+#if defined(__APPLE__)
+  _Atomic uint8_t fs_flags[CLV_FD_CHUNK_SIZE]; /* 0 = unknown; bit 0 = init, bit 1 = pure APFS, bit 2 = single dev */
+  _Atomic dev_t root_dev[CLV_FD_CHUNK_SIZE];
+#endif
 } clv_dir_chunk_t;
 
 static pthread_mutex_t clv_fs_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -171,6 +188,9 @@ static int clv_fs_dir_set_locked(size_t idx, int fd, uint64_t gen) {
   size_t i = idx & CLV_FD_CHUNK_MASK;
   ch->views[i] = 1;
   ch->pinned[i] = 0;
+#if defined(__APPLE__)
+  atomic_store_explicit(&ch->fs_flags[i], 0, memory_order_relaxed);
+#endif
   atomic_store_explicit(&ch->fds[i], fd + 1, memory_order_release);
   atomic_store_explicit(&ch->st[i], (gen << 32) | CLV_DIR_ALIVE, memory_order_release);
   return 1;
@@ -218,16 +238,21 @@ static int clv_fs_init_root(void) {
 typedef struct { uint64_t id; int scan; } clv_held_t;
 static _Thread_local clv_held_t clv_held[CLV_HELD_MAX];
 static _Thread_local int clv_nheld;
+static _Thread_local int clv_held_reg;
 static pthread_key_t clv_held_key;
 static pthread_once_t clv_held_once = PTHREAD_ONCE_INIT;
-static void clv_held_exit(void *p) { (void)p; sysio_releasePins(); }
+static void clv_scan_flush_tfree(void);
+static void clv_held_exit(void *p) { (void)p; sysio_releasePins(); clv_scan_flush_tfree(); }
 static void clv_held_init(void) { (void)pthread_key_create(&clv_held_key, clv_held_exit); }
-static void clv_fs_hold(uint64_t id, int scan) {
-  if (clv_nheld == 0) {
-    /* the key's destructor gives the uses back when the thread ends */
+static inline void clv_held_ensure_key(void) {
+  if (!clv_held_reg) {
+    clv_held_reg = 1;
     pthread_once(&clv_held_once, clv_held_init);
     (void)pthread_setspecific(clv_held_key, (void *)1);
   }
+}
+static void clv_fs_hold(uint64_t id, int scan) {
+  clv_held_ensure_key();
   if (clv_nheld < CLV_HELD_MAX) clv_held[clv_nheld++] = (clv_held_t){id, scan};
 }
 
@@ -802,6 +827,9 @@ static int clv_map_make(clv_map_t *m, int fd) {
     munmap(base, span);
     return -1;
   }
+#if defined(MADV_WILLNEED)
+  if (len >= 262144u) (void)madvise(base + page, (size_t)len, MADV_WILLNEED);
+#endif
   m->base = base;
   m->span = span;
   m->block = base + page - 32;
@@ -1236,27 +1264,49 @@ uint64_t clever_fs_close_dir(uint8_t *fs) {
  * is what a disk-usage walk needs without one `stat` per entry. Handles are (generation << 32 |
  * slot + 1), so a closed handle never names a reopened slot. */
 #if defined(__APPLE__)
+#include <sys/mount.h>
+#include <os/lock.h>
 #include <sys/attr.h>
 #include <sys/vnode.h>
 #endif
 #define CLV_SCAN_ALIVE (1ull << 31)
 #define CLV_SCAN_USES  0x7fffffffull
+#if defined(__APPLE__)
+extern int __getdirentries64(int fd, void *buf, size_t bufsize, off_t *basep);
+#endif
 typedef struct {
-  int fd;            /* -1: free (immutable while CLV_SCAN_ALIVE) */
-  uint32_t gen;      /* bits 32..62 of st (1..0x7fffffff) */
-  uint64_t view;     /* the view directory id it was opened through (immutable while ALIVE) */
-  DIR *dir;          /* fallback listing (readdir + fstatat), opened on first use (under clv_scan_mu) */
-  int bulk;          /* macOS: 1 getattrlistbulk works, 0 untried, -1 unsupported here */
+  _Atomic uint64_t st; /* (gen << 32) | CLV_SCAN_ALIVE | busy — co-located to avoid false sharing */
+  int fd;              /* -1: free (immutable while CLV_SCAN_ALIVE) */
+  uint32_t gen;        /* bits 32..62 of st (1..0x7fffffff) */
+  _Atomic uint64_t view; /* the view directory id it was opened through (immutable while ALIVE) */
+  DIR *dir;            /* fallback listing (readdir + fstatat), opened on first use */
+  int bulk;            /* macOS: 1 getattrlistbulk works, 0 untried, -1 unsupported here */
   int done;
+#if defined(__APPLE__)
+  os_unfair_lock rd_mu; /* per-slot listing lock: avoids global clv_scan_mu on scanRead */
+  off_t basep;       /* __getdirentries64 seek position */
+#else
+  pthread_mutex_t rd_mu;
+#endif
 } clv_scan_t;
 typedef struct {
-  _Atomic uint64_t st[CLV_FD_CHUNK_SIZE]; /* (gen << 32) | CLV_SCAN_ALIVE | busy */
   clv_scan_t s[CLV_FD_CHUNK_SIZE];
 } clv_scan_chunk_t;
+#if defined(__APPLE__)
+static os_unfair_lock clv_scan_mu = OS_UNFAIR_LOCK_INIT;
+#define CLV_SCAN_LOCK()   os_unfair_lock_lock(&clv_scan_mu)
+#define CLV_SCAN_UNLOCK() os_unfair_lock_unlock(&clv_scan_mu)
+#else
 static pthread_mutex_t clv_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+#define CLV_SCAN_LOCK()   pthread_mutex_lock(&clv_scan_mu)
+#define CLV_SCAN_UNLOCK() pthread_mutex_unlock(&clv_scan_mu)
+#endif
 static _Atomic(clv_scan_chunk_t *) clv_scan_chunks[CLV_FD_MAX_CHUNKS];
 static _Atomic size_t clv_nscans = 0;
 static size_t *clv_scan_free, clv_nfree, clv_capfree; /* under clv_scan_mu */
+#define CLV_SCAN_TFREE_CAP 256
+static _Thread_local size_t clv_scan_tfree[CLV_SCAN_TFREE_CAP];
+static _Thread_local int clv_scan_ntfree = 0;
 
 static clv_scan_chunk_t *clv_scan_chunk(size_t idx) {
   size_t c = idx >> CLV_FD_CHUNK_SHIFT;
@@ -1264,35 +1314,51 @@ static clv_scan_chunk_t *clv_scan_chunk(size_t idx) {
   return atomic_load_explicit(&clv_scan_chunks[c], memory_order_acquire);
 }
 
-/* slot freed (clv_scan_mu held, CLV_SCAN_ALIVE == 0 and busy == 0): descriptor to close */
-static int clv_scan_free_locked(size_t slot, DIR **d) {
-  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
-  if (!ch) return -1;
-  clv_scan_t *e = &ch->s[slot & CLV_FD_CHUNK_MASK];
-  int fd = e->fd;
-  *d = e->dir;
-  e->fd = -1;
-  e->dir = 0;
+static void clv_scan_push_global_locked(size_t slot) {
   if (clv_nfree == clv_capfree) {
     size_t nc = clv_capfree ? clv_capfree * 2 : 256;
     size_t *nf = realloc(clv_scan_free, nc * sizeof *nf);
     if (nf) { clv_scan_free = nf; clv_capfree = nc; }
   }
   if (clv_nfree < clv_capfree) clv_scan_free[clv_nfree++] = slot;
-  return fd;
+}
+
+static void clv_scan_flush_tfree(void) {
+  if (clv_scan_ntfree <= 0) return;
+  CLV_SCAN_LOCK();
+  while (clv_scan_ntfree > 0) clv_scan_push_global_locked(clv_scan_tfree[--clv_scan_ntfree]);
+  CLV_SCAN_UNLOCK();
+}
+
+/* Recycle a slot that has exclusive ownership (CLV_SCAN_ALIVE == 0 and USES == 0). */
+static void clv_scan_recycle_exclusive(size_t slot) {
+  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
+  if (!ch) return;
+  clv_scan_t *e = &ch->s[slot & CLV_FD_CHUNK_MASK];
+  int fd = e->fd;
+  DIR *d = e->dir;
+  e->fd = -1;
+  e->dir = 0;
+  if (clv_scan_ntfree < CLV_SCAN_TFREE_CAP) {
+    clv_held_ensure_key();
+    clv_scan_tfree[clv_scan_ntfree++] = slot;
+  } else {
+    CLV_SCAN_LOCK();
+    for (int k = 0; k < CLV_SCAN_TFREE_CAP / 2; k++)
+      clv_scan_push_global_locked(clv_scan_tfree[--clv_scan_ntfree]);
+    clv_scan_push_global_locked(slot);
+    CLV_SCAN_UNLOCK();
+  }
+  if (d) closedir(d); else if (fd >= 0) close(fd);
 }
 
 static void clv_scan_unuse(uint64_t slot) {
   clv_scan_chunk_t *ch = clv_scan_chunk((size_t)slot);
   if (!ch) return;
   size_t i = (size_t)slot & CLV_FD_CHUNK_MASK;
-  uint64_t old = atomic_fetch_sub_explicit(&ch->st[i], 1, memory_order_acq_rel);
+  uint64_t old = atomic_fetch_sub_explicit(&ch->s[i].st, 1, memory_order_acq_rel);
   if ((old & CLV_SCAN_USES) != 1 || (old & CLV_SCAN_ALIVE)) return;
-  DIR *d = 0;
-  pthread_mutex_lock(&clv_scan_mu);
-  int fd = clv_scan_free_locked((size_t)slot, &d);
-  pthread_mutex_unlock(&clv_scan_mu);
-  if (d) closedir(d); else if (fd >= 0) close(fd);
+  clv_scan_recycle_exclusive((size_t)slot);
 }
 
 /* Lock-free lookup of scan `h` through `view`: pins its descriptor until this thread's next
@@ -1306,7 +1372,7 @@ static int clv_scan_get_fd(uint64_t h, uint64_t view, size_t *slot) {
   clv_scan_chunk_t *ch = clv_scan_chunk(idx);
   if (!ch) return -1;
   size_t i = idx & CLV_FD_CHUNK_MASK;
-  if (!sysio_acquire((uint8_t *)&ch->st[i], g)) return -1;
+  if (!sysio_acquire((uint8_t *)&ch->s[i].st, g)) return -1;
   clv_scan_t *e = &ch->s[i];
   if (e->view != view || e->fd < 0) {
     clv_scan_unuse((uint64_t)idx);
@@ -1316,31 +1382,6 @@ static int clv_scan_get_fd(uint64_t h, uint64_t view, size_t *slot) {
   clv_fs_hold((uint64_t)idx, 1);
   if (slot) *slot = idx;
   return fd;
-}
-
-/* scan `h` through `view` with its mutable listing state (used by scanRead) */
-static int clv_scan_get(uint64_t h, uint64_t view, clv_scan_t *out, size_t *slot) {
-  size_t idx = 0;
-  int fd = clv_scan_get_fd(h, view, &idx);
-  if (fd < 0) return 0;
-  clv_scan_chunk_t *ch = clv_scan_chunk(idx);
-  pthread_mutex_lock(&clv_scan_mu);
-  *out = ch->s[idx & CLV_FD_CHUNK_MASK];
-  pthread_mutex_unlock(&clv_scan_mu);
-  *slot = idx;
-  return 1;
-}
-
-/* the listing state of a scan in use written back */
-static void clv_scan_put(size_t slot, const clv_scan_t *v) {
-  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
-  if (!ch) return;
-  size_t i = slot & CLV_FD_CHUNK_MASK;
-  pthread_mutex_lock(&clv_scan_mu);
-  ch->s[i].dir = v->dir;
-  ch->s[i].bulk = v->bulk;
-  ch->s[i].done = v->done;
-  pthread_mutex_unlock(&clv_scan_mu);
 }
 
 /* the directory `name` (one component) in the scan `h` (0: the view's own directory): a handle,
@@ -1361,45 +1402,76 @@ static uint64_t sysabi_base(uint64_t view, uint64_t h) {
   return (uint64_t)(h ? clv_scan_get_fd(h, view, 0) : clv_fs_pin_dirfd(view));
 }
 
+/* Reuse the previous pin only for the same live generation and view. */
+static uint64_t sysabi_cachedBase(uint64_t view, uint64_t h) {
+  uint32_t sl = (uint32_t)h;
+  if (!sl || clv_nheld != 1 || !clv_held[0].scan || clv_held[0].id != sl - 1) return CLV_FAIL;
+  clv_scan_t *s = &clv_scan_chunk(sl - 1)->s[(sl - 1) & CLV_FD_CHUNK_MASK];
+  uint64_t st = atomic_load_explicit(&s->st, memory_order_acquire);
+  if ((st >> 32) != (h >> 32) || !(st & CLV_SCAN_ALIVE) || s->view != view ||
+      !clv_fs_dir_live(view)) return CLV_FAIL;
+  return s->fd;
+}
+
 uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
   clv_fs_raise_nofile_once();
   uint8_t name[1024];
-  return sysio_scanOpen(fs, h, p, n, name, false);
+  return sysio_scanOpen(fs, h, p, n, name, false, false);
 }
 
 static uint64_t sysabi_openScan(uint64_t base, uint64_t view, uint8_t *name) {
   int fd = (int)sysio_openAt(base, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, false);
   if (fd < 0) return (errno == EMFILE || errno == ENFILE) ? CLV_FAIL - 1 : CLV_FAIL;
-  pthread_mutex_lock(&clv_scan_mu);
   size_t slot;
   int fresh = 0;
-  if (clv_nfree) {
-    slot = clv_scan_free[--clv_nfree];
+  if (clv_scan_ntfree > 0) {
+    slot = clv_scan_tfree[--clv_scan_ntfree];
   } else {
-    slot = atomic_load_explicit(&clv_nscans, memory_order_relaxed);
-    size_t c = slot >> CLV_FD_CHUNK_SHIFT;
-    if (c >= CLV_FD_MAX_CHUNKS) {
-      pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL;
+    CLV_SCAN_LOCK();
+    if (clv_nfree) {
+      slot = clv_scan_free[--clv_nfree];
+      while (clv_nfree && clv_scan_ntfree < CLV_SCAN_TFREE_CAP / 2) {
+        clv_held_ensure_key();
+        clv_scan_tfree[clv_scan_ntfree++] = clv_scan_free[--clv_nfree];
+      }
+    } else {
+      slot = atomic_load_explicit(&clv_nscans, memory_order_relaxed);
+      size_t c = slot >> CLV_FD_CHUNK_SHIFT;
+      if (c >= CLV_FD_MAX_CHUNKS) {
+        CLV_SCAN_UNLOCK(); close(fd); return CLV_FAIL;
+      }
+      clv_scan_chunk_t *ch0 = atomic_load_explicit(&clv_scan_chunks[c], memory_order_relaxed);
+      if (!ch0) {
+        ch0 = calloc(1, sizeof(clv_scan_chunk_t));
+        if (!ch0) { CLV_SCAN_UNLOCK(); close(fd); return CLV_FAIL; }
+        for (size_t k = 0; k < CLV_FD_CHUNK_SIZE; k++) ch0->s[k].fd = -1;
+        atomic_store_explicit(&clv_scan_chunks[c], ch0, memory_order_release);
+      }
+      fresh = 1;
+      atomic_store_explicit(&clv_nscans, slot + 1, memory_order_release);
     }
-    clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[c], memory_order_relaxed);
-    if (!ch) {
-      ch = calloc(1, sizeof(clv_scan_chunk_t));
-      if (!ch) { pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL; }
-      /* The alive bit remains clear until a slot has been initialized. */
-      atomic_store_explicit(&clv_scan_chunks[c], ch, memory_order_release);
-    }
-    fresh = 1;
+    CLV_SCAN_UNLOCK();
   }
-  clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[slot >> CLV_FD_CHUNK_SHIFT], memory_order_relaxed);
+  clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[slot >> CLV_FD_CHUNK_SHIFT], memory_order_acquire);
   size_t i = slot & CLV_FD_CHUNK_MASK;
   clv_scan_t *s = &ch->s[i];
   uint32_t gen = (uint32_t)sysio_generation(s->gen);
-  s->fd = fd; s->gen = gen; s->view = view; s->dir = 0; s->bulk = 0; s->done = 0;
-  atomic_store_explicit(&ch->st[i], ((uint64_t)gen << 32) | CLV_SCAN_ALIVE, memory_order_release);
-  if (fresh) atomic_store_explicit(&clv_nscans, slot + 1, memory_order_release);
-  uint64_t r = ((uint64_t)gen << 32) | (uint64_t)(slot + 1);
-  pthread_mutex_unlock(&clv_scan_mu);
-  return r;
+  s->fd = fd; s->gen = gen;
+  atomic_store_explicit(&s->view, view, memory_order_relaxed);
+  s->dir = 0; s->bulk = 0; s->done = 0;
+#if defined(__APPLE__)
+  s->rd_mu = OS_UNFAIR_LOCK_INIT;
+  s->basep = 0;
+  (void)fresh;
+#else
+  if (fresh && pthread_mutex_init(&s->rd_mu, NULL) != 0) {
+    close(fd);
+    s->fd = -1;
+    return CLV_FAIL;
+  }
+#endif
+  atomic_store_explicit(&s->st, ((uint64_t)gen << 32) | CLV_SCAN_ALIVE, memory_order_release);
+  return ((uint64_t)gen << 32) | (uint64_t)(slot + 1);
 }
 
 /* closed now, or by the last operation that uses it (another thread's, still working) */
@@ -1414,13 +1486,13 @@ uint64_t clever_fs_scan_close(uint8_t *fs, uint64_t h) {
   clv_scan_chunk_t *ch = clv_scan_chunk(slot);
   if (!ch) return CLV_FAIL;
   size_t i = slot & CLV_FD_CHUNK_MASK;
-  DIR *d = 0;
-  int fd = -1;
-  pthread_mutex_lock(&clv_scan_mu);
-  uint64_t uses = ch->s[i].view == view ? sysio_retire((uint8_t *)&ch->st[i], g) : CLV_FAIL;
-  if (uses == 0) fd = clv_scan_free_locked(slot, &d);
-  pthread_mutex_unlock(&clv_scan_mu);
-  if (d) closedir(d); else if (fd >= 0) close(fd);
+  clv_scan_t *s = &ch->s[i];
+  /* Acquire publication before checking the view. retire rechecks the
+   * generation on every CAS, including after a concurrent close/reopen. */
+  if ((atomic_load_explicit(&s->st, memory_order_acquire) >> 32) != g ||
+      s->view != view) return CLV_FAIL;
+  uint64_t uses = sysio_retire((uint8_t *)&s->st, g);
+  if (uses == 0) clv_scan_recycle_exclusive(slot);
   return uses == CLV_FAIL ? CLV_FAIL : 0;
 }
 
@@ -1431,6 +1503,7 @@ _Static_assert(sizeof(attribute_set_t) == 20 && sizeof(attrreference_t) == 8 &&
   ATTR_CMN_NAME == 1 && ATTR_CMN_DEVID == 2 && ATTR_CMN_OBJTYPE == 8 &&
   ATTR_CMN_MODTIME == 1024 && ATTR_CMN_FILEID == 0x02000000 &&
   ATTR_FILE_LINKCOUNT == 1 && ATTR_FILE_TOTALSIZE == 2 && ATTR_FILE_ALLOCSIZE == 4 &&
+  ATTR_FILE_DATALENGTH == 512 &&
   VREG == 1 && VDIR == 2 && VLNK == 5, "unexpected getattrlistbulk layout");
 #endif
 uint64_t clever_fs_scan_unlink(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n, uint64_t dir) {
@@ -1447,10 +1520,18 @@ static uint64_t sysabi_scanUnlink(uint64_t base, uint8_t *name, bool dir) {
 
 uint64_t clever_fs_scan_open_file(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
   uint8_t name[1024];
-  return sysio_scanOpen(fs, h, p, n, name, true);
+  return sysio_scanOpen(fs, h, p, n, name, true, false);
 }
 
-static uint64_t sysabi_scanFile(uint64_t base, uint8_t *nm) {
+uint64_t clever_fs_scan_read_file(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n,
+                                  uint8_t *buf, uint64_t m) {
+  uint8_t name[1024];
+  return sysio_scanReadFile(fs, h, p, n, buf, m, name);
+}
+
+static void sysabi_dropFile(uint64_t file) { close((int)(file - 1)); }
+
+static uint64_t sysabi_scanFile(uint64_t base, uint8_t *nm, bool fused) {
   int fd = (int)sysio_openAt(base, (uint8_t *)nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, false);
   if (fd < 0) {
     switch (errno) {
@@ -1465,9 +1546,10 @@ static uint64_t sysabi_scanFile(uint64_t base, uint8_t *nm) {
     }
   }
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !clv_fs_set_mode(fd, 1)) {
+  int ok = fstat(fd, &st) == 0;
+  if (!ok || !S_ISREG(st.st_mode) || (!fused && !clv_fs_set_mode(fd, 1))) {
     close(fd);
-    return CLV_FAIL;
+    return fused && ok && S_ISDIR(st.st_mode) ? CLV_FAIL - 3 : CLV_FAIL;
   }
   return (uint64_t)fd + 1;
 }
@@ -1499,28 +1581,227 @@ static uint64_t sysabi_move(uint64_t view, uint8_t *p, uint64_t n, uint64_t dest
   return err == EEXIST ? CLV_FAIL - 1 : err == EXDEV ? CLV_FAIL - 2 : CLV_FAIL;
 }
 
-uint64_t clever_fs_scan_read(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m) {
+#define CLV_SCAN_HDR 43u
+#define CLV_SLIM_HDR 11u
+#define CLV_SLIM_EOF (1ull << 62)
+
+#if defined(__APPLE__)
+/* Cached per-view filesystem topology (computed once per view: 1 fstat + 1 fstatfs + 1 getfsstat,
+ * zero syscalls per directory):
+ * - bit 1 (CLV_VFS_PURE_APFS): view root is APFS and no non-APFS mount is beneath it ->
+ *   apfs_vnop_readdir packs dirents until EOF or next entry (<= sizeof(struct dirent)) doesn't fit.
+ * - bit 2 (CLV_VFS_SINGLE_DEV): no other mountpoint of any filesystem is strictly beneath view ->
+ *   every entry shares root_dev, so getattrlistbulk can omit FSOPT_RETURN_REALDEV & ATTR_CMN_DEVID. */
+#define CLV_VFS_INIT       1u
+#define CLV_VFS_PURE_APFS  2u
+#define CLV_VFS_SINGLE_DEV 4u
+
+static uint8_t clv_view_fs_flags(uint64_t view, dev_t *dev_out) {
+  /* Pin the view through initialization so a concurrent release cannot
+   * publish cached topology for the wrong generation. */
+  int vfd = clv_fs_pin_dirfd(view);
+  if (vfd < 0) return 0;
+  size_t idx = (size_t)(uint32_t)view;
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+  if (!ch) return 0;
+  size_t i = idx & CLV_FD_CHUNK_MASK;
+  uint8_t cached = atomic_load_explicit(&ch->fs_flags[i], memory_order_acquire);
+  if (cached != 0) {
+    if (dev_out) *dev_out = ch->root_dev[i];
+    return cached;
+  }
+  uint8_t res = CLV_VFS_INIT;
+  dev_t rdev = 0;
+  struct stat st;
+  struct statfs sfs;
+  if (fstat(vfd, &st) == 0 && fstatfs(vfd, &sfs) == 0) {
+    rdev = st.st_dev;
+    int root_apfs = strcmp(sfs.f_fstypename, "apfs") == 0;
+    char vpath[PATH_MAX];
+    if (fcntl(vfd, F_GETPATH, vpath) == 0) {
+      size_t vlen = strlen(vpath);
+      while (vlen > 1 && vpath[vlen - 1] == '/') vpath[--vlen] = 0;
+      int nm = getfsstat(NULL, 0, MNT_NOWAIT);
+      if (nm > 0) {
+        size_t alloc_n = (size_t)nm + 8u;
+        struct statfs *mnts = malloc(alloc_n * sizeof(*mnts));
+        if (mnts) {
+          int got_m = getfsstat(mnts, (int)(alloc_n * sizeof(*mnts)), MNT_NOWAIT);
+          if (got_m > 0 && (size_t)got_m < alloc_n) {
+            int ok_apfs = root_apfs;
+            int ok_single = 1;
+            for (int k = 0; k < got_m; k++) {
+              const char *mp = mnts[k].f_mntonname;
+              int under = (vlen == 1 && vpath[0] == '/')
+                ? (mp[0] == '/' && mp[1] != '\0')
+                : (strncmp(mp, vpath, vlen) == 0 && mp[vlen] == '/');
+              if (under) {
+                ok_single = 0;
+                if (strcmp(mnts[k].f_fstypename, "apfs") != 0) ok_apfs = 0;
+              }
+            }
+            if (ok_apfs) res |= CLV_VFS_PURE_APFS;
+            if (ok_single) res |= CLV_VFS_SINGLE_DEV;
+          }
+          free(mnts);
+        }
+      }
+    }
+  }
+  ch->root_dev[i] = rdev;
+  atomic_store_explicit(&ch->fs_flags[i], res, memory_order_release);
+  if (dev_out) *dev_out = rdev;
+  return res;
+}
+#endif
+
+/* Names-only batches have one layout per target. Bit 61 selects the Darwin
+ * stride format. Other targets reuse scanReadSlim(0) unchanged. No object
+ * pointer or live OS resource is ever passed through the record stream. */
+#define CLV_NAMES_DARWIN (1ull << 61)
+#if defined(__APPLE__)
+_Static_assert(offsetof(struct dirent, d_ino) == 0 &&
+               offsetof(struct dirent, d_reclen) == 16 &&
+               offsetof(struct dirent, d_namlen) == 18 &&
+               offsetof(struct dirent, d_type) == 20 &&
+               offsetof(struct dirent, d_name) == 21, "Darwin dirent64 layout");
+
+/* Validate before passing names to fstatat. Preserve the stride and name
+ * position, scrubbing metadata and padding. A mutable Bytes sub-slice need
+ * not have the alignment of struct dirent, so use byte loads / memcpy. */
+static int clv_names_normalize(int fd, uint8_t *p, size_t n) {
+  while (n != 0) {
+    if (n < 22) return 0;
+    uint16_t stride, len;
+    memcpy(&stride, p + 16, 2);
+    memcpy(&len, p + 18, 2);
+    if (stride > n || (stride & 3) || (size_t)len + 22 > stride || p[21 + len] != 0 ||
+        memchr(p + 21, 0, len) || memchr(p + 21, '/', len)) return 0;
+    uint8_t *name = p + 21;
+    uint8_t kind = 0;
+    if (clv_io_ld(p) == 0 || (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.')))) {
+      clv_st16(p + 18, 0);
+      len = 0;
+    } else {
+      if (!len) return 0;
+      switch (p[20]) {
+        case DT_REG: kind = 1; break;
+        case DT_DIR: kind = 2; break;
+        case DT_LNK: kind = 3; break;
+        case DT_UNKNOWN: {
+          struct stat st;
+          kind = fstatat(fd, (char *)name, &st, AT_SYMLINK_NOFOLLOW) == 0
+            ? clv_scan_kind(st.st_mode) : 4;
+          break;
+        }
+        default: kind = 4; break;
+      }
+    }
+    memset(p, 0, 16);
+    p[20] = kind;
+    memset(name + len, 0, stride - 21 - len);
+    n -= stride;
+    p += stride;
+  }
+  return 1;
+}
+
+/* The caller holds rd_mu and a live scan pin. As in the packed scanner,
+ * short-read EOF is restricted to pure APFS views. */
+static uint64_t sysabi_names(uint8_t *ptr, uint8_t *buf, uint64_t m) {
+  clv_scan_t *scan = (clv_scan_t *)ptr;
+  int fd = scan->fd;
+  uint64_t view = scan->view;
+  if (scan->done) return CLV_NAMES_DARWIN | CLV_SLIM_EOF;
+  size_t cap = m > 65536u ? 65536u : ((size_t)m & ~(size_t)4095u);
+  int got;
+  do got = __getdirentries64(fd, buf, cap, &scan->basep);
+  while (got < 0 && errno == EINTR);
+  if (got < 0) return CLV_FAIL;
+  if ((size_t)got > cap || !clv_names_normalize(fd, buf, (size_t)got)) {
+    memset(buf, 0, cap);
+    return CLV_FAIL;
+  }
+  if (got == 0 || ((size_t)got <= cap - sizeof(struct dirent) &&
+                   (clv_view_fs_flags(view, NULL) & CLV_VFS_PURE_APFS)))
+    scan->done = 1;
+  return CLV_NAMES_DARWIN | (uint64_t)got | (scan->done ? CLV_SLIM_EOF : 0);
+}
+#endif
+
+static uint64_t clv_scan_read_impl(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m,
+                                   int slim, int with_size, int with_mtime, int eof_flag) {
   sysio_fsOp(fs);
-  uint64_t view = clv_io_ld(fs);
-  clv_scan_t s; size_t slot;
-  if (!clv_scan_get(h, view, &s, &slot) || m < 4096) return CLV_FAIL;
-  if (s.done) return 0;
-  uint64_t result = sysio_scanRead((uint8_t *)&s, buf, m, s.bulk >= 0);
-  clv_scan_put(slot, &s);
-  return result;
+  size_t slot;
+  if (!buf || m < 4096 || clv_scan_get_fd(h, clv_io_ld(fs), &slot) < 0) return CLV_FAIL;
+  clv_scan_t *s = &clv_scan_chunk(slot)->s[slot & CLV_FD_CHUNK_MASK];
+#if defined(__APPLE__)
+  os_unfair_lock_lock(&s->rd_mu);
+#else
+  pthread_mutex_lock(&s->rd_mu);
+#endif
+  uint64_t r;
+  if (s->done) {
+    r = eof_flag ? CLV_SLIM_EOF : 0;
+#if defined(__APPLE__)
+    if (slim == 2 && !s->dir) r |= CLV_NAMES_DARWIN;
+#endif
+  } else if (slim) {
+    r = sysio_scanSlim((uint8_t *)s, buf, m, !s->dir, slim == 2, with_size);
+  } else {
+    r = sysio_scanRead((uint8_t *)s, buf, m, !s->dir, false, with_mtime, eof_flag);
+  }
+#if defined(__APPLE__)
+  os_unfair_lock_unlock(&s->rd_mu);
+#else
+  pthread_mutex_unlock(&s->rd_mu);
+#endif
+  return r;
+}
+
+uint64_t clever_fs_scan_read(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m) {
+  return clv_scan_read_impl(fs, h, buf, m, 0, 1, 1, 0);
+}
+
+uint64_t clever_fs_scan_read_full(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m, uint64_t with_mtime) {
+  return clv_scan_read_impl(fs, h, buf, m, 0, 1, with_mtime != 0, 1);
+}
+
+uint64_t clever_fs_scan_read_slim(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m, uint64_t with_size) {
+  return clv_scan_read_impl(fs, h, buf, m, 1, with_size != 0, 0, 1);
+}
+
+uint64_t clever_fs_scan_read_names(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m) {
+  return clv_scan_read_impl(fs, h, buf, m, 2, 0, 0, 1);
 }
 
 #if defined(__APPLE__)
-static _Thread_local uint8_t *clv_scan_raw;
+static void sysabi_moveBytes(uint8_t *dst, uint8_t *src, uint64_t n) { memmove(dst, src, n); }
+static uint64_t sysabi_device(uint8_t *scan) {
+  dev_t dev;
+  if (!(clv_view_fs_flags(((clv_scan_t *)scan)->view, &dev) & CLV_VFS_SINGLE_DEV)) return CLV_FAIL;
+  return (uint32_t)dev;
+}
+
+static _Thread_local uint8_t clv_scan_raw[65536];
 static uint8_t *sysabi_records(void) { return clv_scan_raw; }
-static uint64_t sysabi_refill(uint8_t *scan, uint64_t cap) {
+static uint64_t sysabi_refill(uint8_t *scan, uint64_t cap, bool slim, bool detail,
+                              bool single, bool legacy) {
   clv_scan_t *s = (clv_scan_t *)scan;
   struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
-                        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID |
-                                      ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID,
-                        .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE};
-  if (!clv_scan_raw && !(clv_scan_raw = malloc(1u << 18))) return CLV_FAIL;
-  int got = getattrlistbulk(s->fd, &al, clv_scan_raw, cap, 0);
+    .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE,
+    .fileattr = ATTR_FILE_DATALENGTH};
+  uint64_t opts = FSOPT_NOFOLLOW | FSOPT_NOINMEMUPDATE;
+  if (!slim) {
+    al.commonattr |= ATTR_CMN_FILEID;
+    if (detail) al.commonattr |= ATTR_CMN_MODTIME;
+    if (!single) { al.commonattr |= ATTR_CMN_DEVID; opts |= FSOPT_RETURN_REALDEV; }
+    al.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE |
+                  (legacy ? ATTR_FILE_TOTALSIZE : ATTR_FILE_DATALENGTH);
+  }
+  int got;
+  do got = getattrlistbulk(s->fd, &al, clv_scan_raw, cap, opts);
+  while (got < 0 && errno == EINTR);
   if (got < 0) return !s->bulk && (errno == ENOTSUP || errno == EINVAL) ? CLV_AGAIN : CLV_FAIL;
   s->bulk = 1;
   s->done = !got;
@@ -1546,13 +1827,21 @@ static uint8_t *sysabi_dirent(uint8_t *scan) {
 }
 static bool sysabi_dirError(void) { return errno != 0; }
 static uint8_t *sysabi_dirName(uint8_t *entry) { return (uint8_t *)((struct dirent *)entry)->d_name; }
-static uint64_t sysabi_dirStat(uint8_t *scan, uint8_t *entry, uint8_t *dst, uint64_t room, uint64_t n) {
+static uint64_t sysabi_dirStat(uint8_t *scan, uint8_t *entry, uint8_t *dst, uint64_t room,
+                               uint64_t n, bool slim, bool detail) {
   struct dirent *d = (struct dirent *)entry;
+  uint8_t *name = (uint8_t *)d->d_name;
+  if (slim && !detail && d->d_type != DT_UNKNOWN) {
+    unsigned kind = d->d_type == DT_REG ? 1 : d->d_type == DT_DIR ? 2 : d->d_type == DT_LNK ? 3 : 4;
+    return sysio_slim(dst, room, name, n, kind, 0);
+  }
   struct stat st;
-  if (fstatat(((clv_scan_t *)scan)->fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW))
-    return sysio_record(dst, room, (uint8_t *)d->d_name, n, 4, 0, 0, 0, 0, d->d_ino, 0);
-  return sysio_record(dst, room, (uint8_t *)d->d_name, n, clv_scan_kind(st.st_mode),
-    st.st_nlink, st.st_dev, (uint64_t)st.st_blocks * 512, st.st_size, st.st_ino, clv_fs_stat_mtime(&st));
+  int ok = fstatat(((clv_scan_t *)scan)->fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+  unsigned kind = ok ? clv_scan_kind(st.st_mode) : 4;
+  if (slim) return sysio_slim(dst, room, name, n, kind, ok && detail ? st.st_size : 0);
+  if (!ok) return sysio_record(dst, room, name, n, 4, 0, 0, 0, 0, d->d_ino, 0);
+  return sysio_record(dst, room, name, n, kind, st.st_nlink, st.st_dev,
+    (uint64_t)st.st_blocks * 512, st.st_size, st.st_ino, detail ? clv_fs_stat_mtime(&st) : 0);
 }
 
 #endif /* CLV_IO_UNIT */

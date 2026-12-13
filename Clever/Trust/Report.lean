@@ -906,7 +906,10 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
         | "clever_fs_move_to" => "sysio_move"
         | "clever_fs_scan_unlink" => "sysio_scanUnlink"
         | "clever_fs_scan_open" | "clever_fs_scan_open_file" => "sysio_scanOpen"
-        | "clever_fs_scan_read" => "sysio_scanRead"
+        | "clever_fs_scan_read" | "clever_fs_scan_read_full" => "sysio_scanRead"
+        | "clever_fs_scan_read_slim" | "clever_fs_scan_read_names" => "sysio_scanSlim"
+        | "clever_fs_scan_read_file" => "sysio_scanReadFile"
+        | "clever_fs_scan_close" => "sysio_retire"
         | "clever_fs_entry" => "sysio_collect"
         | n => n
       if let .ok sys := Driver.systemCore Core.Platform.host then

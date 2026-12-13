@@ -15,6 +15,16 @@ unsafe fun sysio_record(dst: RawPtr, room: U64, name: RawPtr, n: U64, kind: U64,
   43u64 +% n
 }
 
+unsafe fun sysio_slim(dst: RawPtr, room: U64, name: RawPtr, n: U64, kind: U64, size: U64): U64 {
+  if (n == 0 || n > 65535 || room < 11u64 +% n) { return sysFail }
+  val perm = Perm()
+  store<U8>(dst, 0, kind.truncU8(), perm)
+  store<U16>(dst, 1, n.truncU16(), perm)
+  putWord(dst, 3, if (kind == 1) size else 0u64)
+  sysabi_copy(offset(dst, 11), name, n)
+  11u64 +% n
+}
+
 unsafe fun scan32(p: RawPtr, k: U64): U64 {
   val perm = Perm()
   load<U32>(p, k, perm).toU64()
@@ -23,7 +33,7 @@ unsafe fun scan32(p: RawPtr, k: U64): U64 {
 // Darwin LP64 attrreference_t is relative to its own address. The unsigned
 // bounds check rejects negative displacements as well. Optional fields are
 // packed at four-byte alignment, in attribute-bit order.
-unsafe fun scanNameEntry(p: RawPtr, len: U64, dst: RawPtr, room: U64): U64 {
+unsafe fun scanAttribute(p: RawPtr, len: U64, dst: RawPtr, room: U64, slim: Bool, device: U64): U64 {
   if (len < 32) { return sysFail }
   val common = scan32(p, 4)
   val file = scan32(p, 16)
@@ -33,7 +43,7 @@ unsafe fun scanNameEntry(p: RawPtr, len: U64, dst: RawPtr, room: U64): U64 {
   val n = count -% 1
   if (byteAt(p, start +% n) != 0) { return sysFail }
   var k = 32u64
-  var dev = 0u64
+  var dev = if (device == sysFail) 0u64 else device
   var kind = 4u64
   var time = 0u64
   var ino = 0u64
@@ -74,11 +84,18 @@ unsafe fun scanNameEntry(p: RawPtr, len: U64, dst: RawPtr, room: U64): U64 {
   if (file & 4 != 0) {
     if (k +% 8 > start) { return sysFail }
     blocks = wordAt(p, k)
+    k = k +% 8
   }
+  // ATTR_FILE_DATALENGTH follows ALLOCSIZE in the returned bitmap.
+  if (file & 512 != 0) {
+    if (k +% 8 > start) { return sysFail }
+    size = wordAt(p, k)
+  }
+  if (slim) { return sysio_slim(dst, room, offset(p, start), n, kind, size) }
   sysio_record(dst, room, offset(p, start), n, kind, links, dev, blocks, size, ino, time)
 }
 
-unsafe fun sysio_bulk(raw: RawPtr, cap: U64, count: U64, buf: RawPtr, room: U64): U64 {
+unsafe fun sysio_bulk(raw: RawPtr, cap: U64, count: U64, buf: RawPtr, room: U64, slim: Bool, device: U64): U64 {
   if (targetArch() != "aarch64" && targetArch() != "x86_64") { return sysFail }
   var at = 0u64
   var used = 0u64
@@ -86,7 +103,7 @@ unsafe fun sysio_bulk(raw: RawPtr, cap: U64, count: U64, buf: RawPtr, room: U64)
     if (cap -% at < 4) { return sysFail }
     val len = scan32(raw, at)
     if (len > cap -% at) { return sysFail }
-    val n = scanNameEntry(offset(raw, at), len, offset(buf, used), room -% used)
+    val n = scanAttribute(offset(raw, at), len, offset(buf, used), room -% used, slim, device)
     if (n == sysFail) { return sysFail }
     used = used +% n
     at = at +% len
@@ -97,17 +114,17 @@ unsafe fun sysio_bulk(raw: RawPtr, cap: U64, count: U64, buf: RawPtr, room: U64)
 extern fun sysabi_dirent(scan: RawPtr): RawPtr
 extern fun sysabi_dirError(): Bool
 extern fun sysabi_dirName(entry: RawPtr): RawPtr
-extern fun sysabi_dirStat(scan: RawPtr, entry: RawPtr, dst: RawPtr, room: U64, n: U64): U64
+extern fun sysabi_dirStat(scan: RawPtr, entry: RawPtr, dst: RawPtr, room: U64, n: U64, slim: Bool, detail: Bool): U64
 
-unsafe partial fun sysio_entries(scan: RawPtr, buf: RawPtr, room: U64): U64 {
+unsafe partial fun sysio_entries(scan: RawPtr, buf: RawPtr, room: U64, slim: Bool, detail: Bool, eof: Bool): U64 {
   var used = 0u64
   while (room -% used >= 1067) {
     val entry = sysabi_dirent(scan)
-    if (!sysabi_present(entry)) { return if (sysabi_dirError()) sysFail else used }
+    if (!sysabi_present(entry)) { return if (sysabi_dirError()) sysFail else if (eof) used | scanEOF else used }
     val name = sysabi_dirName(entry)
     val n = sysabi_length(name)
     if (leafOffset(name, n) == 0) {
-      val k = sysabi_dirStat(scan, entry, offset(buf, used), room -% used, n)
+      val k = sysabi_dirStat(scan, entry, offset(buf, used), room -% used, n, slim, detail)
       if (k == sysFail) { return sysFail }
       used = used +% k
     }
@@ -119,20 +136,24 @@ unsafe partial fun sysio_entries(scan: RawPtr, buf: RawPtr, room: U64): U64 {
 // the generation and view before the descriptor can be pinned.
 extern fun sysabi_base(view: U64, h: U64): U64
 extern fun sysabi_openScan(base: U64, view: U64, name: RawPtr): U64
-extern fun sysabi_scanFile(base: U64, name: RawPtr): U64
+extern fun sysabi_scanFile(base: U64, name: RawPtr, fused: Bool): U64
+extern fun sysabi_cachedBase(view: U64, h: U64): U64
+extern fun sysabi_dropFile(file: U64)
 extern fun sysabi_scanUnlink(base: U64, name: RawPtr, dir: Bool): U64
 extern fun sysabi_move(view: U64, p: RawPtr, n: U64, to: U64, name: RawPtr): U64
 
-unsafe fun sysio_scanOpen(fs: RawPtr, h: U64, p: RawPtr, n: U64, name: RawPtr, file: Bool): U64 {
-  sysio_fsOp(fs)
+unsafe fun sysio_scanOpen(fs: RawPtr, h: U64, p: RawPtr, n: U64, name: RawPtr, file: Bool, fused: Bool): U64 {
+  val view = wordAt(fs, 0)
+  advance(fs, 16, 1)
+  val cached = sysabi_cachedBase(view, h)
+  if (cached == sysFail) { sysio_releasePins() }
   if (!file && rootName(p, n)) {
     val perm = Perm()
     store<U16>(name, 0, 46, perm)
   } else if (!sysio_name(p, n, name)) { return sysFail }
-  val view = wordAt(fs, 0)
-  val base = sysabi_base(view, h)
+  val base = if (cached == sysFail) sysabi_base(view, h) else cached
   if (base == sysFail) { return sysFail }
-  if (file) sysabi_scanFile(base, name) else sysabi_openScan(base, view, name)
+  if (file) sysabi_scanFile(base, name, fused) else sysabi_openScan(base, view, name)
 }
 
 unsafe fun sysio_scanUnlink(fs: RawPtr, h: U64, p: RawPtr, n: U64, dir: U64, name: RawPtr): U64 {
@@ -151,18 +172,85 @@ unsafe fun sysio_move(fs: RawPtr, p: RawPtr, n: U64, to: RawPtr, q: RawPtr, m: U
   changed(sysabi_move(wordAt(fs, 0), p, n, base, name))
 }
 
+// Fused reads borrow a private descriptor, even for a zero-length read.
+// Do not register it in the public table. Close it on every exit.
+unsafe partial fun sysio_scanReadFile(fs: RawPtr, h: U64, p: RawPtr, n: U64, buf: RawPtr, room: U64, name: RawPtr): U64 {
+  if (room > sysMax || (room != 0 && !sysabi_present(buf))) { sysio_fsOp(fs); return sysFail }
+  val file = sysio_scanOpen(fs, h, p, n, name, true, true)
+  if (file > sysMax) { return file }
+  var used = 0u64
+  while (used < room) {
+    val r = sysabi_transfer(file, offset(buf, used), room -% used, 0, false, false)
+    if (r == 0 || r == sysFail) {
+      sysabi_dropFile(file)
+      return if (r == 0) used else sysFail
+    }
+    if (r != sysIntr) { used = used +% r }
+  }
+  sysabi_dropFile(file)
+  used
+}
+
+const scanEOF: U64 = 0x4000000000000000u64
+
 // A bulk refill borrows one TLS buffer. Only the first unsupported call
 // may switch to readdir. A later failure must not restart the listing.
-extern fun sysabi_refill(scan: RawPtr, cap: U64): U64
+extern fun sysabi_refill(scan: RawPtr, cap: U64, slim: Bool, detail: Bool, single: Bool, legacy: Bool): U64
+extern fun sysabi_device(scan: RawPtr): U64
 extern fun sysabi_records(): RawPtr
 extern fun sysabi_stream(scan: RawPtr): U64
-unsafe partial fun sysio_scanRead(scan: RawPtr, buf: RawPtr, room: U64, bulk: Bool): U64 {
+unsafe partial fun sysio_scanRead(scan: RawPtr, buf: RawPtr, room: U64, bulk: Bool, slim: Bool, detail: Bool, eof: Bool): U64 {
   if (targetOs() == "darwin" && bulk) {
-    val cap = smaller(room, 262144)
-    val got = sysabi_refill(scan, cap)
-    if (got == sysFail) { return sysFail }
-    if (got != sysAgain) { return sysio_bulk(sysabi_records(), cap, got, buf, room) }
+    val device = if (slim) sysFail else sysabi_device(scan)
+    var used = 0u64
+    while (room -% used >= 4096) {
+      val cap = smaller(room -% used, 65536)
+      val got = sysabi_refill(scan, cap, slim, detail, device != sysFail, !eof)
+      if (got == sysFail) { return sysFail }
+      if (got == sysAgain) {
+        val err = sysabi_stream(scan)
+        return if (err == 0) sysio_entries(scan, buf, room, slim, detail, eof) else err
+      }
+      if (got == 0) { return if (eof) used | scanEOF else used }
+      val n = sysio_bulk(sysabi_records(), cap, got, offset(buf, used), room -% used, slim, device)
+      if (n == sysFail || n == 0) { return sysFail }
+      used = used +% n
+      if (!eof) { return used }
+    }
+    return used
   }
   val err = sysabi_stream(scan)
-  if (err == 0) sysio_entries(scan, buf, room) else err
+  if (err == 0) sysio_entries(scan, buf, room, slim, detail, eof) else err
+}
+
+// Native names retain the checked Darwin stride. Slim records shrink in
+// place, so the overlapping move never touches the next unread record.
+extern fun sysabi_names(scan: RawPtr, buf: RawPtr, room: U64): U64
+extern fun sysabi_moveBytes(dst: RawPtr, src: RawPtr, n: U64)
+unsafe partial fun sysio_scanSlim(scan: RawPtr, buf: RawPtr, room: U64, bulk: Bool, names: Bool, size: Bool): U64 {
+  if (targetOs() == "darwin" && bulk && !size) {
+    val perm = Perm()
+    while (true) {
+      val r = sysabi_names(scan, buf, room)
+      if (names || r > sysMax) { return r }
+      val end = r & 0x1fffffffffffffffu64
+      var at = 0u64
+      var used = 0u64
+      while (at < end) {
+        val stride = load<U16>(buf, at +% 16, perm).toU64()
+        val len = load<U16>(buf, at +% 18, perm)
+        if (len != 0) {
+          val kind = load<U8>(buf, at +% 20, perm)
+          store<U8>(buf, used, kind, perm)
+          store<U16>(buf, used +% 1, len, perm)
+          putWord(buf, used +% 3, 0)
+          sysabi_moveBytes(offset(buf, used +% 11), offset(buf, at +% 21), len.toU64())
+          used = used +% 11 +% len.toU64()
+        }
+        at = at +% stride
+      }
+      if (used != 0 || r & scanEOF != 0) { return used | (r & scanEOF) }
+    }
+  }
+  sysio_scanRead(scan, buf, room, bulk, true, size, true)
 }

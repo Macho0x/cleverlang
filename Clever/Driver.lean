@@ -1,3 +1,4 @@
+import Std.Internal.UV.System
 import Clever.Prelude.System
 import Clever.Toolchain
 import Clever.Syntax.Parser
@@ -460,7 +461,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 27). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 28). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -1728,27 +1729,30 @@ def runMain (src : String) (w : Flow.Interp.World) (engine : Flow.InterpFast.Eng
     Except String Flow.Interp.RunResult := do
   runMainCore (← frontend src) w engine
 
-/-- Every file and directory below `root`, by relative path (`a/b.txt`). -/
-partial def loadTree (root : System.FilePath) (rel : String := "") :
-    IO (Array (String × ByteArray) × Array String) := do
-  let mut files := #[]
-  let mut dirs := #[]
+/-- Snapshot the interpreter root without traversing links or reading devices.
+Entries with denied contents still appear in their parent's directory scan. -/
+private partial def loadTree (root : System.FilePath) (rel : String := "")
+    (tree : Flow.Interp.World := {}) : IO Flow.Interp.World := do
+  let mut tree := tree
   let here : System.FilePath := if rel.isEmpty then root else root / rel
   for e in ← here.readDir do
     let r := if rel.isEmpty then e.fileName else rel ++ "/" ++ e.fileName
-    if ← e.path.isDir then
-      dirs := dirs.push r
-      let (fs, ds) ← loadTree root r
-      files := files ++ fs
-      dirs := dirs ++ ds
-    else files := files.push (r, ← IO.FS.readBinFile e.path)
-  pure (files, dirs)
-
-/-- The modification times (wall-clock nanoseconds) of `paths` below `root`. -/
-def loadMtimes (root : System.FilePath) (paths : Array String) : IO (Array (String × Nat)) :=
-  paths.mapM fun (p : String) => do
-    let m ← (root / System.FilePath.mk p).metadata
-    pure (p, m.modified.sec.toNat * 1000000000 + m.modified.nsec.toNat)
+    let m ← e.path.symlinkMetadata
+    let mt := m.modified.sec.toNat * 1000000000 + m.modified.nsec.toNat
+    tree := { tree with mtimes := tree.mtimes.push (r, mt), links := tree.links.push (r, m.numLinks.toNat) }
+    let kind := match m.type with
+      | .file => 1 | .dir => 2 | .symlink => 3 | .other => 4
+    try
+      if kind == 2 then
+        tree ← loadTree root r { tree with dirs := tree.dirs.push r }
+        continue
+      if kind == 1 then
+        tree := { tree with files := tree.files.push (r, ← IO.FS.readBinFile e.path) }
+        continue
+    catch err =>
+      unless err matches .permissionDenied .. do throw err
+    tree := { tree with opaqueEntries := tree.opaqueEntries.push ⟨r, kind, m.byteSize.toNat⟩ }
+  pure tree
 
 /-- A network oracle file (SPEC-v3 §4.4): one line per peer, the bytes it sends, with the
 escapes `\n`, `\\` and `\xHH`. -/
@@ -1805,18 +1809,16 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     (root net : Option String) (progArgs : List String) (env : List (String × String) := []) :
     IO (Except String UInt32) := do
   let input ← readStdinAll
-  let (files, dirs) ← match root with
+  let tree ← match root with
     | some r => loadTree r
-    | none => pure (#[], #[])
-  let mtimes ← match root with
-    | some r => loadMtimes r (files.map (·.1) ++ dirs)
-    | none => pure #[]
+    | none => pure {}
+  let cpus ← try pure (← Std.Internal.UV.System.cpuInfo).size catch _ => pure 1
   let env := env.toArray.map fun (k, v) => (k, v.toUTF8)
   let peers ← match net with
     | some f => pure (parseNetOracle (← IO.FS.readFile f))
     | none => pure #[]
   let args := progArgs.toArray.map (·.toUTF8)
-  match runMainCore core { input, clock, seed, args, files, dirs, peers, env, mtimes } engine with
+  match runMainCore core { tree with input, clock, seed, args, cpus, peers, env } engine with
   | .error e => return .error e
   | .ok r =>
     let out ← IO.getStdout
@@ -1824,7 +1826,7 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     out.flush
     let err ← IO.getStderr
     err.write r.err
-    if let some d := root then syncTree d files dirs r.world
+    if let some d := root then syncTree d tree.files tree.dirs r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status
     | .ok (.uint .w8 c) => return .ok c.toUInt32
@@ -1855,7 +1857,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 26). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 27). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
@@ -1893,11 +1895,16 @@ def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps :
     | some c => Backend.Sandbox.installLines c core.netPolicy
     | none => []
   pure (sb ++ ["", "/* clever c --exe (SPEC-v3 §4.5): the process entry point */",
-    "int main(int argc, char **argv) {"] ++ (if sandbox.isSome then ["  clv_install_sandbox();"] else []) ++
+    "int main(int argc, char **argv) {"] ++ (if sandbox.isSome then ["  (void)ioCpuCount();", "  clv_install_sandbox();"] else []) ++
     ["  clv_install_trap_report();"] ++
     ["  clv_io_argc = argc - 1;", "  clv_io_argv = argv + 1;"] ++ decls ++
     (if status then [s!"  int clv_status = (int)clever_main({", ".intercalate names});", "  fflush(stdout);", "  return clv_status;", "}", ""]
      else [s!"  clever_main({", ".intercalate names});", "  fflush(stdout);", "  return 0;", "}", ""]))
+
+/-- Linux libc must see the feature macro before the program or shared header
+includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
+def ioPreamble (platform : Core.Platform) : String :=
+  if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
 /-- A native executable's C (`clever c F --exe`): the program's C, the standard
 capabilities' C host, and `main`, which builds the run's `Io` and the zero model value of
@@ -1912,7 +1919,7 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   if noabort then checkNoAbortBuild core m
   let c ← Backend.C.emitCWith .native m false host
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
-  pure (c ++ "
+  pure (ioPreamble platform ++ c ++ "
 /* runtime/clever_io.c */
 " ++ (← ioRuntimeC platform) ++ "
 ".intercalate entry)

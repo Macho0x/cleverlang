@@ -1,0 +1,86 @@
+package std
+
+// Streaming projections over one directory component in this view. The callback borrows a name
+// only until it returns. Use an owned copy to keep it. A caller can reuse the same
+// scratch buffer (at least 4096 bytes) across scans. A failure returns false, even
+// after a partial scan. Entries already visited are not rolled back.
+// Entry kinds follow Fs.scanRead (file 1, directory 2, symlink 3, other 4).
+//
+// The names projection avoids requesting sizes. The compiler specializes the
+// callback with its captures, so filtering and reduction need no entry collection.
+fun Fs.forEachEntry(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8) -> Unit): Bool {
+  this.forEachEntryWhile(dir, scratch) { name, kind ->
+    visit(name, kind)
+    true
+  }
+}
+
+// Returning false stops immediately and closes the scan. A deliberate stop
+// counts as success unless closing the directory fails.
+fun Fs.forEachEntryWhile(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8) -> Bool): Bool {
+  if (scratch.len < 4096u64) { return false }
+  val h = this.scanOpen(0u64, dir)
+  if (h >> 63 != 0u64) { return false }
+  var ok = false
+  for (batch in 0u64 until fsFail) {
+    val r = this.scanReadNames(h, scratch)
+    if (r >> 63 != 0u64) { break }
+    val native = (r & 0x2000000000000000u64) != 0u64
+    val n = r & 0x1fffffffffffffffu64
+    if (n > scratch.len) { break }
+    var k = 0u64
+    while (k < n) decreases (n - k) {
+      val (next, kind, off, len) = scanNameEntry(scratch, k, n, native)
+      if (next <= k || next > n) { break }
+      if (kind != 0u8) {
+        if (off > next || len > next - off) { break }
+        if (!visit(scratch.sub(off, len), kind)) { return this.scanClose(h) == 0u64 }
+      }
+      k = next
+    }
+    if (k != n) { break }
+    if (n == 0u64 || (r & 0x4000000000000000u64) != 0u64) {
+      ok = true
+      break
+    }
+  }
+  this.scanClose(h) == 0u64 && ok
+}
+
+// The sized projection requests data lengths only. The length is meaningful for
+// regular files. Other kinds receive zero, independently of the host ABI.
+fun Fs.forEachSizedEntry(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8, U64) -> Unit): Bool {
+  this.forEachSizedEntryWhile(dir, scratch) { name, kind, size ->
+    visit(name, kind, size)
+    true
+  }
+}
+
+// Returning false stops immediately and closes the scan. A deliberate stop
+// counts as success unless closing the directory fails.
+fun Fs.forEachSizedEntryWhile(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8, U64) -> Bool): Bool {
+  if (scratch.len < 4096u64) { return false }
+  val h = this.scanOpen(0u64, dir)
+  if (h >> 63 != 0u64) { return false }
+  var ok = false
+  for (batch in 0u64 until fsFail) {
+    val r = this.scanReadSlim(h, scratch, 1u64)
+    if (r >> 63 != 0u64) { break }
+    val n = r & 0x3fffffffffffffffu64
+    if (n > scratch.len) { break }
+    var k = 0u64
+    while (k < n) decreases (n - k) {
+      val (next, kind, off, len) = scanNameEntry(scratch, k, n, false)
+      if (next <= k || next > n || next - k < 11u64 || off > next || len > next - off) { break }
+      val size = if (kind == 1u8) { scratch.loadLe64(k + 3u64) } else { 0u64 }
+      if (!visit(scratch.sub(off, len), kind, size)) { return this.scanClose(h) == 0u64 }
+      k = next
+    }
+    if (k != n) { break }
+    if (n == 0u64 || (r & 0x4000000000000000u64) != 0u64) {
+      ok = true
+      break
+    }
+  }
+  this.scanClose(h) == 0u64 && ok
+}

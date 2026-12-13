@@ -438,8 +438,9 @@ def build (rq : Request) : IO Result := do
       | .ok l => pure l
       | .error e => fail e
     else pure []
+  let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   let runtime ← if rq.kind == .exe then
-      match Driver.ioRuntimeC ((rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host) with
+      match Driver.ioRuntimeC platform with
       | .ok c => pure c
       | .error e => fail e
     else pure ""
@@ -449,14 +450,16 @@ def build (rq : Request) : IO Result := do
   let (units, shared, needsRt, singleTU) ← match split with
     | .ok s =>
       let mainProto := (s.exportProtos.lookup "clever_main")
-      let io := if rq.kind == .exe then [("io_main", ioUnitText runtime true entry mainProto s.tasksPar)] else []
+      let io := if rq.kind == .exe then
+          [("io_main", Driver.ioPreamble platform ++ ioUnitText runtime true entry mainProto s.tasksPar)]
+        else []
       pure (s.units ++ [("data", s.dataC)] ++ io, s.sharedH, s.needsRt, false)
     | .error _ =>
       match Backend.C.emitCWith .native m false host with
       | .error e => fail e
       | .ok c =>
         let text := if rq.kind == .exe then
-            c ++ "\n/* runtime/clever_io.c */\n" ++ runtime ++ "\n".intercalate entry
+            Driver.ioPreamble platform ++ c ++ "\n/* runtime/clever_io.c */\n" ++ runtime ++ "\n".intercalate entry
           else c
         let rt := (text.splitOn "clv_par_for(").length > 1 || (text.splitOn "clv_tasks_run(").length > 1
         pure ([("program", text)], "", rt, true)

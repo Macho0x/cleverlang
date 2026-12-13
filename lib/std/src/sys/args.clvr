@@ -4,6 +4,9 @@ extern fun sysabi_arg(i: U64): RawPtr
 extern fun sysabi_getenv(name: RawPtr, n: U64): RawPtr
 extern fun sysabi_length(p: RawPtr): U64
 
+extern fun sysabi_cpus(): U64
+unsafe fun ioCpuCount(): U64 = sysabi_cpus()
+
 unsafe fun ioArgCount(): U64 = sysabi_argc()
 unsafe fun ioArgLen(i: U64): U64 =
   if (i < sysabi_argc()) sysabi_length(sysabi_arg(i)) else 0u64
