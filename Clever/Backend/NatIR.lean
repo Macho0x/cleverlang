@@ -246,10 +246,12 @@ def prim (ds : List Nat) (p : Prim) (xs : List Operand) : Emit Unit := do
   | .ct (.declassify _), _, [v] => put d v
   | .scalar (.addCarry _), [lo,hi], _ | .scalar (.subBorrow _), [lo,hi], _ =>
     let op := if p.name == "addCarry" then "adc" else "sbc"
-    let v ← valOf s!"{op} {t} {args}"
-    let c ← valOf s!"{op}o {t} {args}"
+    let [a,b,cin] := vs | throw "carry arity"
+    let carry ← cast "zext" (← opTy xs.getLast!) t cin
+    let v ← valOf s!"{op} {t} {a}, {b}, {carry}"
+    let c ← valOf s!"{op}o i1 {a}, {b}, {carry}"
     put lo v
-    put hi (← cast "trunc" t (← dest hi) c)
+    put hi (← cast "zext" "i1" (← dest hi) c)
   | .scalar (.byteSwap _), _, _ => assign d s!"bswap {t} {args}"
   | .scalar (.clz _), _, _ | .scalar (.ctz _), _, _ | .scalar (.select _), _, _ =>
     assign d s!"{p.name} {t} {args}"
@@ -398,9 +400,109 @@ def function (name : String) (ps rs : List String) (attrs : String) (code : Emit
   let header := s!"fun @{name}({", ".intercalate ps}): {ret}{attrs} " ++ "{"
   return "\n".intercalate ([header] ++ s.decls.toList ++ s.lines.toList ++ ["}\n"])
 
+/-- Split a guarded, single-write Buf loop at its first iteration. Reserve
+preserves length and returns a unique handle. The loop can only write scalar
+payload, so the handle, reference count and lengths stay invariant. Keep the
+zero-trip exit ahead of ALL memory traffic, including the COW slow path. -/
+private def uniqueLoop? (params mutableIds : List Nat) (iv : Nat) (exit back : String)
+    (xs : List Inst) : Option (List Inst) := do
+  let [.bin test .uge .w64 (.local i) n, .brIf (.local cond) out] := xs.take 2 | none
+  guard (iv == i && cond == test && out == exit)
+  let cow := (xs.drop 2).take 5
+  let [.load h .w64 cell, .load rc .w64 r, .load len .w64 l,
+       .bin eq .eq .w64 (.local rc') (.imm .w64 1),
+       .ite (.local ok) [.mov dst (.local h')]
+         [.call .direct [res] "clv$buf$reserve" [.local src, .local size, .imm _ _, .imm _ _],
+          .store .w64 saved (.local v)]] := cow | none
+  let .local p := cell.base | none
+  guard (params.contains p && cell == {base := .local p} && saved == cell &&
+    r == {base := .local h} && l == {base := .local h, offset := 8} &&
+    rc == rc' && eq == ok && dst == res && res == v && h == src && h == h' && len == size)
+  let tail := xs.drop 7
+  let [.store _ a _, .bin inc .add .w64 (.local j) (.imm .w64 1), .br toBack] :=
+    tail.drop (tail.length - 3) | none
+  guard (toBack == back && iv == j && iv == inc && a.base == .local dst && a.offset == 32)
+  let mid := tail.take (tail.length - 3)
+  -- The checks and address arithmetic below must define single-assignment
+  -- temporaries. The only loop-carried state is the induction variable.
+  guard (!(writes mid).any mutableIds.contains)
+  let changed := writes xs
+  let invariant := fun (op : Operand) => match op with
+    | .imm .. => true
+    | .local d => !changed.contains d
+  guard (invariant n && !changed.contains p && !(writes mid).contains iv &&
+    !(writes mid).contains dst && ![h,rc,len,eq].any (reads tail).contains)
+  -- Re-load through the cell after reserve. This gives dependence analysis
+  -- the same pointer for payload reads and writes on both incoming edges.
+  let mut pre := xs.take 2 ++ cow ++ [.load dst .w64 cell]
+  let mut inner := xs.take 2
+  let mut handles := [dst]
+  let mut lengths : List Nat := []
+  let mut offsets : List (Nat × Operand) := []
+  let mut pending := none
+  for inst in mid do
+    if let some (testId, index, bound) := pending then
+      let .ite (.local c) [.trap .outOfBounds site] [] := inst | none
+      guard (c == testId && lengths.contains bound && (reads tail).count c == 1)
+      let trap := Inst.ite (.local c) [.trap .outOfBounds site] []
+      if index == iv then
+        pre := pre ++ [.bin c .ugt .w64 n (.local bound), trap]
+      else
+        -- For [off, off+n), test by subtraction, never by wrapping off+n.
+        -- Any failure reaches the same bounds trap before observable effects.
+        let some off := offsets.lookup index | none
+        pre := pre ++ [.bin c .ugt .w64 off (.local bound), trap,
+          .bin index .sub .w64 (.local bound) off, .bin c .ugt .w64 n (.local index), trap]
+      pending := none
+      continue
+    match inst with
+    | .load d .w64 addr =>
+      if let .local base := addr.base then
+        if addr.index.isNone && addr.offset == 0 && params.contains base && invariant addr.base then
+          handles := d :: handles
+          pre := pre ++ [inst]
+          continue
+        if addr.index.isNone && addr.offset == 8 && handles.contains base then
+          lengths := d :: lengths
+          pre := pre ++ [inst]
+          continue
+    | .bin c .uge .w64 (.local idx) (.local b) =>
+      pending := some (c, idx, b)
+      continue
+    | .bin d .add .w64 off (.local k) =>
+      if k == iv && invariant off then offsets := (d,off) :: offsets
+    | .bin .. | .not .. | .zext .. | .trunc .. | .sext .. | .select .. | .prim .. | .load .. => pure ()
+    | _ => none
+    inner := inner ++ [inst]
+  guard pending.isNone
+  return pre ++ [.loop back (inner ++ tail.drop (tail.length - 3))]
+
+private partial def uniqueLoops (params mutableIds : List Nat) (xs : List Inst) : List Inst := Id.run do
+  let mut prev := none
+  let mut result := #[]
+  for inst in xs do
+    let next := match inst with
+      | .block exit ys =>
+        let opt := do
+          let some iv := prev | none
+          let [.loop back zs] := ys | none
+          uniqueLoop? params mutableIds iv exit back zs
+        Inst.block exit (match opt with | some zs => zs | none => uniqueLoops params mutableIds ys)
+      | .loop l ys => .loop l (uniqueLoops params mutableIds ys)
+      | .ite c a b => .ite c (uniqueLoops params mutableIds a) (uniqueLoops params mutableIds b)
+      | other => other
+    result := result.push next
+    prev := match inst with
+      | .mov i (.imm .w64 0) => some i
+      | _ => prev.filter fun d => !(writes [inst]).contains d
+  return result.toList
+
 def emitFunc (f : Func) (recursive library : Bool) : Emit String := do
   let alias := if f.aliased.isEmpty then "" else " mayalias"
-  let attrs := (if library && f.export_.isSome then " export" else "") ++ alias ++ (if f.noinline || f.cold then " noinline" else "")
+  -- Inlining reserve propagates mayalias from the cold copy path to the
+  -- entire caller, hiding disjoint payload accesses from the vectorizer.
+  let noinline := f.noinline || f.cold || f.name == Flow.Heap.reserveFn
+  let attrs := (if library && f.export_.isSome then " export" else "") ++ alias ++ (if noinline then " noinline" else "")
   let indirect := f.results.length > 9
   let ps := (if indirect then ["i64"] else []) ++ f.paramTys.map ty
   function (← symbol f.name) ps (if indirect then [] else f.results.map ty) attrs do
@@ -417,7 +519,7 @@ def emitFunc (f : Func) (recursive library : Bool) : Emit String := do
         let base ← valOf s!"load i64 {← valOf s!"gaddr i64 #{g}"}"
         let used ← valOf s!"sub i64 {base}, {← slot 8 8}"
         line s!"  trapif #15 {← valOf s!"icmp i1 sgt {used}, {← constOf limit}"}"
-    body f.body
+    body (if f.aliased.isEmpty then uniqueLoops f.params (f.locals.filter (·.mutable) |>.map (·.id)) f.body else f.body)
 
 def writeText (s : String) : Emit Unit := do
   discard <| call "__rt_write" [← constOf 1, ← data s.toUTF8.data, ← constOf s.utf8ByteSize]

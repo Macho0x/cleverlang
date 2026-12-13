@@ -13,6 +13,7 @@ parser.add_argument('target', choices=['darwin-arm64', 'linux-arm64', 'linux-x86
 parser.add_argument('only', nargs='*')
 parser.add_argument('--jobs', type=int, default=8)
 parser.add_argument('--work', type=Path)
+parser.add_argument('--jit', action='store_true', help='also compare every call with the ARM64 host JIT')
 args = parser.parse_args()
 work = (args.work or Path(tempfile.mkdtemp())).resolve()
 work.mkdir(exist_ok=True, parents=True)
@@ -71,6 +72,14 @@ def check(name):
         return 'execution timeout'
     if p.returncode:
         return repr(p.stderr[:200])
+    if args.jit:
+        jit = subprocess.run([clever, 'run', '--jit', f'tests/cases/{name}.clvr',
+                              '--calls', work / (name + '.calls'), '--jit-all'],
+                             capture_output=True, timeout=600)
+        if jit.returncode or jit.stdout != p.stdout or jit.stderr != p.stderr:
+            offset = next((i for i, (a, b) in enumerate(zip(jit.stdout, p.stdout)) if a != b),
+                          min(len(jit.stdout), len(p.stdout)))
+            return f'JIT mismatch at byte {offset}, status {jit.returncode}, {jit.stderr[:150]!r}'
     actual = p.stdout.split(b'\0')
     if len(actual) != 2*len(cases[name])+1:
         return 'unexpected framing ' + repr(p.stderr[:200])
