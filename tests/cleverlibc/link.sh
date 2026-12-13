@@ -16,10 +16,10 @@ for arch in arm64 x86_64; do
   for src in "$dir"/cleverlibc/*.c; do
     echo "$src"
     "$llvm/bin/clang" --target=$name-linux-gnu -ffreestanding -nostdinc -fno-builtin \
-      -fno-stack-protector -fno-pie -ffunction-sections -fdata-sections -fno-unwind-tables \
+      -fno-stack-protector -fPIE -ffunction-sections -fdata-sections -fno-unwind-tables \
       -fno-asynchronous-unwind-tables -fno-math-errno -ffp-contract=off -DCLEVER_NO_HW \
-      ${flags[@]+"${flags[@]}"} -nostdlib -nostartfiles -nodefaultlibs -static -fuse-ld=lld \
-      --ld-path="$ld" -Wl,--gc-sections,-z,noexecstack,-e,_start,--trace \
+      ${flags[@]+"${flags[@]}"} -nostdlib -nostartfiles -nodefaultlibs -static-pie -fuse-ld=lld \
+      --ld-path="$ld" -Wl,--gc-sections,-z,noexecstack,-z,relro,-z,now,--no-dynamic-linker,-e,_start,--trace \
       -std=c11 -O3 -w "$src" -o "$dir/relinked" -Wl,-s > "$dir/inputs"
     cat "$dir/inputs"
     test "$(wc -l < "$dir/inputs")" -eq 1

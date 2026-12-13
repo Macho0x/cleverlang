@@ -13,11 +13,16 @@ for arch in arm64 x86_64; do
     bin=${src%.c}
     f=${bin##*/}
     "$c" c "tests/cleverlibc/$f.clvr" --exe --platform linux-$arch --cleverlibc -o "$raw/$f"
-    file "$bin" | grep 'statically linked.*stripped'
+    file "$bin" | grep 'static-pie linked, stripped'
+    llvm-readelf -h "$bin" | grep 'Type:.*DYN'
+    llvm-readelf -lW "$bin" | grep GNU_RELRO
+    llvm-readelf -lW "$bin" | grep 'GNU_STACK.* RW '
+    llvm-readelf -d "$bin" | grep BIND_NOW
+    llvm-readelf -d "$bin" | grep 'FLAGS_1.*PIE'
     ! grep -Ei "^[[:space:]]*#[[:space:]]*include|$bad" "$src" || exit 1
     llvm-readelf -d "$bin" >"$raw/$f.dynamic"
     llvm-readelf -l "$bin" >"$raw/$f.segments"
-    ! grep -E 'NEEDED|INTERP|DYNAMIC' "$raw/$f.dynamic" "$raw/$f.segments" || exit 1
+    ! grep -E 'NEEDED|INTERP|TEXTREL' "$raw/$f.dynamic" "$raw/$f.segments" || exit 1
     llvm-nm "$raw/$f" >"$raw/$f.nm"
     grep -E ' T _start$' "$raw/$f.nm"
     llvm-nm -u "$raw/$f" >"$raw/$f.undefined"

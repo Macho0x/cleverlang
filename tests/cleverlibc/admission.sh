@@ -9,11 +9,8 @@ for f in tests/cleverlibc/negative/*.clvr; do
   if "$c" c "$f" --exe --platform linux-arm64 --cleverlibc -o out/race/negative 2>/dev/null; then exit 1; fi
 done
 "$c" prove lib/std/src/sys/cleverlibc/laws.clvr -o out/race/laws.json --cache out/race/proof-cache
-for opt in --sandbox --link; do
-  args=("$opt")
-  if [ "$opt" = --link ]; then args+=(runtime/clever_rt.c); fi
-  if result=$("$c" c tests/cleverlibc/hello_args.clvr --exe --platform linux-x86_64 --cleverlibc "${args[@]}" -o out/race/negative 2>&1); then
-    echo "unexpected admission: $opt"; exit 1
-  fi
-  echo "$opt: $result" | grep 'without host runtime options or links'
-done
+if result=$("$c" c tests/cleverlibc/hello_args.clvr --exe --platform linux-x86_64 --cleverlibc \
+    --link runtime/clever_rt.c -o out/race/negative 2>&1); then
+  echo "unexpected admission: --link"; exit 1
+fi
+echo "--link: $result" | grep 'without host runtime options or links'

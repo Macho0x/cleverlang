@@ -1,0 +1,21 @@
+partial fun exchange(net: &mut Net, address: &Bytes, host: &Bytes): Bool {
+  val l = net.listenOn(address, 0)
+  if (l == 0) { return false }
+  val port = net.port(l)
+  val c = net.connectTimeout(host, port, 1000)
+  if (c == 0) { return false }
+  val s = net.accept(l)
+  var buf = Bytes.zeros(4)
+  if (s == 0 || net.recvTimeout(s, buf, 5) != netAgain) { return false }
+  if (net.send(c, b"ping") != 4 || net.recvTimeout(s, buf, 1000) != 4 || buf != b"ping") { return false }
+  net.close(c) == 0 && net.close(s) == 0 && net.close(l) == 0
+}
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (!exchange(net, b"::1", b"::1")) { return 51u8 }
+  if (!exchange(net, b"::", b"127.0.0.1")) { return 52u8 }
+  if (!exchange(net, b"127.0.0.1", args.bytes(0))) { return 53u8 }
+  if (!exchange(net, b"::1", b"truncated.test")) { return 54u8 }
+  out.println(b"ipv6 dual-stack hosts AAAA tcp ok")
+  0u8
+}
