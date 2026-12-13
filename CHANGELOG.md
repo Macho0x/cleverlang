@@ -8,8 +8,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Language & ergonomics
-- **String DX (#53):** `s.utf8.len` reads a string's byte length in place, so a `&` borrow of `s` and its length in the same call (`line.slice(0u64, line.utf8.len)`) is no longer a false aliasing error (moves, shares and `&mut` conflicts are still rejected). `.utf8` of a string that is not in a variable (`take(mk().utf8)`, `mkDoc().title.utf8`) holds it in a temporary that is dropped at once. `Out.println`, `Out.print` (new) and `Out.write` take a `String` as well as `&Bytes`, so `io.out.println("hello")` and `io.err.print(s)` work (SPEC-v3 §4.1).
+## [0.3.0] — 2026-12-13
+
+This release adds scoped arenas, stack budgets and streaming directory scans. Native programs share workers across parallel loops and suspend tasks. The compiler now builds the privileged part of the standard I/O library from embedded Clever source.
+
+### Language and memory
+
+- Generic functions and impls accept `where` clauses. Use `T: Share` to share a generic value. `Buf()` infers its element type from context (#41).
+- Templates and generic calls support defaults and named arguments. A trailing lambda binds to the last function parameter even when earlier arguments are omitted (#42).
+- Compound assignment uses operator overloads. Smart casts, temporary receivers, generic value classes, receiver `len` and sharing of heap fields in generic and derived code now work in more expressions. Diagnostics explain mutable smart casts and length access (#45).
+- `@limits(stack = N)` sets an abstract stack budget of up to 1 MiB. The compiler diagnoses oversized call chains, and counted recursion traps on overflow. `clever c --check-stack` shows frame costs and the deepest paths (#47).
+- `arena { ... }` scopes temporary allocations and releases them on normal and early exits. The compiler checks for escaping heap values. Native C, wasm-c, JavaScript and the interpreters support arenas (#50).
+- Fixed arrays can contain heap values. Heap records support structural equality, including optional fields. Ordered maps and sets accept signed integers and records or enums with `Ord` as keys (#52).
+- String borrows can share a call with `.utf8.len`, and temporary strings can supply `.utf8`. `Out.print`, `println` and `write` accept strings and lend variables and fields in place (#59).
+- Top-level literal `Bytes`, `String` and fixed arrays of either can be constants. Their contents share immutable static storage (#60).
+
+### Standard library and native runtime
+
+- `@derive(Arbitrary)` checks generator availability. Tests generate and shrink maps and sets and respect value-class constructors. Derived JSON codecs support enums, recursive variants and `Result` fields (#48).
+- `HashMap` probes groups of 16 slots with SIMD on supported CPUs and a portable fallback. Removal can shrink the table or clear tombstones, invalidating cursor slots (#51).
+- `Fs.stat`, `Fs.readDir`, `Fs.readLink` and `Out.isTty` expose file metadata, directory contents, link targets and terminal status. `targetOs()` and `targetArch()` fold at compile time for the selected target, including cross builds (#62).
+- `Fs.scanReadFull` can omit timestamps, `scanReadSlim` can omit sizes, and `scanReadNames` returns names and types. Darwin uses `getattrlistbulk` and zero-copy directory entries. Other hosts use a directory stream. `scanNameEntry` checks record boundaries. `Fs.scanReadFile` reads a bounded prefix without creating a public handle.
+- Import `std.io.*` to use the streaming visitors in `std/src/io/scan.clvr` (`forEachEntry`, `forEachSizedEntry` and their `While` variants). The callbacks borrow names for one visit. `Args.cpus()` reports the online processor count captured before sandbox installation. Both interpreters model these operations.
+- Parallel loops and suspend tasks share a lazily started worker pool. Apple hosts use unfair locks, with pthread mutexes on other POSIX hosts. Unprofiled native executables default to `-O3`.
+
+### Packages, tooling and trust
+
+- Package builds enforce consensus mode. macOS opens the filesystem root before installing the sandbox. Trust reports attribute reachable code to its defining file and retain the program's own declarations. Lean models isolate shared-state code (#46).
+- The compiler checks the orphan rule across packages. Built-in text comparisons and `Show` instances for strings, bytes and arrays are available more consistently. Import hints search nested modules. Lockfiles mark proof clauses as claimed until verified, and update review rejects failed proofs (#49).
+- Set `CLEVER_CACHE` to enable content-based caching for `clever check` and `clever c` (#51).
+- `@variadic(N)` declares the fixed part of a variadic C extern. `@sandbox(read = [...])` grants additional read-only paths on macOS and Linux. The sandbox rejects overlap with the writable root (#61).
+- `clever prove` focuses on the target package and required laws. Use `--all-deps` for every dependency. `clever c --exe` removes temporary C sources unless `--keep-c` or `-g` is used (#63).
+- The compiler checks 12 embedded `std/src/sys` modules separately from user code. Native I/O keeps private platform calls behind the capability boundary. `clever trust` lists reachable privileged operations and platform assumptions. Linux executables enable the libc features required for sandbox path resolution before including system headers. Runtime exports and release archives include the generated `clever_sys.inc`, OS adapters and arena header.
+- GPU floating-point checks follow the selected backend. JavaScript runs on a worker with stack overflow reporting. Test failures show structured values and shrink parameterized inputs. Script reruns, debug line locations, `clever expand --derive` and extreme Unix timestamps are fixed (#44). The printer and derive signatures were reconciled across the merged changes (#58).
+- The SPEC-v3 audit updated the documented implementation status at the 0.2.3 baseline (#43).
 
 ## [0.2.3] — 2026-12-08
 
