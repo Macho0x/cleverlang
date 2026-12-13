@@ -76,3 +76,51 @@ interpreter's actual result and still compares bytes. The benchmark runs on
 macOS and checks all three targets against the same source compiled with
 clang. It also checks the seven handwritten C twins. The JSON includes each
 sample and the medians in milliseconds.
+
+## ARM64 JIT
+
+Build from the compiler root on Apple Silicon or Linux ARM64. The bootstrap
+requires the paired backend sources, clang, xxd and Lean. Run it again after
+changes to the backend, runtime or host. The ordinary Lake build also works
+without a paired checkout and reports how to enable the JIT on first use.
+
+```sh
+sh tools/build-natir-jit.sh "$NAT"
+RACE_VALUE=bridge "$CLEVER" run --jit tests/cleverlibc/hello_args.clvr -- world
+"$CLEVER" run --jit tests/heap/arena/exe.clvr --jit-bench 11
+python3 tests/natir/jit_smoke.py
+python3 tests/natir/diff.py darwin-arm64 --jit
+```
+
+The bootstrap statically links the Clever compiler library and embeds its
+runtime source. At run time the CLI passes the emitted IR directly through
+the Lean FFI. The host relocates into staging bytes using final addresses,
+installs the code and pool, flushes the instruction cache and calls
+`__nat_start`. The JIT runs trusted programs with process privileges. It has
+no subprocess isolation. Each code/pool and data reservation is 64 MiB.
+The host rejects a pair outside AArch64 ADRP reach.
+
+`--jit-bench N` lowers the source once, then compiles, relocates, installs
+and executes N fresh images, stopping on a nonzero return. Standard streams
+are shared across iterations. Timing records go to stderr. The total starts
+before mapping and ends after the program returns and its heap is reclaimed.
+It excludes source lowering and final image disposal. For whole-command
+comparisons use `run --jit`, `run --natir` and `run --clang`. Plain `run`
+continues to select the interpreter.
+
+`--jit --calls FILE --jit-all` compiles one indexed harness per source.
+The runner resets writable globals and frees heap mappings between rows,
+including after traps. Each row emits its output followed by a NUL byte,
+decimal exit status and another NUL. The differential driver compares the
+complete framed stream directly with AOT before checking the fixture.
+
+For eligible counted buffer loops the emitter checks uniqueness once on
+the nonempty path. A single scalar payload store cannot change the handle
+or length. The preheader checks a full range by subtraction to avoid wrap.
+Unsupported control flow, alias exceptions and other mutations keep the
+original checks. Keeping reserve out of line preserves caller alias facts.
+
+To reproduce the paired benchmark, save the previous CLI, backend core and
+runtime as `before`, `nat-before` and `rt-before.clvr` in a baseline directory.
+Set `CLEVER_NAT` as above and run
+`python3 tests/natir/jit_score.py /path/to/native-lab /path/to/baseline`.
