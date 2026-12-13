@@ -113,11 +113,11 @@ acquire on taking it and release on leaving it, yielding the thread after a shor
 def cBody? (name : String) (ps : List String) : Option String :=
   let decl := s!"typedef uint64_t __attribute__((__may_alias__)) clv_lk; clv_lk *w = (clv_lk *)(void *){ps.getD 0 "0"};"
   if name == lockFn then
-    some s!"{decl} unsigned spins = 0; extern int sched_yield(void); \
+    some s!"{decl}\n#if defined(__APPLE__) && defined(CLV_TASKS_RUNTIME)\nos_unfair_lock_lock((os_unfair_lock *)(void *)w);\n#else\nunsigned spins = 0; extern int sched_yield(void); \
 for (;;) {"{"} if (!__atomic_exchange_n(w, 1, __ATOMIC_ACQUIRE)) return; \
-while (__atomic_load_n(w, __ATOMIC_RELAXED)) {"{"} if (++spins > 256) {"{"} sched_yield(); spins = 0; {"}"} {"}"} {"}"}"
+while (__atomic_load_n(w, __ATOMIC_RELAXED)) {"{"} if (++spins > 256) {"{"} sched_yield(); spins = 0; {"}"} {"}"} {"}"}\n#endif"
   else if name == unlockFn then
-    some s!"{decl} __atomic_store_n(w, 0, __ATOMIC_RELEASE);"
+    some s!"{decl}\n#if defined(__APPLE__) && defined(CLV_TASKS_RUNTIME)\nos_unfair_lock_unlock((os_unfair_lock *)(void *)w);\n#else\n__atomic_store_n(w, 0, __ATOMIC_RELEASE);\n#endif"
   else none
 
 end Clever.Flow.Locked

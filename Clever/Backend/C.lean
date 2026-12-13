@@ -1767,6 +1767,9 @@ def parPrelude : List String := [
 def tasksPrelude : List String := [
   "#if !defined(CLEVER_SIM) && !defined(CLEVER_RT_SEQUENTIAL)",
   "#define CLV_TASKS_RUNTIME 1",
+  "#if defined(__APPLE__)",
+  "#include <os/lock.h>",
+  "#endif",
   "void clv_tasks_lock(void *s);",
   "void clv_tasks_unlock(void *s);",
   "void clv_tasks_wait_key(uint64_t key);",

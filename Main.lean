@@ -377,7 +377,7 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
         try IO.FS.removeFile tmp catch _ => pure ()
 
 /-- `clever c F --exe -o prog` (SPEC-v3 §4.5): the program with its `main(io: Io)` entry and
-the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O2`. The C
+the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O3`. The C
 source is an intermediate file, removed after `$CC` runs, unless `keepC` (`--keep-c`) or `-g`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
@@ -420,7 +420,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
             pure [(rtDir / "clever_rt.c").toString]
           else pure []
         -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
-        let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O2"]
+        let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O3"]
         let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
@@ -441,7 +441,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
 /-- `clever c F --exe --split-units` / `--cache` / `--dev|--release|--asan`: the executable built
 by `Pkg.Build` (split C units compiled in parallel, the whole-build, Flow and object caches).
 A profile flag implies split units; `--cache` alone keeps one C unit. Without a profile flag
-the C compiler flags are those of `cmdExe` (`-O2`). -/
+the C compiler flags are those of `cmdExe` (`-O3`). -/
 def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
     (noabort verify split noCache : Bool) (jobs : Nat) (profile : Option String)
@@ -454,7 +454,7 @@ def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (m
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
-    let base : Pkg.Build.Profile := { name := "exe", opt := "-O2" }
+    let base : Pkg.Build.Profile := { name := "exe", opt := "-O3" }
     let prof ← match profile with
       | none => pure base
       | some n => match Pkg.Build.builtinProfile n with

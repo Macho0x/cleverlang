@@ -2,8 +2,8 @@
  * §10.4, §10.9). See clever_rt.h.
  *
  * A work-stealing pool. Threads: the host thread that makes the outermost call (the
- * *root*) and CLEVER_THREADS - 1 workers (default: one per online CPU), started on first
- * use and parked on a condition variable while no root is running. Each of them owns a
+ * *root*) and up to CLEVER_THREADS - 1 helpers shared with suspend tasks, started on
+ * demand and parked on a condition variable while no root is running. Each of them owns a
  * Chase-Lev deque of tasks (Lê, Pop, Cohen and Zappa Nardelli, PPoPP 2013, with
  * sequentially consistent top/bottom so ThreadSanitizer sees every edge). A task is a range
  * [lo, hi) of one clv_par_for call; it lives in the stack frame of the call that forked it,
@@ -395,14 +395,12 @@ unsigned clv_rt_threads(void) {
 }
 
 static clv_worker *clv_pool = 0;  /* clv_threads deques; [0] is the root's */
-static _Atomic unsigned clv_npool = 0; /* deques in use (1 + workers started) */
 static uint64_t clv_g8 = 8;       /* threads * 8: count / clv_g8 is the grain */
 static pthread_once_t clv_pool_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t clv_root = PTHREAD_MUTEX_INITIALIZER; /* one root at a time */
-static pthread_mutex_t clv_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t clv_wake = PTHREAD_COND_INITIALIZER;
-static _Atomic int clv_active = 0; /* a root is running */
-static _Atomic unsigned clv_parked = 0;
+/* One past the last eligible worker, or zero between roots. */
+static _Atomic unsigned clv_par_limit;
+static unsigned clv_shared_start_par(unsigned want);
 
 /* the pool thread this is, or 0 (a host thread outside a root call) */
 static _Thread_local clv_worker *clv_self = 0;
@@ -473,7 +471,7 @@ static inline uint64_t clv_next(clv_worker *w) {
 
 /* one round over the other deques, from a random one */
 static clv_task *clv_steal_any(clv_worker *w) {
-  unsigned n = atomic_load_explicit(&clv_npool, memory_order_acquire);
+  unsigned n = atomic_load_explicit(&clv_par_limit, memory_order_acquire);
   if (n <= 1) return 0;
   unsigned start = (unsigned)(clv_next(w) % n);
   for (unsigned k = 0; k < n; k++) {
@@ -542,20 +540,12 @@ static void clv_join(clv_worker *w, clv_task *x) {
   }
 }
 
-static void *clv_worker_main(void *arg) {
-  clv_worker *w = (clv_worker *)arg;
+static void clv_par_steal_run(unsigned wid) {
+  clv_worker *w = &clv_pool[wid];
   clv_self = w;
   unsigned idle = 0;
   for (;;) {
-    if (idle > 4096 && !atomic_load_explicit(&clv_active, memory_order_acquire)) {
-      pthread_mutex_lock(&clv_mu);
-      atomic_fetch_add_explicit(&clv_parked, 1, memory_order_seq_cst);
-      while (!atomic_load_explicit(&clv_active, memory_order_seq_cst))
-        pthread_cond_wait(&clv_wake, &clv_mu);
-      atomic_fetch_sub_explicit(&clv_parked, 1, memory_order_seq_cst);
-      pthread_mutex_unlock(&clv_mu);
-      idle = 0;
-    }
+    if (idle >= 64 && wid >= atomic_load_explicit(&clv_par_limit, memory_order_acquire)) break;
     clv_task *x = clv_steal_any(w);
     if (x) {
       clv_run_stolen(w, x);
@@ -566,10 +556,10 @@ static void *clv_worker_main(void *arg) {
       sched_yield();
     }
   }
-  return 0;
+  clv_self = 0;
 }
 
-static void clv_start_pool(void) {
+static void clv_init_par_deques(void) {
   unsigned t = clv_rt_threads();
   clv_g8 = (uint64_t)t * 8u;
   void *mem = 0;
@@ -581,20 +571,6 @@ static void clv_start_pool(void) {
     for (unsigned j = 0; j < CLV_DEQ; j++) atomic_init(&clv_pool[k].buf[j], 0);
     clv_pool[k].rng = 0x9E3779B97F4A7C15ull * (k + 1);
   }
-  atomic_store_explicit(&clv_npool, 1, memory_order_release);
-  pthread_attr_t a;
-  pthread_attr_init(&a);
-  pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-  /* recursion runs on the workers too: give them a main-thread-sized stack */
-  pthread_attr_setstacksize(&a, (size_t)64 << 20);
-  unsigned started = 1;
-  for (unsigned k = 1; k < t; k++) {
-    pthread_t th;
-    if (pthread_create(&th, &a, clv_worker_main, &clv_pool[k]) != 0) break;
-    started++;
-    atomic_store_explicit(&clv_npool, started, memory_order_release);
-  }
-  pthread_attr_destroy(&a);
 }
 
 void clv_par_for(uint64_t count, void *ctx, void (*fn)(void *ctx, uint64_t lo, uint64_t hi)) {
@@ -615,23 +591,21 @@ void clv_par_for(uint64_t count, void *ctx, void (*fn)(void *ctx, uint64_t lo, u
     fn(ctx, 0, count);
     return;
   }
-  pthread_once(&clv_pool_once, clv_start_pool);
-  /* no pool, or another host thread holds it: run on this thread instead of waiting */
-  if (atomic_load_explicit(&clv_npool, memory_order_acquire) <= 1 ||
-      pthread_mutex_trylock(&clv_root) != 0) {
+  pthread_once(&clv_pool_once, clv_init_par_deques);
+  if (!clv_pool || pthread_mutex_trylock(&clv_root) != 0) {
+    fn(ctx, 0, count);
+    return;
+  }
+  unsigned want = count < (uint64_t)t ? (unsigned)count : t;
+  if (clv_shared_start_par(want) <= 1) {
+    pthread_mutex_unlock(&clv_root);
     fn(ctx, 0, count);
     return;
   }
   w = &clv_pool[0];
   clv_self = w;
-  atomic_store_explicit(&clv_active, 1, memory_order_seq_cst);
-  if (atomic_load_explicit(&clv_parked, memory_order_seq_cst) != 0) {
-    pthread_mutex_lock(&clv_mu);
-    pthread_cond_broadcast(&clv_wake);
-    pthread_mutex_unlock(&clv_mu);
-  }
   clv_range(w, fn, ctx, 0, count, grain);
-  atomic_store_explicit(&clv_active, 0, memory_order_seq_cst);
+  atomic_store_explicit(&clv_par_limit, 0, memory_order_release);
   clv_self = 0;
   pthread_mutex_unlock(&clv_root);
 }
@@ -651,11 +625,8 @@ void clv_par_for(uint64_t count, void *ctx, void (*fn)(void *ctx, uint64_t lo, u
  * accesses with clv_tasks_lock / clv_tasks_unlock. Under CLEVER_THREADS=1 (`!t->multi`),
  * lock/unlock and queue operations skip atomics entirely. */
 
-#ifndef CLV_LOCK_SPIN
-#define CLV_LOCK_SPIN 64
-#endif
 #ifndef CLV_IDLE_SPIN
-#define CLV_IDLE_SPIN 64
+#define CLV_IDLE_SPIN 4
 #endif
 
 #define CLV_NO_TASK UINT64_MAX
@@ -663,24 +634,24 @@ void clv_par_for(uint64_t count, void *ctx, void (*fn)(void *ctx, uint64_t lo, u
 #define CLV_META_BUCKETS 32u
 #define CLV_IO_BUCKETS 20u
 
-static struct {
-  _Atomic int mu;
-  char pad[124];
-} clv_tasks_mu_line;
+#if defined(__APPLE__)
+#include <os/lock.h>
+typedef os_unfair_lock clv_lock_t;
+#define CLV_LOCK_INIT OS_UNFAIR_LOCK_INIT
+static inline void clv_lock_init(clv_lock_t *m) { *m = OS_UNFAIR_LOCK_INIT; }
+static inline void clv_lock_destroy(clv_lock_t *m) { (void)m; }
+static inline void clv_lock(clv_lock_t *m) { os_unfair_lock_lock(m); }
+static inline void clv_unlock(clv_lock_t *m) { os_unfair_lock_unlock(m); }
+#else
+typedef pthread_mutex_t clv_lock_t;
+#define CLV_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+static inline void clv_lock_init(clv_lock_t *m) { if (pthread_mutex_init(m, 0)) abort(); }
+static inline void clv_lock_destroy(clv_lock_t *m) { if (pthread_mutex_destroy(m)) abort(); }
+static inline void clv_lock(clv_lock_t *m) { pthread_mutex_lock(m); }
+static inline void clv_unlock(clv_lock_t *m) { pthread_mutex_unlock(m); }
+#endif
 
-static inline void clv_spin_lock(_Atomic int *mu) {
-  for (unsigned k = 0;; k++) {
-    if (!atomic_load_explicit(mu, memory_order_relaxed) &&
-        !atomic_exchange_explicit(mu, 1, memory_order_acquire))
-      return;
-    if (k < CLV_LOCK_SPIN) clv_relax();
-    else sched_yield();
-  }
-}
-
-static inline void clv_spin_unlock(_Atomic int *mu) {
-  atomic_store_explicit(mu, 0, memory_order_release);
-}
+static _Alignas(128) clv_lock_t clv_tasks_mu = CLV_LOCK_INIT;
 
 typedef uint64_t (*clv_dispatch_fn)(uint64_t fn, uint8_t *frame, uint8_t *s);
 
@@ -804,9 +775,9 @@ typedef struct {
   uint64_t scope;
 } clv_tmeta_t;
 
-/* Per-fd edge-triggered I/O slot with inline 1-waiter fast path and per-slot spinlock. */
+/* Per-fd edge-triggered I/O slot with inline 1-waiter fast path and per-slot OS lock. */
 typedef struct {
-  _Atomic int mu;
+  clv_lock_t mu;
   uint8_t armed; /* bit 0: read registered, bit 1: write registered */
   uint8_t ready; /* bit 0: latched read edge, bit 1: latched write edge */
   uint64_t rwaiter;
@@ -839,13 +810,14 @@ typedef struct clv_tasks_s {
   uint8_t *s;
   clv_dispatch_fn dispatch;
   clv_tworker *workers;
-  unsigned nworkers;
+  _Atomic unsigned nworkers;
   int multi;
+  unsigned requested; /* under the task lock, excludes channel entries */
 
   /* Lock-free doubling-bucket task metadata table (written under clv_tasks_mu). */
   _Atomic(clv_tmeta_t *) meta[CLV_META_BUCKETS];
 
-  /* Protected by clv_tasks_mu_line.mu: */
+  /* Protected by clv_tasks_mu: */
   clv_sigmap sigs;
   clv_dense tsig, ssig; /* bit 63: waiter present in sigs; bits 0..62: sigseq */
   clv_dense live;
@@ -856,19 +828,19 @@ typedef struct clv_tasks_s {
 
   char pad_gq[64];
   /* Global injection queue (protected by gq_mu): */
-  _Atomic int gq_mu;
+  clv_lock_t gq_mu;
   _Atomic uint64_t gq_len;
   clv_ids gq;
 
   char pad_tm[64];
   /* Timer wheel (protected by timer_mu): */
-  _Atomic int timer_mu;
+  clv_lock_t timer_mu;
   _Atomic uint64_t next_deadline;
   clv_timer_heap timers;
 
   char pad_io[64];
   /* Lock-free doubling-bucket I/O slots + lazy reactor fd init (io_alloc_mu): */
-  _Atomic int io_alloc_mu;
+  clv_lock_t io_alloc_mu;
   _Atomic int reactor_fd;
   int wake_fd;
   _Atomic int reactor_polling;
@@ -892,6 +864,8 @@ typedef struct clv_tasks_s {
   pthread_mutex_t pm;
   pthread_cond_t pc;
 } clv_tasks_t;
+
+static void clv_tq_scale_helpers(clv_tasks_t *t, unsigned want);
 
 static __thread clv_tasks_t *clv_tcur;
 static __thread clv_tworker *clv_wcur;
@@ -963,20 +937,20 @@ static clv_io_slot_mt *clv_io_slot_mt_at(clv_tasks_t *t, int fd) {
   if (b >= CLV_IO_BUCKETS) abort();
   clv_io_slot_mt *arr = atomic_load_explicit(&t->io_buckets[b], memory_order_acquire);
   if (!arr) {
-    clv_spin_lock(&t->io_alloc_mu);
+    clv_lock(&t->io_alloc_mu);
     arr = atomic_load_explicit(&t->io_buckets[b], memory_order_relaxed);
     if (!arr) {
       size_t sz = b == 0 ? 64u : ((size_t)64u << (b - 1u));
       arr = calloc(sz, sizeof *arr);
       if (!arr) abort();
       for (size_t k = 0; k < sz; k++) {
-        atomic_init(&arr[k].mu, 0);
+        clv_lock_init(&arr[k].mu);
         arr[k].rwaiter = CLV_NO_TASK;
         arr[k].wwaiter = CLV_NO_TASK;
       }
       atomic_store_explicit(&t->io_buckets[b], arr, memory_order_release);
     }
-    clv_spin_unlock(&t->io_alloc_mu);
+    clv_unlock(&t->io_alloc_mu);
   }
   return &arr[off];
 }
@@ -984,7 +958,7 @@ static clv_io_slot_mt *clv_io_slot_mt_at(clv_tasks_t *t, int fd) {
 static int clv_tasks_ensure_reactor(clv_tasks_t *t) {
   int rfd = atomic_load_explicit(&t->reactor_fd, memory_order_acquire);
   if (rfd >= 0) return rfd;
-  clv_spin_lock(&t->io_alloc_mu);
+  clv_lock(&t->io_alloc_mu);
   rfd = atomic_load_explicit(&t->reactor_fd, memory_order_relaxed);
   if (rfd < 0) {
     int nr = -1, nw = -1;
@@ -994,7 +968,7 @@ static int clv_tasks_ensure_reactor(clv_tasks_t *t) {
       rfd = nr;
     }
   }
-  clv_spin_unlock(&t->io_alloc_mu);
+  clv_unlock(&t->io_alloc_mu);
   return rfd;
 }
 
@@ -1071,21 +1045,21 @@ static inline int clv_tdeq_nonempty(clv_tworker *v) {
 }
 
 static void clv_gq_push_batch(clv_tasks_t *t, const uint64_t *ids, unsigned n) {
-  if (t->multi) clv_spin_lock(&t->gq_mu);
+  if (t->multi) clv_lock(&t->gq_mu);
   for (unsigned i = 0; i < n; i++) clv_ids_push(&t->gq, ids[i]);
   if (t->multi) {
     atomic_store_explicit(&t->gq_len, t->gq.len, memory_order_seq_cst);
-    clv_spin_unlock(&t->gq_mu);
+    clv_unlock(&t->gq_mu);
   }
 }
 
 static uint64_t clv_gq_pop_batch(clv_tasks_t *t, clv_tworker *w) {
   if (t->multi) {
     if (atomic_load_explicit(&t->gq_len, memory_order_acquire) == 0) return CLV_NO_TASK;
-    clv_spin_lock(&t->gq_mu);
+    clv_lock(&t->gq_mu);
   }
   if (t->gq.len == 0) {
-    if (t->multi) clv_spin_unlock(&t->gq_mu);
+    if (t->multi) clv_unlock(&t->gq_mu);
     return CLV_NO_TASK;
   }
   uint64_t first = clv_ids_pop(&t->gq);
@@ -1096,7 +1070,7 @@ static uint64_t clv_gq_pop_batch(clv_tasks_t *t, clv_tworker *w) {
   while (nb < take && t->gq.len > 0) batch[nb++] = clv_ids_pop(&t->gq);
   if (t->multi) {
     atomic_store_explicit(&t->gq_len, t->gq.len, memory_order_seq_cst);
-    clv_spin_unlock(&t->gq_mu);
+    clv_unlock(&t->gq_mu);
   }
   for (unsigned i = 0; i < nb; i++) {
     if (!clv_tdeq_push_raw(w, batch[i])) {
@@ -1162,9 +1136,10 @@ static void clv_tasks_wake_all_parked(clv_tasks_t *t) {
 
 /* ---- absorb newly spawned tasks (under clv_tasks_mu) ---- */
 
-static void clv_tasks_absorb(clv_tasks_t *t, clv_tworker *w) {
+/* Return the new worker target, if any. Start helpers after dropping the task lock. */
+static unsigned clv_tasks_absorb(clv_tasks_t *t, clv_tworker *w) {
   uint64_t n = clv_ld(t->s + 8);
-  if (t->known == n) return;
+  if (t->known == n) return 0;
   uint8_t *tbl = clv_tbl(t->s);
   uint64_t added = 0;
   uint64_t first_id = t->known;
@@ -1179,18 +1154,22 @@ static void clv_tasks_absorb(clv_tasks_t *t, clv_tworker *w) {
     }
   }
   t->known = n;
-  if (!added) return;
+  if (!added) return 0;
   if (t->multi) atomic_fetch_add_explicit(&t->active, added, memory_order_seq_cst);
   for (uint64_t i = first_id; i < n; i++) {
     if (clv_ld(tbl + 32 * i + 24) == 0) clv_tworker_push_stealable(t, w, i);
   }
+  if (!t->multi || t->requested >= clv_threads) return 0;
+  unsigned room = clv_threads - t->requested;
+  t->requested += added < room ? (unsigned)added : room;
+  return t->requested > 1 ? t->requested : 0;
 }
 
 void clv_tasks_lock(void *s) {
   (void)s;
   clv_tasks_t *t = clv_tcur;
   if (t && !t->multi) return;
-  clv_spin_lock(&clv_tasks_mu_line.mu);
+  clv_lock(&clv_tasks_mu);
 }
 
 void clv_tasks_unlock(void *s) {
@@ -1198,18 +1177,18 @@ void clv_tasks_unlock(void *s) {
   clv_tasks_t *t = clv_tcur;
   if (t) {
     clv_tworker *w = clv_wcur;
-    if (!t->multi) {
-      if (__builtin_expect(clv_ld(t->s + 8) != t->known, 0)) clv_tasks_absorb(t, w);
-      return;
-    }
-    if (__builtin_expect(clv_ld(t->s + 8) != t->known, 0)) clv_tasks_absorb(t, w);
+    unsigned scale_to = 0;
+    if (__builtin_expect(clv_ld(t->s + 8) != t->known, 0))
+      scale_to = clv_tasks_absorb(t, w);
+    if (!t->multi) return;
     int pw = w ? w->pending_wake : 0;
     if (pw) w->pending_wake = 0;
-    clv_spin_unlock(&clv_tasks_mu_line.mu);
+    clv_unlock(&clv_tasks_mu);
+    if (__builtin_expect(scale_to != 0, 0)) clv_tq_scale_helpers(t, scale_to);
     if (__builtin_expect(pw > 0, 0)) clv_tasks_wake_n(t, pw);
     return;
   }
-  clv_spin_unlock(&clv_tasks_mu_line.mu);
+  clv_unlock(&clv_tasks_mu);
 }
 
 /* ---- O(1) per-key waitlists & signals (under clv_tasks_mu) ---- */
@@ -1340,13 +1319,13 @@ static uint64_t clv_tasks_fire_timers(clv_tasks_t *t, clv_tworker *w, uint64_t n
   for (;;) {
     uint64_t fired[64];
     unsigned n = 0;
-    if (t->multi) clv_spin_lock(&t->timer_mu);
+    if (t->multi) clv_lock(&t->timer_mu);
     while (n < 64u && t->timers.len > 0 && t->timers.v[0].deadline <= now) {
       fired[n++] = clv_timer_pop(&t->timers).id;
     }
     uint64_t next_dl = t->timers.len > 0 ? t->timers.v[0].deadline : UINT64_MAX;
     atomic_store_explicit(&t->next_deadline, next_dl, memory_order_release);
-    if (t->multi) clv_spin_unlock(&t->timer_mu);
+    if (t->multi) clv_unlock(&t->timer_mu);
     if (n == 0) break;
     if (t->multi) {
       atomic_fetch_add_explicit(&t->active, n, memory_order_seq_cst);
@@ -1371,13 +1350,13 @@ static int clv_tasks_park_timer(clv_tasks_t *t, uint64_t id, uint64_t dl) {
   if (dl == 0 || dl <= clv_mono_ns()) return 0;
   if (t->multi) {
     atomic_fetch_add_explicit(&t->ntimers, 1, memory_order_seq_cst);
-    clv_spin_lock(&t->timer_mu);
+    clv_lock(&t->timer_mu);
   }
   clv_timer_push(&t->timers, dl, id);
   uint64_t head_dl = t->timers.v[0].deadline;
   atomic_store_explicit(&t->next_deadline, head_dl, memory_order_seq_cst);
   if (t->multi) {
-    clv_spin_unlock(&t->timer_mu);
+    clv_unlock(&t->timer_mu);
     atomic_fetch_sub_explicit(&t->active, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&t->reactor_polling, memory_order_seq_cst) &&
         dl < atomic_load_explicit(&t->reactor_deadline, memory_order_seq_cst)) {
@@ -1396,16 +1375,16 @@ static int clv_tasks_park_io(clv_tasks_t *t, int fd, uint64_t id, int want_write
   if (t->multi) atomic_fetch_add_explicit(&t->nio, 1, memory_order_seq_cst);
   else atomic_store_explicit(&t->nio, atomic_load_explicit(&t->nio, memory_order_relaxed) + 1, memory_order_relaxed);
   uint8_t bit = want_write ? 2u : 1u;
-  if (t->multi) clv_spin_lock(&slot->mu);
+  if (t->multi) clv_lock(&slot->mu);
   if (slot->ready & bit) {
     slot->ready &= (uint8_t)~bit;
-    if (t->multi) clv_spin_unlock(&slot->mu);
+    if (t->multi) clv_unlock(&slot->mu);
     if (t->multi) atomic_fetch_sub_explicit(&t->nio, 1, memory_order_seq_cst);
     else atomic_store_explicit(&t->nio, atomic_load_explicit(&t->nio, memory_order_relaxed) - 1, memory_order_relaxed);
     return 0;
   }
   if (!(slot->armed & bit) && !clv_reactor_arm_et(rfd, fd, slot, want_write)) {
-    if (t->multi) clv_spin_unlock(&slot->mu);
+    if (t->multi) clv_unlock(&slot->mu);
     if (t->multi) atomic_fetch_sub_explicit(&t->nio, 1, memory_order_seq_cst);
     else atomic_store_explicit(&t->nio, atomic_load_explicit(&t->nio, memory_order_relaxed) - 1, memory_order_relaxed);
     return 0;
@@ -1418,7 +1397,7 @@ static int clv_tasks_park_io(clv_tasks_t *t, int fd, uint64_t id, int want_write
     else clv_io_waiter_push(&slot->rv, &slot->rlen, &slot->rcap, id);
   }
   if (t->multi) {
-    clv_spin_unlock(&slot->mu);
+    clv_unlock(&slot->mu);
     atomic_fetch_sub_explicit(&t->active, 1, memory_order_seq_cst);
   }
   return 1;
@@ -1433,7 +1412,7 @@ static uint64_t clv_tasks_deliver_io(clv_tasks_t *t, clv_tworker *w, const clv_i
     clv_io_slot_mt *slot = clv_io_slot_mt_find(t, evs[i].fd);
     if (!slot) continue;
     uint8_t m = evs[i].mask;
-    if (t->multi) clv_spin_lock(&slot->mu);
+    if (t->multi) clv_lock(&slot->mu);
     if (m & 1u) {
       if (slot->rwaiter == CLV_NO_TASK && slot->rlen == 0) {
         slot->ready |= 1u;
@@ -1494,7 +1473,7 @@ static uint64_t clv_tasks_deliver_io(clv_tasks_t *t, clv_tworker *w, const clv_i
         slot->wlen = 0;
       }
     }
-    if (t->multi) clv_spin_unlock(&slot->mu);
+    if (t->multi) clv_unlock(&slot->mu);
   }
   if (nw > 0) {
     if (t->multi) {
@@ -1529,7 +1508,7 @@ void clv_tasks_fd_closed(int fd) {
   if (!slot) return;
   uint64_t orphans[32];
   unsigned no = 0;
-  if (t->multi) clv_spin_lock(&slot->mu);
+  if (t->multi) clv_lock(&slot->mu);
   slot->armed = 0;
   slot->ready = 0;
   if (slot->rwaiter != CLV_NO_TASK) {
@@ -1548,7 +1527,7 @@ void clv_tasks_fd_closed(int fd) {
     if (no < 32u) orphans[no++] = slot->wv[j];
   }
   slot->wlen = 0;
-  if (t->multi) clv_spin_unlock(&slot->mu);
+  if (t->multi) clv_unlock(&slot->mu);
   if (no > 0) {
     clv_tworker *w = clv_wcur;
     if (t->multi) {
@@ -1569,7 +1548,7 @@ void clv_tasks_fd_closed(int fd) {
 /* ---- work stealing & adaptive parking ---- */
 
 static uint64_t clv_steal_deq_any(clv_tasks_t *t, clv_tworker *w) {
-  unsigned n = t->nworkers;
+  unsigned n = atomic_load_explicit(&t->nworkers, memory_order_acquire);
   if (n <= 1) return CLV_NO_TASK;
   unsigned start = (unsigned)(clv_tw_next(w) % n);
   for (unsigned k = 0; k < n; k++) {
@@ -1678,7 +1657,8 @@ static struct timespec clv_realtime_plus_us(uint64_t us) {
 }
 
 static int clv_any_deq_nonempty(clv_tasks_t *t) {
-  for (unsigned k = 0; k < t->nworkers; k++) {
+  unsigned nw = atomic_load_explicit(&t->nworkers, memory_order_acquire);
+  for (unsigned k = 0; k < nw; k++) {
     if (clv_tdeq_nonempty(&t->workers[k])) return 1;
   }
   return 0;
@@ -1775,9 +1755,8 @@ static uint64_t clv_tasks_find_or_wait(clv_tasks_t *t, clv_tworker *w) {
       }
     }
 
-    /* 1. Brief spin checking global queue, victim deques, and expired timers.
-     * Keep spin short under active I/O (nio > 0) so idle workers do not compete with
-     * peer threads or kernel network processing before parking cleanly. */
+    /* 1. Brief spin before stealing a channel handoff or parking. Give pending
+     * I/O a separate budget for checking queues and expired timers. */
     unsigned max_spin = nio_now > 0 ? 8u : (unsigned)CLV_IDLE_SPIN;
     for (unsigned spin = 0; spin < max_spin; spin++) {
       uint64_t id = clv_pop_local(t, w);
@@ -1793,7 +1772,7 @@ static uint64_t clv_tasks_find_or_wait(clv_tasks_t *t, clv_tworker *w) {
 
     /* 2. Delayed LIFO steal (only when not I/O-waiting, so TCP echo never pays sched_yield). */
     if (atomic_load_explicit(&t->nio, memory_order_relaxed) == 0) {
-      unsigned n = t->nworkers;
+      unsigned n = atomic_load_explicit(&t->nworkers, memory_order_acquire);
       unsigned start = (unsigned)(clv_tw_next(w) % n);
       int victim_idx = -1;
       uint64_t victim_seq = 0;
@@ -1837,13 +1816,13 @@ static uint64_t clv_tasks_find_or_wait(clv_tasks_t *t, clv_tworker *w) {
         atomic_load_explicit(&t->nio, memory_order_seq_cst) == 0 &&
         atomic_load_explicit(&t->ntimers, memory_order_seq_cst) == 0 &&
         !atomic_load_explicit(&t->astop, memory_order_seq_cst)) {
-      clv_spin_lock(&clv_tasks_mu_line.mu);
-      clv_tasks_absorb(t, w);
+      clv_lock(&clv_tasks_mu);
+      unsigned scale_to = clv_tasks_absorb(t, w);
       int done0 = clv_ld(clv_tbl(t->s) + 24) >= 2;
       if (done0) {
         t->stop = 1;
         atomic_store_explicit(&t->astop, 1, memory_order_seq_cst);
-        clv_spin_unlock(&clv_tasks_mu_line.mu);
+        clv_unlock(&clv_tasks_mu);
         clv_tasks_wake_all_parked(t);
         return CLV_NO_TASK;
       }
@@ -1851,7 +1830,8 @@ static uint64_t clv_tasks_find_or_wait(clv_tasks_t *t, clv_tworker *w) {
                  atomic_load_explicit(&t->nio, memory_order_seq_cst) == 0 &&
                  atomic_load_explicit(&t->ntimers, memory_order_seq_cst) == 0 &&
                  !atomic_load_explicit(&t->astop, memory_order_seq_cst);
-      clv_spin_unlock(&clv_tasks_mu_line.mu);
+      clv_unlock(&clv_tasks_mu);
+      if (scale_to) clv_tq_scale_helpers(t, scale_to);
       if (dead) __builtin_trap();
       continue;
     }
@@ -2009,56 +1989,83 @@ static void clv_tasks_loop(clv_tasks_t *t, clv_tworker *w) {
   if (t->multi) clv_tasks_wake_all_parked(t);
 }
 
-/* Persistent worker pool for clv_tasks_run (started once, parked between runs). */
-static pthread_mutex_t clv_tq_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t clv_tq_go = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t clv_tq_out = PTHREAD_COND_INITIALIZER;
+/* Persistent helpers switch between suspend runs and par roots. Pool membership,
+ * admission and draining are serialized by clv_pool_mu. Neither kind of root
+ * requires a helper to make progress, including par calls from a task. */
+static pthread_mutex_t clv_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t clv_pool_go = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t clv_pool_out = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t clv_tq_root = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t clv_tq_once = PTHREAD_ONCE_INIT;
+static pthread_once_t clv_tq_alloc_once = PTHREAD_ONCE_INIT;
 static clv_tasks_t *clv_tq_run;
 static clv_tworker *clv_tq_workers;
-static unsigned clv_tq_nworkers = 1;
+static unsigned clv_parked;
+static unsigned clv_shared_started = 1; /* 1 + detached worker threads created so far */
 static uint64_t clv_tq_gen;
 static unsigned clv_tq_inside;
 
-static void *clv_tq_main(void *arg) {
+static void *clv_shared_main(void *arg) {
   unsigned wid = (unsigned)(uintptr_t)arg;
-  uint64_t seen = 0;
-  pthread_mutex_lock(&clv_tq_mu);
+  uint64_t seen_tq = 0;
+  pthread_mutex_lock(&clv_pool_mu);
   for (;;) {
-    while (!clv_tq_run || clv_tq_gen == seen) pthread_cond_wait(&clv_tq_go, &clv_tq_mu);
-    seen = clv_tq_gen;
-    clv_tasks_t *t = clv_tq_run;
-    clv_tq_inside++;
-    pthread_mutex_unlock(&clv_tq_mu);
-    clv_tasks_loop(t, &t->workers[wid]);
-    pthread_mutex_lock(&clv_tq_mu);
-    if (--clv_tq_inside == 0) pthread_cond_signal(&clv_tq_out);
+    if (clv_tq_run && clv_tq_gen != seen_tq && wid < clv_tq_run->nworkers) {
+      seen_tq = clv_tq_gen;
+      clv_tasks_t *t = clv_tq_run;
+      clv_tq_inside++;
+      pthread_mutex_unlock(&clv_pool_mu);
+      clv_tasks_loop(t, &t->workers[wid]);
+      pthread_mutex_lock(&clv_pool_mu);
+      if (--clv_tq_inside == 0) pthread_cond_signal(&clv_pool_out);
+      continue;
+    }
+    if (wid < atomic_load_explicit(&clv_par_limit, memory_order_acquire)) {
+      pthread_mutex_unlock(&clv_pool_mu);
+      clv_par_steal_run(wid);
+      pthread_mutex_lock(&clv_pool_mu);
+      continue;
+    }
+    clv_parked++;
+    pthread_cond_wait(&clv_pool_go, &clv_pool_mu);
+    clv_parked--;
   }
   return 0;
 }
 
-static void clv_tq_start(void) {
+static unsigned clv_shared_ensure_locked(unsigned want) {
+  if (want > clv_shared_started) {
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    /* Preserve the stack budget for recursive fork-join on any helper. */
+    pthread_attr_setstacksize(&a, (size_t)64 << 20);
+    for (unsigned k = clv_shared_started; k < want; k++) {
+      pthread_t th;
+      if (pthread_create(&th, &a, clv_shared_main, (void *)(uintptr_t)k) != 0) break;
+      clv_shared_started++;
+    }
+    pthread_attr_destroy(&a);
+  }
+  return clv_shared_started < want ? clv_shared_started : want;
+}
+
+static unsigned clv_shared_start_par(unsigned want) {
+  pthread_mutex_lock(&clv_pool_mu);
+  unsigned got = clv_shared_ensure_locked(want);
+  if (got > 1) {
+    atomic_store_explicit(&clv_par_limit, got, memory_order_release);
+    if (clv_parked) pthread_cond_broadcast(&clv_pool_go);
+  }
+  pthread_mutex_unlock(&clv_pool_mu);
+  return got;
+}
+
+static void clv_tq_alloc_workers(void) {
   unsigned n = clv_rt_threads();
   void *mem = 0;
-  if (posix_memalign(&mem, 128, sizeof(clv_tworker) * n) != 0) {
-    clv_tq_nworkers = 1;
-    return;
-  }
+  if (posix_memalign(&mem, 128, sizeof(clv_tworker) * n) != 0) return;
   clv_tq_workers = (clv_tworker *)mem;
   __builtin_memset(clv_tq_workers, 0, sizeof(clv_tworker) * n);
-  pthread_attr_t a;
-  pthread_attr_init(&a);
-  pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&a, (size_t)64 << 20);
-  unsigned started = 1;
-  for (unsigned k = 1; k < n; k++) {
-    pthread_t th;
-    if (pthread_create(&th, &a, clv_tq_main, (void *)(uintptr_t)k) != 0) break;
-    started++;
-  }
-  clv_tq_nworkers = started;
-  pthread_attr_destroy(&a);
 }
 
 static void clv_tworker_reset(clv_tworker *w, unsigned id) {
@@ -2073,6 +2080,27 @@ static void clv_tworker_reset(clv_tworker *w, unsigned id) {
   w->pending_wake = 0;
 }
 
+static void clv_tq_scale_helpers(clv_tasks_t *t, unsigned want) {
+  pthread_mutex_lock(&clv_pool_mu);
+  /* A late spawn must not republish a stack frame while the root drains.
+   * Scale requests from different workers may also arrive out of order. */
+  unsigned old = atomic_load_explicit(&t->nworkers, memory_order_relaxed);
+  if (!atomic_load_explicit(&t->astop, memory_order_acquire) && want > old) {
+    unsigned got = clv_shared_ensure_locked(want);
+    if (got > old) {
+      /* Initialize only newly admitted deques before publishing their indices. */
+      for (unsigned k = old; k < got; k++) clv_tworker_reset(&t->workers[k], k);
+      if (!clv_tq_run) {
+        clv_tq_run = t;
+        clv_tq_gen++;
+      }
+      atomic_store_explicit(&t->nworkers, got, memory_order_release);
+      if (clv_parked) pthread_cond_broadcast(&clv_pool_go);
+    }
+  }
+  pthread_mutex_unlock(&clv_pool_mu);
+}
+
 void clv_tasks_run(uint8_t *s, clv_dispatch_fn dispatch) {
   clv_tasks_t t;
   __builtin_memset(&t, 0, sizeof t);
@@ -2081,11 +2109,11 @@ void clv_tasks_run(uint8_t *s, clv_dispatch_fn dispatch) {
   t.any_head = CLV_NO_TASK;
   t.any_tail = CLV_NO_TASK;
   t.wake_fd = -1;
-  atomic_init(&t.gq_mu, 0);
+  clv_lock_init(&t.gq_mu);
   atomic_init(&t.gq_len, 0);
-  atomic_init(&t.timer_mu, 0);
+  clv_lock_init(&t.timer_mu);
   atomic_init(&t.next_deadline, UINT64_MAX);
-  atomic_init(&t.io_alloc_mu, 0);
+  clv_lock_init(&t.io_alloc_mu);
   atomic_init(&t.reactor_fd, -1);
   atomic_init(&t.reactor_polling, 0);
   atomic_init(&t.reactor_deadline, UINT64_MAX);
@@ -2104,42 +2132,28 @@ void clv_tasks_run(uint8_t *s, clv_dispatch_fn dispatch) {
   clv_tworker local_w0;
   int pooled = clv_rt_threads() > 1 && pthread_mutex_trylock(&clv_tq_root) == 0;
   if (pooled) {
-    pthread_once(&clv_tq_once, clv_tq_start);
-    if (clv_tq_nworkers <= 1 || !clv_tq_workers) {
+    pthread_once(&clv_tq_alloc_once, clv_tq_alloc_workers);
+    if (!clv_tq_workers) {
       pthread_mutex_unlock(&clv_tq_root);
       pooled = 0;
     }
   }
   t.multi = pooled;
-  if (pooled) {
-    t.workers = clv_tq_workers;
-    t.nworkers = clv_tq_nworkers;
-    for (unsigned k = 0; k < t.nworkers; k++) clv_tworker_reset(&t.workers[k], k);
-  } else {
-    clv_tworker_reset(&local_w0, 0);
-    t.workers = &local_w0;
-    t.nworkers = 1;
-  }
+  atomic_init(&t.nworkers, 1);
+  t.workers = pooled ? clv_tq_workers : &local_w0;
+  clv_tworker_reset(&t.workers[0], 0);
 
-  /* Absorb initial tasks onto worker 0 before releasing helper threads. */
-  clv_tasks_absorb(&t, &t.workers[0]);
+  unsigned want = clv_tasks_absorb(&t, &t.workers[0]);
   t.workers[0].pending_wake = 0;
-
-  if (pooled) {
-    pthread_mutex_lock(&clv_tq_mu);
-    clv_tq_run = &t;
-    clv_tq_gen++;
-    pthread_cond_broadcast(&clv_tq_go);
-    pthread_mutex_unlock(&clv_tq_mu);
-  }
+  if (want) clv_tq_scale_helpers(&t, want);
 
   clv_tasks_loop(&t, &t.workers[0]);
 
   if (pooled) {
-    pthread_mutex_lock(&clv_tq_mu);
+    pthread_mutex_lock(&clv_pool_mu);
     clv_tq_run = 0;
-    while (clv_tq_inside) pthread_cond_wait(&clv_tq_out, &clv_tq_mu);
-    pthread_mutex_unlock(&clv_tq_mu);
+    while (clv_tq_inside) pthread_cond_wait(&clv_pool_out, &clv_pool_mu);
+    pthread_mutex_unlock(&clv_pool_mu);
     pthread_mutex_unlock(&clv_tq_root);
   }
 
@@ -2154,6 +2168,7 @@ void clv_tasks_run(uint8_t *s, clv_dispatch_fn dispatch) {
     if (arr) {
       size_t sz = b == 0 ? 64u : ((size_t)64u << (b - 1u));
       for (size_t k = 0; k < sz; k++) {
+        clv_lock_destroy(&arr[k].mu);
         free(arr[k].rv);
         free(arr[k].wv);
       }
@@ -2168,6 +2183,9 @@ void clv_tasks_run(uint8_t *s, clv_dispatch_fn dispatch) {
   free(t.ssig.v);
   free(t.live.v);
   free(t.wnext.v);
+  clv_lock_destroy(&t.io_alloc_mu);
+  clv_lock_destroy(&t.timer_mu);
+  clv_lock_destroy(&t.gq_mu);
   pthread_cond_destroy(&t.pc);
   pthread_mutex_destroy(&t.pm);
 }
