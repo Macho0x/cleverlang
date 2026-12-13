@@ -1,0 +1,25 @@
+// readSome may stop anywhere. Echo its prefix before the next blocking read.
+import std.io.*
+
+partial fun main(io: Io): U8 {
+  val (out, _, inp, _, _, _, _, _) = io
+  var empty = Bytes()
+  if (inp.readSome(empty) != 0) { return 1u8 }
+  var chunk = Bytes.zeros(65536)
+  val n = inp.readSome(chunk)
+  if (n == 0) { return 2u8 }
+  out.write(chunk.sub(0, n))
+  var pair = Bytes.zeros(2)
+  if (inp.read(pair) != 2) { return 3u8 }
+  out.write(pair)
+  out.printU64(inp.readByte())
+  var reader = lineReader()
+  var writer = stdoutWriter()
+  var line = Bytes()
+  while (reader.next(inp, line)) {
+    if (writer.write(out, line) != line.len) { return 4u8 }
+    if (writer.flush(out) != 0) { return 5u8 }
+  }
+  if (inp.readSome(chunk) != 0) { return 6u8 }
+  0u8
+}

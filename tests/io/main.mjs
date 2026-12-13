@@ -22,7 +22,21 @@ let memory;
 const dv = () => new DataView(memory.buffer);
 const ld = (p) => dv().getBigUint64(p, true);
 const st = (p, v) => dv().setBigUint64(p, BigInt.asUintN(64, v), true);
-const input = (() => { try { return readFileSync(0); } catch { return Buffer.alloc(0); } })();
+function input(o, dst, exact) {
+  if (ld(o) !== 0n) return 0n;
+  let n = 0;
+  while (n < dst.length) {
+    try {
+      const got = fs.readSync(0, dst, n, dst.length - n, null);
+      n += got;
+      if (!exact || !got) break;
+    } catch (e) {
+      if (e.code !== "EINTR") break;
+    }
+  }
+  st(o + 8, ld(o + 8) + BigInt(n));
+  return BigInt(n);
+}
 const env = (n) => (process.env[n] ? BigInt(process.env[n]) : null);
 const out = (log, bytes, nl) => {
   const fd = ld(log) === 2n ? 2 : 1;
@@ -650,10 +664,8 @@ const imports = { env: {
   clever_io_println: (o, d, n) => out(o, bytes(d, n), true),
   clever_io_print_u64: (o, x) => out(o, Buffer.from(BigInt.asUintN(64, x).toString()), true),
   clever_io_read_byte: (o) => {
-    const pos = ld(o + 8);
-    if (ld(o) !== 0n || pos >= BigInt(input.length)) return 256n;
-    st(o + 8, pos + 1n);
-    return BigInt(input[Number(pos)]);
+    const b = Buffer.alloc(1);
+    return input(o, b, false) ? BigInt(b[0]) : 256n;
   },
   clever_io_clock_now: (o) => {
     const n = ld(o); st(o, n + 1n);
@@ -671,14 +683,8 @@ const imports = { env: {
     const base = t0 !== null ? BigInt.asUintN(64, t0 + n) : process.hrtime.bigint() & M64;
     return BigInt.asUintN(64, base + ms * 1000000n);
   },
-  clever_io_read: (o, d, n) => {
-    const pos = ld(o + 8);
-    if (ld(o) !== 0n) return 0n;
-    const k = Math.max(0, Math.min(Number(n), input.length - Number(pos)));
-    bytes(d, n).set(input.subarray(Number(pos), Number(pos) + k));
-    st(o + 8, pos + BigInt(k));
-    return BigInt(k);
-  },
+  clever_io_read: (o, d, n) => input(o, bytes(d, n), true),
+  clever_io_read_some: (o, d, n) => input(o, bytes(d, n), false),
   clever_io_random: (o) => {
     const n = ld(o); const stream = ld(o + 8); st(o, n + 1n);
     const seed0 = env("CLEVER_SEED");

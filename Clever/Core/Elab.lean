@@ -6049,6 +6049,13 @@ partial def elabTraitMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args :
   match trs with
   | [tr] =>
     let some (.func d) ← findDecl? s!"{tr}.{m}" | throwAt p s!"internal error: trait method `{tr}.{m}`"
+    -- A trait method with a different arity must not hide a capability
+    -- member (e.g. Read.readSome(stream, handle, buf) vs In.readSome(buf)).
+    if static?.isNone && (callArgs.length < (d.params.filter (·.default.isNone)).length ||
+        callArgs.length > d.params.length) then
+      if let .record rn := t then
+        if let some (.func member) ← findDecl? (rn ++ "$" ++ m) then
+          if member.capOf.isSome && member.params.length == callArgs.length then return none
     let sg ← getSig p d
     modifyF fun f => { f with calls := (d.name, p) :: f.calls }
     if static?.isNone && !(sg.params.head?.any (·.name == "this")) then

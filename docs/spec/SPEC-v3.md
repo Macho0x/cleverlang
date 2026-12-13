@@ -2780,7 +2780,11 @@ walker, Lower and the backends are right.
   - `Clock.wallNow()`: the wall clock (`SystemTime`), nanoseconds since the Unix epoch.
     Its model is the oracle `ioWall(stream, n)`; a reading of either clock counts in the one
     sequence `next`. The monotonic `now()` stays the only clock for durations.
-  - `In.read(buf)`: standard input as a stream (fills `buf` unless the input ends).
+  - `In.read(buf)` fills the buffer unless standard input ends.
+    `In.readSome(buf)` waits for a single chunk and returns its length, which can be
+    shorter than the buffer. Both return zero at EOF or for an empty buffer.
+    A closed model snapshot makes all remaining bytes available. The live interpreter
+    preserves the observed chunk boundaries on deterministic replay.
   - `Net.listenOn(addr, port)`: a listener on an explicitly named IPv4 or IPv6 address
     (`0.0.0.0`, `::`, a host address); `listen(port)` stays loopback-only, so binding beyond
     loopback is always written out. `connect` takes IPv6 literals; `connectTimeout(host,
@@ -3240,7 +3244,8 @@ an ordinary model.
   |---|---|---|---|---|
   | `Fs.readAt/writeAt/seek/truncate/sync/syncDir/rename/mtime`, mode 3 | `answer`/`answerInto` | in-memory tree (`fsCall`) | POSIX (pread, pwrite, lseek, ftruncate, fsync, rename, stat) | Node `fs`, a position per handle |
   | `Clock.wallNow` | `ioWall(stream, n)` | `--clock T`: `T + n` | `CLEVER_CLOCK=T`: `T + n`, else `CLOCK_REALTIME` | the same |
-  | `In.read` | `ioInput` bytes | standard input | `fread` | standard input |
+  | `In.read` | `ioInput` bytes | standard input | repeated `read` | repeated `readSync` |
+  | `In.readSome` | available prefix | one chunk | one `read` with EINTR retry | one `readSync` with EINTR retry |
   | `Args.env` | `ioEnvLen`/`ioEnvByte` | only `--env NAME=VALUE` (hermetic) | `getenv` | `process.env` |
   | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: files 0o644, directories 0o755 and size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
   | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
@@ -3311,8 +3316,7 @@ an ordinary model.
   as an instance for the capability type, which the model does not have; it is now the
   instance for its model (`Read FsAt`).
 - Not built: rename of directories; `mtime` of a file the interpreter writes is `T`, not a
-  reading of its clock; `In.read` blocks until the buffer is full or the input ends (the
-  model has no notion of "available now"); a non-blocking `connect` through the poller
+  reading of its clock; a non-blocking `connect` through the poller
   (`connectTimeout` blocks the caller up to its limit).
 
 ---
@@ -10284,6 +10288,9 @@ memory.
   `readExact(n)`, `readAll`; `BufWriter`: `write`, `flush`; `writeAll` loops over short
   writes and stops at `fsFail` / `netAgain` with the count written. The stream is an
   argument of every call (`r.readLine(fs, line)`): a record cannot hold a capability.
+  For stdin, `lineReader()` creates a 64 KiB `LineReader`. Its `next(inp, line)` replaces
+  the destination, keeping LF and accepting an unterminated final line. `stdoutWriter()`
+  creates a 64 KiB `BufWriter`. Flush before waiting for a reply and at the end.
   Errors are the stream's answers (`fsFail`, `netAgain`), never traps. Also
   `Args.envString`, `dateTimeOfNanos(ns)` and `Clock.wallDateTime()` (the wall clock as
   §17.6's `DateTime`). Loops are bounded (by the input, or a budget of 2^64 - 1 steps), so

@@ -42,7 +42,7 @@ impl Write for Net {
   fun writeSome(&mut this, h: U64, src: &Bytes): U64 = this.send(h, src)
 }
 impl Read for In {
-  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.read(buf)
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.readSome(buf)
 }
 impl Write for Out {
   fun writeSome(&mut this, h: U64, src: &Bytes): U64 {
@@ -193,6 +193,20 @@ fun <R: Read> BufReader.readUntil(&mut this, src: &mut R, delim: U8, out: &mut B
 // the end of the stream; as `readUntil`.
 fun <R: Read> BufReader.readLine(&mut this, src: &mut R, out: &mut Buf<U8>): U64 =
   this.readUntil(src, 10u8, out)
+
+// Reuse a single line buffer. next replaces its contents, keeps the LF
+// (if present), and returns false only after the last line.
+data LineReader(val reader: BufReader)
+
+fun lineReader(): LineReader = LineReader(bufReaderWith(0u64, 65536u64))
+
+fun LineReader.next(&mut this, src: &mut In, line: &mut Buf<U8>): Bool {
+  line.clear()
+  this.reader.readLine(src, line) != 0u64
+}
+
+// Flush explicitly before waiting for an interactive reply and at EOF.
+fun stdoutWriter(): BufWriter = bufWriterWith(0u64, 65536u64)
 
 // Exactly `n` bytes appended to `out`: `n`, or fewer when the stream ended first; `fsFail` /
 // `netAgain` as `readUntil`.

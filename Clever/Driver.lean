@@ -1800,15 +1800,25 @@ partial def readStdinAll : IO ByteArray := do
     if b.isEmpty then pure acc else go (acc ++ b)
   go .empty
 
+@[extern "clever_driver_read"]
+private opaque readChunk (capacity : UInt32) : BaseIO ByteArray
+
 /-- Run `main(io: Io)` of `core` in the interpreter with this process's standard input, the
 tree below `root` (written back after the run; without it the file system starts empty and
 stays in memory), the network oracle of `net` and the arguments `progArgs`; print what it
 wrote, then its result when that is not `Unit`. The exit code: 0, or 3 after a trap (the
 trap line on standard error). -/
-def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.Engine)
+partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.Engine)
     (root net : Option String) (progArgs : List String) (env : List (String × String) := []) :
     IO (Except String UInt32) := do
-  let input ← readStdinAll
+  let params ← match mainArgs core with
+    | .error e => return .error e
+    | .ok a => pure a
+  let m ← match toFlow core .interp with
+    | .error e => return .error e
+    | .ok m => pure m
+  let live := m.imports.any (·.name == "clever_io_read_some")
+  let input ← if live then pure ByteArray.empty else readStdinAll
   let tree ← match root with
     | some r => loadTree r
     | none => pure {}
@@ -1818,14 +1828,29 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     | some f => pure (parseNetOracle (← IO.FS.readFile f))
     | none => pure #[]
   let args := progArgs.toArray.map (·.toUTF8)
-  match runMainCore core { tree with input, clock, seed, args, cpus, peers, env } engine with
-  | .error e => return .error e
-  | .ok r =>
+  -- The interpreter remains pure. Replay the same world up to each new
+  -- input boundary, publishing only new output and committing files once.
+  let mut w : Flow.Interp.World := { tree with input, inputOpen := live, clock, seed, args, cpus, peers, env }
+  let mut sent := 0
+  let mut sentErr := 0
+  repeat
+    let r ← match Flow.InterpFast.runFunctionWith engine
+        { fuel := Flow.Interp.runFuel, world := some w } core m "clever_main" params with
+      | .error e => return .error e
+      | .ok r => pure r
     let out ← IO.getStdout
-    out.write r.out
+    out.write (r.out.extract sent r.out.size)
     out.flush
     let err ← IO.getStderr
-    err.write r.err
+    err.write (r.err.extract sentErr r.err.size)
+    err.flush
+    if r.world.inputRequest > 0 then
+      sent := r.out.size
+      sentErr := r.err.size
+      let b ← readChunk (min 65536 r.world.inputRequest).toUInt32
+      let input := w.input ++ b
+      w := { w with input, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
+      continue
     if let some d := root then syncTree d tree.files tree.dirs r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status

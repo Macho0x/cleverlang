@@ -98,6 +98,9 @@ fun InPos.read(&mut this, buf: &mut Bytes): U64 {
   n
 }
 
+// A closed snapshot has its entire remaining prefix available immediately.
+fun InPos.readSome(&mut this, buf: &mut Bytes): U64 = this.read(buf)
+
 @world
 cap class In models InPos {
   // the next byte, or 256 at the end of the input
@@ -106,6 +109,8 @@ cap class In models InPos {
   // standard input as a stream: `buf` filled from it, as far as the input goes; how many
   // bytes (0 at the end)
   extern fun read(&mut this, buf: &mut Bytes): U64 = "clever_io_read"
+  // One available chunk. May return short before EOF. An empty buffer consumes nothing.
+  extern fun readSome(&mut this, buf: &mut Bytes): U64 = "clever_io_read_some"
   // `on` != 0: keys arrive one at a time, unechoed (a terminal's raw mode); 0: as before.
   // Restored at exit. fsFail when the input is not a terminal.
   extern fun raw(&mut this, on: U64): U64 = "clever_io_raw"

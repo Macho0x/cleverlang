@@ -1,4 +1,4 @@
-// stdio owns buffering and stream locks. A short transfer commits its prefix.
+// The host transfers one chunk per call. A short transfer commits its prefix.
 extern fun sysabi_output(stream: U64, p: RawPtr, n: U64): U64
 extern fun sysabi_input(p: RawPtr, n: U64): U64
 
@@ -42,6 +42,14 @@ unsafe partial fun sysio_decimal(log: RawPtr, x: U64, buf: RawPtr) {
     v = v / 10
   }
   output(log, offset(buf, i), 20u64 -% i, true)
+}
+
+unsafe partial fun clever_io_read_some(log: RawPtr, p: RawPtr, n: U64): U64 {
+  if (wordAt(log, 0) != 0 || n == 0) { return 0 }
+  var k = sysabi_input(p, n)
+  while (k == sysIntr) { k = sysabi_input(p, n) }
+  advance(log, 8, k)
+  k
 }
 
 unsafe partial fun clever_io_read(log: RawPtr, p: RawPtr, n: U64): U64 {

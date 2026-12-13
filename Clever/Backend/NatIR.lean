@@ -153,7 +153,10 @@ def hostCall (n : String) (args : List String) : Emit (String × List String) :=
   | "ioArgByte" => return ("__rt_flow_argbyte", args)
   | "ioEnvLen" => return ("__rt_flow_envlen", args)
   | "ioEnvByte" => return ("__rt_flow_envbyte", args)
-  | "clever_io_read" => return ("__rt_flow_read", args)
+  | "clever_io_read" =>
+    let [stream, p, len] := args | throw "invalid In.read arguments"
+    return ("__rt_read_full", [← valOf s!"load i64 {stream}", p, len])
+  | "clever_io_read_some" => return ("__rt_flow_read", args)
   | "clever_io_read_byte" => return ("__rt_flow_read_byte", args)
   | "clever_io_write" => return ("__rt_flow_write", args)
   | "clever_io_println" => return ("__rt_flow_println", args)
@@ -334,7 +337,12 @@ partial def body (is : List Inst) : Emit Unit := do
       let args ← xs.mapM operand
       let (name, args) ← if kind == .direct then do pure (← symbol n, args) else hostCall n args
       let vs ← results name args (← ds.mapM dest)
-      for (d,v) in ds.zip vs do put d v
+      for (d,v) in ds.zip vs do
+        if name == "__rt_read_full" then
+          -- Unlike __rt_flow_read, the full read returns -errno on failure.
+          let failed ← valOf s!"icmp i1 ugt {v}, {← constOf (2^64 - 4096)}"
+          assign d s!"select i64 {failed}, {← constOf 0}, {v}"
+        else put d v
     | .trap r _ => term s!"trap #{trapCode r}"
     | .block l xs | .loop l xs =>
       let b ← blockId

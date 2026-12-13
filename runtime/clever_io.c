@@ -90,21 +90,19 @@ static void sysabi_copy(uint8_t *dst, uint8_t *src, uint64_t n) {
   if (n) memcpy(dst, src, n);
 }
 
-static uint64_t sysabi_stdio(FILE *f, size_t count) {
-  if (ferror(f) && errno == EINTR) {
-    clearerr(f);
-    if (!count) return UINT64_MAX - 2;
-  }
-  return count;
+/* Use the descriptor for all console transfers. Mixing fread with read
+ * strands read-ahead bytes, and a buffered fwrite can hide a pipe reply.
+ * console.clvr retries interrupted calls and loops for exact reads. */
+static uint64_t sysabi_stdio(ssize_t count) {
+  if (count < 0) return errno == EINTR ? UINT64_MAX - 2 : 0;
+  return (uint64_t)count;
 }
 static uint64_t sysabi_output(uint64_t stream, uint8_t *p, uint64_t n) {
-  FILE *f = stream == 2 ? stderr : stdout;
-  errno = 0;
-  return sysabi_stdio(f, n ? fwrite(p, 1, n, f) : (fputc('\n', f) != EOF));
+  int fd = stream == 2 ? STDERR_FILENO : STDOUT_FILENO;
+  return sysabi_stdio(n ? write(fd, p, n) : write(fd, "\n", 1));
 }
 static uint64_t sysabi_input(uint8_t *p, uint64_t n) {
-  errno = 0;
-  return sysabi_stdio(stdin, fread(p, 1, n, stdin));
+  return sysabi_stdio(read(STDIN_FILENO, p, n));
 }
 void clever_io_print_u64(uint8_t *log, uint64_t x) {
   uint8_t buf[20];
