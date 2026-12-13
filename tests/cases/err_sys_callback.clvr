@@ -1,0 +1,3 @@
+// The template's caller has no access to a private platform operation.
+fun <T> apply(value: T, f: (T) -> U64): U64 = f(value)
+export fun probe(): U64 = apply(1u64) { h -> unsafe { sysabi_socket(h) } }

@@ -1,0 +1,40 @@
+// The TLS cache owns the copies. A readdir pointer expires on the next
+// iteration. Sorting happens after every name has been copied.
+extern fun sysabi_listEntry(dir: RawPtr): RawPtr
+extern fun sysabi_reserve(list: RawPtr, cap: U64): Bool
+extern fun sysabi_saveName(list: RawPtr, i: U64, name: RawPtr): Bool
+extern fun sysabi_nameAt(names: RawPtr, i: U64): RawPtr
+extern fun sysabi_free(p: RawPtr)
+
+unsafe fun sysio_dropNames(names: RawPtr, n: U64) {
+  for (i in 0u64 until n) { sysabi_free(sysabi_nameAt(names, i)) }
+  sysabi_free(names)
+}
+
+unsafe fun sysio_answer(names: RawPtr, count: U64, k: U64, dst: RawPtr, room: U64): U64 {
+  if (k >= count) { return sysFail }
+  val p = sysabi_nameAt(names, k)
+  val len = sysabi_length(p)
+  if (room != 0) { sysabi_copy(dst, p, smaller(room, len)) }
+  len
+}
+
+unsafe partial fun sysio_collect(dir: RawPtr, list: RawPtr): Bool {
+  var count = 0u64
+  var cap = 0u64
+  while (true) {
+    val entry = sysabi_listEntry(dir)
+    if (!sysabi_present(entry)) { return !sysabi_dirError() }
+    val name = sysabi_dirName(entry)
+    if (leafOffset(name, sysabi_length(name)) == 0) {
+      if (count == cap) {
+        if (cap >= 0x1000000000000000u64) { return false }
+        cap = if (cap == 0) 32u64 else cap *% 2
+        if (!sysabi_reserve(list, cap)) { return false }
+      }
+      if (!sysabi_saveName(list, count, name)) { return false }
+      count = count +% 1
+    }
+  }
+  false
+}

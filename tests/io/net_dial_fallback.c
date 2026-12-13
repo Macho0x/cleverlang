@@ -72,6 +72,14 @@ int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t len) {
   if (addr == resolved[0].ai_addr || addr == resolved[1].ai_addr) {
     candidate_fd = fd;
     tried++;
+#ifdef __APPLE__
+    // Only 127.0.0.1 is assigned to lo0 by default. Inject the refusal
+    // for the unassigned alias and connect to the real second listener.
+    if ((run == Refused || run == RefusedTimed) && tried == 1) {
+      errno = ECONNREFUSED;
+      return -1;
+    }
+#endif
     if (run == BothTimeout || run == NoWait || (run == TimeoutThenSuccess && tried == 1)) {
       simulated_fd = fd;
       errno = EINPROGRESS;
@@ -144,12 +152,14 @@ int main(int argc, char **argv) {
     socklen_t size = sizeof addr;
     assert(getsockname(listener, (struct sockaddr *)&addr, &size) == 0);
     port = ntohs(addr.sin_port);
+#ifndef __APPLE__
     if (run == Refused || run == RefusedTimed) {
       refused = socket(AF_INET, SOCK_STREAM, 0);
       assert(refused >= 0);
       assert(inet_pton(AF_INET, "127.0.0.2", &addr.sin_addr) == 1);
       assert(bind(refused, (struct sockaddr *)&addr, sizeof addr) == 0);
     }
+#endif
   }
   if (listener >= 0) assert(listen(listener, 1) == 0);
   const char *host = run == Literal4 ? "127.0.0.1" : run == Literal6 ? "::1" : test_host;

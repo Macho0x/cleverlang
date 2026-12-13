@@ -2982,7 +2982,7 @@ partial def getSig (p : Pos) (d : Syntax.FunDecl) : ElabM FunSig := do
     | some sg => return sg
     | none => throwAt p s!"internal error: no signature for `{d.name}`"
   | _, _ =>
-    let host := d.isExport || d.isExtern
+    let host := d.isExport || (d.isExtern && !d.origin.isSystem)
     let params ← resolveParams d.params host
     let (ret, retLabels) ← match d.ret with
       | some t => resolveTyAt (.result host) t
@@ -3057,7 +3057,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
     let tys := d.params.map (·.ty) ++ d.ret.toList
     if tys.any mentionsSecret then
       throwAt d.pos s!"`const fun {d.name}` cannot take or return `Secret` values"
-  let host := d.isExport || d.isExtern
+  let host := d.isExport || (d.isExtern && !d.origin.isSystem)
   let params ← resolveParams d.params host
   let params := params ++ ((tpl.map (·.extra)).getD [])
   -- capabilities are borrowed, and an export takes at most one per class (SPEC-v3 §4.4, §4.5)
@@ -3103,7 +3103,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
     throwAt (d.ensures.headD default).pos
       s!"`ensures` on `partial fun {d.name}`: ensures on a partial fun can be neither proven nor checked (SPEC-v3 §4.2)"
   -- no ambient authority (SPEC-v3 §4.5 rule 3): an extern outside a `cap class` is pure
-  if d.isExtern && !d.isPure && d.capOf.isNone then
+  if d.isExtern && !d.isPure && d.capOf.isNone && !d.origin.isSystem then
     throwAt d.pos s!"extern fun {d.name} has effects only a capability can grant; declare it in a cap class, or pure extern with a model"
   -- `@variadic(N)` (issue #57): the C prototype ends in `...` after N fixed parameters
   let mut varArgs : Option Nat := none
@@ -3246,7 +3246,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.params.any (·.default.isSome) then
     checkDefaults s!"`{displayFn d.name}`" ((d.params.zip params).map fun (q, prm) =>
       (q.pos, q.name, q.default, prm))
-  let fn : Func := { pos := d.pos, name := d.name, params, ret, body,
+  let fn : Func := { pos := d.pos, name := d.name, params, ret, body, origin := d.origin,
                      isExport := d.isExport, isExtern := d.isExtern, isInline := d.isInline,
                      hw := d.hw, native := d.native.map (·.2), requires, ensures, loopInvs, bindLabels, decreases, tparams,
                      isPartial := d.isPartial, isKernel := d.isKernel, isSuspend := d.isSuspend,

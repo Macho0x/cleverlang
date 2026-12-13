@@ -1,0 +1,220 @@
+// The oracle and real sockets share the operation count and public errors.
+extern fun sysabi_oracle(): Bool
+extern fun sysabi_socket(h: U64): U64
+extern fun sysabi_recv(h: U64, p: RawPtr, n: U64, oracle: Bool): U64
+extern fun sysabi_send(h: U64, p: RawPtr, n: U64): U64
+extern fun sysabi_writev(h: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64): U64
+extern fun sysabi_sendfile(h: U64, file: U64, off: U64, n: U64): U64
+extern fun sysabi_logBegin(h: U64): Bool
+extern fun sysabi_logEnd()
+extern fun sysabi_put(c: U64)
+extern fun sysabi_nowMs(): U64
+extern fun sysabi_poll(fd: U64, writable: Bool, ms: U64): U64
+extern fun sysabi_connected(fd: U64): Bool
+extern fun sysabi_next(addr: RawPtr): RawPtr
+extern fun sysabi_dial(addr: RawPtr, deadline: U64): U64
+
+unsafe fun sysio_netOp(net: RawPtr): Bool {
+  advance(net, 8, 1)
+  sysabi_oracle()
+}
+
+fun hexValue(c: U64): U64 {
+  if (c >= 48 && c <= 57) { return c -% 48 }
+  val x = c | 32
+  if (x >= 97 && x <= 102) x -% 87 else 0u64
+}
+
+unsafe partial fun sysio_decode(src: RawPtr, n: U64, dst: RawPtr): U64 {
+  var i = 0u64
+  var k = 0u64
+  val perm = Perm()
+  while (i < n) {
+    var c = byteAt(src, i)
+    i = i +% 1
+    if (c == 92 && i < n) {
+      c = byteAt(src, i)
+      i = i +% 1
+      if (c == 110) { c = 10 }
+      else if (c == 120 && n -% i >= 2) {
+        c = 16u64 *% hexValue(byteAt(src, i)) +% hexValue(byteAt(src, i +% 1))
+        i = i +% 2
+      }
+    }
+    store<U8>(dst, k, c.truncU8(), perm)
+    k = k +% 1
+  }
+  k
+}
+
+fun hexDigit(x: U64): U64 = if (x < 10) x +% 48 else x +% 87
+
+unsafe fun sysio_log(src: RawPtr, n: U64) {
+  for (i in 0u64 until n) {
+    val b = byteAt(src, i)
+    if (b == 10 || b == 92) {
+      sysabi_put(92)
+      sysabi_put(if (b == 10) 110u64 else 92u64)
+    } else if (b >= 32 && b < 127) { sysabi_put(b) }
+    else {
+      sysabi_put(92)
+      sysabi_put(120)
+      sysabi_put(hexDigit(b >> 4))
+      sysabi_put(hexDigit(b & 15))
+    }
+  }
+}
+
+// Absolute budgets survive EINTR. Infinite waits do not need a clock.
+unsafe fun sysio_deadline(ms: U64): U64 {
+  if (ms == sysFail) { return sysFail }
+  val now = sysabi_nowMs()
+  if (now == sysFail) sysAgain else now +% smaller(ms, 1000000000)
+}
+
+unsafe fun remaining(deadline: U64): U64 {
+  if (deadline == sysFail) { return sysFail }
+  val now = sysabi_nowMs()
+  if (now == sysFail) { return sysAgain }
+  if (now < deadline) deadline -% now else 0u64
+}
+
+unsafe partial fun waitSocket(fd: U64, writing: Bool, deadline: U64): U64 {
+  if (deadline == sysAgain) { return sysFail }
+  var r = sysIntr
+  while (r == sysIntr) {
+    val ms = remaining(deadline)
+    if (ms == sysAgain) { return sysFail }
+    r = sysabi_poll(fd, writing, ms)
+    if (r == 0 || (ms == 0 && r == sysIntr)) { return sysAgain }
+  }
+  if (r == 1) 0u64 else sysFail
+}
+
+unsafe partial fun sysio_connected(fd: U64, deadline: U64): Bool =
+  waitSocket(fd, true, deadline) == 0 && sysabi_connected(fd)
+
+// Synchronous DNS consumes the same budget as all connection attempts.
+unsafe partial fun sysio_addresses(first: RawPtr, ms: U64, deadline: U64): U64 {
+  var addr = first
+  var left = 0u64
+  if (ms != sysFail) {
+    while (sysabi_present(addr)) {
+      left = left +% 1
+      addr = sysabi_next(addr)
+    }
+    addr = first
+  }
+  while (sysabi_present(addr)) {
+    var untilTime = sysFail
+    if (ms != sysFail) {
+      val now = sysabi_nowMs()
+      if (now == sysFail || (ms != 0 && now >= deadline)) { return sysFail }
+      val rem = if (now < deadline) deadline -% now else 0u64
+      untilTime = now +% (rem +% left -% 1) / left
+      left = left -% 1
+    }
+    val fd = sysabi_dial(addr, untilTime)
+    if (fd != sysFail) { return fd }
+    addr = sysabi_next(addr)
+  }
+  sysFail
+}
+
+unsafe partial fun clever_net_recv_timeout(net: RawPtr, h: U64, p: RawPtr, n: U64, ms: U64): U64 {
+  val oracle = sysio_netOp(net)
+  if (!oracle) {
+    if (sysabi_socket(h) & 15 != 1) { return sysFail }
+    if (ms != sysFail) {
+      val ready = waitSocket(h -% 1, false, sysio_deadline(ms))
+      if (ready != 0) { return ready }
+    }
+  }
+  var r = sysIntr
+  while (r == sysIntr) { r = sysabi_recv(h, p, n, oracle) }
+  r
+}
+
+unsafe partial fun clever_net_recv(net: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
+  clever_net_recv_timeout(net, h, p, n, sysFail)
+
+unsafe partial fun sendParts(net: RawPtr, h: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64, pair: Bool): U64 {
+  val oracle = sysio_netOp(net)
+  val n = an +% bn
+  if (n < an) { return sysFail }
+  if (oracle) {
+    if (!sysabi_logBegin(h)) { return sysFail }
+    sysio_log(a, an)
+    sysio_log(b, bn)
+    sysabi_logEnd()
+    return n
+  }
+  val state = sysabi_socket(h)
+  if (state & 15 != 1) { return sysFail }
+  var done = 0u64
+  while (done < n) {
+    val k = if (!pair) sysabi_send(h, offset(a, done), n -% done)
+      else if (done < an) sysabi_writev(h, offset(a, done), an -% done, b, bn)
+      else sysabi_writev(h, offset(b, done -% an), n -% done, b, 0)
+    if (k == sysAgain) { return progress(done, sysAgain) }
+    if (k == 0 || k == sysFail) { return progress(done, sysFail) }
+    if (k != sysIntr) {
+      done = done +% k
+      if (pair && state & 16 != 0) { return done }
+    }
+  }
+  done
+}
+
+unsafe partial fun clever_net_send(net: RawPtr, h: U64, a: RawPtr, n: U64): U64 =
+  sendParts(net, h, a, n, a, 0, false)
+unsafe partial fun clever_net_send2(net: RawPtr, h: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64): U64 =
+  sendParts(net, h, a, an, b, bn, true)
+
+unsafe partial fun sysio_sendFile(net: RawPtr, h: U64, file: U64, off: U64, n: U64, tmp: RawPtr): U64 {
+  val oracle = sysio_netOp(net)
+  val mode = sysabi_mode(file)
+  if ((mode != 0 && mode != 3) || off > sysMax) { return sysFail }
+  if (oracle) {
+    if (!sysabi_logBegin(h)) { return sysFail }
+  } else {
+    if (sysabi_socket(h) & 15 != 1) { return sysFail }
+    if (n == 0) { return 0 }
+    val limit = if (targetOs() == "linux") 0x7ffff000u64 else sysMax
+    var r = sysIntr
+    while (r == sysIntr) { r = sysabi_sendfile(h, file, off, smaller(n, limit)) }
+    if (r != sysFail -% 3) { return r }
+  }
+  var done = 0u64
+  while (done < n && done <= sysMax -% off) {
+    val want = smaller(n -% done, 16384)
+    val got = sysabi_transfer(file, tmp, want, off +% done, false, true)
+    if (got == 0 || got == sysFail) {
+      if (!oracle) { return got }
+      break
+    }
+    if (got != sysIntr) {
+      if (!oracle) {
+        var sent = sysIntr
+        while (sent == sysIntr) { sent = sysabi_send(h, tmp, got) }
+        return sent
+      }
+      sysio_log(tmp, got)
+      done = done +% got
+    }
+  }
+  sysabi_logEnd()
+  done
+}
+
+// In-place decoding never writes ahead of the read cursor. The host stores
+// an owned copy before fgets may refill the borrowed line buffer.
+extern fun sysabi_line(file: RawPtr, buf: RawPtr): Bool
+extern fun sysabi_appendPeer(buf: RawPtr, n: U64): Bool
+unsafe partial fun sysio_peers(file: RawPtr, buf: RawPtr) {
+  while (sysabi_line(file, buf)) {
+    var n = sysabi_length(buf)
+    if (n != 0 && byteAt(buf, n -% 1) == 10) { n = n -% 1 }
+    if (n != 0 && !sysabi_appendPeer(buf, sysio_decode(buf, n, buf))) { return }
+  }
+}

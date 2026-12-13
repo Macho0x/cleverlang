@@ -1,0 +1,71 @@
+// pthread_once publishes the two optional oracle settings.
+extern fun sysabi_fixed(seed: Bool): Bool
+extern fun sysabi_value(seed: Bool): U64
+extern fun sysabi_clock(wall: Bool): U64
+extern fun sysabi_entropy(p: RawPtr, n: U64)
+
+unsafe fun clockRead(log: RawPtr, wall: Bool): U64 {
+  val n = advance(log, 0, 1)
+  if (sysabi_fixed(false)) sysabi_value(false) +% n else sysabi_clock(wall)
+}
+
+unsafe fun clever_io_clock_now(log: RawPtr): U64 = clockRead(log, false)
+unsafe fun clever_io_wall_now(log: RawPtr): U64 = clockRead(log, true)
+
+unsafe fun clever_io_clock_deadline(log: RawPtr, ms: U64): U64 {
+  advance(log, 0, 1)
+  if (sysabi_fixed(false)) { return 0 }
+  val now = sysabi_clock(false)
+  if (now == 0) { return 0 }
+  val limit = 0xfffffffffffffffu64
+  if (now >= limit || ms > (limit -% now) / 1000000) limit
+  else now +% ms *% 1000000
+}
+
+fun splitMix64(seed: U64, n: U64): U64 {
+  val x = seed +% (n +% 1) *% 0x9e3779b97f4a7c15u64
+  val y = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9u64
+  val z = (y ^ (y >> 27)) *% 0x94d049bb133111ebu64
+  z ^ (z >> 31)
+}
+
+unsafe fun seedOf(log: RawPtr): U64 =
+  sysabi_value(true) ^ (wordAt(log, 8) *% 0xd1b54a32d192ed03u64)
+
+unsafe partial fun clever_io_random_fill(log: RawPtr, buf: RawPtr, n: U64): U64 {
+  if (n == 0) { return 0 }
+  val first = advance(log, 0, (n -% 1) / 8 +% 1)
+  if (!sysabi_present(buf)) { return 0 }
+  var i = 0u64
+  if (sysabi_fixed(true)) {
+    val seed = seedOf(log)
+    val perm = Perm()
+    while (n -% i >= 8) {
+      store<U64>(buf, i, splitMix64(seed, first +% i / 8), perm)
+      i = i +% 8
+    }
+    if (i < n) {
+      var tail = splitMix64(seed, first +% i / 8)
+      while (i < n) {
+        store<U8>(buf, i, tail.truncU8(), perm)
+        tail = tail >> 8
+        i = i +% 1
+      }
+    }
+  } else {
+    // Darwin's arc4random_buf has no 256-byte getentropy limit.
+    while (i < n) {
+      val chunk = if (targetOs() == "darwin") n else smaller(n -% i, 256)
+      sysabi_entropy(offset(buf, i), chunk)
+      i = i +% chunk
+    }
+  }
+  n
+}
+
+unsafe fun sysio_random(log: RawPtr, buf: RawPtr): U64 {
+  val n = advance(log, 0, 1)
+  if (sysabi_fixed(true)) { return splitMix64(seedOf(log), n) }
+  sysabi_entropy(buf, 8)
+  wordAt(buf, 0)
+}

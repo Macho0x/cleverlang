@@ -77,7 +77,7 @@ print("small.txt", digest(rd("small.txt")))
 # the mid file's length, 1 for the missing file, 2 for the directory
 print("reopened", len(mid) + 3)
 PY
-"$CLEVER" c tests/io/mapfile.clvr --exe -o "$OUT/mapfile"
+"$CLEVER" c tests/io/mapfile.clvr --exe --keep-c -o "$OUT/mapfile"
 "$CLEVER" wasm tests/io/mapfile.clvr -o "$OUT/mapfile.wasm"
 grep -q 'extern uint8_t \* clever_fs_map_view' "$OUT/mapfile.c" || fail "the native program does not map"
 RT=(); [ -f runtime/clever_rt.c ] && RT=(runtime/clever_rt.c)
@@ -102,9 +102,10 @@ for h in $hosts; do
   diff -r "$OUT/want" "$d" > "$OUT/$h.diff" || { cat "$OUT/$h.diff"; fail "mapfile ($h): files differ"; }
   n=$((n + 1))
 done
+"$CLEVER" runtime "$OUT/runtime" >/dev/null
 rt() {  # rt <name> <flags>: the runtime alone
   local name=$1; shift
-  "$CC" -std=c11 -Wall -Wextra -Werror "$@" tests/io/mapfile_rt.c runtime/clever_io.c -o "$OUT/rt_$name" -lpthread
+  "$CC" -std=c11 -Wall -Wextra -Werror "$@" tests/io/mapfile_rt.c "$OUT/runtime/clever_io.c" -o "$OUT/rt_$name" -lpthread
   tree "$OUT/rt.$name" posix
   [ "$("$OUT/rt_$name" "$OUT/rt.$name")" = "mapfile_rt ok" ] || fail "mapfile_rt ($name)"
   chmod u+rw "$OUT/rt.$name/noperm.bin"

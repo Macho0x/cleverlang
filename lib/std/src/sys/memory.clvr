@@ -1,0 +1,32 @@
+// Each pointer is borrowed from the calling world member for this call only.
+// Perm witnesses access within that borrow. No pointer is stored in a model.
+const sysFail: U64 = 0xffffffffffffffffu64
+const sysAgain: U64 = 0xfffffffffffffffeu64
+const sysIntr: U64 = 0xfffffffffffffffdu64
+const sysMax: U64 = 0x7fffffffffffffffu64
+
+extern fun sysabi_present(p: RawPtr): Bool
+extern fun sysabi_copy(dst: RawPtr, src: RawPtr, n: U64)
+
+unsafe fun byteAt(p: RawPtr, i: U64): U64 {
+  val perm = Perm()
+  load<U8>(p, i, perm).toU64()
+}
+
+unsafe fun wordAt(p: RawPtr, i: U64): U64 {
+  val perm = Perm()
+  load<U64>(p, i, perm)
+}
+
+unsafe fun putWord(p: RawPtr, i: U64, v: U64) {
+  val perm = Perm()
+  store<U64>(p, i, v, perm)
+}
+
+unsafe fun advance(p: RawPtr, i: U64, count: U64): U64 {
+  val old = wordAt(p, i)
+  putWord(p, i, old +% count)
+  old
+}
+
+fun smaller(a: U64, b: U64): U64 = if (a < b) a else b

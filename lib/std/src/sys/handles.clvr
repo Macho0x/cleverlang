@@ -1,0 +1,134 @@
+// Process-owned storage is borrowed by the private ABI. The directory cache
+// version is shared by all views, including readers on other worker threads.
+fun sysio_version(version: &Atomic<U64>, invalidate: Bool): U64 =
+  if (invalidate) version.fetchAdd(1u64) else version.load()
+
+// Each network oracle handle owns one readiness subscription. Its poller
+// and mask have to be published together.
+locked class Subscription(var poller: U64, var mask: U64) {
+  fun update(p: U64, interest: U64) {
+    mask = interest & 3
+    poller = if (mask == 0) 0u64 else p
+  }
+  fun ready(p: U64, kind: U64, pending: Bool): U64 {
+    if (p != poller) { return 0 }
+    val input = if (kind == 0 || pending) 1u64 else 0u64
+    val output = if (kind == 1) 0u64 else 2u64
+    mask & (input | output)
+  }
+}
+
+fun sysio_subscribe(s: &Locked<Subscription>, p: U64, interest: U64) { s.update(p, interest) }
+fun sysio_interest(s: &Locked<Subscription>, p: U64, kind: U64, pending: Bool): U64 =
+  s.ready(p, kind, pending)
+
+// Generation in the high half, alive bit, then 31 bits of outstanding uses.
+// A failed CAS retries with a fresh generation check, never a new occupant.
+extern fun sysabi_state(p: RawPtr): U64
+extern fun sysabi_cas(p: RawPtr, expected: U64, replacement: U64): Bool
+
+unsafe partial fun sysio_acquire(p: RawPtr, generation: U64): Bool {
+  while (true) {
+    val s = sysabi_state(p)
+    if (s >> 32 != generation || s & 0x80000000 == 0 || s & 0x7fffffff == 0x7fffffff) {
+      return false
+    }
+    if (sysabi_cas(p, s, s +% 1)) { return true }
+  }
+  false
+}
+
+// The directory index uses three words per slot, protected by the directory
+// mutex. Zero id is the empty marker. The table always has a spare slot.
+fun pinHash(dev: U64, ino: U64, mask: U64): U64 {
+  val h = (ino *% 0x9e3779b97f4a7c15u64) ^ (dev *% 0xc2b2ae3d27d4eb4fu64)
+  (h ^ (h >> 29)) & mask
+}
+
+unsafe partial fun sysio_lookup(base: RawPtr, cap: U64, dev: U64, ino: U64): U64 {
+  if (cap == 0) { return 0 }
+  val mask = cap -% 1
+  var i = pinHash(dev, ino, mask)
+  while (true) {
+    val p = offset(base, i *% 24)
+    val id = wordAt(p, 16)
+    if (id == 0 || (wordAt(p, 0) == dev && wordAt(p, 8) == ino)) { return id }
+    i = (i +% 1) & mask
+  }
+  0
+}
+
+unsafe partial fun sysio_insert(base: RawPtr, cap: U64, dev: U64, ino: U64, id: U64) {
+  val mask = cap -% 1
+  var i = pinHash(dev, ino, mask)
+  while (wordAt(base, i *% 24 +% 16) != 0) { i = (i +% 1) & mask }
+  val p = offset(base, i *% 24)
+  putWord(p, 0, dev)
+  putWord(p, 8, ino)
+  putWord(p, 16, id)
+}
+
+unsafe partial fun sysio_rehash(dst: RawPtr, cap: U64, old: RawPtr, count: U64) {
+  for (i in 0u64 until count) {
+    val p = offset(old, i *% 24)
+    val id = wordAt(p, 16)
+    if (id != 0) { sysio_insert(dst, cap, wordAt(p, 0), wordAt(p, 8), id) }
+  }
+}
+
+// Backshift deletion preserves every other key's probe chain across wraparound.
+unsafe partial fun sysio_unpin(base: RawPtr, cap: U64, dev: U64, ino: U64, id: U64): Bool {
+  if (cap == 0) { return false }
+  val mask = cap -% 1
+  var hole = pinHash(dev, ino, mask)
+  while (wordAt(base, hole *% 24 +% 16) != id) {
+    if (wordAt(base, hole *% 24 +% 16) == 0) { return false }
+    hole = (hole +% 1) & mask
+  }
+  var i = (hole +% 1) & mask
+  while (wordAt(base, i *% 24 +% 16) != 0) {
+    val p = offset(base, i *% 24)
+    val home = pinHash(wordAt(p, 0), wordAt(p, 8), mask)
+    if (((i -% home) & mask) >= ((i -% hole) & mask)) {
+      sysabi_copy(offset(base, hole *% 24), p, 24)
+      hole = i
+    }
+    i = (i +% 1) & mask
+  }
+  putWord(base, hole *% 24 +% 16, 0)
+  true
+}
+
+extern fun sysabi_slot(h: U64): RawPtr
+extern fun sysabi_flags(p: RawPtr): U64
+extern fun sysabi_setFlags(p: RawPtr, old: U64, flags: U64): Bool
+
+unsafe partial fun sysio_changeFlags(h: U64, flag: U64, enable: Bool): Bool {
+  val p = sysabi_slot(h)
+  if (!sysabi_present(p)) { return false }
+  while (true) {
+    val old = sysabi_flags(p)
+    if (old & 15 == 0) { return false }
+    // A zero flag means close only a UDP socket.
+    if (flag == 0 && old & 15 != 4) { return false }
+    val updated = if (flag == 0) 0u64 else if (enable) old | flag else old & (255u64 ^ flag)
+    if (old == updated || sysabi_setFlags(p, old, updated)) { return true }
+  }
+  false
+}
+
+// The closing thread retires the slot. Its last outstanding user releases
+// the descriptor if it cannot be released immediately.
+unsafe partial fun sysio_retire(p: RawPtr, gen: U64): U64 {
+  while (true) {
+    val s = sysabi_state(p)
+    if (s >> 32 != gen || s & 0x80000000 == 0) { return sysFail }
+    if (sysabi_cas(p, s, s ^ 0x80000000)) { return s & 0x7fffffff }
+  }
+  sysFail
+}
+
+fun sysio_generation(old: U64): U64 {
+  val g = (old +% 1) & 0x7fffffff
+  if (g == 0) 1u64 else g
+}

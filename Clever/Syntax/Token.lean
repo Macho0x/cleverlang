@@ -13,6 +13,16 @@ column counted in Unicode code points). The driver prefixes the file name, givin
 
 namespace Clever
 
+/-- Compiler provenance, independent of package visibility. Only the driver's closed
+list of embedded sources supplies the latter two constructors. -/
+inductive ModuleOrigin where
+  | user | ioPrelude | system (file : String)
+  deriving Repr, BEq, Inhabited
+
+def ModuleOrigin.isSystem : ModuleOrigin → Bool
+  | .system _ => true
+  | _ => false
+
 /-- A source position. `line` and `col` are 1-based; `Pos.none` (0:0) marks synthesized nodes. -/
 structure Pos where
   line : Nat := 0

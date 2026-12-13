@@ -6,7 +6,7 @@
 // Nothing else can make an `Io` or one of its capabilities.
 //
 // These are world capabilities (`@world`, allowed only here): on every target, model mode
-// included, a member call runs the host (the interpreter's host functions, runtime/clever_io.c,
+// included, a member call runs the host (the interpreter's host functions, embedded sys/*.clvr and its native ABI,
 // or wasm imports of module `env`), which also keeps the model value up to date. The Lean
 // model replaces each member by its model function below (state passing), so laws about
 // functions over `&mut Out`, `&mut In`, .. are laws about these models. Output streams are

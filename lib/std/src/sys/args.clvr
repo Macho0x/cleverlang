@@ -1,0 +1,30 @@
+// argv and getenv return process-owned, zero-terminated strings.
+extern fun sysabi_argc(): U64
+extern fun sysabi_arg(i: U64): RawPtr
+extern fun sysabi_getenv(name: RawPtr, n: U64): RawPtr
+extern fun sysabi_length(p: RawPtr): U64
+
+unsafe fun ioArgCount(): U64 = sysabi_argc()
+unsafe fun ioArgLen(i: U64): U64 =
+  if (i < sysabi_argc()) sysabi_length(sysabi_arg(i)) else 0u64
+
+unsafe fun ioArgByte(i: U64, k: U64): U64 =
+  if (k < ioArgLen(i)) byteAt(sysabi_arg(i), k) else 0u64
+
+unsafe fun validEnv(p: RawPtr, n: U64): Bool {
+  if (n == 0 || n >= 256 || !sysabi_present(p)) { return false }
+  for (i in 0u64 until n) { if (byteAt(p, i) == 0) { return false } }
+  true
+}
+
+unsafe fun ioEnvLen(p: RawPtr, n: U64): U64 {
+  if (!validEnv(p, n)) { return sysFail }
+  val v = sysabi_getenv(p, n)
+  if (sysabi_present(v)) sysabi_length(v) else sysFail
+}
+
+unsafe fun ioEnvByte(p: RawPtr, n: U64, k: U64): U64 {
+  if (!validEnv(p, n)) { return 0 }
+  val v = sysabi_getenv(p, n)
+  if (sysabi_present(v) && k < sysabi_length(v)) byteAt(v, k) else 0u64
+}

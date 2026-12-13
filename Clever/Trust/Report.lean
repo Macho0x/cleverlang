@@ -875,6 +875,51 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
     rs := add { sec := "tested", label := "kernel sandbox",
                 text := s!"{", ".intercalate caps.names}{ports}: what main's reachable code can call; the executable installs it before main (macOS Seatbelt, tests/sandbox/run.sh; Linux Landlock + seccomp-bpf, tests/sandbox/linux.sh) and exits 70 if it cannot",
                 items := caps.names.map .str } rs
+  -- Attribute native operations to the embedded definition, never to a
+  -- similarly named user declaration. Use the optimized live call graph.
+  if i.route == .c then
+    let ops := ((Backend.C.flatInsts (secretLive.funcs.flatMap (·.body))).filterMap fun
+      | .call .extern _ n _ =>
+        if (core.findFunc? n).any (·.origin == .ioPrelude) then some n else none
+      | _ => none).eraseDups
+    unless ops.isEmpty do
+      rs := add { sec := "trusted", label := "privileged I/O",
+                  text := ", ".intercalate ops, items := ops.map .str } rs
+      -- The C stack adapters supply short-lived storage. Follow their entry
+      -- points too, then walk the private unit without rooting unused exports.
+      let roots := ops.map fun
+        | "clever_io_print_u64" => "sysio_decimal"
+        | "clever_io_read_byte" => "sysio_readByte"
+        | "clever_io_random" => "sysio_random"
+        | "clever_fs_file_size" | "clever_fs_size" => "sysio_size"
+        | "clever_fs_stat" => "sysio_stat"
+        | "clever_fs_mtime" => "sysio_mtime"
+        | "clever_fs_read_link" => "sysio_readLink"
+        | "clever_fs_rename" => "sysio_rename"
+        | "clever_fs_is_dir" => "sysio_isDir"
+        | "clever_fs_mkdir" | "clever_fs_remove" => "sysio_mutate"
+        | "clever_fs_map_read" => "sysio_mapRead"
+        | "clever_net_send_file" => "sysio_sendFile"
+        | "clever_net_watch" => "sysio_watch"
+        | "clever_net_watch_batch" => "sysio_batch"
+        | "clever_net_wait" => "sysio_poll"
+        | "clever_fs_move_to" => "sysio_move"
+        | "clever_fs_scan_unlink" => "sysio_scanUnlink"
+        | "clever_fs_scan_open" | "clever_fs_scan_open_file" => "sysio_scanOpen"
+        | "clever_fs_scan_read" => "sysio_scanRead"
+        | "clever_fs_entry" => "sysio_collect"
+        | n => n
+      if let .ok sys := Driver.systemCore Core.Platform.host then
+        let leaves := (sys.reach roots).filter (·.startsWith "sysabi_")
+        unless leaves.isEmpty do
+          rs := add { sec := "trusted", label := "private platform calls",
+                      text := ", ".intercalate leaves, items := leaves.map .str } rs
+      let assumptions := ["POSIX ABI and syscall results", "valid model and buffer borrows for the duration of each call"] ++
+        (if ops.any (·.startsWith "clever_fs_") then ["pinned directory descriptors and kernel no-follow semantics"] else []) ++
+        (if ops.any (·.startsWith "clever_net_") then ["socket descriptor ownership and readiness notifications"] else []) ++
+        (if ops.any (·.startsWith "clever_io_random") then ["OS entropy unless CLEVER_SEED is set"] else [])
+      rs := add { sec := "assumed", label := "platform I/O",
+                  text := ", ".intercalate assumptions, items := assumptions.map .str } rs
   -- assumed
   let notProven := statuses.filter fun (_, st, _) => !isProven st && st != "failed"
   unless notProven.isEmpty do

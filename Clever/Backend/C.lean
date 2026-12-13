@@ -2634,7 +2634,7 @@ wasm names need not be C identifiers. Export names must be distinct and not `mem
 Errors if the module was not legalized for the dialect's target, or is ill-formed (see the
 module doc). -/
 def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
-    (host : HostOpts := {}) : Except String String := do
+    (host : HostOpts := {}) (systemUnit := false) : Except String String := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if freestanding && wasm then throw "C backend: --freestanding is for `clever c`, not wasm32"
@@ -2707,7 +2707,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
           throw s!"C backend: export name `{e}` is not a usable C identifier (invalid or reserved)"
         else if globals.contains e then throw s!"C backend: duplicate symbol `{e}`"
         else pure e
-      | none, _ => pure s!"clv_f{k}_{sanitize f.name}"
+      | none, _ => pure s!"{if systemUnit then "clv_sys" else "clv_f"}{k}_{sanitize f.name}"
     globals := globals.insert cname ()
     funcs := funcs.insert f.name (cname, f)
   let mut datas : Std.HashMap String String := {}
@@ -2749,7 +2749,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         protos := protos ++ [s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"]
         exportSigs := exportSigs ++ [s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else "")]
       else
-        protos := protos ++ [fsAttr ++ sig ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
+        let linkage := if systemUnit && e.startsWith "sysio_" then "static __attribute__((unused)) " else ""
+        protos := protos ++ [linkage ++ fsAttr ++ sig ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
         exportSigs := exportSigs ++ [sig ++ ";" ++ (if f.sret then "  (sret)" else "")]
     | none =>
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
@@ -2772,7 +2773,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let usedExt : Std.HashMap String Unit := allInsts0.foldl (fun h i => match i with
     | .call .extern _ n _ => h.insert n () | _ => h) {}
   let extImports := m.imports.filter fun im =>
-    !isMmioSymbol im.name && (!freestanding || usedExt.contains im.name)
+    !isMmioSymbol im.name && (!(freestanding || systemUnit) || usedExt.contains im.name)
   if freestanding && !extImports.isEmpty then
     throw s!"C backend (--freestanding): forbidden external imports: {", ".intercalate (extImports.map (·.name))}"
   let importSig (im : Import) (cname : String) : String :=
@@ -2788,7 +2789,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       (if extImports.any (·.fixed.isSome) then variadicImportPrelude else []) ++
       (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
         | some k => variadicImportDecl im k
-        | none => "extern " ++ sig ++ ";")
+        | none => (if systemUnit then "static " else "extern ") ++ sig ++ ";")
   let importDoc := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
     else extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
@@ -2899,7 +2900,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let parTramps := if wasm then [] else parNames.flatMap fun c =>
     [s!"static void clv_par_{c}(void *ctx, uint64_t lo, uint64_t hi) \{ {c}((uint8_t *)ctx, lo, hi); }", ""]
   let header := header ++ extras ++ (if count then countingPrelude m else [])
-  let lines := header ++
+  let lines := (if systemUnit then extras else header) ++
     (if structs.isEmpty then [] else structs ++ [""]) ++
     (if importDecls.isEmpty then [] else importDecls ++ [""]) ++
     (if protos.isEmpty then [] else protos ++ [""]) ++

@@ -21,9 +21,13 @@ run_leaks() {
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
 export TSAN_OPTIONS="halt_on_error=1 exitcode=66"
 
-WFLAGS=(-std=c11 -Wall -Wextra -Werror)
+"${CLEVER:-.lake/build/bin/clever}" runtime "$OUT/runtime" >/dev/null
+WFLAGS=(-std=c11 -Wall -Wextra -Werror -I"$OUT/runtime")
 ASAN_FLAGS=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 TSAN_FLAGS=(-O1 -g -fsanitize=thread)
+
+"$CC" "${WFLAGS[@]}" "${ASAN_FLAGS[@]}" tests/io/sys_records.c -o "$OUT/records" -lpthread
+"$OUT/records"
 
 echo "== 1. test_runtime (ASan + UBSan)"
 "$CC" "${WFLAGS[@]}" "${ASAN_FLAGS[@]}" \

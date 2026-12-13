@@ -1,0 +1,3 @@
+// Even a modeled foreign function cannot receive an application raw pointer.
+pure extern fun platformRead(p: RawPtr): U64 models readModel
+unsafe fun readModel(p: RawPtr): U64 = 0

@@ -1,3 +1,4 @@
+import Clever.Prelude.System
 import Clever.Toolchain
 import Clever.Syntax.Parser
 import Clever.Syntax.Tests
@@ -459,7 +460,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 26). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 27). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -478,7 +479,7 @@ def withIoPrelude (prog : Syntax.Program) (src : String)
     | none => Syntax.Lexer.tokenize src
   let used := mentions ids? userToks names
   if !used then return prog
-  return { prog with decls := prog.decls ++ pre.decls }
+  return { prog with decls := prog.decls ++ pre.decls.map (SystemIO.mark .ioPrelude) }
 
 /-- The text of `Clever/Prelude/unsafe.clvr`: permission tokens (SPEC-v3 §11.4). (rev 2) -/
 def unsafePrelude : String := include_str "Prelude/unsafe.clvr"
@@ -701,7 +702,9 @@ def checkAstStaged {m : Type → Type} [Monad m]
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
   let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script platform
-  stage "kernel" fun _ => Core.Kernel.check core
+  stage "kernel" fun _ => do
+    SystemIO.checkBoundary core
+    Core.Kernel.check core
   -- SPEC-v3 §6.13: a branch hint outside compiled code says nothing
   let core := Core.Hints.eraseClaims core
   let core ← stage "caps" fun _ => Core.Caps.run core hostCaps
@@ -1830,9 +1833,34 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
       return .ok 0
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
-/-- `runtime/clever_io.c`: the C host of the standard capabilities. Lake does not track
-`include_str`: change this comment when the file changes (rev 20). -/
-def ioRuntimeC : String := include_str "../runtime/clever_io.c"
+/-- The private implementation is typechecked apart from all user declarations.
+Callbacks cannot be supplied by a user or resolved against a package. Only the
+existing world ABI and file-local C entry points root the native call graph. -/
+def systemCore (platform : Core.Platform) : Except String Core.Program := do
+  let ast ← SystemIO.program
+  let pre ← Syntax.Parser.parseProgram unsafePrelude
+  let p ← checkAst { ast with decls := ast.decls ++ pre.decls } (platform := platform)
+  let roots := (← Syntax.Parser.parseProgram ioPrelude).decls.flatMap fun
+    | .func f => if f.isExtern then [f.name] else []
+    | .data d => d.capMembers.filterMap (·.hostSymbol)
+    | _ => []
+  let funcs := p.funcs.map fun f =>
+    if f.origin.isSystem && !f.isExtern && (roots.contains f.name || f.name.startsWith "sysio_")
+    then { f with isExport := true } else f
+  return { p with funcs }
+
+/-- The standalone runtime also needs the native backend's scalar load/store helpers. -/
+def systemC (platform : Core.Platform) (standalone := false) : Except String String := do
+  let m ← toFlow (← systemCore platform) .c
+  let c ← Backend.C.emitCWith .native m (systemUnit := true)
+  return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
+
+/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 26). -/
+def ioRuntimeC (platform : Core.Platform) : Except String String := do
+  let host := include_str "../runtime/clever_io.c"
+  let sys := include_str "../runtime/clever_sys.c"
+  let host := host.replace "#include \"clever_sys.c\"" sys
+  return host.replace "#include \"clever_sys.inc\"" (← systemC platform)
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
 def exeMainCheck (core : Core.Program) : Except String Unit := do
@@ -1876,7 +1904,8 @@ capabilities' C host, and `main`, which builds the run's `Io` and the zero model
 every other capability parameter, calls `clever_main`, and exits 0. -/
 def compileExeCore (core : Core.Program) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
-    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) : Except String String := do
+    (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
+    (platform := Core.Platform.host) : Except String String := do
   -- the checks of `main` come before the build, as they always did
   exeMainCheck core
   let m ← toFlow core .c optimize proven opts
@@ -1885,7 +1914,7 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
   pure (c ++ "
 /* runtime/clever_io.c */
-" ++ ioRuntimeC ++ "
+" ++ (← ioRuntimeC platform) ++ "
 ".intercalate entry)
 
 /-- `compileExeCore` of a source file. -/
@@ -1893,7 +1922,7 @@ def compileExe (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
     (platform : Core.Platform := Core.Platform.host) : Except String String := do
-  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort
+  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort platform
 
 /-- `clever lean F --calls CALLS`: the Lean model followed by one `#eval` pair per call line
 `fn arg...` of `calls` (blank lines skipped): the first prints `>>> fn arg...`, the second

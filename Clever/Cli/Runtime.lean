@@ -1,3 +1,4 @@
+import Clever.Driver
 /-!
 # Clever.Cli.Runtime — `clever runtime`
 
@@ -14,7 +15,7 @@ compiler was built with:
     cc -O3 -I$(RT) out.c $(RT)/clever_cuda.c -lcuda -lnvrtc -lm -lpthread
 
 Lake does not track `include_str`: after editing a runtime or `lib/std` file, edit this
-comment too (rev 32) so the binary is rebuilt with it.
+comment too (rev 37) so the binary is rebuilt with it.
 -/
 
 namespace Clever.Cli.Runtime
@@ -25,8 +26,10 @@ def usage : List String := ["clever runtime DIR    (the C runtime and package st
 def files : List (String × String) := [
   ("clever_rt.h", include_str "../../runtime/clever_rt.h"),
   ("clever_rt.c", include_str "../../runtime/clever_rt.c"),
+  ("clever_arena.h", Backend.C.arenaRuntime),
   ("clever_heap.h", include_str "../../runtime/clever_heap.h"),
   ("clever_heap_host.h", include_str "../../runtime/clever_heap_host.h"),
+  ("clever_sys.c", include_str "../../runtime/clever_sys.c"),
   ("clever_io.c", include_str "../../runtime/clever_io.c"),
   ("clever_prof.h", include_str "../../runtime/clever_prof.h"),
   ("clever_prof.c", include_str "../../runtime/clever_prof.c"),
@@ -37,7 +40,9 @@ def files : List (String × String) := [
   ("clever_rt.mjs", include_str "../../runtime/clever_rt.mjs")]
 
 /-- `(relative path, contents)` of package `std` (`lib/std`, directory modules under `src/`). -/
-def stdFiles : List (String × String) := [
+def stdFiles : List (String × String) :=
+  (SystemIO.sources.map fun entry => ("src/sys/" ++ entry.1, entry.2)) ++ [
+  ("src/sys/clever.toml", include_str "../../lib/std/src/sys/clever.toml"),
   ("clever.toml", include_str "../../lib/std/clever.toml"),
   ("src/algebra.clvr", include_str "../../lib/std/src/algebra.clvr"),
   ("src/std.clvr", include_str "../../lib/std/src/std.clvr"),
@@ -61,7 +66,8 @@ def stdFiles : List (String × String) := [
 def run (dir : String) : IO UInt32 := do
   try
     IO.FS.createDirAll (System.FilePath.mk dir / "std")
-    for (name, text) in files ++ stdFiles.map fun (n, t) => ("std/" ++ n, t) do
+    let sys ← IO.ofExcept (Driver.systemC Core.Platform.host true)
+    for (name, text) in [("clever_sys.inc", sys)] ++ files ++ stdFiles.map fun (n, t) => ("std/" ++ n, t) do
       let path := System.FilePath.mk dir / name
       if let some p := path.parent then IO.FS.createDirAll p
       -- unchanged files keep their time stamps, so builds that depend on them stay fresh

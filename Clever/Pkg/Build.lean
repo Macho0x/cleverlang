@@ -252,11 +252,11 @@ def Result.summary (r : Result) (name profile : String) (shown : String) : Strin
     let fl := if r.flow.funcs == 0 then "" else s!", Flow cache {r.flow.hits}/{r.flow.funcs} hits"
     s!"built {name} ({profile}, {u}{fl}) in {secs} -> {shown}"
 
-def ioUnitText (shared : Bool) (entry : List String) (mainProto : Option String) (tasks : Bool) : String :=
+def ioUnitText (runtime : String) (shared : Bool) (entry : List String) (mainProto : Option String) (tasks : Bool) : String :=
   let pre := if shared then ["#include \"shared.h\""] else
     (if tasks then ["#define CLV_TASKS_RUNTIME 1"] else [])
   "\n".intercalate (["/* Clever split-unit build: the standard capabilities' C host and main */"] ++ pre ++
-    (mainProto.map ([·])).getD [] ++ ["", "/* runtime/clever_io.c */", Driver.ioRuntimeC] ++ entry) ++ "\n"
+    (mainProto.map ([·])).getD [] ++ ["", "/* runtime/clever_io.c */", runtime] ++ entry) ++ "\n"
 
 def rtFile (n : String) : String := ((Cli.Runtime.files.lookup n).getD "")
 
@@ -438,20 +438,25 @@ def build (rq : Request) : IO Result := do
       | .ok l => pure l
       | .error e => fail e
     else pure []
+  let runtime ← if rq.kind == .exe then
+      match Driver.ioRuntimeC ((rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host) with
+      | .ok c => pure c
+      | .error e => fail e
+    else pure ""
   -- 3. the C units
   let split ← phase timing "emit C" (IO.lazyPure fun _ =>
     if rq.split then Backend.C.emitCSplitWith .native m host rq.maxFnsPerUnit else .error "single")
   let (units, shared, needsRt, singleTU) ← match split with
     | .ok s =>
       let mainProto := (s.exportProtos.lookup "clever_main")
-      let io := if rq.kind == .exe then [("io_main", ioUnitText true entry mainProto s.tasksPar)] else []
+      let io := if rq.kind == .exe then [("io_main", ioUnitText runtime true entry mainProto s.tasksPar)] else []
       pure (s.units ++ [("data", s.dataC)] ++ io, s.sharedH, s.needsRt, false)
     | .error _ =>
       match Backend.C.emitCWith .native m false host with
       | .error e => fail e
       | .ok c =>
         let text := if rq.kind == .exe then
-            c ++ "\n/* runtime/clever_io.c */\n" ++ Driver.ioRuntimeC ++ "\n".intercalate entry
+            c ++ "\n/* runtime/clever_io.c */\n" ++ runtime ++ "\n".intercalate entry
           else c
         let rt := (text.splitOn "clv_par_for(").length > 1 || (text.splitOn "clv_tasks_run(").length > 1
         pure ([("program", text)], "", rt, true)

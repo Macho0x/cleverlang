@@ -1,0 +1,6 @@
+data State(val n: U64)
+fun State.ask(&mut this): U64 = 0
+cap class Alias models State {
+  @symbol("sysabi_argc")
+  extern fun ask(&mut this): U64
+}

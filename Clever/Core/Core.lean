@@ -764,6 +764,7 @@ def Eff.join (a b : Eff) : Eff :=
 `body` (whose value is the result) or executes `Stmt.ret`; a body whose every path returns
 ends in `Expr.unreachable ret` (invariant 8). -/
 structure Func where
+  origin : ModuleOrigin := .user
   pos      : Pos := {}
   name     : String
   params   : List Param
