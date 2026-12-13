@@ -1,4 +1,4 @@
-import Clever.Backend.LLVM.Base
+import Clever.Backend.LLVM.Darwin
 import Clever.Flow.Atomic
 import Clever.Flow.Locked
 
@@ -7,7 +7,8 @@ thread protocol and OS services are supplied by the checked Clever module. -/
 namespace Clever.Backend.LLVM
 open Flow
 
-def triple (arm : Bool) := if arm then "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu"
+def triple (arm : Bool) (darwin := false) :=
+  if darwin then Darwin.triple else if arm then "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu"
 
 def start (arm : Bool) : String :=
   let asm := if arm then
@@ -16,8 +17,9 @@ def start (arm : Bool) : String :=
   "define void @_start() naked noreturn nounwind {\n  call void asm sideeffect \"" ++
     asm ++ "\", \"~{memory}\"()\n  unreachable\n}\n"
 
-def tls (arm : Bool) : M String :=
-  let asm := if arm then "mrs $0, tpidr_el0" else "movq %fs:0, $0"
+private def tls (c : Context) : M String := do
+  if c.darwin then return ← bindVal "load ptr, ptr @clv.local, align 8"
+  let asm := if c.arm then "mrs $0, tpidr_el0" else "movq %fs:0, $0"
   bindVal ("call ptr asm sideeffect \"" ++ asm ++ "\", \"=r,~{memory}\"()")
 
 /-- The clone child begins on a different stack and cannot execute any
@@ -66,9 +68,17 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   | "sysabi_addr" => cast "ptrtoint" "ptr" "i64" args[0]!
   | "sysabi_ptr" => cast "inttoptr" "i64" "ptr" args[0]!
   | "sysabi_tls" =>
-    if c.single then bindVal "load ptr, ptr @clv.local, align 8" else tls c.arm
-  | "sysabi_raw" | "sysabi_clone" => syscall c.arm (name == "sysabi_clone") args
+    if c.single then bindVal "load ptr, ptr @clv.local, align 8" else tls c
+  | "sysabi_callback" =>
+    unless c.darwin do throw "LLVM: expected Darwin worker callback"
+    cast "ptrtoint" "ptr" "i64" "@sysio_thread"
+  | "sysabi_raw" | "sysabi_clone" =>
+    if c.darwin then throw "LLVM: Linux syscall in Darwin runtime"
+    syscall c.arm (name == "sysabi_clone") args
   | "sysabi_install" =>
+    if c.darwin then
+      emit s!"store ptr {args[0]!}, ptr @clv.local, align 8"
+      return ""
     if c.arm then
       emit ("call void asm sideeffect \"msr tpidr_el0, $0\", \"r,~{memory}\"(ptr " ++ args[0]! ++ ")")
     else
@@ -76,7 +86,7 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
       discard <| syscall false false ["158","4098",p,"0","0","0","0"]
     -- Materialize the installed pointer once if no worker can be
     -- launched. LLVM can now reuse it across independent memory accesses.
-    if c.single then emit s!"store ptr {← tls c.arm}, ptr @clv.local, align 8"
+    if c.single then emit s!"store ptr {← tls c}, ptr @clv.local, align 8"
     return ""
   | "sysabi_main" => bindVal "call i64 @sysabi_main()"
   | "sysabi_invoke" =>
@@ -129,22 +139,26 @@ def runtimeBody (c : Context) (f : Func) (args : List String) : M Bool := do
   terminate "ret void"
   return true
 
-def stackCheck (arm : Bool) : M Unit := do
+def stackCheck (c : Context) : M Unit := do
   let frame ← intrinsic "frameaddress.p0" "ptr" [("i32","0")]
-  let limit ← bindVal s!"getelementptr i8, ptr {← tls arm}, i64 32"
+  let limit ← bindVal s!"getelementptr i8, ptr {← tls c}, i64 32"
   let low ← bindVal s!"load ptr, ptr {limit}, align 8"
   let ok ← bindVal s!"icmp uge ptr {frame}, {low}"
   terminate s!"br i1 {ok}, label %body, label %overflow{← weights false}"
   label "overflow"
-  trap arm
+  trap c.arm
   label "body"
 
 /-- Precomputed byte images for the initial Io and capability records. -/
-def entry (arm : Bool) (args : List (Array UInt8)) (results : List VTy) : M Unit := do
-  line (start arm)
+def entry (arm darwin : Bool) (args : List (Array UInt8)) (results : List VTy)
+    (sandbox : Option (Bool × Bool)) : M Unit := do
+  line (if darwin then Darwin.entry else start arm)
   for (bs, i) in args.zipIdx do
     line s!"@cap{i} = internal global [{bs.size} x i8] {byteString bs}, align 16"
   line "define internal i64 @sysabi_main() {"
+  if let some (fs, net) := sandbox then
+    if darwin then throw "cleverlibc --sandbox requires Linux Landlock"
+    emit s!"call void @sysio_sandbox(i64 {if fs then 1 else 0}, i64 {if net then 1 else 0})"
   let actual := ", ".intercalate (args.zipIdx.map fun (_, i) => s!"ptr @cap{i}")
   let call := s!"call {resultTy results} @clever_main({actual})"
   match results with

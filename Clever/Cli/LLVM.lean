@@ -15,10 +15,16 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   if o.requireNoabort then Driver.checkNoAbortBuild core m
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
-  if !o.exe then return ← emitLLVM app arm
+  let darwin := platform.os == "darwin"
+  if !o.exe then return ← emitLLVM app arm (darwin := darwin)
   let (u,sm) ← Driver.linuxModules core m o.host platform (specializeHeap := true)
   let args ← Driver.initialCapabilities core
-  emitLLVM app arm (some { single := !u.sharedHeap, flow := Backend.C.dropUnreachable sm, globals := u.globals, args })
+  let sandbox := if o.host.sandbox then
+      let caps := Backend.Sandbox.capsOf m
+      some (caps.fs, caps.net)
+    else none
+  emitLLVM app arm (some { sandbox, single := !u.sharedHeap,
+    flow := Backend.C.dropUnreachable sm, globals := u.globals, args }) darwin
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
@@ -36,31 +42,48 @@ private def run (cmd : String) (args : Array String) : IO Unit := do
   unless result.stderr.isEmpty do IO.eprint result.stderr
   if result.exitCode != 0 then throw <| IO.userError s!"{cmd} exited with {result.exitCode}"
 
-/-- Always link with the ELF linker, never a compiler driver. The fallback
-accepts only IR and produces only an object, even on a machine without opt. -/
-def build (ir out : String) (arm keep release : Bool) : IO UInt32 := do
+/-- Locate the SDK without invoking a compiler driver. The SDK supplies
+the text stub for libSystem and its version to Apple's linker. -/
+private def appleSDK : IO (String × String) := do
+  let dev := (← IO.getEnv "DEVELOPER_DIR").getD "/Applications/Xcode.app/Contents/Developer"
+  let sdks := [(← IO.getEnv "SDKROOT").getD "",
+    dev ++ "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+    dev ++ "/SDKs/MacOSX.sdk", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"]
+  for path in sdks do
+    let root := FilePath.mk path
+    if !path.isEmpty && (← (root / "usr/lib/libSystem.tbd").pathExists) then
+      let info ← IO.FS.readFile (root / "SDKSettings.json")
+      if let .ok json := Lean.Json.parse info then
+        if let .ok v := json.getObjValAs? String "Version" then return (path,v)
+  throw (IO.userError "set SDKROOT to a macOS SDK with libSystem.tbd")
+
+/-- Position-independent object code for both platform ABIs. Never fall
+back to a compiler driver when an LLVM tool is missing. -/
+def build (ir out : String) (platform : Core.Platform) (keep release : Bool) : IO UInt32 := do
   try
-    let some linker ← locate "ld.lld" | throw (IO.userError "ld.lld required for Linux LLVM builds")
-    let triple := Backend.LLVM.triple arm
+    let arm := platform.arch == "aarch64"
+    let darwin := platform.os == "darwin"
+    let some opt ← locate "opt" | throw (IO.userError "opt required for LLVM builds")
+    let some llc ← locate "llc" | throw (IO.userError "llc required for LLVM builds")
+    let triple := Backend.LLVM.triple arm darwin
     IO.FS.withTempDir fun dir => do
       let ll := if keep then out ++ ".ll" else (dir / "module.ll").toString
       let bc := (dir / "module.bc").toString
       let obj := (dir / "module.o").toString
       IO.FS.writeFile ll ir
       let level := if release then "-O3" else "-O2"
-      match ← locate "opt", ← locate "llc" with
-      | some opt, some llc =>
-        run opt #[level, ll, "-o", bc]
-        let archFlags := if arm then #["-mattr=-outline-atomics"] else #[]
-        run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
-          "-data-sections", "-relocation-model=static"] ++ archFlags ++ #[bc, "-o", obj])
-      | _, _ =>
-        let some clang ← locate "clang" | throw (IO.userError "install opt and llc or clang with IR support")
-        IO.eprintln "opt or llc unavailable, using clang -x ir"
-        run clang (#["-x","ir","-c","--target=" ++ triple,level,"-ffunction-sections","-fdata-sections",
-          "-fno-pie"] ++ (if arm then #["-mno-outline-atomics"] else #[]) ++ #[ll,"-o",obj])
-      run linker (#["--gc-sections","-static","-z","noexecstack","-e","_start"] ++
-        (if release then #["-s"] else #[]) ++ #[obj,"-o",out])
+      run opt #[level, ll, "-o", bc]
+      let archFlags := if arm then #["-mattr=-outline-atomics"] else #[]
+      run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
+        "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[bc, "-o", obj])
+      if darwin then
+        let (sdk,version) ← appleSDK
+        run "/usr/bin/ld" #["-arch","arm64","-platform_version","macos","15.0",version,
+          "-syslibroot",sdk,"-pie","-dead_strip",obj,"-lSystem","-o",out]
+      else
+        let some linker ← locate "ld.lld" | throw (IO.userError "ld.lld required for Linux LLVM builds")
+        run linker (#["--gc-sections","-static","-pie","--no-dynamic-linker","-z","noexecstack",
+          "-z","relro","-z","now","-e","_start"] ++ (if release then #["-s"] else #[]) ++ #[obj,"-o",out])
       return 0
   catch e =>
     IO.eprintln s!"clever LLVM: {e}"

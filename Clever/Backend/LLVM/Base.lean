@@ -34,6 +34,8 @@ structure Context where
   pointers : Std.HashMap LocalId Pointer := {}
   dataAlign : Std.HashMap String Nat := {}
   arm : Bool
+  darwin : Bool := false
+  systemImports : Std.HashMap String Import := {}
   system : Bool
   crypto : Bool := false
   single : Bool := false

@@ -52,6 +52,16 @@ private def varArgs (c : Context) (im : Import) (args : List Operand) : M (List 
 private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : String)
     (args : List Operand) : M Unit := do
   if c.system && kind == .extern then
+    if let some im := c.systemImports.get? name then
+      let params ← varArgs c im args
+      let r := resultTy im.results
+      let sig := if im.fixed.isSome then prototype im ++ " " else ""
+      let instr := s!"call {r} {sig}@{im.name}({", ".intercalate params})"
+      match ds with
+      | [] => emit instr
+      | [d] => assign c d (← bindVal instr)
+      | _ => throw s!"LLVM: unsupported multi-result platform import {name}"
+      return
     let x ← privileged c name (← args.mapM (value c))
     if let [d] := ds then assign c d x
     return
@@ -308,7 +318,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   line "entry:"
   modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
   if native then Crypto.dispatch (← target c f.name) f names
-  if c.crypto && c.system && f.export_ == some "sysio_boot" then
+  if c.crypto && !c.darwin && c.system && f.export_ == some "sysio_boot" then
     emit s!"call void @clv.detect(ptr {names[0]!})"
   if !(← runtimeBody c f names) then
     for decl in info.declarations do emit decl
@@ -317,7 +327,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
         emit s!"%slot{l.id} = alloca {ty l.ty}"
         emit s!"store {ty l.ty} zeroinitializer, ptr %slot{l.id}"
     for (p,v) in f.params.zip names do assign c p v
-    if c.guarded && c.bare then stackCheck c.arm
+    if c.guarded && c.bare then stackCheck c
     instructions c f.body
     unless ← getTheState (·.closed) do
       if f.results.isEmpty then ret c [] else trap c.arm
@@ -348,8 +358,14 @@ private def conventions (m : Flow.Module) (arm system : Bool) :
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
-private def unit (m : Flow.Module) (arm system bare single crypto : Bool) (globals : List String) : M Unit := do
+private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String) : M Unit := do
   let (cc,coldFns) := conventions m arm system
+  let mut systemImports := {}
+  if system && darwin then
+    for im in m.imports do
+      if let some abi := Darwin.systemImport im then
+        declare s!"declare {resultTy abi.results} @{abi.name}{prototype abi}"
+        systemImports := Std.HashMap.insert systemImports im.name abi
   let tag := if system then "os" else "app"
   let mut names := {}
   for (f,i) in m.funcs.zipIdx do
@@ -371,7 +387,7 @@ private def unit (m : Flow.Module) (arm system bare single crypto : Bool) (globa
     if !bare && im.fixed.isSome then some (im.name, im) else none)
   for f in m.funcs do
     let c : Context := {
-      arm, system, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
+      arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       exits := system && f.name == "die",
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
@@ -379,19 +395,23 @@ private def unit (m : Flow.Module) (arm system bare single crypto : Bool) (globa
     catch e => throw s!"in {f.name}: {e}"
 
 structure Runtime where
+  sandbox : Option (Bool × Bool) := none
   single : Bool := false
   flow : Flow.Module
   globals : List (String × Nat × Nat)
   args : List (Array UInt8)
 
-/-- Emit a single module. Without the Linux runtime the result is relocatable
+/-- Emit a single module. Without the platform runtime the result is relocatable
 library IR whose imports and heap operations are supplied by its embedder. -/
-def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none) :
+def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none) (darwin := false) :
     Except String String := do
   let render : M Unit := do
-    line s!"target triple = \"{triple arm}\""
+    line s!"target triple = \"{triple arm darwin}\""
     let crypto := runtime.isSome && app.funcs.any Crypto.supported
-    if crypto then Crypto.probe arm
+    if crypto then
+      -- Apple Silicon provides AES and PMULL. Only Linux has auxv.
+      if darwin then line "@clv.crypto = internal constant i1 true"
+      else Crypto.probe arm
     if let some rt := runtime then
       -- Rosetta rejects a non-page-aligned, entirely zero-file-size
       -- writable PT_LOAD. Keep one file-backed byte next to .bss.
@@ -401,9 +421,10 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       for (name, bytes, _) in rt.globals do
         line s!"@{name} = internal global [{bytes} x i8] zeroinitializer, align 64"
       if rt.single then line "@clv.local = internal global ptr null, align 8"
-      unit rt.flow arm true true rt.single crypto (rt.globals.map Prod.fst)
+      else if darwin then line "@clv.local = internal thread_local global ptr null, align 8"
+      unit rt.flow arm darwin true true rt.single crypto (rt.globals.map Prod.fst)
       let some (_,main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
-      entry arm rt.args main.results
+      entry arm darwin rt.args main.results rt.sandbox
     else
       for im in app.imports do
         unless validName im.name do throw s!"LLVM: unsupported import {im.name}"
@@ -411,7 +432,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
                   "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
         declare ("declare " ++ sig)
-    unit app arm false runtime.isSome false crypto []
+    unit app arm darwin false runtime.isSome false crypto []
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

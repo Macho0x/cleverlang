@@ -534,10 +534,10 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     return 2
   if o.llvm && (pos.head? != some "c" || o.keepC || o.checkStack || countChecks ||
       o.checkElisions || o.host.freestanding || o.host.trapReturn || o.host.heapHost ||
-      o.host.dit || o.host.sandbox || o.printSandbox || o.debug || !o.links.isEmpty ||
+      o.host.dit || o.printSandbox || o.debug || !o.links.isEmpty ||
       o.splitUnits || o.cache || o.profile.any (· != "release") || (o.exe && !o.cleverlibc) ||
-      o.platform.any (!Cross.platforms.contains ·)) then
-    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64 --cleverlibc [--release] [--keep-ll] -o prog"
+      o.platform.any (fun pl => pl != "darwin-arm64" && !Cross.platforms.contains pl)) then
+    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-ll] -o prog"
     return 2
   if o.keepC && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
@@ -610,7 +610,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       | .ok ir =>
         if !o.exe then return ← writeText out ir
         let some path := out | IO.eprintln "clever LLVM: -o prog is required"; return 2
-        Cli.LLVM.build ir path (platform.arch == "aarch64") o.keepLL (o.profile == some "release")
+        Cli.LLVM.build ir path platform o.keepLL (o.profile == some "release")
     else if o.checkStack then cmdCheckStack file
     else if o.exe && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
