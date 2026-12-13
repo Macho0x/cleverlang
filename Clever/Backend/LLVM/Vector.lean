@@ -1,0 +1,200 @@
+import Clever.Backend.LLVM.Base
+
+namespace Clever.Backend.LLVM
+open Flow
+
+private def vec (l : W) (n : Nat) := ty (.vec l n)
+private def lanes (w n : Nat) (f : Nat → Nat) :=
+  "<" ++ ", ".intercalate ((List.range n).map fun i => s!"i{w} {f i}") ++ ">"
+private def splat (l : W) (n v : Nat) := lanes l.bits n fun _ => v
+
+private def shuffle (t x y : String) (idx : List Nat) : M String := do
+  let mask := "<" ++ ", ".intercalate (idx.map fun i => s!"i32 {i}") ++ ">"
+  bindVal s!"shufflevector {t} {x}, {t} {y}, <{idx.length} x i32> {mask}"
+
+private def slice (l : W) (n : Nat) (hi : Bool) (a : String) :=
+  shuffle (vec l n) a "poison" ((List.range (n/2)).map (· + (if hi then n/2 else 0)))
+
+private def vbin (op : VBin) (l : W) (n : Nat) (a b : String) : M String := do
+  let t := vec l n
+  match op with
+  | .eq | .lt | .ltS =>
+    let p := if op == .eq then "eq" else if op == .lt then "ult" else "slt"
+    cast "sext" s!"<{n} x i1>" t (← bindVal s!"icmp {p} {t} {a}, {b}")
+  | .mulHi | .mulHiDbl | .mulHiDblRound =>
+    let w := 2*l.bits
+    let wide := s!"<{n} x i{w}>"
+    let ext := if op == .mulHi then "zext" else "sext"
+    let x ← cast ext t wide a
+    let y ← cast ext t wide b
+    let mut p ← bindVal s!"mul {wide} {x}, {y}"
+    if op == .mulHiDblRound then
+      p ← bindVal s!"add {wide} {p}, {lanes w n fun _ => 2^(l.bits-2)}"
+    let k := if op == .mulHi then l.bits else l.bits-1
+    let high ← bindVal s!"ashr {wide} {p}, {lanes w n fun _ => k}"
+    let trunc ← cast "trunc" wide t high
+    if op == .mulHi then return trunc
+    let over ← bindVal s!"icmp sgt {wide} {high}, {lanes w n fun _ => l.minBits-1}"
+    bindVal s!"select <{n} x i1> {over}, {t} {splat l n (l.minBits-1)}, {t} {trunc}"
+  | .add | .sub | .mul | .and | .or | .xor =>
+    let instr := match op with
+      | .add => "add" | .sub => "sub" | .mul => "mul" | .and => "and" | .or => "or" | _ => "xor"
+    bindVal s!"{instr} {t} {a}, {b}"
+  | .min | .max | .minS | .maxS | .addSat | .subSat | .addSatS | .subSatS =>
+    let instr := match op with
+      | .min => "umin" | .max => "umax" | .minS => "smin" | .maxS => "smax"
+      | .addSat => "uadd.sat" | .subSat => "usub.sat" | .addSatS => "sadd.sat" | _ => "ssub.sat"
+    intrinsic s!"{instr}.v{n}{l}" t [(t,a),(t,b)]
+
+private def vshift (op : VShift) (l : W) (n k : Nat) (a : String) : M String := do
+  let t := vec l n
+  let amt := splat l n k
+  match op with
+  | .rotl | .rotr =>
+    let instr := if op == .rotl then "fshl" else "fshr"
+    intrinsic s!"{instr}.v{n}{l}" t [(t,a),(t,a),(t,amt)]
+  | _ =>
+    let instr := if op == .shl then "shl" else if op == .shr then "lshr" else "ashr"
+    bindVal s!"{instr} {t} {a}, {amt}"
+
+/-- On the little-endian targets lane zero corresponds to the low bit. -/
+private def mask64 (n : Nat) (bits : String) : M String := do
+  resize n 64 (← cast "bitcast" s!"<{n} x i1>" s!"i{n}" bits)
+
+private def reduce (op : VRed) (l : W) (n : Nat) (a : String) : M String := do
+  let t := vec l n
+  match op with
+  | .mask => mask64 n (← bindVal s!"icmp slt {t} {a}, zeroinitializer")
+  | .any | .all =>
+    let cmp ← bindVal s!"icmp ne {t} {a}, zeroinitializer"
+    let fn := if op == .any then "or" else "and"
+    intrinsic s!"vector.reduce.{fn}.v{n}i1" "i1" [(s!"<{n} x i1>",cmp)]
+  | _ =>
+    let fn := if op == .max then "umax" else if op == .min then "umin" else "or"
+    intrinsic s!"vector.reduce.{fn}.v{n}{l}" (toString l) [(t,a)]
+
+private def table (tn n : Nat) (a b : String) : M String := do
+  let t := vec .w8 n
+  let mut out := "poison"
+  for i in [:n] do
+    let k ← bindVal s!"extractelement {t} {b}, i32 {i}"
+    let x ← bindVal s!"extractelement <{tn} x i8> {a}, i8 {k}"
+    let ok ← bindVal s!"icmp ult i8 {k}, {tn}"
+    let byte ← bindVal s!"select i1 {ok}, i8 {x}, i8 0"
+    out ← bindVal s!"insertelement {t} {out}, i8 {byte}, i32 {i}"
+  return out
+
+/-- Secret lookup indexes never participate in an address. TBL on arm64,
+or sixteen fixed broadcasts and vector equality masks on baseline x86. -/
+private def tbl16 (arm : Bool) (a b : String) : M String := do
+  let t := vec .w8 16
+  if arm then return ← intrinsic "aarch64.neon.tbl1.v16i8" t [(t,a),(t,b)]
+  let mut x := "zeroinitializer"
+  for i in [:16] do
+    let lane ← shuffle t a "poison" (List.replicate 16 i)
+    let hit ← vbin .eq .w8 16 b (splat .w8 16 i)
+    x ← vbin .or .w8 16 x (← vbin .and .w8 16 lane hit)
+  return x
+
+/-- Stable vector compaction with fixed shuffles only, including for secret
+masks. A kept lane moves left by the number of discarded predecessors.
+Consume the distance bits low to high. After k stages each live position
+is its final rank plus its distance rounded down to a multiple of 2^k,
+so the live lanes stay strictly ordered and never collide. -/
+private def compress (l : W) (n : Nat) (a b : String) : M (List String) := do
+  let t := vec l n
+  let mask ← resize 64 n b
+  let bits ← cast "bitcast" s!"i{n}" s!"<{n} x i1>" mask
+  let keep ← cast "sext" s!"<{n} x i1>" t bits
+  let mut gaps ← vbin .add l n keep (splat l n 1)
+  for i in [:Nat.log2 n] do
+    let k := 2^i
+    let right ← shuffle t "zeroinitializer" gaps ((List.range n).map (· + (n-k)))
+    gaps ← vbin .add l n gaps right
+  let mut x ← vbin .and l n a keep
+  gaps ← vbin .and l n gaps keep
+  for i in [:Nat.log2 n] do
+    let k := 2^i
+    let bit ← vbin .and l n gaps (splat l n k)
+    let stay ← vbin .eq l n bit "zeroinitializer"
+    let step (v : String) : M String := do
+      let fixed ← vbin .and l n v stay
+      let moved ← vbin .xor l n v fixed
+      let left ← shuffle t moved "zeroinitializer" ((List.range n).map (· + k))
+      vbin .or l n fixed left
+    x ← step x
+    gaps ← step gaps
+  let count ← intrinsic s!"ctpop.i{n}" s!"i{n}" [(s!"i{n}",mask)]
+  return [x, ← resize n 64 count]
+
+private def wideProduct (sg acc hi : Bool) (l : W) (n : Nat) (args : List String) : M String := do
+  let wide := vec (VecPrim.dbl l) (n/2)
+  let widen (a : String) : M String := do
+    cast (if sg then "sext" else "zext") (vec l (n/2)) wide (← slice l n hi a)
+  let k := if acc then 1 else 0
+  let p ← bindVal s!"mul {wide} {← widen args[k]!}, {← widen args[k+1]!}"
+  if acc then bindVal s!"add {wide} {args[0]!}, {p}" else return p
+
+def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) := do
+  let a := args[0]!
+  let b := args.getD 1 ""
+  let c := args.getD 2 ""
+  match op with
+  | .cons l n =>
+    let mut x := "poison"
+    for (v,i) in args.zipIdx do x ← bindVal s!"insertelement {vec l n} {x}, {l} {v}, i32 {i}"
+    return [x]
+  | .splat l n =>
+    let x ← bindVal s!"insertelement {vec l n} poison, {l} {a}, i32 0"
+    return [← shuffle (vec l n) x "poison" (List.replicate n 0)]
+  | .bin instr l n => return [← vbin instr l n a b]
+  | .mulLane rnd l n idx =>
+    let y ← shuffle (vec l n) b "poison" (List.replicate n idx)
+    return [← vbin (if rnd then .mulHiDblRound else .mul) l n a y]
+  | .mulAcc sub l n idx =>
+    let y ← match idx with
+      | some i => shuffle (vec l n) c "poison" (List.replicate n i)
+      | none => pure c
+    return [← vbin (if sub then .sub else .add) l n a (← vbin .mul l n b y)]
+  | .not l n => return [← vbin .xor l n a (splat l n l.mask)]
+  | .shift instr l n k => return [← vshift instr l n k a]
+  | .mulWide hi l n => return [← wideProduct false false hi l n args]
+  | .mulWideS acc hi l n => return [← wideProduct true acc hi l n args]
+  | .lane l n i => return [← bindVal s!"extractelement {vec l n} {a}, i32 {i}"]
+  | .withLane l n i => return [← bindVal s!"insertelement {vec l n} {a}, {l} {b}, i32 {i}"]
+  | .shuffle l n idx => return [← shuffle (vec l n) a "poison" idx]
+  | .shuffle2 l n idx => return [← shuffle (vec l n) a b idx]
+  | .cast l n w m => return [← cast "bitcast" (vec l n) (vec w m) a]
+  | .eor3 n => return [← vbin .xor .w64 n (← vbin .xor .w64 n a b) c]
+  | .rax1 n => return [← vbin .xor .w64 n a (← vshift .rotl .w64 n 1 b)]
+  | .xar n k => return [← vshift .rotr .w64 n k (← vbin .xor .w64 n a b)]
+  | .bcax n =>
+    let inv ← vbin .xor .w64 n c (splat .w64 n W.w64.mask)
+    return [← vbin .xor .w64 n a (← vbin .and .w64 n b inv)]
+  | .lookup tn n => return [← table tn n a b]
+  | .tbl16 => return [← tbl16 arm a b]
+  | .deinterleave3 | .deinterleave4 =>
+    let k := op.flowSig.results.length
+    (List.range k).mapM fun j =>
+      shuffle (vec .w8 (k*16)) a "poison" ((List.range 16).map fun i => k*i+j)
+  | .interleave3 | .interleave4 =>
+    let k := args.length
+    let mut out := "poison"
+    for i in [:16*k] do
+      let x ← bindVal s!"extractelement <16 x i8> {args[i%k]!}, i32 {i/k}"
+      out ← bindVal s!"insertelement <{16*k} x i8> {out}, i8 {x}, i32 {i}"
+    return [out]
+  | .reduce r l n => return [← reduce r l n a]
+  | .blend l n =>
+    let diff ← vbin .xor l n b c
+    return [← vbin .xor l n c (← vbin .and l n a diff)]
+  | .popcount l n => return [← intrinsic s!"ctpop.v{n}{l}" (vec l n) [(vec l n,a)]]
+  | .concat l n => return [← shuffle (vec l n) a b (List.range (n*2))]
+  | .half hi l n => return [← slice l n hi a]
+  | .compress n => compress .w8 n a b
+  | .compressWide l n => compress l n a b
+  | .maskBits n =>
+    let v ← vbin .and .w8 n a (lanes 8 n fun i => 2^(i%8))
+    return [← mask64 n (← bindVal s!"icmp ne {vec .w8 n} {v}, zeroinitializer")]
+
+end Clever.Backend.LLVM

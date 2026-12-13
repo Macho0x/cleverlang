@@ -1,0 +1,154 @@
+import Clever.Backend.LLVM.Base
+import Clever.Flow.Atomic
+import Clever.Flow.Locked
+
+/-! Target-specific instructions. Syscall numbers, TLS layout, the allocator,
+thread protocol and OS services are supplied by the checked Clever module. -/
+namespace Clever.Backend.LLVM
+open Flow
+
+def triple (arm : Bool) := if arm then "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu"
+
+def start (arm : Bool) : String :=
+  let asm := if arm then
+      "mov x0, sp\\0Abl clever_entry\\0Abrk #0"
+    else "movq %rsp, %rdi\\0Aandq $$-16, %rsp\\0Acallq clever_entry\\0Aud2"
+  "define void @_start() naked noreturn nounwind {\n  call void asm sideeffect \"" ++
+    asm ++ "\", \"~{memory}\"()\n  unreachable\n}\n"
+
+def tls (arm : Bool) : M String :=
+  let asm := if arm then "mrs $0, tpidr_el0" else "movq %fs:0, $0"
+  bindVal ("call ptr asm sideeffect \"" ++ asm ++ "\", \"=r,~{memory}\"()")
+
+/-- The clone child begins on a different stack and cannot execute any
+spill or reload from its parent's frame. Branch before leaving the asm. -/
+private def syscall (arm clone : Bool) (args : List String) : M String := do
+  let asm := if arm then
+      if clone then "svc #0\\0Acbnz x0, 1f\\0Abl sysio_worker\\0Abrk #0\\0A1:" else "svc #0"
+    else if clone then "syscall\\0Atestq %rax, %rax\\0Ajnz 1f\\0Acallq sysio_worker\\0Aud2\\0A1:"
+    else "syscall"
+  let regs := if arm then
+      (if clone then "={x0},{x8},0,{x1},{x3}" else "={x0},{x8},0,{x1},{x2},{x3},{x4},{x5}") ++
+      ",~{cc},~{memory}"
+    else
+      (if clone then "={ax},0,{di},{si},{r8}" else "={ax},0,{di},{si},{dx},{r10},{r8},{r9}") ++
+      ",~{rcx},~{r11},~{flags},~{memory}"
+  let actual := ", ".intercalate (args.map ("i64 " ++ ·))
+  bindVal s!"call i64 asm sideeffect \"{asm}\", \"{regs}\"({actual})"
+
+private def atomic (op : String) (bits : Nat) (order : String) (args : List String) : M String := do
+  let t := s!"i{bits}"
+  let p := args[0]!
+  let v := args.getD 1 ""
+  let align := s!", align {bits/8}"
+  let failOrder := if order == "seq_cst" then order else "monotonic"
+  match op with
+  | "load" =>
+    if order == "release" || order == "acq_rel" then throw "invalid atomic load ordering"
+    bindVal s!"load atomic {t}, ptr {p} {order}{align}"
+  | "store" =>
+    if order == "acquire" || order == "acq_rel" then throw "invalid atomic store ordering"
+    emit s!"store atomic {t} {v}, ptr {p} {order}{align}"
+    return ""
+  | "cas" =>
+    let pair ← bindVal s!"cmpxchg ptr {p}, {t} {v}, {t} {args[2]!} {order} {failOrder}{align}"
+    bindVal ("extractvalue { " ++ t ++ ", i1 } " ++ pair ++ ", 1")
+  | "swap" | "xchg" | "fetchAdd" | "add" | "sub" | "and" | "or" =>
+    let instr := match op with | "swap" => "xchg" | "fetchAdd" => "add" | _ => op
+    bindVal s!"atomicrmw {instr} ptr {p}, {t} {v} {order}{align}"
+  | _ => throw s!"unknown atomic operation {op}"
+
+/-- Only reachable when printing the embedded Linux unit. -/
+def privileged (c : Context) (name : String) (args : List String) : M String := do
+  if !c.system then throw s!"LLVM: private operation {name}"
+  if c.globals.contains name then return "@" ++ name
+  match name with
+  | "sysabi_addr" => cast "ptrtoint" "ptr" "i64" args[0]!
+  | "sysabi_ptr" => cast "inttoptr" "i64" "ptr" args[0]!
+  | "sysabi_tls" => tls c.arm
+  | "sysabi_raw" | "sysabi_clone" => syscall c.arm (name == "sysabi_clone") args
+  | "sysabi_install" =>
+    if c.arm then
+      emit ("call void asm sideeffect \"msr tpidr_el0, $0\", \"r,~{memory}\"(ptr " ++ args[0]! ++ ")")
+    else
+      let p ← cast "ptrtoint" "ptr" "i64" args[0]!
+      discard <| syscall false false ["158","4098",p,"0","0","0","0"]
+    return ""
+  | "sysabi_main" => bindVal "call i64 @sysabi_main()"
+  | "sysabi_invoke" =>
+    let fn ← cast "inttoptr" "i64" "ptr" args[0]!
+    let ctx ← cast "inttoptr" "i64" "ptr" args[1]!
+    emit s!"call void {fn}(ptr {ctx}, i64 {args[2]!}, i64 {args[3]!})"
+    return ""
+  | "sysabi_dispatch" =>
+    let fn ← cast "inttoptr" "i64" "ptr" args[0]!
+    bindVal s!"call i64 {fn}(i64 {args[1]!}, ptr {args[2]!}, ptr {args[3]!})"
+  | _ =>
+    let op := (name.drop 7).toString
+    let narrow := op.endsWith "32"
+    let op := if narrow then (op.dropEnd 2).toString else op
+    let order ← match args.getLast? with
+      | some "0" => pure "monotonic"
+      | some "2" => pure "acquire"
+      | some "3" => pure "release"
+      | some "4" => pure "acq_rel"
+      | _ => throw s!"LLVM: unknown private operation or memory ordering {name} {args}"
+    atomic op (if narrow then 32 else 64) order args
+
+/-- Override the interpreter's sequential scheduling hooks and single-step
+atomics at their definitions, leaving the dispatch and coroutine bodies in Flow. -/
+def runtimeBody (c : Context) (f : Func) (args : List String) : M Bool := do
+  if f.name.startsWith Atomic.prefix_ then
+    let [_,_,op,bits] := f.name.splitOn "$" | throw "invalid atomic name"
+    let x ← atomic op bits.toNat! "seq_cst" args
+    terminate s!"ret {resultTy f.results} {x}"
+    return true
+  if !c.bare then return false
+  let p := args.getD 0 ""
+  let key := args.getD 1 ""
+  match f.name with
+  | "clv$locked$lock" => emit s!"call void @sysio_lock(ptr {p})"
+  | "clv$locked$unlock" => emit s!"call void @sysio_unlock(ptr {p})"
+  | "clv$sched$lock" => emit s!"call void @sysio_taskLock(ptr {p})"
+  | "clv$sched$unlock" => emit s!"call void @sysio_taskUnlock(ptr {p})"
+  | "clv$sched$waitid" | "clv$sched$waitptr" | "clv$sched$sigid" | "clv$sched$sigptr" =>
+    let k ← if f.name.endsWith "ptr" then cast "ptrtoint" "ptr" "i64" key else pure key
+    let fn := if f.name.startsWith "clv$sched$wait" then "sysio_waitKey" else "sysio_signal"
+    emit s!"call void @{fn}(i64 {k})"
+  | "clv$sched$waitstatus" =>
+    terminate s!"ret {resultTy f.results} 3"
+    return true
+  | "clv$sched$run" =>
+    let some fn := c.names.get? "clv$dispatch" | throw "LLVM: missing coroutine dispatcher"
+    emit s!"call void @sysio_tasks(ptr {p}, i64 ptrtoint (ptr {fn} to i64))"
+  | _ => return false
+  terminate "ret void"
+  return true
+
+def stackCheck (arm : Bool) : M Unit := do
+  let frame ← intrinsic "frameaddress.p0" "ptr" [("i32","0")]
+  let limit ← bindVal s!"getelementptr i8, ptr {← tls arm}, i64 32"
+  let low ← bindVal s!"load ptr, ptr {limit}, align 8"
+  let ok ← bindVal s!"icmp uge ptr {frame}, {low}"
+  terminate s!"br i1 {ok}, label %body, label %overflow"
+  label "overflow"
+  trap
+  label "body"
+
+/-- Precomputed byte images for the initial Io and capability records. -/
+def entry (arm : Bool) (args : List (Array UInt8)) (results : List VTy) : M Unit := do
+  line (start arm)
+  for (bs, i) in args.zipIdx do
+    line s!"@cap{i} = internal global [{bs.size} x i8] {byteString bs}, align 16"
+  line "define internal i64 @sysabi_main() {"
+  let actual := ", ".intercalate (args.zipIdx.map fun (_, i) => s!"ptr @cap{i}")
+  let call := s!"call {resultTy results} @clever_main({actual})"
+  match results with
+  | [] => emit call; emit "ret i64 0"
+  | [.bv w] =>
+    let r ← resize w.bits 64 (← bindVal call)
+    emit s!"ret i64 {r}"
+  | _ => throw "unsupported entry result"
+  line "}"
+
+end Clever.Backend.LLVM

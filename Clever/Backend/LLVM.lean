@@ -1,0 +1,292 @@
+import Clever.Backend.LLVM.Scalar
+import Clever.Backend.LLVM.Vector
+import Clever.Backend.LLVM.Linux
+import Clever.Flow.Legalize
+import Clever.Flow.CallGraph
+import Clever.Flow.TailCall
+
+/-!
+# Direct native Flow → LLVM IR
+
+The unit of emission is the 64-bit, exact-width Flow dialect. Core has
+already laid out enums, structs, closures, arrays and slices. Preserve its
+hidden aggregate result pointers and byte offsets instead of asking LLVM
+to lay out an equivalent structure a second time.
+-/
+namespace Clever.Backend.LLVM
+open Flow
+
+private def returnType (c : Context) (ds : List LocalId) : M String := do
+  return resultTy (← ds.mapM fun d => do pure (← lookup c d).ty)
+
+private def wipe (c : Context) : M Unit := do
+  if c.secret then
+    for (p, n) in ← getTheState (·.buffers) do fill p "0" (toString n) true
+
+private def target (c : Context) (name : String) : M String := do
+  let some sym := c.names.get? name | throw s!"LLVM: unknown function {name}"
+  return sym
+
+private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : String)
+    (args : List Operand) : M Unit := do
+  if c.system && kind == .extern then
+    let x ← privileged c name (← args.mapM (value c))
+    if let [d] := ds then assign c d x
+    return
+  let fn ← if kind == .direct then target c name else pure (symbol name)
+  let r ← returnType c ds
+  let actual := ", ".intercalate (← args.mapM (typed c))
+  let instr := s!"call {r} {fn}({actual})"
+  if kind == .direct && c.tail.contains name then
+    wipe c
+    if ds.isEmpty then
+      emit ("musttail " ++ instr)
+      terminate "ret void"
+    else
+      let x ← bindVal ("musttail " ++ instr)
+      terminate s!"ret {r} {x}"
+    return
+  match ds with
+  | [] => emit instr
+  | [d] => assign c d (← bindVal instr)
+  | _ =>
+    let x ← bindVal instr
+    for (d, i) in ds.zipIdx do assign c d (← bindVal s!"extractvalue {r} {x}, {i}")
+
+private def ret (c : Context) (vs : List Operand) : M Unit := do
+  let args ← vs.mapM (typed c)
+  wipe c
+  match args with
+  | [] => terminate "ret void"
+  | [v] => terminate ("ret " ++ v)
+  | _ =>
+    let t := resultTy (← vs.mapM (operandTy c))
+    let mut x := "poison"
+    for (a,i) in args.zipIdx do x ← bindVal s!"insertvalue {t} {x}, {a}, {i}"
+    terminate s!"ret {t} {x}"
+
+private def primitive (c : Context) (ds : List LocalId) (p : Prim) (args : List Operand) : M Unit := do
+  let xs ← args.mapM (value c)
+  let values ← match p with
+    | .scalar s => scalar s xs
+    | .vec v => vector c.arm v xs
+    | .ct op => do pure [← secret op xs]
+    | .float op => do pure [← floating c.bare op xs]
+  if values.length != ds.length then throw s!"LLVM: result count for {p.name}"
+  for (d,x) in ds.zip values do assign c d x
+
+private def destLabel (c : Context) (name : String) : M String := do
+  let some l := c.labels.lookup name | throw s!"LLVM: unknown label {name}"
+  return l
+
+private def condBr (c : Context) (cond : Operand) (yes no : String) : M Unit := do
+  terminate s!"br i1 {← value c cond}, label %{yes}, label %{no}"
+
+/-- Recognize the checked add/sub idioms of Lower.binScheme when still
+adjacent. Keep the intermediate definitions (an optimizer may reuse them)
+and replace only the final overflow condition by the intrinsic's flag. -/
+private def checked? (xs : List Inst) : Option (String × W × Operand × Operand × LocalId) :=
+  match xs with
+  | .bin d .add w a b :: .bin k .ult _ (.local s) x :: _ =>
+    if d == s && (x == a || x == b) then some ("uadd", w, a, b, k) else none
+  | .bin d op w a b :: .bin u .xor _ x y :: .bin v .xor _ p q ::
+    .bin z .and _ (.local r) (.local t) :: .bin k .slt _ (.local h) (.imm _ 0) :: _ =>
+    if u != r || v != t || z != h || a != x || q != .local d then none
+    else if op == .add && y == .local d && p == b then some ("sadd",w,a,b,k)
+    else if op == .sub && y == b && p == a then some ("ssub",w,a,b,k)
+    else none
+  | _ => none
+
+private def simple (c : Context) : Inst → M Unit
+  | .bin d op w a b => do assign c d (← binary op w (← value c a) (← value c b))
+  | .not d w a => do assign c d (← bindVal s!"xor {w} {← value c a}, -1")
+  | .zext d s t a | .trunc d s t a => do assign c d (← resize s.bits t.bits (← value c a))
+  | .sext d s t a => do assign c d (← cast "sext" (toString s) (toString t) (← value c a))
+  | .mov d a => do assign c d (← value c a)
+  | .select d t k a b => do
+    assign c d (← bindVal s!"select i1 {← value c k}, {ty t} {← value c a}, {ty t} {← value c b}")
+  | .alloca d size align => do
+    let p ← bindVal s!"alloca [{max 1 size} x i8], align {max 1 align}"
+    fill p "0" (toString size)
+    if c.secret then modify fun s => { s with buffers := (p,size) :: s.buffers }
+    assign c d p
+  | .dataAddr d name => do
+    let some p := c.data.get? name | throw s!"LLVM: missing segment {name}"
+    assign c d p
+  | .addr d a => do assign c d (← addr c a)
+  | .load d _ a | .vload d _ _ a => do
+    let t := ty (← lookup c d).ty
+    assign c d (← bindVal s!"load {t}, ptr {← addr c a}, align 1")
+  | .store _ a x | .vstore _ _ a x => do
+    emit s!"store {← typed c x}, ptr {← addr c a}, align 1"
+  | .memcpy dst src n => do copy "memmove" (← addr c dst) (← addr c src) (toString n)
+  | .memset dst b n => do fill (← addr c dst) (toString b) (toString n)
+  | .copyBytes dst src n => do copy "memcpy" (← addr c dst) (← addr c src) (← value c n)
+  | .fillBytes dst b n => do fill (← addr c dst) (← value c b) (← value c n)
+  | .halloc d n align => do
+    assign c d (← bindVal s!"call ptr @sysio_alloc(i64 {← value c n}, i32 {align})")
+  | .hrealloc d p n => do
+    let ptr ← match p with | none => pure "null" | some a => value c a
+    assign c d (← bindVal s!"call ptr @sysio_resize(ptr {ptr}, i64 {← value c n})")
+  | .hfree p => do emit s!"call void @sysio_free(ptr {← value c p})"
+  | .arenaEnter d => do assign c d (← bindVal "call i32 @sysio_enter()")
+  | .arenaExit a => do emit s!"call void @sysio_leave(i32 {← value c a})"
+  | .prim ds p args => primitive c ds p args
+  | .assume cond _ => do discard <| intrinsic "assume" "void" [("i1",← value c cond)]
+  | .par name ctx count => do
+    let fn ← target c name
+    let p ← cast "ptrtoint" "ptr" "i64" (← value c ctx)
+    emit s!"call void @sysio_parallel(i64 {← value c count}, i64 {p}, i64 ptrtoint (ptr {fn} to i64))"
+  | .call kind ds name args => call c kind ds name args
+  | .trap .. => trap
+  | .ret vs => ret c vs
+  | .br l => do jump (← destLabel c l)
+  | .brIf cond l => do
+    let next ← fresh "bb"
+    condBr c cond (← destLabel c l) next
+    label next
+  | .ite .. | .block .. | .loop .. => throw "LLVM: expected simple instruction"
+
+/-- Flatten structured control without conflating the exit of a block
+with the back edge of a loop. A musttail call terminates its own block. -/
+private partial def instructions (c : Context) (xs : List Inst) : M Unit := do
+  let mut rest := xs
+  let mut flags : Std.HashMap LocalId String := {}
+  for i in xs do
+    if ← getTheState (·.closed) then break
+    let here := rest
+    rest := rest.drop 1
+    match i with
+    | .block l body =>
+      let exit ← fresh "bb"
+      instructions { c with labels := (l,exit) :: c.labels } body
+      label exit
+    | .loop l body =>
+      let top ← fresh "bb"
+      label top
+      instructions { c with labels := (l,top) :: c.labels } body
+    | .ite cond t e =>
+      let yes ← fresh "bb"
+      let no ← fresh "bb"
+      let done ← fresh "bb"
+      condBr c cond yes no
+      label yes
+      instructions c t
+      jump done
+      label no
+      instructions c e
+      label done
+    | .bin d .. =>
+      if let some x := flags.get? d then
+        assign c d x
+        flags := flags.erase d
+      else if let some (op,w,a,b,k) := checked? here then
+        let (v,ov) ← overflow op w (← value c a) (← value c b)
+        assign c d v
+        flags := flags.insert k ov
+      else simple c i
+    | _ => simple c i
+
+private def validName (s : String) : Bool :=
+  !s.isEmpty && !s.toList.head!.isDigit &&
+    s.toList.all fun ch => ch.isAlphanum || "_.$-".toList.contains ch
+
+private def external (c : Context) (f : Func) : Bool :=
+  match f.export_ with
+  | none => false
+  | some n => !c.system || ["sysio_boot","sysio_worker","sysio_memcpy","sysio_memmove",
+      "sysio_memset","sysio_memcmp","sysio_strlen"].contains n
+
+/-- A generic x86-64 target turns llvm.fma into an external libm call.
+Request FMA only for functions that actually use fused arithmetic. -/
+private partial def usesFma (xs : List Inst) : Bool := xs.any fun
+  | .prim _ (.float p) _ => (p.exact matches .fma _)
+  | .block _ b | .loop _ b => usesFma b
+  | .ite _ t e => usesFma t || usesFma e
+  | _ => false
+
+private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
+  let (f, tail) ← if f.musttail then
+      match TailCall.normalize m f with
+      | .ok g => pure (g, TailCall.group m f)
+      | .error bs => throw s!"LLVM: invalid musttail call in {f.name}: {bs.map (·.why)}"
+    else pure (f, [])
+  let f := Legalize.expandPrims f (limbsOnly := true)
+  let locals := f.locals.foldl (fun (h : Std.HashMap LocalId Local) l => h.insert l.id l) {}
+  let c := { ctx with locals, tail }
+  let names := f.params.map fun i => s!"%a{i}"
+  let params := ", ".intercalate ((f.paramTys.zip names).map fun (t,n) => ty t ++ " " ++ n)
+  let link := if external c f then (if c.bare then "hidden " else "") else "internal "
+  let attr := if f.cold then "cold noinline" else if f.noinline then "noinline"
+    else if f.alwaysInline then "alwaysinline" else ""
+  let attr := if c.system then attr ++ " \"no-builtins\"" else attr
+  let attr := if !c.arm && usesFma f.body then attr ++ " \"target-features\"=\"+fma\"" else attr
+  line s!"define {link}{resultTy f.results} {← target c f.name}({params}) {attr} \{"
+  line "entry:"
+  modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
+  if !(← runtimeBody c f names) then
+    for l in f.locals do
+      if l.mutable then
+        emit s!"%slot{l.id} = alloca {ty l.ty}"
+        emit s!"store {ty l.ty} zeroinitializer, ptr %slot{l.id}"
+    for (p,v) in f.params.zip names do assign c p v
+    if c.guarded && c.bare then stackCheck c.arm
+    instructions c f.body
+    unless ← getTheState (·.closed) do
+      if f.results.isEmpty then ret c [] else trap
+  line "}\n"
+
+private def unit (m : Flow.Module) (arm system bare : Bool) (globals : List String) : M Unit := do
+  let tag := if system then "os" else "app"
+  let mut names := {}
+  for (f,i) in m.funcs.zipIdx do
+    let sym ← match f.export_ with
+      | some n => do
+        unless validName n do throw s!"LLVM: invalid export {n}"
+        pure (symbol n)
+      | none => pure s!"@{tag}.f{i}"
+    names := Std.HashMap.insert names f.name sym
+  let mut data := {}
+  for (d,i) in m.datas.zipIdx do
+    let n := s!"@{tag}.d{i}"
+    line s!"{n} = private constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
+    data := Std.HashMap.insert data d.name n
+  let recs := CallGraph.recursive m
+  let secretFns := Std.HashSet.ofList m.secretFns
+  for f in m.funcs do
+    let c : Context := {
+      arm, system, names, data, globals, bare,
+      guarded := recs.contains f.name && f.name != "clv$sched$run",
+      secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
+    try function c m f
+    catch e => throw s!"in {f.name}: {e}"
+
+structure Runtime where
+  flow : Flow.Module
+  globals : List (String × Nat × Nat)
+  args : List (Array UInt8)
+
+/-- Emit a single module. Without the Linux runtime the result is relocatable
+library IR whose imports and heap operations are supplied by its embedder. -/
+def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none) :
+    Except String String := do
+  let render : M Unit := do
+    line s!"target triple = \"{triple arm}\""
+    if let some rt := runtime then
+      for (name, bytes, _) in rt.globals do
+        line s!"@{name} = internal global [{bytes} x i8] zeroinitializer, align 64"
+      unit rt.flow arm true true (rt.globals.map Prod.fst)
+      let some (_,main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
+      entry arm rt.args main.results
+    else
+      for im in app.imports do
+        unless validName im.name && im.fixed.isNone do throw s!"LLVM: unsupported import {im.name}"
+        declare s!"declare {resultTy im.results} @{im.name}({", ".intercalate (im.params.map ty)})"
+      for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
+                  "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
+        declare ("declare " ++ sig)
+    unit app arm false runtime.isSome []
+  let (_,st) ← render.run {}
+  return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
+
+end Clever.Backend.LLVM

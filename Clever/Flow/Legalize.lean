@@ -1209,7 +1209,7 @@ private def expandPMSqrN (ds : List LocalId) (args : List Operand) (fresh : Loca
 Flow). Both wasm routes do this before the limb rewrite, so a scalar primitive needs no
 wasm-specific code: wasm has no carry flag, and LLVM compiles the expansion of `addCarry` as
 it would the builtin. A primitive without a rewrite is left in place. -/
-def expandPrims (f : Func) (keepNative : Bool := false) : Func :=
+def expandPrims (f : Func) (keepNative := false) (limbsOnly := false) : Func :=
   let (body, locals) := go f.body (f.locals.toArray, f.nextLocalId) #[]
   { f with body := body.toList, locals := locals.1.toList }
 where
@@ -1224,7 +1224,7 @@ where
         | some (locals, code) => go is (st.1 ++ locals.toArray, st.2 + locals.length) (out ++ code.toArray)
         | none => go is st (out.push i)
       | .prim ds p args =>
-        if keepNative && keepNativePrim p then
+        if (keepNative && keepNativePrim p) || (limbsOnly && !(p matches .scalar (.limb _))) then
           go is st (out.push i)
         else match p.expand? ds args st.2 with
         | some x =>
