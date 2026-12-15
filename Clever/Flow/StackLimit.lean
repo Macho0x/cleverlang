@@ -52,6 +52,7 @@ partial def mapCalls (g : String → List Operand → Option (String × List Ope
     | .block l b => .block l (mapCalls g b)
     | .loop l b => .loop l (mapCalls g b)
     | .ite c t e => .ite c (mapCalls g t) (mapCalls g e)
+    | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, mapCalls g b)) (mapCalls g d)
     | _ => i
 
 partial def parCallees (is : List Inst) : List String :=
@@ -59,6 +60,7 @@ partial def parCallees (is : List Inst) : List String :=
     | .par c _ _ => [c]
     | .block _ b | .loop _ b => parCallees b
     | .ite _ t e => parCallees t ++ parCallees e
+    | .switch _ _ as d => parCallees (as.flatMap (·.2) ++ d)
     | _ => []
 
 /-- The functions the host or `clever run` calls by name: they keep their signatures. -/
@@ -70,6 +72,7 @@ partial def directCallees (is : List Inst) : List String :=
     | .call .direct _ c _ => [c]
     | .block _ b | .loop _ b => directCallees b
     | .ite _ t e => directCallees t ++ directCallees e
+    | .switch _ _ as d => directCallees (as.flatMap (·.2) ++ d)
     | _ => []
 
 def run (m : Module) (limit : Nat) (points : Std.HashMap String Point) : Except String Module := do

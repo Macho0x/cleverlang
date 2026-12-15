@@ -1,6 +1,7 @@
 import Std.Data.HashMap
 import Clever.Flow.IR
 import Clever.Backend.C
+import Clever.Flow.Unswitch
 import Clever.Core.Core
 
 /-!
@@ -343,6 +344,7 @@ where
       emit ind "} else {"
       insts fc (ind ++ "  ") ls e
       emit ind "}"
+  | .switch .. => jfail fc "internal error: switch not unswitched"
   | .br l => do emit ind (← jump ls l)
   | .brIf c l => do emit ind s!"if ({← cond fc c}) {← jump ls l}"
   | .ret vs => do
@@ -368,6 +370,7 @@ partial def hasAlloca (is : List Inst) : Bool := is.any fun
   | .alloca .. => true
   | .block _ b | .loop _ b => hasAlloca b
   | .ite _ t e => hasAlloca t || hasAlloca e
+  | .switch _ _ as d => as.any (hasAlloca ·.2) || hasAlloca d
   | _ => false
 
 /-- A local's JS name: its source name (sanitized) and id, so never a keyword. -/
@@ -543,6 +546,7 @@ def emitJs (m : Module) (api : List ApiSig := []) (ioMain : Bool := false) :
     Except String String := do
   if m.target != some .w32 then throw "JS backend: module not legalized for target w32"
   let m := Backend.C.dropUnreachable m
+  -- (no `switch` reaches the printer: `Legalize.legalize .w32` unswitches first)
   let lay := layout m
   let mut funcs : Std.HashMap String String := {}
   let mut nres : Std.HashMap String Nat := {}

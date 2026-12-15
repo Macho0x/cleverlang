@@ -501,6 +501,8 @@ inductive CInst where
   | block (body : Array CInst)
   | loop (body : Array CInst)
   | ite (c : COp) (t e : Array CInst)
+  /-- `table` maps each key to its arm's index in `arms` (the first arm that has it). -/
+  | switch (c : COp) (table : Std.HashMap Nat Nat) (arms : Array (Array CInst)) (dflt : Array CInst)
   | br (k : Nat)
   | brIf (c : COp) (k : Nat)
   | ret (vals : Array COp)
@@ -808,6 +810,18 @@ private partial def cinst (e : CEnv) (labels : List String) : Inst → CM CInst
     let (cc, tc) ← cop e c
     let _ ← expectBv e "ite condition" tc
     pure (.ite cc (← cbody e labels t) (← cbody e labels f))
+  | .switch c w as d => do
+    let (cc, tc) ← cop e c
+    expectTy e "switch scrutinee" (.bv w) tc
+    let mut table : Std.HashMap Nat Nat := {}
+    let mut arms : Array (Array CInst) := #[]
+    for (ks, b) in as do
+      for k in ks do
+        unless k < w.modulus do cerr e s!"switch key {k} does not fit {w}"
+        if table.contains k then cerr e s!"switch key {k} appears twice"
+        table := table.insert k arms.size
+      arms := arms.push (← cbody e labels b)
+    pure (.switch cc table arms (← cbody e labels d))
   | .br l => do
     let some k := findIdx labels l | cerr e s!"br to `{l}`, which is not an enclosing label"
     pure (.br k)
@@ -2153,6 +2167,17 @@ partial def exec (P : Prog) (f : CFunc) (depth : Nat) (body : Array CInst) (i : 
       | .undef => errR (undefMsg f L [c]) L M sp fuel
       | rc =>
         let r := exec P f depth (if rc.isTrue then t else e) 0 L M sp fuel
+        match r.sig with
+        | .next => exec P f depth body (i + 1) r.L r.M r.sp r.fuel
+        | _ => r
+    | .switch c tbl arms d =>
+      match rd L c with
+      | .undef => errR (undefMsg f L [c]) L M sp fuel
+      | rc =>
+        let b := match tbl.get? rc.toNat with
+          | some k => arms[k]!
+          | none => d
+        let r := exec P f depth b 0 L M sp fuel
         match r.sig with
         | .next => exec P f depth body (i + 1) r.L r.M r.sp r.fuel
         | _ => r

@@ -61,12 +61,18 @@ def fieldsI (m : Std.HashMap LocalId (List (Nat × W))) :
     | none => m
   | .block _ b | .loop _ b => fieldsL m b
   | .ite _ t e => fieldsL (fieldsL m t) e
+  | .switch _ _ as d => fieldsL (fieldsA m as) d
   | _ => m
 
 def fieldsL (m : Std.HashMap LocalId (List (Nat × W))) :
     List Inst → Std.HashMap LocalId (List (Nat × W))
   | [] => m
   | i :: is => fieldsL (fieldsI m i) is
+
+def fieldsA (m : Std.HashMap LocalId (List (Nat × W))) :
+    List (List Nat × List Inst) → Std.HashMap LocalId (List (Nat × W))
+  | [] => m
+  | (_, b) :: rest => fieldsA (fieldsL m b) rest
 end
 
 def widthOf : Nat → Option W
@@ -160,6 +166,9 @@ def rwI (env : Env) : Inst → StateM St (List Inst)
   | .ite c t e => do
     let t ← rwL env t
     pure [.ite c t (← rwL env e)]
+  | .switch c w as d => do
+    let as ← rwA env as
+    pure [.switch c w as (← rwL env d)]
   | i => pure [i]
 
 def rwL (env : Env) : List Inst → StateM St (List Inst)
@@ -167,6 +176,12 @@ def rwL (env : Env) : List Inst → StateM St (List Inst)
   | i :: is => do
     let i' ← rwI env i
     pure (i' ++ (← rwL env is))
+
+def rwA (env : Env) : List (List Nat × List Inst) → StateM St (List (List Nat × List Inst))
+  | [] => pure []
+  | (ks, b) :: rest => do
+    let b ← rwL env b
+    pure ((ks, b) :: (← rwA env rest))
 end
 
 /-- `f` with its copies split as `env` says, then `promote` (unchanged without any). -/

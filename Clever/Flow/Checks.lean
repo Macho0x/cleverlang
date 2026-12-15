@@ -38,6 +38,7 @@ partial def tempDefs (f : Func) (xs : List Inst) : List (LocalId × Inst) := xs.
   | .prim ds .. => ds.filterMap fun d => if isTemp d then some (d, i) else none
   | .block _ b | .loop _ b => tempDefs f b
   | .ite _ t e => tempDefs f t ++ tempDefs f e
+  | .switch _ _ as d => tempDefs f (as.flatMap (·.2) ++ d)
   | _ => []
 
 def instReads : Inst → List LocalId
@@ -57,6 +58,8 @@ partial def guards (xs : List Inst) : List (Nat × TrapReason × Option Operand)
   | .trap r k => [(k, r, none)]
   | .block _ b | .loop _ b => guards b
   | .ite _ t e => guards t ++ guards e
+  -- a trap directly in an arm is guarded by the switch: listed as a bare trap
+  | .switch _ _ as d => guards (as.flatMap (·.2) ++ d)
   | _ => []
 
 /-- The surviving trap sites of `m`, with the engine's reasons from `lg`. -/

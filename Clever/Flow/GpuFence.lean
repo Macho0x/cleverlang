@@ -34,13 +34,14 @@ def fence : Inst := .call .extern [] fenceName []
 partial def flat (is : List Inst) : List Inst := is.flatMap fun i => match i with
   | .block _ b | .loop _ b => i :: flat b
   | .ite _ t e => i :: (flat t ++ flat e)
+  | .switch _ _ as d => i :: flat (as.flatMap (·.2) ++ d)
   | i => [i]
 
 /-- Instructions that only compute in registers or choose the path, or launch, or call a
 function of `pure`. -/
 def waitless (launches pure : List String) : Inst → Bool
   | .bin .. | .not .. | .zext .. | .trunc .. | .sext .. | .select .. | .mov .. | .addr ..
-  | .dataAddr .. | .alloca .. | .assume .. | .prim .. | .brIf .. | .br .. | .ite ..
+  | .dataAddr .. | .alloca .. | .assume .. | .prim .. | .brIf .. | .br .. | .ite .. | .switch ..
   | .block .. | .loop .. => true
   | .call .extern _ n _ => launches.contains n
   | .call .direct _ n _ => pure.contains n
@@ -66,6 +67,7 @@ partial def launches (L : List String) (is : List Inst) : Bool := is.any fun
   | .call .extern _ n _ => L.contains n
   | .block _ b | .loop _ b => launches L b
   | .ite _ t e => launches L t || launches L e
+  | .switch _ _ as d => as.any (launches L ·.2) || launches L d
   | _ => false
 
 /-- `is` with the fences it needs when a launch may be queued at its start (`pending`); and
@@ -90,6 +92,14 @@ partial def walk (L P : List String) (pending : Bool) :
         let (t', pt) ← walk L P pending t
         let (e', pe) ← walk L P pending e
         pure (.ite c t' e', pt || pe)
+      | .switch c w as d => do
+        let mut as' := #[]
+        let mut any := false
+        for (ks, b) in as do
+          let (b', pb) ← walk L P pending b
+          as' := as'.push (ks, b'); any := any || pb
+        let (d', pd) ← walk L P pending d
+        pure (.switch c w as'.toList d', any || pd)
       | .br l => do
         if pending then hot l
         pure (i, false)

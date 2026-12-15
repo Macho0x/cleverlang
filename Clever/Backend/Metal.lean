@@ -669,6 +669,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       emit (ind ++ "} else {")
       insts fc frames (ind ++ "  ") e
     emit s!"{ind}}"
+  | .switch .. => throw "Metal backend: internal error: switch not unswitched"
   | .br l => do emit s!"{ind}{← brCode fc frames l}"
   | .brIf c l => do emit s!"{ind}if ({opnd fc c} != 0) {← brCode fc frames l}"
   | .ret vals => do emit s!"{ind}{← retStmt fc vals}"
@@ -988,6 +989,8 @@ static inline uint clv_f32_sqrt(uint x) {
 def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false) : Except String String := do
   unless m.target == some .wasm do
     throw "Metal backend: the kernel module is not legalized (Legalize.legalizeWasmC)"
+  -- kernels print structured `if`s only: a `switch` becomes its chain of `ite`s
+  let m := Flow.Unswitch.unswitchModule m
   let some entry := m.findFunc? k.entry
     | throw s!"Metal backend: kernel function `{k.entry}` not found"
   let elems ← analyse k m

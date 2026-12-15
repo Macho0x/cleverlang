@@ -83,6 +83,12 @@ in any module, so legalized modules are differentially testable against unlegali
 * `loop l body` — `br l` inside jumps back to the **start** of the loop; falling off the end
   of `body` exits the loop.
 * `ite c thenB elseB` — two-armed conditional.
+* `switch s w arms dflt` — multi-way conditional on `s : bv w` (exact, like a `bin` operand;
+  Legalize rewrites `w` with the local when it widens one): runs the first arm whose key list
+  contains the value of `s`, or `dflt` if none does (`Inst.pick`). Keys are below `2^w`, and
+  no key appears twice in one switch (C `case` labels must be distinct). `br` inside an arm
+  leaves the switch like any nested code.
+
 * `br l` / `brIf c l` — `l` must name an enclosing `block` or `loop`.
 * `ret vals` — return from the function (`vals` match `Func.results`).
 * `trap r` — abort execution (C: `__builtin_trap()`, wasm: `unreachable`).
@@ -292,6 +298,9 @@ inductive Inst where
   | loop (label : String) (body : List Inst)
   /-- Condition true iff `cond ≠ 0`. -/
   | ite (cond : Operand) (thenB elseB : List Inst)
+  /-- Run the first arm whose keys contain the value of `scrut : bv w`, else `dflt`
+  (`Inst.pick`; keys `< 2^w`, distinct). The flat form of a chain of `ite (scrut == k)`. -/
+  | switch (scrut : Operand) (w : W) (arms : List (List Nat × List Inst)) (dflt : List Inst)
   | br (label : String)
   /-- Branch iff `cond ≠ 0`. -/
   | brIf (cond : Operand) (label : String)
@@ -324,6 +333,74 @@ inductive Inst where
   a live one is an interpreter **error** (a value escaped the arena: a compiler bug). -/
   | arenaExit (a : Operand)
   deriving Repr, BEq, Inhabited
+
+/-- The code `switch _ _ arms dflt` runs when its scrutinee holds `v`: the first arm whose keys
+contain `v`, else `dflt`. Every semantics of `switch` (interpreters, `FlowSem`, the proofs'
+models) is "`ite`, with the branch chosen by `pick`". -/
+def Inst.pick (v : Nat) : List (List Nat × List Inst) → List Inst → List Inst
+  | [], d => d
+  | (ks, b) :: rest, d => if ks.contains v then b else Inst.pick v rest d
+
+/-- What a switch's default knows of its scrutinee, given that it lies in `[lo, hi]`: it is
+none of the keys, so the interval shrinks past keys at either end (`none`: no value is left,
+the default is never run). The analyses use it as an `ite` chain's last `else` used the
+failed tests (`x != 0`, `!(x < 16)`). -/
+def switchDefaultRange (keys : List Nat) (lo hi : Nat) : Option (Nat × Nat) :=
+  let lo' := up keys.length lo
+  let hi' := down keys.length hi
+  if lo ≤ hi && lo' ≤ hi' && hi' ≤ hi then some (lo', hi') else none
+where
+  up : Nat → Nat → Nat
+    | 0, v => v
+    | n + 1, v => if keys.contains v then up n (v + 1) else v
+  down : Nat → Nat → Nat
+    | 0, v => v
+    | n + 1, v => if keys.contains v then (if v == 0 then 1 else down n (v - 1)) else v
+
+/-- The code a switch picks is its default or one of its arms. -/
+theorem Inst.pick_mem (v : Nat) : ∀ (as : List (List Nat × List Inst)) (d : List Inst),
+    Inst.pick v as d = d ∨ ∃ a ∈ as, Inst.pick v as d = a.2
+  | [], _ => .inl rfl
+  | (ks, b) :: rest, d => by
+    unfold Inst.pick; split
+    · exact .inr ⟨(ks, b), List.mem_cons_self .., rfl⟩
+    · rcases Inst.pick_mem v rest d with h | ⟨a, ha, h⟩
+      · exact .inl h
+      · exact .inr ⟨a, List.mem_cons_of_mem _ ha, h⟩
+
+/-- A property of every arm and of the default holds of the code a switch picks. -/
+theorem Inst.pick_of {P : List Inst → Prop} (v : Nat) {as : List (List Nat × List Inst)}
+    {d : List Inst} (ha : ∀ a ∈ as, P a.2) (hd : P d) : P (Inst.pick v as d) := by
+  rcases Inst.pick_mem v as d with h | ⟨a, hm, h⟩
+  · rw [h]; exact hd
+  · rw [h]; exact ha a hm
+
+/-- Mapping every arm's code and the default's (keys kept) maps the code picked. -/
+theorem Inst.pick_map (g : List Inst → List Inst) (v : Nat) :
+    ∀ (as : List (List Nat × List Inst)) (d : List Inst),
+    Inst.pick v (as.map fun a => (a.1, g a.2)) (g d) = g (Inst.pick v as d)
+  | [], _ => rfl
+  | (ks, b) :: rest, d => by
+    simp only [List.map, Inst.pick]
+    split
+    · rfl
+    · exact Inst.pick_map g v rest d
+
+/-- What a list function `F` finds in the code a switch picks, it finds in the arms (`FA`,
+which concatenates `F` over them) or in the default. -/
+theorem Inst.pick_sub {α : Type} (F : List Inst → List α)
+    (FA : List (List Nat × List Inst) → List α)
+    (hFA : ∀ ks b rest, FA ((ks, b) :: rest) = F b ++ FA rest) (v : Nat) (d : List Inst) :
+    ∀ (as : List (List Nat × List Inst)) {x : α}, x ∈ F (Inst.pick v as d) → x ∈ FA as ∨ x ∈ F d
+  | [], _, h => .inr h
+  | (ks, b) :: rest, x, h => by
+    rw [hFA]
+    unfold Inst.pick at h
+    split at h
+    · exact .inl (List.mem_append_left _ h)
+    · rcases Inst.pick_sub F FA hFA v d rest h with h | h
+      · exact .inl (List.mem_append_right _ h)
+      · exact .inr h
 
 /-- A Flow function. `params` are the ids of parameter locals, in order; every local
 (parameters included) is declared in `locals`. -/
@@ -496,6 +573,7 @@ partial def mapSites (f : Nat → Nat) (xs : List Inst) : List Inst := xs.map fu
   | .block l b => .block l (mapSites f b)
   | .loop l b => .loop l (mapSites f b)
   | .ite c t e => .ite c (mapSites f t) (mapSites f e)
+  | .switch s w as d => .switch s w (as.map fun (ks, b) => (ks, mapSites f b)) (mapSites f d)
   | i => i
 
 /-- The trap sites named in `xs`, in order. -/
@@ -503,6 +581,7 @@ partial def siteIds (xs : List Inst) : List Nat := xs.flatMap fun i => match i w
   | .trap _ k => [k]
   | .block _ b | .loop _ b => siteIds b
   | .ite _ t e => siteIds t ++ siteIds e
+  | .switch _ _ as d => as.flatMap (siteIds ·.2) ++ siteIds d
   | _ => []
 
 /-- Is `l` the label of a ghost block (SPEC-v2 §1.3: code `Lower` emits only for the
@@ -514,6 +593,7 @@ partial def stripGhost (xs : List Inst) : List Inst := xs.filterMap fun i => mat
   | .block l b => if isGhost l then none else some (.block l (stripGhost b))
   | .loop l b => some (.loop l (stripGhost b))
   | .ite c t e => some (.ite c (stripGhost t) (stripGhost e))
+  | .switch s w as d => some (.switch s w (as.map fun (ks, b) => (ks, stripGhost b)) (stripGhost d))
   | i => some i
 
 /-- The locals `xs` writes, at any depth, once per write. -/
@@ -523,6 +603,7 @@ partial def writes (xs : List Inst) : List LocalId := xs.flatMap fun i => match 
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writes b
   | .ite _ t e => writes t ++ writes e
+  | .switch _ _ as d => as.flatMap (writes ·.2) ++ writes d
   | _ => []
 
 /-- The operands an address reads. -/
@@ -544,12 +625,13 @@ partial def reads (xs : List Inst) : List LocalId := xs.flatMap fun i =>
     | .hrealloc _ p n => n :: p.toList
     | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
     | .par _ c n => [c, n]
-    | .ite c .. | .brIf c _ | .assume c _ => [c]
+    | .ite c .. | .brIf c _ | .assume c _ | .switch c .. => [c]
     | _ => []
   let here := os.filterMap fun | .local id => some id | _ => none
   here ++ match i with
     | .block _ b | .loop _ b => reads b
     | .ite _ t e => reads t ++ reads e
+    | .switch _ _ as d => as.flatMap (reads ·.2) ++ reads d
     | _ => []
 
 /-- The callees named in `xs`, in order. -/
@@ -557,6 +639,7 @@ partial def callees (xs : List Inst) : List String := xs.flatMap fun i => match 
   | .call _ _ c _ => [c]
   | .block _ b | .loop _ b => callees b
   | .ite _ t e => callees t ++ callees e
+  | .switch _ _ as d => as.flatMap (callees ·.2) ++ callees d
   | _ => []
 
 /-- A function of `m` that can call itself (directly or through others), if any: recursion

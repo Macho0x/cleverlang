@@ -1017,6 +1017,48 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       emit s!"{ind}} else \{"
       insts mc fc (ind ++ "  ") encl e
       emit s!"{ind}}"
+  | .switch c w as d => do
+    if mc.count.isSome then
+      for k in as.flatMap (guardSites ·.2) ++ guardSites d do
+        emit s!"{ind}__atomic_fetch_add(&clv_cnt[{k}], 1, __ATOMIC_RELAXED);"
+    let sc ← opnd fc w c "switch scrutinee"
+    -- a key already taken by an earlier arm never reaches a later one (`Inst.pick`), and an
+    -- arm with no keys is never taken: neither is printed
+    let mut seen : Std.HashSet Nat := {}
+    let mut arms : Array (List Nat × List Inst) := #[]
+    for (ks, b) in as do
+      let ks := (ks.filter fun k => k < 2 ^ w.bits).eraseDups.filter (!seen.contains ·)
+      seen := ks.foldl (·.insert ·) seen
+      unless ks.isEmpty do arms := arms.push (ks, b)
+    if w == .w128 then
+      -- C has no portable 128-bit `switch`: a chain of comparisons
+      let mut first := true
+      for (ks, b) in arms do
+        let cnd := " || ".intercalate (ks.map fun k => s!"{sc} == {lit w k}")
+        emit s!"{ind}{if first then "" else "} else "}if ({cnd}) \{"
+        insts mc fc (ind ++ "  ") encl b
+        first := false
+      if first then insts mc fc ind encl d
+      else
+        unless d.isEmpty do
+          emit s!"{ind}} else \{"
+          insts mc fc (ind ++ "  ") encl d
+        emit s!"{ind}}"
+    else
+      -- `br` is printed as `goto`, so no `break` inside an arm can bind to this `switch`
+      emit s!"{ind}switch ({sc}) \{"
+      for (ks, b) in arms do
+        for k in ks do emit s!"{ind}case {lit w k}:"
+        emit s!"{ind}  \{"
+        insts mc fc (ind ++ "    ") encl b
+        emit s!"{ind}  }"
+        emit s!"{ind}  break;"
+      emit s!"{ind}default:"
+      emit s!"{ind}  \{"
+      insts mc fc (ind ++ "    ") encl d
+      emit s!"{ind}  }"
+      emit s!"{ind}  break;"
+      emit s!"{ind}}"
   | .br lab => do
     unless encl.contains lab do
       fail s!"C backend: function {fc.fname}: br to {lab}, which is not an enclosing block/loop"
@@ -1051,6 +1093,7 @@ partial def collectLabels : List Inst → List String × List String
       | .block l b | .loop l b => let (d, u) := collectLabels b; (l :: d, u)
       | .ite _ t e => let (d1, u1) := collectLabels t; let (d2, u2) := collectLabels e
                       (d1 ++ d2, u1 ++ u2)
+      | .switch _ _ as d => collectLabels (as.flatMap (·.2) ++ d)
       | .br l | .brIf _ l => ([], [l])
       | _ => ([], [])
     (d' ++ d, u' ++ u)
@@ -1092,6 +1135,8 @@ partial def usesDefs : List Inst → List LocalId × List LocalId
       | .block _ b | .loop _ b => usesDefs b
       | .ite c t e => let (r1, w1) := usesDefs t; let (r2, w2) := usesDefs e
                       (opLocals c ++ r1 ++ r2, w1 ++ w2)
+      | .switch c _ as d => let (r1, w1) := usesDefs (as.flatMap (·.2) ++ d)
+                      (opLocals c ++ r1, w1)
       | .brIf c _ => (opLocals c, [])
       | .ret vs => (vs.flatMap opLocals, [])
       | .trap .. | .br _ => ([], [])
@@ -1119,6 +1164,7 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
       match i with
       | .block _ b | .loop _ b => walk b (rd, cp, bad)
       | .ite c t e => walk e (walk t (other (opLocals c) rd, cp, bad))
+      | .switch c _ as d => walk (as.flatMap (·.2) ++ d) (other (opLocals c) rd, cp, bad)
       | .mov d src =>
         match src with
         | .local x => (rd, cp.push (x, d), bad)
@@ -1150,6 +1196,7 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
     xs.foldl (fun acc i => match i with
       | .block _ b | .loop _ b => resW b acc
       | .ite _ t e => resW e (resW t acc)
+      | .switch _ _ as d => resW (as.flatMap (·.2) ++ d) acc
       | .prim [d] (.float fp) _ =>
         if (f.findLocal? d).bind width == fp.cFloatResult then acc else d :: acc
       | _ => acc) acc
@@ -1181,6 +1228,7 @@ partial def mayFallOff (is : List Inst) : Bool :=
   match is.getLast? with
   | some (.ret _) | some (.trap ..) | some (.br _) => false
   | some (.ite _ t e) => mayFallOff t || mayFallOff e
+  | some (.switch _ _ as d) => as.any (mayFallOff ·.2) || mayFallOff d
   | _ => true
 
 /-- The pointer parameters of `f` printed without `restrict`: `Func.aliased`, and one the body
@@ -1228,6 +1276,7 @@ partial def dataAligned (mc : MCtx) (f : Func) : Std.HashMap LocalId Nat := Id.r
         (m.insert d (min al ((m.get? d).getD al)), bad)
       | .block _ b | .loop _ b => go b (m, bad)
       | .ite _ t e => go e (go t (m, bad))
+      | .switch _ _ as d => go (as.flatMap (·.2) ++ d) (m, bad)
       | .bin d .. | .not d .. | .zext d .. | .sext d .. | .trunc d .. | .select d ..
       | .mov d .. | .alloca d .. | .addr d .. | .load d .. | .vload d .. => (m, d :: bad)
       | .call _ ds .. | .prim ds .. => (m, ds ++ bad)
@@ -1791,6 +1840,7 @@ def wasmStackSizePrefix : String := "/* clever:wasm-stack-size="
 partial def flatInsts (is : List Inst) : List Inst := is.flatMap fun i => match i with
   | .block _ b | .loop _ b => i :: flatInsts b
   | .ite _ t e => i :: (flatInsts t ++ flatInsts e)
+  | .switch _ _ as d => i :: flatInsts (as.flatMap (·.2) ++ d)
   | _ => [i]
 
 /-- `s` as a JSON string literal (quotes included). -/
@@ -1822,6 +1872,7 @@ and count, per function its entry count. Only the native dialect has a counting 
 def countingPrelude (m : Module) : List String := Id.run do
   let guards := m.funcs.flatMap fun f => (flatInsts f.body).flatMap fun
     | .ite _ t e => (guardSites t ++ guardSites e).map (f.name, ·)
+    | .switch _ _ as d => (as.flatMap (guardSites ·.2) ++ guardSites d).map (f.name, ·)
     | _ => []
   let nS := max 1 m.sites.size
   let nF := max 1 m.funcs.length
@@ -1896,6 +1947,7 @@ partial def dataRefs : List Inst → List String
       | .dataAddr _ s => [s]
       | .block _ b | .loop _ b => dataRefs b
       | .ite _ t e => dataRefs t ++ dataRefs e
+      | .switch _ _ as d => dataRefs (as.flatMap (·.2) ++ d)
       | _ => []) ++ dataRefs is
 
 /-- Functions named by a `call` or `par` in `xs`. -/
@@ -1903,6 +1955,7 @@ partial def callees (xs : List Inst) : List String := xs.flatMap fun
   | .call _ _ c _ | .par c .. => [c]
   | .block _ b | .loop _ b => callees b
   | .ite _ t e => callees t ++ callees e
+  | .switch _ _ as d => callees (as.flatMap (·.2) ++ d)
   | _ => []
 
 /-- `m` keeping only the functions an export reaches through `call` / `par`, in their
@@ -2539,6 +2592,7 @@ partial def renameCalls (r : String → String) (xs : List Inst) : List Inst := 
   | .block l b => .block l (renameCalls r b)
   | .loop l b => .loop l (renameCalls r b)
   | .ite c t e => .ite c (renameCalls r t) (renameCalls r e)
+  | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, renameCalls r b)) (renameCalls r d)
   | i => i
 
 /-- `m` with the run-time group of `Prim.Hw.rtNames` printed twice. A function is *marked* if

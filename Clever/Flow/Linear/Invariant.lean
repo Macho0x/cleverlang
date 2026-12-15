@@ -24,6 +24,7 @@ partial def writesOf (xs : List Inst) : List LocalId := xs.flatMap fun i => matc
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writesOf b
   | .ite _ t e => writesOf t ++ writesOf e
+  | .switch _ _ as d => as.flatMap (writesOf ·.2) ++ writesOf d
   | _ => []
 
 /-- Locals written inside nested loops of `xs`. -/
@@ -31,6 +32,7 @@ partial def writesInLoops (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   | .loop _ b => writesOf b
   | .block _ b => writesInLoops b
   | .ite _ t e => writesInLoops t ++ writesInLoops e
+  | .switch _ _ as d => as.flatMap (writesInLoops ·.2) ++ writesInLoops d
   | _ => []
 
 /-- Temps of `xs` defined as `t := add w (local x) (imm k)`. -/
@@ -38,6 +40,7 @@ partial def addDefs (xs : List Inst) : List (LocalId × LocalId × Nat) := xs.fl
   | .bin t .add _ (.local x) (.imm _ k) => [(t, x, k)]
   | .block _ b | .loop _ b => addDefs b
   | .ite _ t e => addDefs t ++ addDefs e
+  | .switch _ _ as d => as.flatMap (addDefs ·.2) ++ addDefs d
   | _ => []
 
 /-- How a write of `x` increments it: `some k` for `x := x + k` (directly, or through a
@@ -67,6 +70,11 @@ partial def incrCount (defs : List (LocalId × LocalId × Nat)) (x : LocalId) (k
       let (ta, tb) ← incrCount defs x k t
       let (ea, eb) ← incrCount defs x k e
       pure (a + min ta ea, b + max tb eb)
+    | .switch _ _ as d =>
+      -- one of the arms or the default runs
+      let (da, db) ← incrCount defs x k d
+      let rs ← as.mapM fun arm => incrCount defs x k arm.2
+      pure (a + rs.foldl (fun m r => min m r.1) da, b + rs.foldl (fun m r => max m r.2) db)
     | .block _ body =>
       let (_, bb) ← incrCount defs x k body
       pure (a, b + bb)
@@ -91,6 +99,11 @@ partial def incrStep? (defs : List (LocalId × LocalId × Nat)) (x : LocalId) (x
           | some p, some q => if p == q then pure (some p) else none
           | some p, none | none, some p => pure (some p)
           | none, none => pure none
+        | .switch _ _ as d => do
+          let vs ← (d :: as.map (·.2)).mapM go
+          match vs.filterMap id with
+          | [] => pure none
+          | p :: qs => if qs.all (· == p) then pure (some p) else none
         | .block _ b => go b
         | .loop _ b => go b
         | _ => match incrOf defs x i with

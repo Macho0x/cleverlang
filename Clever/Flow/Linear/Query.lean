@@ -930,6 +930,39 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
     let s' ← if ws.isEmpty && !st.paths.isEmpty && !se.paths.isEmpty then pure s
       else join [st, se] ws
     pure ([.ite c t' e'], s')
+  | .switch c w as d =>
+    -- an arm knows its scrutinee is one of its keys (`c = k`, or between the least and the
+    -- greatest of several); the default that it is none of them, kept as the interval of
+    -- the width shrunk past the keys at either end (`switchDefaultRange`). Every arm that
+    -- falls through joins after the switch.
+    let mut arms : Array (List Nat × List Inst) := #[]
+    let mut outs : Array S := #[]
+    for (ks, b) in as do
+      let s0 := match ks.min?, ks.max?, opLin s c with
+        | some lo, some hi, some l =>
+          if lo == hi then addFacts s (eqFacts l (Lin.ofInt lo))
+          else addFacts s [LFact.le (Lin.ofInt lo) l, LFact.le l (Lin.ofInt hi)]
+        | _, _, _ => s
+      -- an arm no key reaches (none, or every key outside the width) is never run
+      let s0 := if ks.all (· ≥ 2 ^ w.bits) then { s0 with paths := [] } else s0
+      let (b', sb) ← walk b s0
+      arms := arms.push (ks, b'); outs := outs.push sb
+    let sd0 := match opLin s c, switchDefaultRange (as.flatMap (·.1)) 0 (2 ^ w.bits - 1) with
+      | some l, some (lo, hi) =>
+        addFacts s ((if lo > 0 then [LFact.le (Lin.ofInt lo) l] else []) ++
+          (if hi < 2 ^ w.bits - 1 then [LFact.le l (Lin.ofInt hi)] else []))
+      | _, none => { s with paths := [] }
+      | none, _ => s
+    let (d', sd) ← walk d sd0
+    let ws ← (writesOf [i]).filterM isSlot
+    -- as for `ite`: with no slot written, the state before the switch already holds after
+    -- it (the arms only add facts). Joining N + 1 arms would multiply its paths past
+    -- `maxPaths` and collapse them to their common facts, losing its disjunctions. One arm
+    -- left falling through keeps its own facts (a guard: `switch .. default: trap`).
+    let live := (outs.toList ++ [sd]).filter (!·.paths.isEmpty)
+    let s' ← if ws.isEmpty && live.length ≥ 2 then pure s
+      else join (outs.toList ++ [sd]) ws
+    pure ([.switch c w arms.toList d'], s')
   | .block l b =>
     if isMeasureProbe l then
       -- SPEC-v2 §5.3: the probe's own facts (its ghost guards, its condition) are about the
@@ -1095,6 +1128,14 @@ partial def dropMeasure (ce : Bool) (xs : List Inst) : List Inst × List Nat := 
       let (e', ke) := dropMeasure ce e
       ks := ks ++ kt ++ ke
       out := out.push (.ite c t' e')
+    | .switch c w as d =>
+      let mut as' := #[]
+      for (kk, b) in as do
+        let (b', kb) := dropMeasure ce b
+        ks := ks ++ kb; as' := as'.push (kk, b')
+      let (d', kd) := dropMeasure ce d
+      ks := ks ++ kd
+      out := out.push (.switch c w as'.toList d')
     | .block l b =>
       let (b', kb) := dropMeasure ce b
       ks := ks ++ kb
@@ -1107,6 +1148,7 @@ partial def branchesTo (l : String) (xs : List Inst) : Nat := xs.foldl (fun n i 
   | .br l' | .brIf _ l' => if l' == l then 1 else 0
   | .block _ b | .loop _ b => branchesTo l b
   | .ite _ t e => branchesTo l t + branchesTo l e
+  | .switch _ _ as d => branchesTo l (as.flatMap (·.2) ++ d)
   | _ => 0) 0
 
 /-- Remove the measure check of every loop whose probe was proven. The probe must be the
@@ -1143,6 +1185,14 @@ partial def measurePass (probes : Std.HashMap String (Bool × Nat)) (ce : Bool)
       let (e, de) := measurePass probes ce e
       done := done ++ dt ++ de
       out := out.push (.ite c t e)
+    | .switch c w as d =>
+      let mut as' := #[]
+      for (ks, b) in as do
+        let (b, db) := measurePass probes ce b
+        done := done ++ db; as' := as'.push (ks, b)
+      let (d, dd) := measurePass probes ce d
+      done := done ++ dd
+      out := out.push (.switch c w as'.toList d)
     | i => out := out.push i
   return (out.toList, done)
 

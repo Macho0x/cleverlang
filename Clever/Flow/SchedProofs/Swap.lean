@@ -109,6 +109,7 @@ theorem pure_ne_err (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St
     · exact pureL_ne_err σ env fuel e _ s (fun j hj => (sub_infoList_mem env {} e j hj).trans (sub_ite_e ..)) ho
         (fun j hj => sub_barrier_false ((sub_infoList_mem env {} e j hj).trans (sub_ite_e ..)) hb) hl.2
   | .loop .., _, _, _, hl => by simp [noLoop] at hl
+  | .switch .., _, _, _, hl => by simp [noLoop] at hl
   | .bin .., _, _, _, _ | .not .., _, _, _, _ | .zext .., _, _, _, _ | .trunc .., _, _, _, _
   | .sext .., _, _, _, _ | .select .., _, _, _, _ | .mov .., _, _, _, _ | .dataAddr .., _, _, _, _
   | .prim .., _, _, _, _ | .br .., _, _, _, _ => by simp [exec, step, okR]

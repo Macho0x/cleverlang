@@ -101,6 +101,9 @@ partial def scan (direct : Bool) (xs : List Inst) : List String × List (String 
     | .block _ b | .loop _ b =>
       let (n2, l2) := scan direct b
       (acc.1 ++ n2, l2.foldl (fun l (n, lm) => if l.any (·.1 == n) then l else l ++ [(n, lm)]) acc.2)
+    | .switch _ _ as d =>
+      let (n2, l2) := scan direct (as.flatMap (·.2) ++ d)
+      (acc.1 ++ n2, l2.foldl (fun l (n, lm) => if l.any (·.1 == n) then l else l ++ [(n, lm)]) acc.2)
     | .ite _ t e =>
       let (n2, l2) := scan direct (t ++ e)
       (acc.1 ++ n2, l2.foldl (fun l (n, lm) => if l.any (·.1 == n) then l else l ++ [(n, lm)]) acc.2)

@@ -601,6 +601,9 @@ partial def inst (i : Inst) : SM Unit := do
   | .ite c t e =>
     let t' ← body t
     emit (.ite c t' (← body e))
+  | .switch c w as d =>
+    let as' ← as.mapM fun (ks, b) => do pure (ks, ← body b)
+    emit (.switch c w as' (← body d))
   | _ => emit i
 where
   body (xs : List Inst) : SM (List Inst) := do

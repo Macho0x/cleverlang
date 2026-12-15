@@ -1818,6 +1818,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       emit (ind ++ "} else {")
       insts fc frames (ind ++ "  ") e
     emit s!"{ind}}"
+  | .switch .. => throw "CUDA backend: internal error: switch not unswitched"
   | .br l => do emit s!"{ind}{← brCode fc frames l}"
   | .brIf c l => do emit s!"{ind}if ({opnd fc c} != 0) {← brCode fc frames l}"
   | .ret vals => do emit s!"{ind}{← retStmt fc vals}"
@@ -2007,6 +2008,8 @@ private def emitGpuKernelUnit (pfx : String) (k : Kernel) (m : Module) :
     Except String EmittedUnit := do
   unless m.target == some .wasm do
     throw "CUDA backend: the kernel module is not legalized (Legalize.legalizeWasmC)"
+  -- kernels print structured `if`s only: a `switch` becomes its chain of `ite`s
+  let m := Flow.Unswitch.unswitchModule m
   let some entry := m.findFunc? k.entry
     | throw s!"CUDA backend: kernel function `{k.entry}` not found"
   let strides := k.strides ++ k.capBufs
@@ -2124,6 +2127,7 @@ private def emitKernelFunUnit (pfx : String) (core : Core.Program) (cf : Core.Fu
     Except String EmittedUnit := do
   unless m.target == some .wasm do
     throw "CUDA backend: kernel fun module is not legalized (Legalize.legalizeWasmC)"
+  let m := Flow.Unswitch.unswitchModule m
   let some entry := m.findFunc? cf.name
     | throw s!"CUDA backend: kernel fun `{cf.name}` not found after legalization"
   let who := s!"kernel fun {cf.name}"

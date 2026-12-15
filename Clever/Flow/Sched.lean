@@ -259,6 +259,7 @@ def scheduleRegion (env : Env) (items : Array Inst) (lats sizes : Array Nat)
 partial def instCount : Inst → Nat
   | .block _ b | .loop _ b => b.foldl (fun n j => n + instCount j) 0
   | .ite _ t e => 1 + (t ++ e).foldl (fun n j => n + instCount j) 0
+  | .switch _ _ as d => 1 + (as.flatMap (·.2) ++ d).foldl (fun n j => n + instCount j) 0
   | _ => 1
 
 /-- Whether `i` multiplies, recursively. -/
@@ -266,6 +267,7 @@ partial def hasMul : Inst → Bool
   | .bin _ .mul .. | .bin _ .mulhiU .. | .bin _ .mulhiS .. => true
   | .block _ b | .loop _ b => b.any hasMul
   | .ite _ t e => t.any hasMul || e.any hasMul
+  | .switch _ _ as d => as.any (·.2.any hasMul) || d.any hasMul
   | _ => false
 
 /-- The policy of a region: `issue` where it multiplies, `height` where it does not. The
@@ -334,6 +336,15 @@ partial def schedOther (env : Env) (i : Inst) (keep : Bool) : StateM FuncLog (In
     let (t, ct) ← schedList env t keep
     let (e, ce) ← schedList env e keep
     return (.ite c t e, 1 + max ct ce)
+  | .switch c w as d =>
+    let mut arms := #[]
+    let mut crit := 0
+    for (ks, b) in as do
+      let (b, cb) ← schedList env b keep
+      arms := arms.push (ks, b)
+      crit := max crit cb
+    let (d, cd) ← schedList env d keep
+    return (.switch c w arms.toList d, 1 + max crit cd)
   | _ => return (i, 1)
 end
 
