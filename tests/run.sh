@@ -455,6 +455,10 @@ tests/keep_c/run.sh
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
 python3 tools/perf_expect.py --kinds static,count
 
+@@ compile cost: a &mut record lent through a deep, wide helper chain stays within time and RSS budgets (tests/compile_cost)
+inputs: tests/compile_cost/ Clever/Flow/Lower.lean
+python3 tests/compile_cost/run.py
+
 @@ JS target: typed API, w32 legalization in the interpreter, clever wgsl (SPEC-v3 §11)
 inputs: tests/js/ tests/cases/ examples/
 tests/js/run.sh

@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Compiler
+
+- Lowering no longer runs out of memory on programs that lend one `&mut` record through many helper functions. The copy-on-write summaries now merge kill sets that repeat or extend a place they already name; before, they grew exponentially with call depth. Generated code is unchanged. On the clever-wasm x86_64 JIT, `clever c --require-noabort` takes 7.8 s and 240 MB; 0.3.0 was killed past 17 GB. `tests/compile_cost` sets a time and memory budget for this case.
+
 ## [0.3.0] — 2026-12-13
 
 This release adds scoped arenas, stack budgets and streaming directory scans. Native programs share workers across parallel loops and suspend tasks. The compiler now builds the privileged part of the standard I/O library from embedded Clever source.
