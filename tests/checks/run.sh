@@ -47,3 +47,29 @@ if [ "$(cat out/checks_shadow.err)" != "$want" ]; then
   echo "clever check shadow.clvr: got"; cat out/checks_shadow.err; echo "want"; echo "$want"; exit 1
 fi
 echo "clever check: a val shadowing a var is warned, a val shadowing a val is not"
+
+# Facts inside `switch` arms (0.3.2): `pick` and the default-arm functions are `@noabort` and
+# accepted, since each arm knows its scrutinee; the one check of `pickAt`, inside an arm, is
+# listed, and the same file with `@noabort` on `pickAt` is rejected.
+"$C" c tests/checks/switch.clvr -o out/checks_switch.c --require-noabort
+grep -q 'switch (' out/checks_switch.c || { echo "checks_switch.c: no C switch"; exit 1; }
+"$C" checks tests/checks/switch.clvr --json > out/checks_switch.json
+python3 - <<'PY'
+import json, sys
+got = sorted((r["func"], r["kind"], r["line"]) for r in json.load(open("out/checks_switch.json")))
+want = [("pickAt", "bounds", 51)]
+if got != want:
+    sys.exit(f"checks switch.clvr: got {got}, want {want}")
+PY
+python3 -c 'import sys; s = open(sys.argv[1]).read(); open(sys.argv[2], "w").write(s.replace("\nexport fun pickAt", "\n@noabort\nexport fun pickAt"))' \
+  tests/checks/switch.clvr out/checks_switch_bad.clvr
+if "$C" c out/checks_switch_bad.clvr -o out/checks_switch_bad.c --require-noabort 2> out/checks_switch_bad.err; then
+  echo "--require-noabort accepted a trap inside a switch arm"; exit 1
+fi
+grep -q 'pickAt: FAILED (sites pickAt: index out of bounds' out/checks_switch_bad.err ||
+  { echo "checks_switch_bad: want pickAt's noabort obligation to fail"; cat out/checks_switch_bad.err; exit 1; }
+echo "switch arms: facts per arm discharge pick's checks; pickAt's check in an arm is kept and rejected under @noabort"
+# the GPU printers take a `switch` back as its `ite` chain (before legalization)
+"$C" cuda --cu tests/cases/switch_gpu.clvr -o out/switch_gpu.cu
+"$C" wgsl tests/cases/switch_gpu.clvr -o out/switch_gpu.wgsl
+echo "switch in GPU kernels: clever cuda --cu and clever wgsl accept it"

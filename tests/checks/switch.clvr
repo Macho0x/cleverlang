@@ -1,0 +1,55 @@
+// Facts inside `switch` arms (Flow `switch`, 0.3.2): an arm knows its scrutinee, so the
+// checks of the `@noabort` functions below are removed and `clever c --require-noabort`
+// accepts the file. A key arm knows the key, an arm of several keys their range, and the
+// default that the scrutinee is none of the keys (its interval shrinks past the keys at
+// either end, as an `if` chain's last `else` knew its failed tests). tests/checks/run.sh
+// also requires a trap in an arm to stay listed.
+
+@noabort
+export fun pick(t: &Array<U64, 8>, x: U32): U64 = when (x) {
+  0u32 -> t[x]
+  3u32 -> t[x] +% 3u64
+  5u32, 6u32, 7u32 -> t[x] *% 2u64
+  2u32 -> t[x + 5u32]
+  else -> if (x < 8u32) t[x] else 0u64
+}
+
+// the default: `d` is not 0, 1, 2 or 3
+@noabort
+export fun divDefault(n: U32, d: U32): U32 = when (d) {
+  0u32 -> 0u32
+  1u32 -> n
+  2u32 -> n / 2u32
+  3u32 -> n / 3u32
+  else -> n / d
+}
+
+// the default of a ladder: `op` is not below 20 (the first test is a range)
+@noabort
+export fun ladderDefault(t: &Array<U64, 236>, op: U8): U64 =
+  if (op < 16u8) 0u64
+else if (op == 16u8) 1u64
+else if (op == 17u8) 2u64
+else if (op == 18u8 || op == 19u8) 3u64
+else t[op - 20u8]
+
+// the default of keys at the top of the width: `op` is at most 250
+@noabort
+export fun topDefault(t: &Array<U64, 251>, op: U8): U64 = when (op) {
+  255u8 -> 1u64
+  254u8 -> 2u64
+  253u8 -> 3u64
+  252u8 -> 4u64
+  251u8 -> 5u64
+  else -> t[op]
+}
+
+// a check the arm cannot discharge: listed by `clever checks`, and an `@noabort` on this
+// function would be rejected (tests/checks/run.sh adds one)
+export fun pickAt(t: &Array<U64, 8>, x: U32, y: U32): U64 = when (x) {
+  0u32 -> t[0u32]
+  1u32 -> t[y]
+  2u32 -> t[2u32]
+  3u32 -> t[3u32]
+  else -> 0u64
+}

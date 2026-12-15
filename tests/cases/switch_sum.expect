@@ -1,0 +1,62 @@
+>>> costOf 0 5
+0
+>>> costOf 9 5
+0
+>>> costOf 1 20
+7
+>>> costOf 2 0
+2
+>>> costOf 3 0
+2
+>>> costOf 4 0
+5
+>>> costOf 5 0
+3
+>>> costOf 6 0
+3
+>>> costOf 7 0
+3
+>>> costOf 8 7
+17
+>>> costOf 18 4294967295
+trap: overflow
+>>> rankOf 0
+10
+>>> rankOf 1
+20
+>>> rankOf 2
+30
+>>> rankOf 77
+30
+>>> run 0 7
+7
+>>> run 5 1
+12
+>>> run 8 1
+9
+>>> run 10 2
+1023
+>>> divArm 2 5
+20
+>>> divArm 2 0
+trap: division by zero
+>>> divArm 3 0
+2
+>>> divArm 0 0
+1
+>>> divArm 9 0
+4
+>>> nested 2 2
+11
+>>> nested 2 3
+12
+>>> nested 2 4
+13
+>>> nested 2 9
+19
+>>> nested 3 2
+2
+>>> nested 4 4
+3
+>>> nested 5 2
+9

@@ -1,0 +1,98 @@
+>>> ladder 3
+30
+>>> ladder 7
+70
+>>> ladder 11
+110
+>>> ladder 13
+130
+>>> ladder 4
+0
+>>> value 1
+100
+>>> value 2
+200
+>>> value 3
+200
+>>> value 4
+1
+>>> value 5
+500
+>>> value 8
+800
+>>> mixed 1 0
+1
+>>> mixed 2 3
+2
+>>> mixed 4 3
+3
+>>> mixed 4 0
+4
+>>> mixed 5 0
+5
+>>> mixed 9 9
+0
+>>> kept 1
+101
+>>> kept 2
+2
+>>> kept 4
+4
+>>> kept 5
+0
+>>> ranges 32
+1
+>>> ranges 16
+2
+>>> ranges 19
+2
+>>> ranges 20
+0
+>>> ranges 224
+2
+>>> ranges 0
+3
+>>> ranges 2
+3
+>>> ranges 3
+0
+>>> ranges 64
+0
+>>> ranges 65
+4
+>>> ranges 68
+4
+>>> ranges 69
+0
+>>> ranges 240
+0
+>>> ranges 241
+5
+>>> ranges 255
+5
+>>> ranges 48
+6
+>>> ranges 49
+0
+>>> wide 7
+1
+>>> wide 100
+2
+>>> wide 109
+2
+>>> wide 110
+0
+>>> wide 8
+3
+>>> wide 9
+3
+>>> wide 1000
+4
+>>> wide 4294967295
+4
+>>> wide 500
+5
+>>> wide 501
+6
+>>> wide 0
+0
