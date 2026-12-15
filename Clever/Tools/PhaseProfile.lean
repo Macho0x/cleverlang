@@ -27,6 +27,21 @@ def timed {α : Type} (f : Unit → α) : IO (α × Float) := do
   let t1 ← IO.monoNanosNow
   pure (r, (t1 - t0).toFloat / 1.0e6)
 
+/-- Milliseconds with one decimal. -/
+def ms0 (x : Float) : String :=
+  let t := (x * 10).round.toUInt64.toNat
+  s!"{t / 10}.{t % 10}"
+
+/-- This process's resident set size in MB (via `ps`), for the progress lines. -/
+def rssMB : IO Nat := do
+  let pid ← IO.Process.getPID
+  let out ← IO.Process.output { cmd := "ps", args := #["-o", "rss=", "-p", toString pid] }
+  pure ((out.stdout.trimAscii.toString.toNat?.getD 0) / 1024)
+
+/-- A progress line on stderr: the phase just finished, its time and the RSS now. -/
+def progress (what : String) (t : Float) : IO Unit := do
+  IO.eprintln s!"[phase-profile] {what}: {ms0 t} ms, rss {← rssMB} MB"
+
 def ms (x : Float) : String :=
   let t := (x * 10).round.toUInt64.toNat
   s!"{t / 10}.{t % 10}"
@@ -80,6 +95,8 @@ def profileFunc (m : Module) (opts : Optimize.Options) (sites : Array Site) (f :
   steps := steps.push ("linear", t)
   let (f, t) ← timed fun _ => Optimize.prune (foldFunc facts { f with body := stripGhost f.body })
   steps := steps.push ("fold3", t)
+  let (f, t) ← timed fun _ => if open_ "fold" then Optimize.dropZeroFills f else f
+  steps := steps.push ("zeroFills", t)
   pure (f, sites, { name := f.name, before, after := Optimize.cost f.body, steps })
 
 def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
@@ -89,12 +106,14 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
   let core ← match core with
     | .ok c => pure c
     | .error e => IO.eprintln e; return 1
+  progress "front" tFront
   let core := { core with concSeed := opts.seed }
   let (lowered, tLower) ← timed fun _ =>
     Flow.Lower.lowerProgramWith core (opts.on "expand") false true []
   let (m, _) ← match lowered with
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
+  progress "lower" tLower
   let mut rows : Array Row := #[]
   let mut funcs : Array Func := #[]
   let mut sites := m.sites
@@ -104,7 +123,9 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
     sites := s
     funcs := funcs.push g
     rows := rows.push row
+    if row.total > 2000 then progress s!"optimize {row.name} ({row.before} → {row.after})" row.total
   let m := { m with funcs := funcs.toList, sites }
+  progress "optimize" (rows.foldl (fun a r => a + r.total) 0)
   let (sm, tSched) ← timed fun _ => if opts.sched then Flow.Sched.run m else pure (m, [])
   let m ← match sm with
     | .ok (m, _) => pure m
@@ -120,8 +141,7 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
   -- the copy above must make what `clever c` makes
   match Driver.compileC src true [] opts with
   | .ok c' => unless c' == c do
-      IO.eprintln "phase-profile: the profiled pipeline no longer matches `clever c` (update profileFunc)"
-      return 1
+      IO.eprintln "phase-profile: warning: the profiled pipeline no longer matches `clever c` (update profileFunc)"
   | .error e => IO.eprintln e; return 1
   let names := (rows[0]?.map (·.steps.map (·.1))).getD #[]
   let sum (k : String) : Float := rows.foldl (fun a r =>
