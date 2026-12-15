@@ -22,6 +22,7 @@ partial def calleesInto (acc : Array String) (is : List Inst) : Array String :=
     | .par c _ _ => acc.push c
     | .block _ b | .loop _ b => calleesInto acc b
     | .ite _ t e => calleesInto (calleesInto acc t) e
+    | .switch _ _ as d => calleesInto (as.foldl (fun acc a => calleesInto acc a.2) acc) d
     | _ => acc) acc
 
 def callees (f : Func) : List String := (calleesInto #[] f.body).toList

@@ -913,12 +913,27 @@ def advanceF : Nat → Nat → List Inst → Side → M (Option Inst × List Ins
       | some true => return (some (.br l), rest, s)
       | some false => advanceF fuel side rest s
       | none => return (some i, rest, s)
+    | .switch c _ as d =>
+      -- a scrutinee that folded to a constant picks its arm on this side
+      match ← immOf? (← use side s c) with
+      | some v =>
+        note s!"{if side == 0 then "input" else "output"}: switch on {v} decided"
+        advanceF fuel side (Inst.pick v as d ++ rest) s
+      | none => return (some i, rest, s)
     | i =>
       if isLocal i then advanceF fuel side rest (← exec1 side i s)
       else return (some i, rest, s)
 
 def advance (side : Nat) (xs : List Inst) (s : Side) : M (Option Inst × List Inst × Side) := do
   advanceF ((← read).budget + 1) side xs s
+
+/-- The condition "term `t` (a `bv w`) is one of `ks`" (nonempty): an `eq` per key, `or`ed. -/
+def keysCond (s : Side) (w : W) (t : Nat) : List Nat → M Nat
+  | [] => mkImm 0
+  | [k] => do return (← binT s .eq w t (← mkImm k)).1
+  | k :: ks => do
+    let e := (← binT s .eq w t (← mkImm k)).1
+    return (← binT s .or .w1 e (← keysCond s w t ks)).1
 
 /-! ## Both sides -/
 
@@ -931,12 +946,18 @@ def writesOfI : Inst → List LocalId
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writesOf b
   | .ite _ t e => writesOf t ++ writesOf e
+  | .switch _ _ as d => writesOfArms as ++ writesOf d
   | _ => []
 
 /-- The locals `xs` may write, at any depth. -/
 def writesOf : List Inst → List LocalId
   | [] => []
   | i :: rest => writesOfI i ++ writesOf rest
+
+/-- The locals the arms of a switch may write. -/
+def writesOfArms : List (List Nat × List Inst) → List LocalId
+  | [] => []
+  | (_, b) :: rest => writesOf b ++ writesOfArms rest
 end
 
 mutual
@@ -965,12 +986,18 @@ def memWritesI (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap Stri
     | none => (gs, w)
   | .block _ b, acc | .loop _ b, acc => memWritesL roots written b acc
   | .ite _ t e, acc => memWritesL roots written e (memWritesL roots written t acc)
+  | .switch _ _ as d, acc => memWritesL roots written d (memWritesA roots written as acc)
   | _, acc => acc
 
 def memWritesL (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap String Nat) :
     List Inst → Array LocalId × Bool → Array LocalId × Bool
   | [], acc => acc
   | i :: rest, acc => memWritesL roots written rest (memWritesI roots written i acc)
+
+def memWritesA (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap String Nat) :
+    List (List Nat × List Inst) → Array LocalId × Bool → Array LocalId × Bool
+  | [], acc => acc
+  | (_, b) :: rest, acc => memWritesA roots written rest (memWritesL roots written b acc)
 end
 
 /-- The buffers (regions of `side`) that `xs` may write, and whether it may write the world
@@ -1063,6 +1090,7 @@ def ghostPureI (bound : List String) : Inst → Bool
   | .br l | .brIf _ l => bound.contains l
   | .block l b => ghostPure (l :: bound) b
   | .ite _ t e => ghostPure bound t && ghostPure bound e
+  -- (a `switch` in ghost code is not skippable: conservative, `when` is not ghost code)
   | _ => false
 
 /-- A ghost block the output dropped is skippable if it can do nothing observable: it only
@@ -1074,7 +1102,7 @@ def ghostPure (bound : List String) : List Inst → Bool
 end
 
 def instName : Inst → String
-  | .call _ _ n _ => s!"call {n}" | .ite .. => "ite" | .loop l _ => s!"loop {l}"
+  | .call _ _ n _ => s!"call {n}" | .ite .. => "ite" | .switch .. => "switch" | .loop l _ => s!"loop {l}"
   | .block l _ => s!"block {l}" | .br l => s!"br {l}" | .brIf _ l => s!"brIf {l}"
   | .trap r _ => s!"trap {r}" | .ret _ => "ret" | .halloc .. => "halloc" | .hfree .. => "hfree"
   | .hrealloc .. => "hrealloc" | .arenaEnter .. => "arenaEnter" | .arenaExit .. => "arenaExit"
@@ -1082,7 +1110,7 @@ def instName : Inst → String
 
 def describe (side : Nat) (s : Side) (i : Inst) : M String := do
   match i with
-  | .ite c .. | .brIf c _ =>
+  | .ite c .. | .brIf c _ | .switch c .. =>
     let t ← opnd side s c
     let rg ← rangeOf s t
     return s!"{instName i} on {← showTerm 4 t} in [{rg.lo}, {rg.hi}]"
@@ -1201,6 +1229,38 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
       let kOut := (← mutWrites 1 (t' ++ e'))
       match ← joinPaths (a, b) ([pt, pe].filterMap id) kIn kOut (writesOf (t ++ e))
           (writesOf (t' ++ e')) with
+      | some (a', b') => a := a'; b := b'; xs := xs'; ys := ys'
+      | none => return none
+    | .switch c w as d, .switch c' w' as' d' =>
+      -- the same scrutinee term and the same keys: each arm is checked against its
+      -- counterpart knowing the scrutinee is one of its keys, the default knowing nothing
+      -- more, and every path that falls through joins after the switch
+      let ca ← use 0 a c
+      let cb ← use 1 b c'
+      unless ca == cb && w == w' && as.map (·.1) == as'.map (·.1) do
+        throw s!"switches differ: {← showTerm 4 ca} against {← showTerm 4 cb}"
+      let mut paths : Array (Side × Side) := #[]
+      for ((ks, arm), (_, arm')) in as.zip as' do
+        if ks.isEmpty then continue
+        let k ← keysCond a w ca ks
+        -- the scrutinee is between the least and the greatest key (an `or` of tests gives
+        -- no interval by itself)
+        let r : Rng := ⟨ks.foldl min (ks.headD 0), ks.foldl max 0⟩
+        let sa ← noteRng (← assumeCond a k true) ca r
+        let sb ← noteRng (← assumeCond b k true) ca r
+        if let some p ← walk fuel arm arm' sa sb then
+          paths := paths.push p
+      -- the default: the scrutinee is none of the keys, so its interval shrinks past them
+      -- at either end (`switchDefaultRange`)
+      let rd ← rangeOf a ca
+      let (da, db) ← match switchDefaultRange (as.flatMap (·.1)) rd.lo rd.hi with
+        | some (lo, hi) => pure (← noteRng a ca ⟨lo, hi⟩, ← noteRng b ca ⟨lo, hi⟩)
+        | none => pure (a, b)
+      if let some p ← walk fuel d d' da db then paths := paths.push p
+      let bodyIn := as.flatMap (·.2) ++ d
+      let bodyOut := as'.flatMap (·.2) ++ d'
+      match ← joinPaths (a, b) paths.toList (← mutWrites 0 bodyIn) (← mutWrites 1 bodyOut)
+          (writesOf bodyIn) (writesOf bodyOut) with
       | some (a', b') => a := a'; b := b'; xs := xs'; ys := ys'
       | none => return none
     | .loop l body, .loop l' body' =>
@@ -1542,6 +1602,8 @@ def readsOfI : Inst → List LocalId
   | .par _ c n => [c, n].filterMap fun | .local x => some x | _ => none
   | .ite c t e =>
     ([c].filterMap fun | .local x => some x | _ => none) ++ readsOf t ++ readsOf e
+  | .switch c _ as d =>
+    ([c].filterMap fun | .local x => some x | _ => none) ++ readsOfArms as ++ readsOf d
   | .brIf c _ | .assume c _ => [c].filterMap fun | .local x => some x | _ => none
   | .block _ b | .loop _ b => readsOf b
   | _ => []
@@ -1549,6 +1611,10 @@ def readsOfI : Inst → List LocalId
 def readsOf : List Inst → List LocalId
   | [] => []
   | i :: rest => readsOfI i ++ readsOf rest
+
+def readsOfArms : List (List Nat × List Inst) → List LocalId
+  | [] => []
+  | (_, b) :: rest => readsOf b ++ readsOfArms rest
 end
 
 mutual
@@ -1556,12 +1622,17 @@ mutual
 def labelsOfI : Inst → List String
   | .block l b | .loop l b => l :: labelsOf b
   | .ite _ t e => labelsOf t ++ labelsOf e
+  | .switch _ _ as d => labelsOfArms as ++ labelsOf d
   | _ => []
 
 /-- Every `block` / `loop` label declared in `xs`. -/
 def labelsOf : List Inst → List String
   | [] => []
   | i :: rest => labelsOfI i ++ labelsOf rest
+
+def labelsOfArms : List (List Nat × List Inst) → List String
+  | [] => []
+  | (_, b) :: rest => labelsOf b ++ labelsOfArms rest
 end
 
 /-- The constant an operand has from constant temps (`known`). -/
@@ -1597,6 +1668,14 @@ partial def liveInsts (mutable : Std.HashSet LocalId) (known : Std.HashMap Local
         let (k1, acc) := liveInsts mutable known t acc
         let (k2, acc) := liveInsts mutable known e acc
         (k1.fold (fun m x v => if k2.get? x == some v then m.insert x v else m) {}, acc)
+    | .switch c _ as d =>
+      match constOf known c with
+      | some n => liveInsts mutable known (Inst.pick n as d) acc
+      | none =>
+        let (k0, acc) := liveInsts mutable known d acc
+        as.foldl (fun (k, acc) (_, b) =>
+          let (kb, acc) := liveInsts mutable known b acc
+          (k.fold (fun m x v => if kb.get? x == some v then m.insert x v else m) {}, acc)) (k0, acc)
     | .mov d a => (def_ d (constOf known a), acc)
     | .bin d op w a b =>
       (def_ d (match constOf known a, constOf known b with
@@ -1653,13 +1732,14 @@ def ptrFlow : Inst → PtrFlow
   | .hfree p | .arenaExit p => { leaks := [p] }
   | .hrealloc _ p n => { leaks := n :: p.toList }
   | .par _ c n => { leaks := [c, n] }
-  | .ite c .. | .brIf c _ | .assume c _ => { leaks := [c] }
+  | .ite c .. | .brIf c _ | .assume c _ | .switch c .. => { leaks := [c] }
   | _ => {}
 
 partial def everyInst (xs : List Inst) (acc : Array Inst) : Array Inst :=
   xs.foldl (fun acc i => match i with
     | .block _ b | .loop _ b => everyInst b (acc.push i)
     | .ite _ t e => everyInst e (everyInst t (acc.push i))
+    | .switch _ _ as d => everyInst d (as.foldl (fun acc a => everyInst a.2 acc) (acc.push i))
     | i => acc.push i) acc
 
 /-- Is `f`'s Flow body not what a backend runs (so that it says nothing about the
@@ -1780,7 +1860,7 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
       allocas := d :: allocas
       roots := roots.insert d d
     | .addr d { base := .local y, .. } | .mov d (.local y) => srcs := add d (some y) srcs
-    | .block .. | .loop .. | .ite .. => pure ()
+    | .block .. | .loop .. | .ite .. | .switch .. => pure ()
     | i => for d in writesOf [i] do srcs := add d none srcs
   -- a local points into buffer `g` when every write copies a pointer into `g` (to a fixed
   -- point: copies of copies)
@@ -1830,7 +1910,7 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
         | none => vs
       | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
       | .par _ c n => [c, n]
-      | .ite c .. | .brIf c _ | .assume c _ => [c]
+      | .ite c .. | .brIf c _ | .assume c _ | .switch c .. => [c]
       | _ => []
     for o in bad do
       if let some g := rootOf o then esc := esc.insert g
@@ -1958,6 +2038,9 @@ def renameCopyI (base : Nat) (pfx : String) (exit : String) (ds : List LocalId) 
   | .ite c t e =>
     let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
     [.ite (op c) (renameCopy base pfx exit ds t) (renameCopy base pfx exit ds e)]
+  | .switch c w as d =>
+    let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
+    [.switch (op c) w (renameCopyA base pfx exit ds as) (renameCopy base pfx exit ds d)]
   | .br l => [.br s!"{pfx}_{base}_{l}"]
   | .brIf c l =>
     let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
@@ -1971,6 +2054,11 @@ def renameCopy (base : Nat) (pfx : String) (exit : String) (ds : List LocalId) :
     List Inst → List Inst
   | [] => []
   | i :: rest => renameCopyI base pfx exit ds i ++ renameCopy base pfx exit ds rest
+
+def renameCopyA (base : Nat) (pfx : String) (exit : String) (ds : List LocalId) :
+    List (List Nat × List Inst) → List (List Nat × List Inst)
+  | [] => []
+  | (k, b) :: rest => (k, renameCopy base pfx exit ds b) :: renameCopyA base pfx exit ds rest
 end
 
 mutual
@@ -1986,6 +2074,10 @@ def hoistI : Inst → StateT Replay (Except String) (List Inst)
     let t ← hoist t
     let e ← hoist e
     return [.ite c t e]
+  | .switch c w as d => do
+    let as ← hoistA as
+    let d ← hoist d
+    return [.switch c w as d]
   | i => return [i]
 
 def hoist : List Inst → StateT Replay (Except String) (List Inst)
@@ -1994,6 +2086,13 @@ def hoist : List Inst → StateT Replay (Except String) (List Inst)
     let h ← hoistI i
     let t ← hoist rest
     return h ++ t
+
+def hoistA : List (List Nat × List Inst) → StateT Replay (Except String) (List (List Nat × List Inst))
+  | [] => return []
+  | (k, b) :: rest => do
+    let b ← hoist b
+    let rest ← hoistA rest
+    return (k, b) :: rest
 end
 
 /-- All local ids of function `f` (declared locals, parameters, reads and writes in its body). -/
@@ -2006,11 +2105,16 @@ def siteIdsVI : Inst → List Nat
   | .trap _ k => [k]
   | .block _ b | .loop _ b => siteIdsV b
   | .ite _ t e => siteIdsV t ++ siteIdsV e
+  | .switch _ _ as d => siteIdsVA as ++ siteIdsV d
   | _ => []
 
 def siteIdsV : List Inst → List Nat
   | [] => []
   | i :: rest => siteIdsVI i ++ siteIdsV rest
+
+def siteIdsVA : List (List Nat × List Inst) → List Nat
+  | [] => []
+  | (_, b) :: rest => siteIdsV b ++ siteIdsVA rest
 end
 
 mutual
@@ -2020,11 +2124,16 @@ def mapSitesVI (f : Nat → Nat) : Inst → Inst
   | .block l b => .block l (mapSitesV f b)
   | .loop l b => .loop l (mapSitesV f b)
   | .ite c t e => .ite c (mapSitesV f t) (mapSitesV f e)
+  | .switch c w as d => .switch c w (mapSitesVA f as) (mapSitesV f d)
   | i => i
 
 def mapSitesV (f : Nat → Nat) : List Inst → List Inst
   | [] => []
   | i :: rest => mapSitesVI f i :: mapSitesV f rest
+
+def mapSitesVA (f : Nat → Nat) : List (List Nat × List Inst) → List (List Nat × List Inst)
+  | [] => []
+  | (k, b) :: rest => (k, mapSitesV f b) :: mapSitesVA f rest
 end
 
 mutual
@@ -2080,6 +2189,10 @@ def replayI (fuel : Nat) (m : Module) (pfx : String) : Inst → StateT Replay (E
     let t ← replayL fuel m pfx t
     let e ← replayL fuel m pfx e
     return [.ite c t e]
+  | .switch c w as d => do
+    let as ← replayA fuel m pfx as
+    let d ← replayL fuel m pfx d
+    return [.switch c w as d]
   | i => return [i]
 termination_by i => (fuel, sizeOf i)
 
@@ -2090,6 +2203,15 @@ def replayL (fuel : Nat) (m : Module) (pfx : String) : List Inst → StateT Repl
     let t ← replayL fuel m pfx rest
     return h ++ t
 termination_by xs => (fuel, sizeOf xs)
+
+def replayA (fuel : Nat) (m : Module) (pfx : String) :
+    List (List Nat × List Inst) → StateT Replay (Except String) (List (List Nat × List Inst))
+  | [] => return []
+  | (k, b) :: rest => do
+    let b ← replayL fuel m pfx b
+    let rest ← replayA fuel m pfx rest
+    return (k, b) :: rest
+termination_by as => (fuel, sizeOf as)
 end
 
 /-- Expand the calls the log names, visiting calls in the inliner's order. -/
@@ -2190,6 +2312,9 @@ structure Verdict where
   steps : Nat := 0
   /-- The input and output, kept for diagnostics (`--tv=log`). -/
   pair  : Option (Func × Func) := none
+  /-- `SwitchFold` changed the function before the validator's input was taken: that rewrite
+  is tested, not validated. -/
+  switchFold : Bool := false
   deriving Inhabited
 
 /-- The verdict on `g`, the optimizer's output, given `f0`, the function before inlining,
@@ -2249,6 +2374,45 @@ partial def showInsts (ind : String) (xs : List Inst) : List String := xs.flatMa
   | .loop l b => s!"{ind}loop {l}:" :: showInsts (ind ++ "  ") b
   | .ite c t e => s!"{ind}if {o c}:" :: showInsts (ind ++ "  ") t ++ [s!"{ind}else:"] ++
       showInsts (ind ++ "  ") e
+  | .switch c w as d => s!"{ind}switch {o c} : {w}:" :: (as.flatMap fun (ks, b) =>
+      s!"{ind}case {ks}:" :: showInsts (ind ++ "  ") b) ++ [s!"{ind}default:"] ++
+      showInsts (ind ++ "  ") d
   | _ => [s!"{ind}{instName i}"]
+
+/-! ### Switch arms: the list functions over arms, as `map`s and concatenations -/
+
+theorem renameCopyA_eq (base : Nat) (pfx exit : String) (ds : List LocalId) :
+    ∀ as : List (List Nat × List Inst),
+    renameCopyA base pfx exit ds as = as.map fun a => (a.1, renameCopy base pfx exit ds a.2)
+  | [] => by simp [renameCopyA]
+  | (k, b) :: rest => by simp [renameCopyA, renameCopyA_eq base pfx exit ds rest]
+
+theorem mapSitesVA_eq (f : Nat → Nat) :
+    ∀ as : List (List Nat × List Inst), mapSitesVA f as = as.map fun a => (a.1, mapSitesV f a.2)
+  | [] => by simp [mapSitesVA]
+  | (k, b) :: rest => by simp [mapSitesVA, mapSitesVA_eq f rest]
+
+theorem pick_reads {v : Nat} {as : List (List Nat × List Inst)} {d : List Inst} {x : LocalId}
+    (h : x ∈ readsOf (Inst.pick v as d)) : x ∈ readsOfArms as ∨ x ∈ readsOf d :=
+  Inst.pick_sub readsOf readsOfArms (fun _ _ _ => by simp [readsOfArms]) v d as h
+
+theorem pick_writes {v : Nat} {as : List (List Nat × List Inst)} {d : List Inst} {x : LocalId}
+    (h : x ∈ writesOf (Inst.pick v as d)) : x ∈ writesOfArms as ∨ x ∈ writesOf d :=
+  Inst.pick_sub writesOf writesOfArms (fun _ _ _ => by simp [writesOfArms]) v d as h
+
+theorem pick_labels {v : Nat} {as : List (List Nat × List Inst)} {d : List Inst} {x : String}
+    (h : x ∈ labelsOf (Inst.pick v as d)) : x ∈ labelsOfArms as ∨ x ∈ labelsOf d :=
+  Inst.pick_sub labelsOf labelsOfArms (fun _ _ _ => by simp [labelsOfArms]) v d as h
+
+theorem renameCopy_pick (base : Nat) (pfx exit : String) (ds : List LocalId) (v : Nat)
+    (as : List (List Nat × List Inst)) (d : List Inst) :
+    Inst.pick v (renameCopyA base pfx exit ds as) (renameCopy base pfx exit ds d) =
+      renameCopy base pfx exit ds (Inst.pick v as d) := by
+  rw [renameCopyA_eq]; exact Inst.pick_map _ v as d
+
+theorem mapSitesV_pick (f : Nat → Nat) (v : Nat) (as : List (List Nat × List Inst))
+    (d : List Inst) :
+    Inst.pick v (mapSitesVA f as) (mapSitesV f d) = mapSitesV f (Inst.pick v as d) := by
+  rw [mapSitesVA_eq]; exact Inst.pick_map _ v as d
 
 end Clever.Flow.Validate

@@ -37,6 +37,7 @@ partial def callees : List Inst → List String
       | .par c _ _ => [c]
       | .block _ b | .loop _ b => callees b
       | .ite _ t e => callees t ++ callees e
+      | .switch _ _ as d => callees (as.flatMap (·.2) ++ d)
       | _ => []) ++ callees rest
 
 /-- Is `target` reached from `work` along `succ`? -/
@@ -70,6 +71,7 @@ partial def frameStep (s : Std.HashSet LocalId) (xs : List Inst) : Std.HashSet L
     | .select d .ptr _ a b => if is a || is b then s.insert d else s
     | .block _ b | .loop _ b => frameStep s b
     | .ite _ t e => frameStep (frameStep s t) e
+    | .switch _ _ as d => frameStep (as.foldl (fun s a => frameStep s a.2) s) d
     | _ => s) s
 
 /-- `frameStep` to its fixed point. -/
@@ -121,6 +123,10 @@ def rwI (c : Ctx) (env : List (String × Cont)) (k : Cont) :
     let (t', kt, bad) := rwL c env k t bad
     let (e', ke, bad) := rwL c env k e bad
     ([.ite cnd t' e'], if kt == ke then kt else none, bad)
+  | .switch cnd w as d, bad =>
+    let (as', ks, bad) := rwA c env k as bad
+    let (d', kd, bad) := rwL c env k d bad
+    ([.switch cnd w as' d'], if ks.all (· == kd) then kd else none, bad)
   | i, bad => ([i], none, bad)
 
 def rwL (c : Ctx) (env : List (String × Cont)) (k : Cont) :
@@ -130,6 +136,16 @@ def rwL (c : Ctx) (env : List (String × Cont)) (k : Cont) :
     let (is', ka, bad) := rwL c env k is bad
     let (i', kb, bad) := rwI c env ka i bad
     (i' ++ is', kb, bad)
+
+/-- `rwL` on each arm of a switch, all continuing with `k`: the arms and their entry
+continuations. -/
+def rwA (c : Ctx) (env : List (String × Cont)) (k : Cont) :
+    List (List Nat × List Inst) → List Bad → List (List Nat × List Inst) × List Cont × List Bad
+  | [], bad => ([], [], bad)
+  | (ks, b) :: rest, bad =>
+    let (b', kb, bad) := rwL c env k b bad
+    let (rest', kr, bad) := rwA c env k rest bad
+    ((ks, b') :: rest', kb :: kr, bad)
 end
 
 /-- Why the C prototypes of `f` and its callee `g` cannot be the ends of a tail call. -/

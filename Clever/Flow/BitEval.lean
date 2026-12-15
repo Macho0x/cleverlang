@@ -155,6 +155,14 @@ def exec : Nat → St → List Inst → St
         let s₂ := exec f s e
         { env := fun j => if b then s₁.env j else s₂.env j,
           trap := if b then s₁.trap else s₂.trap }
+      | .switch c _ as d =>
+        -- the default, then each arm from the last: the first arm with the value wins
+        let v := s.opv c
+        as.foldr (fun (ks, b) acc =>
+          let hit := ks.any fun k => v == BitVec.ofNat 128 k
+          let s₁ := exec f s b
+          { env := fun j => if hit then s₁.env j else acc.env j,
+            trap := if hit then s₁.trap else acc.trap }) (exec f s d)
       | .trap r _ => { s with trap := if s.trap == 0 then code r else s.trap }
       | i => step s i) s
 

@@ -155,6 +155,7 @@ partial def endsInTrapOrRet (xs : List Inst) : Bool :=
   match xs.getLast? with
   | some (.trap ..) | some (.ret _) => true
   | some (.ite _ t e) => endsInTrapOrRet t && endsInTrapOrRet e
+  | some (.switch _ _ as d) => as.all (endsInTrapOrRet ·.2) && endsInTrapOrRet d
   | _ => false
 
 end Clever.Flow

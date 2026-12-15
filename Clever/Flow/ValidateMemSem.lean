@@ -574,6 +574,13 @@ def exec (D : DataEnv) (O : CallOracle) (P : AllocPolicy) : Nat → List Inst �
         | .next σ' => exec D O P fuel rest σ'
         | o => o
       | none => .err
+    | .switch c _ as d =>
+      match opnd σ c with
+      | some v =>
+        match exec D O P fuel (Inst.pick v as d) σ with
+        | .next σ' => exec D O P fuel rest σ'
+        | o => o
+      | none => .err
     | .block l body =>
       match exec D O P fuel body σ with
       | .next σ' => exec D O P fuel rest σ'
@@ -653,10 +660,12 @@ def InstTy (sigs : String → Option (List VTy × List VTy)) (tm : Std.HashMap L
         ds.length = rts.length ∧ (∀ p ∈ ds.zip rts, tm.get? p.1 = some p.2)
   | .ret vs => vs.length = results.length ∧ ∀ p ∈ vs.zip results, FlowSem.OpTy tm p.1 p.2
   | .ite c _ _ => ∃ v, FlowSem.OpTy tm c (.bv v)
+  | .switch c w _ _ => FlowSem.OpTy tm c (.bv w)
   | .brIf c _ => ∃ v, FlowSem.OpTy tm c (.bv v)
   | .assume c _ => ∃ v, FlowSem.OpTy tm c (.bv v)
   | _ => True
 
+mutual
 def AllTy (sigs : String → Option (List VTy × List VTy)) (tm : Std.HashMap LocalId VTy)
     (results : List VTy) : List Inst → Prop
   | [] => True
@@ -664,7 +673,14 @@ def AllTy (sigs : String → Option (List VTy × List VTy)) (tm : Std.HashMap Lo
       match i with
       | .block _ b | .loop _ b => AllTy sigs tm results b
       | .ite _ t e => AllTy sigs tm results t ∧ AllTy sigs tm results e
+      | .switch _ _ as d => AllTyArms sigs tm results as ∧ AllTy sigs tm results d
       | _ => True
+
+def AllTyArms (sigs : String → Option (List VTy × List VTy)) (tm : Std.HashMap LocalId VTy)
+    (results : List VTy) : List (List Nat × List Inst) → Prop
+  | [] => True
+  | (_, b) :: rest => AllTy sigs tm results b ∧ AllTyArms sigs tm results rest
+end
 
 def WellTyped (sigs : String → Option (List VTy × List VTy)) (f : Func) : Prop :=
   AllTy sigs (FlowSem.tyMap f) f.results f.body
@@ -777,6 +793,18 @@ theorem exec_mono (D : DataEnv) (O : CallOracle) (P : AllocPolicy) :
             intro he; rw [he] at h; exact h rfl
           rw [ih m _ _ hb]
           cases hx : exec D O P n (if v ≠ 0 then t else e) σ with
+          | next σ' => simp only [hx] at h ⊢; exact ih m _ _ h
+          | _ => rfl
+      | switch c w as d =>
+        simp only [exec] at h ⊢
+        cases hc : opnd σ c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h ⊢
+          have hb : exec D O P n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [ih m _ _ hb]
+          cases hx : exec D O P n (Inst.pick v as d) σ with
           | next σ' => simp only [hx] at h ⊢; exact ih m _ _ h
           | _ => rfl
       | block l body =>
@@ -950,6 +978,14 @@ theorem exec_append_le (D : DataEnv) (O : CallOracle) (P : AllocPolicy) :
           simp only [hc] at h ⊢
           cases hx : exec D O P n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h ⊢ <;>
             first | rfl | exact rest _ h
+      | switch c w as d =>
+        simp only [exec] at h ⊢
+        cases hc : opnd σ c with
+        | none => rfl
+        | some v =>
+          simp only [hc] at h ⊢
+          cases hx : exec D O P n (Inst.pick v as d) σ <;> simp only [hx] at h ⊢ <;>
+            first | rfl | exact rest _ h
       | block l body =>
         simp only [exec] at h ⊢
         cases hx : exec D O P n body σ with
@@ -1101,6 +1137,18 @@ theorem exec_append_ge (D : DataEnv) (O : CallOracle) (P : AllocPolicy) :
             intro he; rw [he] at h; exact h rfl
           rw [exec_mono D O P n m _ σ ha]
           cases hx : exec D O P n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h hk ⊢
+          case next σ' => exact go _ h hk
+          all_goals (simp only [thenK] at hk; exact hk)
+      | switch c w as d =>
+        simp only [exec] at h hk ⊢
+        cases hc : opnd σ c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h hk ⊢
+          have ha : exec D O P n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [exec_mono D O P n m _ σ ha]
+          cases hx : exec D O P n (Inst.pick v as d) σ <;> simp only [hx] at h hk ⊢
           case next σ' => exact go _ h hk
           all_goals (simp only [thenK] at hk; exact hk)
       | block l body =>
@@ -1416,6 +1464,13 @@ def execMod (m : Module) (D : DataEnv) : Nat → List Inst → ModState → ModO
         | .next σ' => execMod m D fuel rest σ'
         | o => o
       | none => .err
+    | .switch c _ as d =>
+      match opnd σ.st c with
+      | some v =>
+        match execMod m D fuel (Inst.pick v as d) σ with
+        | .next σ' => execMod m D fuel rest σ'
+        | o => o
+      | none => .err
     | .block l body =>
       match execMod m D fuel body σ with
       | .next σ' => execMod m D fuel rest σ'
@@ -1582,6 +1637,18 @@ theorem execMod_mono (m : Module) (D : DataEnv) :
             intro he; rw [he] at h; exact h rfl
           rw [ih k _ _ hb]
           cases hx : execMod m D n (if v ≠ 0 then t else e) σ with
+          | next σ' => simp only [hx] at h ⊢; exact ih k _ _ h
+          | _ => rfl
+      | switch c w as d =>
+        simp only [execMod] at h ⊢
+        cases hc : opnd σ.st c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h ⊢
+          have hb : execMod m D n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [ih k _ _ hb]
+          cases hx : execMod m D n (Inst.pick v as d) σ with
           | next σ' => simp only [hx] at h ⊢; exact ih k _ _ h
           | _ => rfl
       | block l body =>
@@ -2206,6 +2273,18 @@ theorem execMod_append_ge (m : Module) (D : DataEnv) :
           cases hx : execMod m D n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h hk ⊢
           case next σ' => exact go _ h hk
           all_goals (simp only [thenKMod] at hk; exact hk)
+      | switch c w as d =>
+        simp only [execMod] at h hk ⊢
+        cases hc : opnd σ.st c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h hk ⊢
+          have ha : execMod m D n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [execMod_mono m D n k _ σ ha]
+          cases hx : execMod m D n (Inst.pick v as d) σ <;> simp only [hx] at h hk ⊢
+          case next σ' => exact go _ h hk
+          all_goals (simp only [thenKMod] at hk; exact hk)
       | block l body =>
         simp only [execMod] at h hk ⊢
         have hb : execMod m D n body σ ≠ .err := by intro he; rw [he] at h; exact h rfl
@@ -2325,6 +2404,18 @@ theorem mapSitesV_execMod (m : Module) (D : DataEnv) (f : Nat → Nat) :
               Validate.mapSitesV f (if v ≠ 0 then t else e) := by split <;> rfl
           rw [hcond, ih]
           cases execMod m D n (if v ≠ 0 then t else e) σ with
+          | next σ' => exact ih _ _
+          | _ => rfl
+      | switch c w as d =>
+        simp only [Validate.mapSitesVI, execMod]
+        cases opnd σ.st c with
+        | none => rfl
+        | some v =>
+          dsimp only
+          have hcond : Inst.pick v (Validate.mapSitesVA f as) (Validate.mapSitesV f d) =
+              Validate.mapSitesV f (Inst.pick v as d) := Validate.mapSitesV_pick f v as d
+          rw [hcond, ih]
+          cases execMod m D n (Inst.pick v as d) σ with
           | next σ' => exact ih _ _
           | _ => rfl
       | block l body =>
@@ -3291,6 +3382,93 @@ theorem renameCopy_execMod (m : Module) (D : DataEnv) (base : Nat) (pfx exit : S
             cases c with
             | imm _ _ => simp only [opnd] at hc ⊢; cases hc; rw [hcond_eq, hk1]
             | «local» id => simp only [opnd, hr.2.2.2 id v hUc hc]; rw [hcond_eq, hk1]
+      | switch c w as d =>
+        simp only [execMod] at h
+        cases hc : opnd cσ.st c with
+        | none => simp only [hc] at h; exact absurd h.symm ho
+        | some v =>
+          simp only [hc] at h
+          have hUc : OpIn U c := by
+            cases c with | imm _ _ => trivial | «local» id => exact hUi id (by simp [Validate.readsOfI])
+          have hUarm : ∀ id ∈ Validate.readsOf (Inst.pick v as d) ++ Validate.writesOf (Inst.pick v as d), U id := fun id hid => by
+            apply hUi id
+            simp only [List.mem_append] at hid
+            rcases hid with h1 | h1
+            · rcases Validate.pick_reads h1 with h2 | h2 <;> simp [Validate.readsOfI, Validate.writesOfI, h2]
+            · rcases Validate.pick_writes h1 with h2 | h2 <;> simp [Validate.readsOfI, Validate.writesOfI, h2]
+          have hlab_arm : ∀ l ∈ Validate.labelsOf (Inst.pick v as d), s!"{pfx}_{base}_{l}" ≠ exit := fun l hl => by
+            apply hlabi l
+            rcases Validate.pick_labels hl with h2 | h2 <;> simp [Validate.labelsOfI, h2]
+          have hcond_eq : Inst.pick v (Validate.renameCopyA base pfx exit ds as) (Validate.renameCopy base pfx exit ds d) =
+              Validate.renameCopy base pfx exit ds (Inst.pick v as d) := Validate.renameCopy_pick base pfx exit ds v as d
+          have hc_ren : ∀ (f : Operand → Operand), (∀ y, f (.local y) = .local (base + y)) →
+              (∀ w n, f (.imm w n) = .imm w n) → opnd σ.st (f c) = some v :=
+            fun f hf hi => opnd_rename_fn hr hUc hc f hf hi
+          cases harm : execMod m D n (Inst.pick v as d) cσ with
+          | err => simp only [harm] at h; exact absurd h.symm ho
+          | next cσ1 =>
+            simp only [harm] at h
+            obtain ⟨k1, σ1, hk1, hr1, hs1⟩ := ih _ cσ σ _ harm (by simp) hr hUarm hlab_arm
+            have hih := ih rest cσ1 σ1 o h ho hr1 hUr hlabr
+            have hite_step : ∀ k2, execMod m D (k1 + k2 + 1)
+                (Validate.renameCopy base pfx exit ds (.switch c w as d :: rest)) σ =
+                execMod m D (k1 + k2) (Validate.renameCopy base pfx exit ds rest) σ1 := by
+              intro k2
+              simp only [Validate.renameCopy, Validate.renameCopyI, List.singleton_append, execMod]
+              cases c with
+              | imm _ _ =>
+                simp only [opnd] at hc ⊢; cases hc
+                rw [hcond_eq, execMod_mono m D k1 k2 _ _ (by rw [hk1]; simp), hk1]
+              | «local» id =>
+                simp only [opnd, hr.2.2.2 id v hUc hc]
+                rw [hcond_eq, execMod_mono m D k1 k2 _ _ (by rw [hk1]; simp), hk1]
+            cases o with
+            | next cσ' =>
+              obtain ⟨k2, σ', hk2, hr', hs'⟩ := hih
+              exact ⟨k1 + k2 + 1, σ', by
+                rw [hite_step k2, show k1 + k2 = k2 + k1 by omega, execMod_mono m D k2 k1 _ _ (by rw [hk2]; simp), hk2],
+                hr', hs1.trans hs'⟩
+            | br l cσ' =>
+              obtain ⟨k2, σ', hk2, hr', hs'⟩ := hih
+              exact ⟨k1 + k2 + 1, σ', by
+                rw [hite_step k2, show k1 + k2 = k2 + k1 by omega, execMod_mono m D k2 k1 _ _ (by rw [hk2]; simp), hk2],
+                hr', hs1.trans hs'⟩
+            | ret rvs w' regs' nr' =>
+              intro hlen
+              obtain ⟨k2, σ', hk2, hw', hrg', hnr', hs'⟩ := hih hlen
+              exact ⟨k1 + k2 + 1, σ', by
+                rw [hite_step k2, show k1 + k2 = k2 + k1 by omega, execMod_mono m D k2 k1 _ _ (by rw [hk2]; simp), hk2],
+                hw', hrg', hnr', (sameOutside_setMany ds rvs σ σ1 hs1).trans hs'⟩
+            | trap r w' =>
+              obtain ⟨k2, hk2⟩ := hih
+              exact ⟨k1 + k2 + 1, by
+                rw [hite_step k2, show k1 + k2 = k2 + k1 by omega, execMod_mono m D k2 k1 _ _ (by rw [hk2]; simp), hk2]⟩
+            | err => trivial
+          | br l cσ1 =>
+            simp only [harm] at h; subst h
+            obtain ⟨k1, σ1, hk1, hr1, hs1⟩ := ih _ cσ σ _ harm (by simp) hr hUarm hlab_arm
+            refine ⟨k1 + 1, σ1, ?_, hr1, hs1⟩
+            simp only [Validate.renameCopy, Validate.renameCopyI, List.singleton_append, execMod]
+            cases c with
+            | imm _ _ => simp only [opnd] at hc ⊢; cases hc; rw [hcond_eq, hk1]
+            | «local» id => simp only [opnd, hr.2.2.2 id v hUc hc]; rw [hcond_eq, hk1]
+          | ret rvs w' regs' nr' =>
+            simp only [harm] at h; subst h
+            intro hlen
+            obtain ⟨k1, σ1, hk1, hw', hrg', hnr', hs1⟩ := ih _ cσ σ _ harm (by simp) hr hUarm hlab_arm hlen
+            refine ⟨k1 + 1, σ1, ?_, hw', hrg', hnr', hs1⟩
+            simp only [Validate.renameCopy, Validate.renameCopyI, List.singleton_append, execMod]
+            cases c with
+            | imm _ _ => simp only [opnd] at hc ⊢; cases hc; rw [hcond_eq, hk1]
+            | «local» id => simp only [opnd, hr.2.2.2 id v hUc hc]; rw [hcond_eq, hk1]
+          | trap r w' =>
+            simp only [harm] at h; subst h
+            obtain ⟨k1, hk1⟩ := ih _ cσ σ _ harm (by simp) hr hUarm hlab_arm
+            refine ⟨k1 + 1, ?_⟩
+            simp only [Validate.renameCopy, Validate.renameCopyI, List.singleton_append, execMod]
+            cases c with
+            | imm _ _ => simp only [opnd] at hc ⊢; cases hc; rw [hcond_eq, hk1]
+            | «local» id => simp only [opnd, hr.2.2.2 id v hUc hc]; rw [hcond_eq, hk1]
       | block l body =>
         simp only [execMod] at h
         have hUb : ∀ id ∈ Validate.readsOf body ++ Validate.writesOf body, U id := hUi
@@ -3719,6 +3897,14 @@ theorem execMod_append_le (m : Module) (D : DataEnv) :
         | some v =>
           simp only [hc] at h ⊢
           cases hx : execMod m D n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h ⊢ <;>
+            first | rfl | exact rest _ h
+      | switch c w as d =>
+        simp only [execMod] at h ⊢
+        cases hc : opnd σ.st c with
+        | none => rfl
+        | some v =>
+          simp only [hc] at h ⊢
+          cases hx : execMod m D n (Inst.pick v as d) σ <;> simp only [hx] at h ⊢ <;>
             first | rfl | exact rest _ h
       | block l body =>
         simp only [execMod] at h ⊢
@@ -4214,6 +4400,43 @@ theorem execMod_agreeOn (m : Module) (D : DataEnv) (S : LocalId → Prop) :
             cases o2' with
             | trap r2 w2 => exact ⟨.trap r2 w2, by rw [ho2'], hrel'⟩
             | _ => simp [ModOutRel] at hrel'
+      | switch c w as d =>
+        simp only [execMod] at h ⊢
+        have hSc : OpIn S c := by cases c with | imm _ _ => trivial | «local» id => exact hSi id (by simp [Validate.readsOfI])
+        rw [opnd_agreeOn ha hSc]
+        cases h1 : opnd σ1.st c with
+        | none => simp only [h1] at h; exact absurd h.symm ho
+        | some v =>
+          simp only [h1] at h ⊢
+          have hSarm : ∀ x ∈ Validate.readsOf (Inst.pick v as d), S x := fun x hx => by
+            apply hSi x
+            rcases Validate.pick_reads hx with h2 | h2 <;> simp [Validate.readsOfI, h2]
+          cases hx : execMod m D n (Inst.pick v as d) σ1 with
+          | err => simp only [hx] at h; exact absurd h.symm ho
+          | next σ1' =>
+            simp only [hx] at h
+            obtain ⟨o2', ho2', hrel'⟩ := ih _ σ1 σ2 _ hx (by simp) ha hSarm
+            cases o2' with
+            | next σ2' => rw [ho2']; exact ih rest σ1' σ2' o1 h ho hrel' hSr
+            | _ => simp [ModOutRel] at hrel'
+          | br l σ1' =>
+            simp only [hx] at h; subst h
+            obtain ⟨o2', ho2', hrel'⟩ := ih _ σ1 σ2 _ hx (by simp) ha hSarm
+            cases o2' with
+            | br l2 σ2' => exact ⟨.br l2 σ2', by rw [ho2'], hrel'⟩
+            | _ => simp [ModOutRel] at hrel'
+          | ret rvs w' r' nr' =>
+            simp only [hx] at h; subst h
+            obtain ⟨o2', ho2', hrel'⟩ := ih _ σ1 σ2 _ hx (by simp) ha hSarm
+            cases o2' with
+            | ret rvs2 w2 r2 nr2 => exact ⟨.ret rvs2 w2 r2 nr2, by rw [ho2'], hrel'⟩
+            | _ => simp [ModOutRel] at hrel'
+          | trap r w' =>
+            simp only [hx] at h; subst h
+            obtain ⟨o2', ho2', hrel'⟩ := ih _ σ1 σ2 _ hx (by simp) ha hSarm
+            cases o2' with
+            | trap r2 w2 => exact ⟨.trap r2 w2, by rw [ho2'], hrel'⟩
+            | _ => simp [ModOutRel] at hrel'
       | block l body =>
         simp only [execMod] at h ⊢
         have hSb : ∀ x ∈ Validate.readsOf body, S x := hSi
@@ -4383,6 +4606,10 @@ private theorem mapSitesVI_rwl (f : Nat → Nat) :
     have ht := mapSitesV_rwl f t
     have he := mapSitesV_rwl f e
     simp [Validate.mapSitesVI, Validate.readsOfI, Validate.writesOfI, Validate.labelsOfI, ht, he]
+  | .switch c w as d => by
+    have ht := mapSitesVA_rwl f as
+    have he := mapSitesV_rwl f d
+    simp [Validate.mapSitesVI, Validate.readsOfI, Validate.writesOfI, Validate.labelsOfI, ht, he]
   | .trap _ _ => by simp [Validate.mapSitesVI, Validate.readsOfI, Validate.writesOfI, Validate.labelsOfI]
   | .bin _ _ _ _ _ | .not _ _ _ | .zext _ _ _ _ | .trunc _ _ _ _ | .sext _ _ _ _
   | .select _ _ _ _ _ | .mov _ _ | .alloca _ _ _ | .dataAddr _ _ | .addr _ _
@@ -4402,6 +4629,16 @@ where
       have hi := mapSitesVI_rwl f i
       have hr := mapSitesV_rwl f rest
       simp [Validate.mapSitesV, Validate.readsOf, Validate.writesOf, Validate.labelsOf, hi, hr]
+  mapSitesVA_rwl (f : Nat → Nat) :
+      ∀ (as : List (List Nat × List Inst)),
+        Validate.readsOfArms (Validate.mapSitesVA f as) = Validate.readsOfArms as ∧
+        Validate.writesOfArms (Validate.mapSitesVA f as) = Validate.writesOfArms as ∧
+        Validate.labelsOfArms (Validate.mapSitesVA f as) = Validate.labelsOfArms as
+    | [] => ⟨rfl, rfl, rfl⟩
+    | (k, b) :: rest => by
+      have hb := mapSitesV_rwl f b
+      have hr := mapSitesVA_rwl f rest
+      simp [Validate.mapSitesVA, Validate.readsOfArms, Validate.writesOfArms, Validate.labelsOfArms, hb, hr]
 
 private theorem readsOf_append (xs ys : List Inst) :
     Validate.readsOf (xs ++ ys) = Validate.readsOf xs ++ Validate.readsOf ys := by
@@ -4667,6 +4904,30 @@ private theorem renameCopyI_rwl (base : Nat) (pfx exit : String) (ds : List Loca
       rcases hl with h1 | h2
       · obtain ⟨lb, hlb, rfl⟩ := ht.2.2 l h1; exact ⟨lb, Or.inl hlb, rfl⟩
       · obtain ⟨lb, hlb, rfl⟩ := he.2.2 l h2; exact ⟨lb, Or.inr hlb, rfl⟩
+  | .switch c w as d => by
+    have ht := renameCopyA_rwl base pfx exit ds as
+    have he := renameCopy_rwl base pfx exit ds d
+    refine ⟨fun x hx => ?_, fun x hx => ?_, fun l hl => ?_⟩
+    · simp only [Validate.renameCopyI, Validate.readsOf, Validate.readsOfI, List.append_nil, List.mem_append] at hx ⊢
+      rcases hx with (hc | h1) | h2
+      · obtain ⟨y, hy, rfl⟩ :=
+          mem_filterMap_ops_gen base (fun | .local n => .local (base + n) | o => o) (fun _ _ => rfl) (fun _ => rfl)
+            (fun | .local x => some x | _ => none) (fun _ _ => rfl) (fun _ => rfl) [c] _ rfl x hc
+        exact ⟨y, Or.inl (Or.inl hy), rfl⟩
+      · obtain ⟨y, hy, rfl⟩ := ht.1 x h1; exact ⟨y, Or.inl (Or.inr hy), rfl⟩
+      · obtain ⟨y, hy, rfl⟩ := he.1 x h2; exact ⟨y, Or.inr hy, rfl⟩
+    · simp only [Validate.renameCopyI, Validate.writesOf, Validate.writesOfI, List.append_nil, List.mem_append] at hx ⊢
+      rcases hx with h1 | h2
+      · rcases ht.2.1 x h1 with hd | ⟨y, hy, rfl⟩
+        · exact Or.inl hd
+        · exact Or.inr ⟨y, Or.inl hy, rfl⟩
+      · rcases he.2.1 x h2 with hd | ⟨y, hy, rfl⟩
+        · exact Or.inl hd
+        · exact Or.inr ⟨y, Or.inr hy, rfl⟩
+    · simp only [Validate.renameCopyI, Validate.labelsOf, Validate.labelsOfI, List.append_nil, List.mem_append] at hl ⊢
+      rcases hl with h1 | h2
+      · obtain ⟨lb, hlb, rfl⟩ := ht.2.2 l h1; exact ⟨lb, Or.inl hlb, rfl⟩
+      · obtain ⟨lb, hlb, rfl⟩ := he.2.2 l h2; exact ⟨lb, Or.inr hlb, rfl⟩
   | .block lb body => by
     have hb := renameCopy_rwl base pfx exit ds body
     refine ⟨fun x hx => ?_, fun x hx => ?_, fun l hl => ?_⟩
@@ -4740,6 +5001,37 @@ where
           · exact Or.inl hd
           · exact Or.inr ⟨y, Or.inr hy, rfl⟩
       · simp only [Validate.renameCopy, labelsOf_append, Validate.labelsOf, List.mem_append] at hl ⊢
+        rcases hl with h1 | h2
+        · obtain ⟨lb, hlb, rfl⟩ := hi.2.2 l h1; exact ⟨lb, Or.inl hlb, rfl⟩
+        · obtain ⟨lb, hlb, rfl⟩ := hr.2.2 l h2; exact ⟨lb, Or.inr hlb, rfl⟩
+  renameCopyA_rwl (base : Nat) (pfx exit : String) (ds : List LocalId) :
+      ∀ (as : List (List Nat × List Inst)),
+        (∀ x ∈ Validate.readsOfArms (Validate.renameCopyA base pfx exit ds as),
+          ∃ y ∈ Validate.readsOfArms as, x = base + y) ∧
+        (∀ x ∈ Validate.writesOfArms (Validate.renameCopyA base pfx exit ds as),
+          x ∈ ds ∨ ∃ y ∈ Validate.writesOfArms as, x = base + y) ∧
+        (∀ l ∈ Validate.labelsOfArms (Validate.renameCopyA base pfx exit ds as),
+          ∃ lb ∈ Validate.labelsOfArms as, l = s!"{pfx}_{base}_{lb}")
+    | [] => ⟨fun _ h => by simp [Validate.renameCopyA, Validate.readsOfArms] at h,
+             fun _ h => by simp [Validate.renameCopyA, Validate.writesOfArms] at h,
+             fun _ h => by simp [Validate.renameCopyA, Validate.labelsOfArms] at h⟩
+    | (k, b) :: rest => by
+      have hi := renameCopy_rwl base pfx exit ds b
+      have hr := renameCopyA_rwl base pfx exit ds rest
+      refine ⟨fun x hx => ?_, fun x hx => ?_, fun l hl => ?_⟩
+      · simp only [Validate.renameCopyA, Validate.readsOfArms, List.mem_append] at hx ⊢
+        rcases hx with h1 | h2
+        · obtain ⟨y, hy, rfl⟩ := hi.1 x h1; exact ⟨y, Or.inl hy, rfl⟩
+        · obtain ⟨y, hy, rfl⟩ := hr.1 x h2; exact ⟨y, Or.inr hy, rfl⟩
+      · simp only [Validate.renameCopyA, Validate.writesOfArms, List.mem_append] at hx ⊢
+        rcases hx with h1 | h2
+        · rcases hi.2.1 x h1 with hd | ⟨y, hy, rfl⟩
+          · exact Or.inl hd
+          · exact Or.inr ⟨y, Or.inl hy, rfl⟩
+        · rcases hr.2.1 x h2 with hd | ⟨y, hy, rfl⟩
+          · exact Or.inl hd
+          · exact Or.inr ⟨y, Or.inr hy, rfl⟩
+      · simp only [Validate.renameCopyA, Validate.labelsOfArms, List.mem_append] at hl ⊢
         rcases hl with h1 | h2
         · obtain ⟨lb, hlb, rfl⟩ := hi.2.2 l h1; exact ⟨lb, Or.inl hlb, rfl⟩
         · obtain ⟨lb, hlb, rfl⟩ := hr.2.2 l h2; exact ⟨lb, Or.inr hlb, rfl⟩
@@ -4941,6 +5233,35 @@ private theorem replaySim_id (m : Module) (D : DataEnv) (S : LocalId → Prop) (
   ⟨hh, fun _ hx => hul ▸ hx, fun _ hl => hub ▸ hl, fun _ hl => Or.inl (hloc ▸ hl),
    execMod_noninline_sim m D S i hS⟩
 
+/-- `xs'` simulates `xs` (the last part of `ReplaySimProp`). -/
+def CodeSim (m : Module) (D : DataEnv) (S : LocalId → Prop) (xs xs' : List Inst) : Prop :=
+  ∀ n σ1 σ2 o1, execMod m D n xs σ1 = o1 → o1 ≠ .err → AgreeOn S σ1 σ2 →
+    ∃ k o2, execMod m D k xs' σ2 = o2 ∧ ModOutRel S o1 o2
+
+/-- The arms of `as'` have the keys of those of `as`, and each simulates its counterpart. -/
+def ArmsSim (m : Module) (D : DataEnv) (S : LocalId → Prop) :
+    List (List Nat × List Inst) → List (List Nat × List Inst) → Prop
+  | [], [] => True
+  | (k, b) :: r, (k', b') :: r' => k = k' ∧ CodeSim m D S b b' ∧ ArmsSim m D S r r'
+  | [], _ :: _ => False
+  | _ :: _, [] => False
+
+/-- The code a switch picks is simulated by the code the other switch picks. -/
+theorem ArmsSim.pick {m : Module} {D : DataEnv} {S : LocalId → Prop} (v : Nat)
+    {d d' : List Inst} (hd : CodeSim m D S d d') :
+    ∀ {as as' : List (List Nat × List Inst)}, ArmsSim m D S as as' →
+      CodeSim m D S (Inst.pick v as d) (Inst.pick v as' d')
+  | [], [], _ => hd
+  | (k, b) :: r, (k', b') :: r', h => by
+    obtain ⟨hk, hb, hr⟩ := h
+    subst hk
+    simp only [Inst.pick]
+    split
+    · exact hb
+    · exact ArmsSim.pick v hd hr
+  | [], _ :: _, h => h.elim
+  | _ :: _, [], h => h.elim
+
 set_option maxHeartbeats 800000 in
 mutual
 /-- End-to-end simulation of `Validate.replayI` (for non-hoisting passes, `pfx ≠ "inl"`). -/
@@ -5066,6 +5387,78 @@ theorem replayI_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx
             · simp only [hv, ↓reduceIte] at harm ⊢
               exact hsime n σ1 σ2 o1' harm ho1' ha
           cases hx : execMod m D n (if v ≠ 0 then t else e) σ1 with
+          | err => simp only [hx] at hex; exact absurd hex.symm ho
+          | next σ1' =>
+            simp only [hx] at hex
+            obtain ⟨k1, o2', hk1, hrel1⟩ := harm_sim _ hx (by simp)
+            cases o2' with
+            | next σ2' =>
+              cases n with
+              | zero => simp [execMod] at hex; exact absurd hex.symm ho
+              | succ n' =>
+                simp only [execMod] at hex; subst hex
+                exact ⟨k1 + 2, .next σ2', by
+                  simp only [execMod, hc2]
+                  rw [execMod_mono m D k1 1 _ _ (by rw [hk1]; simp), hk1], hrel1⟩
+            | _ => simp [ModOutRel] at hrel1
+          | br l' σ1' =>
+            simp only [hx] at hex; subst hex
+            obtain ⟨k1, o2', hk1, hrel1⟩ := harm_sim _ hx (by simp)
+            cases o2' with
+            | br l2 σ2' => exact ⟨k1 + 1, .br l2 σ2', by simp only [execMod, hc2, hk1], hrel1⟩
+            | _ => simp [ModOutRel] at hrel1
+          | ret rvs w' r' nr' =>
+            simp only [hx] at hex; subst hex
+            obtain ⟨k1, o2', hk1, hrel1⟩ := harm_sim _ hx (by simp)
+            cases o2' with
+            | ret rvs2 w2 r2 nr2 => exact ⟨k1 + 1, .ret rvs2 w2 r2 nr2, by simp only [execMod, hc2, hk1], hrel1⟩
+            | _ => simp [ModOutRel] at hrel1
+          | trap r w' =>
+            simp only [hx] at hex; subst hex
+            obtain ⟨k1, o2', hk1, hrel1⟩ := harm_sim _ hx (by simp)
+            cases o2' with
+            | trap r2 w2 => exact ⟨k1 + 1, .trap r2 w2, by simp only [execMod, hc2, hk1], hrel1⟩
+            | _ => simp [ModOutRel] at hrel1
+  | switch c w as d =>
+    simp only [Validate.replayI] at h
+    obtain ⟨as', st1, hrepa, hrest⟩ := stateT_bind_ok h
+    obtain ⟨d', st2, hrepd, hret⟩ := stateT_bind_ok hrest
+    simp only [pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at hret
+    obtain ⟨rfl, rfl⟩ := hret
+    have hSc : OpIn S c := by
+      cases c with | imm _ _ => trivial | «local» id => exact hS id (by simp [Validate.readsOfI])
+    have hSa : ∀ x ∈ Validate.readsOfArms as ++ Validate.writesOfArms as, S x := fun x hx => by
+      apply hS x; simp only [Validate.readsOfI, Validate.writesOfI, List.mem_append] at hx ⊢
+      rcases hx with h1 | h1; exact Or.inl (Or.inl (Or.inr h1)); exact Or.inr (Or.inl h1)
+    have hSd : ∀ x ∈ Validate.readsOf d ++ Validate.writesOf d, S x := fun x hx => by
+      apply hS x; simp only [Validate.readsOfI, Validate.writesOfI, List.mem_append] at hx ⊢
+      rcases hx with h1 | h1; exact Or.inl (Or.inr h1); exact Or.inr (Or.inr h1)
+    have hUba : ∀ l ∈ Validate.labelsOfArms as, st.usedLabels.contains l = true := fun l hl =>
+      hUb l (by simp [Validate.labelsOfI, hl])
+    have hUbd : ∀ l ∈ Validate.labelsOf d, st.usedLabels.contains l = true := fun l hl =>
+      hUb l (by simp [Validate.labelsOfI, hl])
+    obtain ⟨hh1, hul1, hub1, hloc1, hsima⟩ := replayA_sim fuel m D pfx hpfx as as' st st1 S hrepa hSul hSa hUba
+    obtain ⟨hh2, hul2, hub2, hloc2, hsimd⟩ :=
+      replayL_sim fuel m D pfx hpfx d d' st1 st' S hrepd
+        (fun x hx => hul1 x (hSul x hx)) hSd (fun l hl => hub1 l (hUbd l hl))
+    refine ⟨hh2.trans hh1, fun x hx => hul2 x (hul1 x hx), fun l hl => hub2 l (hub1 l hl),
+      fun l hl => ?_, fun n σ1 σ2 o1 hex ho ha => ?_⟩
+    · rcases hloc2 l hl with h' | h'
+      · exact hloc1 l h'
+      · exact Or.inr (Bool.eq_false_iff.mpr fun ht => by rw [hul1 l.id ht] at h'; cases h')
+    · cases n with
+      | zero => simp [execMod] at hex; exact absurd hex.symm ho
+      | succ n =>
+        simp only [execMod] at hex
+        cases hc1 : opnd σ1.st c with
+        | none => simp only [hc1] at hex; exact absurd hex.symm ho
+        | some v =>
+          simp only [hc1] at hex
+          have hc2 : opnd σ2.st c = some v := by rw [opnd_agreeOn ha hSc]; exact hc1
+          have harm_sim : ∀ (o1' : ModOut), execMod m D n (Inst.pick v as d) σ1 = o1' → o1' ≠ .err →
+              ∃ k1 o2', execMod m D k1 (Inst.pick v as' d') σ2 = o2' ∧ ModOutRel S o1' o2' :=
+            fun o1' harm ho1' => ArmsSim.pick v hsimd hsima n σ1 σ2 o1' harm ho1' ha
+          cases hx : execMod m D n (Inst.pick v as d) σ1 with
           | err => simp only [hx] at hex; exact absurd hex.symm ho
           | next σ1' =>
             simp only [hx] at hex
@@ -5421,6 +5814,55 @@ theorem replayI_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx
     obtain ⟨rfl, rfl⟩ := h
     exact replaySim_id m D S _ st st rfl rfl rfl rfl hS
 termination_by (fuel, sizeOf i)
+
+/-- `replayI_sim` for the arms of a switch: the keys are kept, each arm's code simulated. -/
+theorem replayA_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx : pfx ≠ "inl") :
+    ∀ (as as' : List (List Nat × List Inst)) (st st' : Validate.Replay) (S : LocalId → Prop),
+    (Validate.replayA fuel m pfx as).run st = .ok (as', st') →
+    (∀ x, S x → st.usedLocals.contains x = true) →
+    (∀ x ∈ Validate.readsOfArms as ++ Validate.writesOfArms as, S x) →
+    (∀ l ∈ Validate.labelsOfArms as, st.usedLabels.contains l = true) →
+    st'.hoisted = st.hoisted ∧
+    (∀ x, st.usedLocals.contains x = true → st'.usedLocals.contains x = true) ∧
+    (∀ l, st.usedLabels.contains l = true → st'.usedLabels.contains l = true) ∧
+    (∀ l ∈ st'.locals.toList, l ∈ st.locals.toList ∨ st.usedLocals.contains l.id = false) ∧
+    ArmsSim m D S as as'
+  | [], as', st, st', S, h, hSul, hS, hUb => by
+    simp only [Validate.replayA, pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨rfl, fun _ hx => hx, fun _ hl => hl, fun _ hl => Or.inl hl, trivial⟩
+  | (k, b) :: rest, as', st, st', S, h, hSul, hS, hUb => by
+    simp only [Validate.replayA] at h
+    obtain ⟨b', st1, hrepb, hrest⟩ := stateT_bind_ok h
+    obtain ⟨r', st2, hrepr, hret⟩ := stateT_bind_ok hrest
+    simp only [pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at hret
+    obtain ⟨rfl, rfl⟩ := hret
+    have hSb : ∀ x ∈ Validate.readsOf b ++ Validate.writesOf b, S x := fun x hx => by
+      apply hS x; simp only [Validate.readsOfArms, Validate.writesOfArms, List.mem_append] at hx ⊢
+      rcases hx with h' | h'; exact Or.inl (Or.inl h'); exact Or.inr (Or.inl h')
+    have hSr : ∀ x ∈ Validate.readsOfArms rest ++ Validate.writesOfArms rest, S x := fun x hx => by
+      apply hS x; simp only [Validate.readsOfArms, Validate.writesOfArms, List.mem_append] at hx ⊢
+      rcases hx with h' | h'; exact Or.inl (Or.inr h'); exact Or.inr (Or.inr h')
+    have hUbb : ∀ l ∈ Validate.labelsOf b, st.usedLabels.contains l = true := fun l hl =>
+      hUb l (by simp [Validate.labelsOfArms, hl])
+    have hUbr : ∀ l ∈ Validate.labelsOfArms rest, st.usedLabels.contains l = true := fun l hl =>
+      hUb l (by simp [Validate.labelsOfArms, hl])
+    obtain ⟨hh1, hul1, hub1, hloc1, hsim1⟩ :=
+      replayL_sim fuel m D pfx hpfx b b' st st1 S hrepb hSul hSb hUbb
+    obtain ⟨hh2, hul2, hub2, hloc2, hsim2⟩ :=
+      replayA_sim fuel m D pfx hpfx rest r' st1 st' S hrepr
+        (fun x hx => hul1 x (hSul x hx)) hSr (fun l hl => hub1 l (hUbr l hl))
+    refine ⟨hh2.trans hh1, fun x hx => hul2 x (hul1 x hx), fun l hl => hub2 l (hub1 l hl),
+      fun l hl => ?_, ⟨rfl, hsim1, hsim2⟩⟩
+    rcases hloc2 l hl with h' | h'
+    · exact hloc1 l h'
+    · exact Or.inr (Bool.eq_false_iff.mpr fun ht => by rw [hul1 l.id ht] at h'; cases h')
+termination_by as => (fuel, sizeOf as)
+decreasing_by
+  all_goals
+    apply Prod.Lex.right
+    simp only [List.cons.sizeOf_spec, Prod.mk.sizeOf_spec]
+    omega
 
 /-- End-to-end simulation of `Validate.replayL` (for non-hoisting passes, `pfx ≠ "inl"`). -/
 theorem replayL_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx : pfx ≠ "inl")

@@ -1145,6 +1145,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       emit s!"{ind}} else \{"
       insts fc frames (ind ++ "  ") e
     emit s!"{ind}}"
+  | .switch .. => throw "WGSL backend: internal error: switch not unswitched"
   | .br l => do emit s!"{ind}{← brStmt fc frames l}"
   | .brIf c l => do emit s!"{ind}if ({opnd fc c} != 0u) {← brCode fc frames l}"
   | .ret vals => do emit s!"{ind}{← retStmt fc vals}"
@@ -1594,6 +1595,7 @@ def ofKernelFun (core : Core.Program) (cf : Core.Func) (km : Module) : Except St
 (or first) function is treated as a kernel entry point. -/
 def emitWGSL (m : Flow.Module) : Except String String := do
   let m ← if m.target == some .w32 then pure m else Flow.Legalize.legalize .w32 m true
+  let m := Flow.Unswitch.unswitchModule m
   let some f := (m.funcs.find? (·.export_.isSome)).orElse (fun _ => m.funcs.head?)
     | throw "WGSL backend: module has no functions"
   let mut bufs : List BufSpec := []

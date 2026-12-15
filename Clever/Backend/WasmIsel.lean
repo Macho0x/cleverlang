@@ -655,6 +655,7 @@ def selInst (E : Env) (labels : List (Option String)) : Inst → R (List Instr)
   | .loop l body => do pure [.loop (← selList E (some l :: labels) body)]
   | .ite c t e => do
     pure ((← condCode E c) ++ [.ite (← selList E (none :: labels) t) (← selList E (none :: labels) e)])
+  | .switch .. => E.fail "internal: switch reached instruction selection (emitRaw unswitches first)"
   | .br l => do pure [.br (← labelDepth E labels l)]
   | .brIf c l => do pure ((← condCode E c) ++ [.brIf (← labelDepth E labels l)])
   | .ret vals => do

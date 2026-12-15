@@ -1,5 +1,6 @@
 import Clever.Flow.Lower
 import Clever.Prim.GpuHw
+import Clever.Flow.Unswitch
 
 /-!
 # Clever.Flow.GpuKernel — outlining `par(gpu) for` bodies (SPEC-v1 §10.5)
@@ -151,6 +152,8 @@ partial def usesDefs (is : List Inst) : List LocalId × List LocalId :=
       | .block _ b | .loop _ b => usesDefs b
       | .ite c t e => let (r1, w1) := usesDefs t; let (r2, w2) := usesDefs e
                       (opLocals c ++ r1 ++ r2, w1 ++ w2)
+      | .switch c _ as d => let (r1, w1) := usesDefs (as.flatMap (·.2) ++ d)
+                      (opLocals c ++ r1, w1)
       | .brIf c _ => (opLocals c, [])
       | .ret vs => (vs.flatMap opLocals, [])
       | .trap .. | .br _ => ([], [])
@@ -160,6 +163,7 @@ partial def usesDefs (is : List Inst) : List LocalId × List LocalId :=
 partial def flat (is : List Inst) : List Inst := is.flatMap fun i => match i with
   | .block _ b | .loop _ b => i :: flat b
   | .ite _ t e => i :: (flat t ++ flat e)
+  | .switch _ _ as d => i :: flat (as.flatMap (·.2) ++ d)
   | i => [i]
 
 def directCallees (is : List Inst) : List String :=
@@ -171,6 +175,7 @@ partial def without (exit : String) (is : List Inst) : List Inst := is.filterMap
   | .block l b => if l == exit then none else some (.block l (without exit b))
   | .loop l b => some (.loop l (without exit b))
   | .ite c t e => some (.ite c (without exit t) (without exit e))
+  | .switch c w as d => some (.switch c w (as.map fun (ks, b) => (ks, without exit b)) (without exit d))
   | i => some i
 
 def setOf (xs : List LocalId) : Std.HashSet LocalId := xs.foldl (·.insert ·) {}
@@ -242,6 +247,7 @@ private partial def hasBlock (exit : String) : List Inst → Bool
   | .block l b :: rest => l == exit || hasBlock exit b || hasBlock exit rest
   | .loop _ b :: rest => hasBlock exit b || hasBlock exit rest
   | .ite _ t e :: rest => hasBlock exit t || hasBlock exit e || hasBlock exit rest
+  | .switch _ _ as d :: rest => as.any (hasBlock exit ·.2) || hasBlock exit d || hasBlock exit rest
   | _ :: rest => hasBlock exit rest
 
 /-- Top-level instructions of `f.body` strictly before the top-level statement containing
@@ -471,6 +477,8 @@ Lower reported). A module without such loops comes back unchanged, with no kerne
 def extract (m : Module) (loops : List Lower.GpuLoop)
     (symPrefix : String := "clever_metal") : Except String Result := do
   if loops.isEmpty then return { host := m, kernels := [] }
+  -- outlining follows structured `ite`s only: a `switch` becomes its chain of `ite`s
+  let m := Unswitch.unswitchModule m
   let mut st : St := {}
   let mut funcs : Array Func := #[]
   for f in m.funcs do

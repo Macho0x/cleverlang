@@ -159,7 +159,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     let text := "\n".intercalate (members.map fun n => n ++ " " ++ selfH.getD n "") ++ "\n--\n" ++
       "\n".intercalate extL
     compH := compH.push (Hash.Fast.hexStr text)
-  let global := Hash.Fast.hexStr (s!"clever-flow-cache v1\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
+  let global := Hash.Fast.hexStr (s!"clever-flow-cache v2\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))

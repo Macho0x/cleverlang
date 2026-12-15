@@ -86,6 +86,9 @@ partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
         let (r, seen, n1) := scan m fn (r, seen) t
         let (r, seen, n2) := scan m fn (r, seen) e
         (r, seen, n1 ++ n2)
+      | .switch _ _ as d =>
+        let (r, seen, n) := scan m fn (r, seen) (as.flatMap (·.2) ++ d)
+        (r, seen, n)
       | _ => (r, seen, [])
     let (r, seen, more) := scan m fn (r, seen) rest
     (r, seen, next ++ more)

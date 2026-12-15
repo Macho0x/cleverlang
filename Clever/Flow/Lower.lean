@@ -1978,9 +1978,10 @@ partial def scalar (e : Core.Expr) : M (Option Operand) := do
       casesChain scrut arms dflt fun b => do emit (.mov s (← need (← scalar b)))
       pure (some (.local s))
 
-/-- `when` on a sum type (SPEC-v3 §1.4): load the tag once, then an `ite` chain in arm order;
-the last arm of an exhaustive `when` (no `default`) is taken without a test. `body` lowers
-an arm body into the current block. -/
+/-- `when` on a sum type (SPEC-v3 §1.4): load the tag once, then one `switch` on it (three
+branches or more) or an `ite` chain in arm order; the last arm of an exhaustive `when` (no
+`default`) is taken without a test, as the switch's default. `body` lowers an arm body into
+the current block. -/
 partial def casesChain (scrut : Core.Expr) (arms : List Core.CaseArm)
     (dflt : Option Core.Expr) (body : Core.Expr → M Unit) : M Unit := do
   let d ← enumDef scrut.ty
@@ -1992,6 +1993,25 @@ partial def casesChain (scrut : Core.Expr) (arms : List Core.CaseArm)
 
 partial def casesArms (d : Core.DataDef) (tw : W) (tag : LocalId) (arms : List Core.CaseArm)
     (dflt : Option Core.Expr) (body : Core.Expr → M Unit) : M Unit := do
+  if arms.length + (if dflt.isSome then 1 else 0) ≥ 3 then
+    -- a flat dispatch on the tag: O(1) depth however many variants (a C `switch`)
+    let (keyed, last) := match dflt with
+      | some e => (arms, some e)
+      | none => (arms.dropLast, arms.getLast?.map (Core.CaseArm.body ·))
+    let mut seen : List Nat := []
+    let mut swArms : Array (List Nat × List Inst) := #[]
+    for arm in keyed do
+      let ks := (arm.variants.map fun v => ((d.variants[v]?).map (Core.VariantDef.discr ·)).getD 0).eraseDups
+      -- a variant an earlier arm takes never reaches this one (switch keys are distinct)
+      let ks := ks.filter (!seen.contains ·)
+      seen := seen ++ ks
+      let (_, b) ← collect (withHeapScope (body arm.body))
+      if !ks.isEmpty then swArms := swArms.push (ks, b)
+    let (_, db) ← collect (withHeapScope (match last with
+      | some e => body e
+      | none => trapNow .unreachable))
+    emit (.switch (.local tag) tw swArms.toList db)
+    return
   match arms with
   | [] => match dflt with
     | some e => body e

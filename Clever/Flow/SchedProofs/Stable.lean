@@ -238,6 +238,7 @@ theorem stable (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s t : St),
       exact stableL σ env fuel e _ s t' (fun j hj => (sub_infoList_mem env {} e j hj).trans (sub_ite_e ..))
         (hbj e (sub_ite_e ..)) hl.2 hL hsp hM' hne'
   | .loop .., _, _, _, hl, _, _, _, _ => by simp [noLoop] at hl
+  | .switch .., _, _, _, hl, _, _, _, _ => by simp [noLoop] at hl
   | .alloca .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
   | .assume .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
   | .par .., _, _, hb, _, _, _, _, _ => by simp [info] at hb

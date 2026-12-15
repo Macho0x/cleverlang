@@ -681,6 +681,38 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
       let s2 ← get
       place lEnd
       modify fun s => { s with D := meet D1 r1 s2.D s2.reach, reach := r1 || s2.reach }
+  | .switch c tbl arms d =>
+    -- a chain of `eq tmp c k; brnz tmp arm` in table order, then the default arm; every arm
+    -- starts from the state at the switch, and they meet at its end
+    charge
+    let fc ← opnd c
+    let tmp ← modifyGet fun s => (slotOff s.next, { s with next := s.next + 1 })
+    let ls' ← arms.mapM fun _ => newLabel
+    let lDflt ← newLabel
+    let lEnd ← newLabel
+    for (k, ai) in tbl.toArray.qsort (fun a b => a.1 < b.1) do
+      match fc with
+      | .s2 o =>
+        let kc ← const2 (UInt64.ofNat k) (UInt64.ofNat (k >>> 64))
+        emit (.cmp2 tmp o kc .eq)
+      | x => emit (.eq tmp x.o (← const1 (UInt64.ofNat k)))
+      emitJ (.brnz tmp 0 0) ls'[ai]!
+    emitJ (.jmp 0) lDflt
+    let s0 ← get
+    let (D0, r0) := (s0.D, s0.reach)
+    let mut acc : Option (Array Bool × Bool) := none
+    for (b, l) in (arms.push d).zip (ls'.push lDflt) do
+      place l
+      modify fun s => { s with D := D0, reach := r0 }
+      tBody ls b
+      let s1 ← get
+      if s1.reach then emitJ (.jmp 0) lEnd
+      acc := some (match acc with
+        | none => (s1.D, s1.reach)
+        | some (Da, ra) => (meet Da ra s1.D s1.reach, ra || s1.reach))
+    place lEnd
+    let (Df, rf) := acc.getD (D0, r0)
+    modify fun s => { s with D := Df, reach := rf }
   | .br k =>
     charge
     match ls[k]? with
@@ -1538,6 +1570,7 @@ partial def callees (body : Array CInst) (acc : Array Nat) : Array Nat :=
     | .call _ fi _ => acc.push fi
     | .block b | .loop b => callees b acc
     | .ite _ t e => callees e (callees t acc)
+    | .switch _ _ arms d => callees d (arms.foldl (fun acc b => callees b acc) acc)
     | _ => acc) acc
 
 /-- The functions reachable by calls from function `entry`. -/

@@ -3,6 +3,7 @@ import Std.Data.HashMap
 import Clever.Flow.IR
 import Clever.Flow.LegalizeLimb
 import Clever.Flow.Scalarize
+import Clever.Flow.Unswitch
 
 /-!
 # Clever.Flow.Legalize — per-target rewrites of Flow
@@ -282,6 +283,16 @@ where
       checkCond c
       vInsts labels t
       vInsts labels el
+    | .switch s w as d =>
+      expectTy s (.bv w) "switch scrutinee"
+      let mut seen : Std.HashSet Nat := {}
+      for (ks, b) in as do
+        for k in ks do
+          unless k < w.modulus do vfail s!"switch key {k} does not fit {w}"
+          if seen.contains k then vfail s!"switch key {k} appears twice"
+          seen := seen.insert k
+        vInsts labels b
+      vInsts labels d
     | .br l => unless labels.contains l do vfail s!"br to unknown label {l}"
     | .brIf c l =>
       checkCond c
@@ -1047,6 +1058,15 @@ def legInst (i : Inst) : LM Unit := do
     let (_, t') ← collectL (legInsts t)
     let (_, e') ← collectL (legInsts e)
     emitL (.ite cv t' e')
+  | .switch s w as d =>
+    -- a narrow value is held exactly in its `bv 32` local, so the keys stay; a switch at the
+    -- split width was expanded into `ite`s before the rewrite (`legalizeWith`)
+    match ← rd s with
+    | .one x w' =>
+      let as' ← legArms as
+      let (_, d') ← collectL (legInsts d)
+      emitL (.switch x w' as' d')
+    | _ => lfail s!"switch at {w}, a split width"
   | .br l => emitL (.br l)
   | .brIf cnd l =>
     let cv ← cond cnd
@@ -1054,6 +1074,14 @@ def legInst (i : Inst) : LM Unit := do
   | .ret vs =>
     let vs' ← vs.mapM fun v => do pure (← rd v).flat
     emitL (.ret vs'.flatten)
+
+/-- Rewrite the arms of a switch, in order: same keys, each body collected. -/
+def legArms : List (List Nat × List Inst) → LM (List (List Nat × List Inst))
+  | [] => pure []
+  | (ks, b) :: rest => do
+    let (_, b') ← collectL (legInsts b)
+    let rest' ← legArms rest
+    pure ((ks, b') :: rest')
 
 /-- Rewrite a list of instructions, in order (`List.forM legInst`). -/
 def legInsts : List Inst → LM Unit
@@ -1241,7 +1269,18 @@ where
         let (t', st') := go t st #[]
         let (e', st'') := go e st' #[]
         go is st'' (out.push (.ite c t'.toList e'.toList))
+      | .switch c w as d =>
+        let (as', st') := goArms as st #[]
+        let (d', st'') := go d st' #[]
+        go is st'' (out.push (.switch c w as'.toList d'.toList))
       | _ => go is st (out.push i)
+  /-- `go` on each arm of a switch, in order. -/
+  goArms : List (List Nat × List Inst) → Array Local × Nat → Array (List Nat × List Inst) →
+      Array (List Nat × List Inst) × (Array Local × Nat)
+    | [], st, acc => (acc, st)
+    | (ks, b) :: rest, st, acc =>
+      let (b', st') := go b st #[]
+      goArms rest st' (acc.push (ks, b'.toList))
 
 /-! ## Signed ops on targets without them (SPEC-v2 §2.4)
 
@@ -1298,7 +1337,17 @@ where
         let t' ← go t #[]
         let e' ← go e #[]
         go is (out.push (.ite c t' e'))
+      | .switch c w as d => do
+        let as' ← goArms as
+        let d' ← go d #[]
+        go is (out.push (.switch c w as' d'))
       | _ => go is (out.push i)
+  /-- `go` on each arm of a switch, in order. -/
+  goArms : List (List Nat × List Inst) → DM (List (List Nat × List Inst))
+    | [] => pure []
+    | (ks, b) :: rest => do
+      let b' ← go b #[]
+      pure ((ks, b') :: (← goArms rest))
   /-- `0 - (x >> (w-1))`: all ones iff `x` is negative. -/
   signMask (w : W) (x : Operand) : DM (LocalId × List Inst) := do
     let s ← dFresh (.bv w)
@@ -1359,8 +1408,10 @@ def signedNative (c : Cfg) (op : BinOp) (w : W) : Bool :=
 def sextNative (c : Cfg) (f t : W) : Bool := c.target == .wasm && f == .w32 && t == .w64
 
 def legalizeWith (c : Cfg) (m : Module) : Except String Module := do
+  -- a switch at the split width becomes the `ite` chain it stands for (its values are pairs)
   let m := { m with funcs := m.funcs.map (fun f =>
-    desugarSigned (signedNative c) (sextNative c) (expandPrims f c.keepScalarPrim)) }
+    desugarSigned (signedNative c) (sextNative c)
+      (Unswitch.unswitchFunc (expandPrims f c.keepScalarPrim) (· != c.wide))) }
   let mut fs : Array Func := #[]
   let mut needDiv := false
   for f in m.funcs do
@@ -1384,6 +1435,7 @@ where
         if op.validAt w then pure () else throw s!"Legalize: in `{fn}`: {op.mnemonic} at {w}"
       | .block _ b | .loop _ b => go fn b
       | .ite _ t e => do go fn t; go fn e
+      | .switch _ _ as d => do as.forM (go fn ·.2); go fn d
       | _ => pure ()
 
 /-- Legalize for `Target.wasm`, but keep `mulhiU 64` (also inside 128-bit multiplies) as one
@@ -1402,6 +1454,9 @@ module whose vectors the emitter cannot keep (`WasmDirect.vecOk`) is passed with
 false` and scalarized first, as for the reference route. -/
 def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true) :
     Except String Module := do
+  -- the emitter has no `br_table` lowering: every `switch` becomes its `ite` chain before
+  -- legalization widens the chain's `bv 1` tests
+  let m := Unswitch.unswitchModule m
   let m ← if keepVec then pure m else Scalarize.run m
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
   validate (some .wasm) m' (allowVec := keepVec)
@@ -1411,6 +1466,7 @@ def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true)
 SIMD instructions, while other functions with vectors are scalarized first. -/
 def legalizeWasmDirectSelective (m : Module) (keepFns : Std.HashSet String)
     (shortMulhi : Bool := true) : Except String Module := do
+  let m := Unswitch.unswitchModule m
   let anyKept := !keepFns.isEmpty
   let m ← if anyKept then Scalarize.runSelective m keepFns.contains else Scalarize.run m
   let keepVec := anyKept || !m.funcs.any (fun f => f.locals.any (·.ty matches .vec ..))
@@ -1423,7 +1479,9 @@ keep `mulhiU`/`mulhiS` at 32/64 bits, and keep native 32/64-bit `ScalarPrim`s (`
 `subBorrow`, `clz`, `ctz`, `byteSwap`, `select`) for hardware PTX emission. -/
 def legalizeCuda (m : Module) : Except String Module := do
   let cfg := { wasmCfg with keepMulhi := true, keepVec := true, keepIdx64 := true, keepScalarPrim := true }
-  let m' ← legalizeWith cfg m
+  -- the CUDA printer prints structured `if`s only: every `switch` becomes its `ite` chain
+  -- before legalization widens the chain's `bv 1` tests
+  let m' ← legalizeWith cfg (Unswitch.unswitchModule m)
   validate (some .wasm) m' (allowVec := true) (allowIdx64 := true)
   pure m'
 
@@ -1448,13 +1506,18 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     validate (some .c) m
     pure { m with target := some .c }
   | .wasm => do
-    -- the reference emitter has no SIMD: vectors become lanes first (`Scalarize`)
-    let m' ← legalizeWith { wasmCfg with shortMulhi } (← Scalarize.run m)
+    -- the reference emitter has no SIMD: vectors become lanes first (`Scalarize`), and no
+    -- `switch` (`WasmIsel`): each becomes its `ite` chain before the `bv 1` tests widen
+    let m' ← legalizeWith { wasmCfg with shortMulhi } (← Scalarize.run (Unswitch.unswitchModule m))
     validate (some .wasm) m'
     pure m'
   | .w32 => do
     if m.limits.heap ≥ 2 ^ 32 then
       throw s!"Legalize (w32): a heap limit of {m.limits.heap} bytes does not fit a 32-bit target"
+    -- the JS printer keeps 32-bit values signed and wider ones as BigInt, and the second
+    -- pass splits `bv 64`: every `switch` becomes its `ite` chain here, before the first
+    -- pass widens the chain's `bv 1` tests
+    let m := Unswitch.unswitchModule m
     let m1 ← legalizeWith { wasmCfg with shortMulhi, keepMulhi := true, keepFloat := true } (← Scalarize.run m)
     -- `mulhiU 32` stays one instruction: the JS printer computes it exactly with two
     -- float products (`Backend.Js.binExpr`), the interpreter natively

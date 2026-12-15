@@ -1,4 +1,5 @@
 import Clever.Flow.Executor
+import Clever.Flow.Unswitch
 import Std.Data.HashMap
 
 /-!
@@ -464,6 +465,7 @@ partial def allocasOf (xs : List Inst) : List (LocalId × Nat × Nat) := xs.flat
   | .alloca d n a => [(d, n, a)]
   | .block _ b | .loop _ b => allocasOf b
   | .ite _ t e => allocasOf t ++ allocasOf e
+  | .switch _ _ as d => allocasOf (as.flatMap (·.2) ++ d)
   | _ => []
 
 partial def replaceSave (save : List Inst) (xs : List Inst) : List Inst := xs.flatMap fun
@@ -471,6 +473,8 @@ partial def replaceSave (save : List Inst) (xs : List Inst) : List Inst := xs.fl
   | .block l b => [.block l (replaceSave save b)]
   | .loop l b => [.loop l (replaceSave save b)]
   | .ite c t e => [.ite c (replaceSave save t) (replaceSave save e)]
+  | .switch c w as d =>
+    [.switch c w (as.map fun (ks, b) => (ks, replaceSave save b)) (replaceSave save d)]
   | i => [i]
 
 /-- The locals a step of the transformed body `xs` always writes before it reads them: written
@@ -491,6 +495,7 @@ where
       let acc := match i with
         | .block _ b | .loop _ b => go nw nr b acc
         | .ite _ t e => go nw nr e (go nw nr t acc)
+        | .switch _ _ as d => go nw nr d (as.foldl (fun acc a => go nw nr a.2 acc) acc)
         | _ => (writes [i]).foldl (fun acc x =>
             if nw.getD x 0 == 1 && after.getD x 0 == nr.getD x 0 then acc.insert x else acc) acc
       (acc, count (reads [i]) after)) (acc, {})).1
@@ -498,6 +503,9 @@ where
 /-- `f` as `(f$new, f$step)`. -/
 def transform (c : Ctx) (f : Func) : Except String (Func × Func) := do
   if f.results.length > 1 then throw s!"Coro: `{f.name}` has several results"
+  -- the step function splits its body at suspension points through structured `ite`s only:
+  -- a `switch` becomes its chain of `ite`s first
+  let f := Unswitch.unswitchFunc f
   let name := bodyName c f.name
   let base := f.nextLocalId
   let locals0 := (f.locals.map fun l => { l with mutable := true }).toArray

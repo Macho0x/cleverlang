@@ -3,6 +3,7 @@ import Clever.Flow.IR
 import Clever.Backend.WasmPasses
 import Clever.Backend.WasmIsel
 import Clever.Backend.WasmCheck
+import Clever.Flow.Unswitch
 
 /-!
 # Clever.Backend.WasmDirect — Flow (legalized for `.wasm`) → Wasm 2.0, without clang
@@ -288,6 +289,9 @@ def globalTys : Array (VT × Bool) :=
 if it has any) as a Wasm 2.0 binary, without validating it (`emitWith` does). -/
 def emitRaw (opts : Options) (m : Flow.Module) : R Out := do
   if m.target != some .wasm then throw "Wasm direct: module not legalized for target wasm"
+  -- the proved wasm syntax has no `br_table`: a `switch` becomes its chain of `ite`s
+  -- (the C route's `switch` gets clang's `br_table`)
+  let m := Flow.Unswitch.unswitchModule m
   let lay := computeLayout opts m.datas
   if let some d := firstDup? (m.funcs.map (·.name) ++ m.imports.map (·.name)) then
     throw s!"Wasm direct: duplicate function name `{d}`"

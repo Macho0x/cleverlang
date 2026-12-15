@@ -120,6 +120,10 @@ partial def pushInst (site : Nat → Nat) (prim : Prim → String) (b : ByteArra
   | .hrealloc d p s => pushOp (pushOpt (pushNat (b.push 32) d) p pushOp) s
   | .arenaEnter d => pushNat (b.push 33) d
   | .arenaExit a => pushOp (b.push 34) a
+  | .switch s w as d =>
+    let b := pushW (pushOp (b.push 35) s) w
+    let b := pushList b as fun b (ks, body) => pushList (pushList b ks pushNat) body (pushInst site prim)
+    pushList b d (pushInst site prim)
 
 def pushLocal (b : ByteArray) (l : Local) : ByteArray :=
   let b := pushStr (pushNat b l.id) l.name
@@ -278,6 +282,12 @@ partial def inst (site : Nat → Option Nat) (prims : Std.HashMap String Prim) :
   | 32 => let d ← nat bytes; let p ← opt bytes (op bytes); return .hrealloc d p (← op bytes)
   | 33 => return .arenaEnter (← nat bytes)
   | 34 => return .arenaExit (← op bytes)
+  | 35 =>
+    let s ← op bytes; let x ← w bytes
+    let as ← list bytes do
+      let ks ← list bytes (nat bytes)
+      return (ks, ← list bytes (inst site prims))
+    return .switch s x as (← list bytes (inst site prims))
   | _ => throw "bad instruction tag"
 
 def local_ : D Local := do
@@ -319,6 +329,7 @@ def run {α} (d : D α) (p : Nat := 0) : Except String (α × Nat) :=
 partial def allInsts (is : List Inst) : List Inst := is.flatMap fun i => match i with
   | .block _ b | .loop _ b => i :: allInsts b
   | .ite _ t e => i :: (allInsts t ++ allInsts e)
+  | .switch _ _ as d => i :: (as.flatMap (allInsts ·.2) ++ allInsts d)
   | _ => [i]
 
 /-- `repr` text ↦ primitive, for every primitive the functions use. -/
