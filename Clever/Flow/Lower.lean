@@ -106,14 +106,24 @@ abbrev CowKey := List String
 /-- One place is a prefix of the other: changing one may change the other. -/
 def cowRelated (a b : CowKey) : Bool := a.isPrefixOf b || b.isPrefixOf a
 
-/-- What a piece of code may kill: every key related to one of `keys`, or everything. -/
+/-- What a piece of code may kill: every key related to one of `keys`, or everything.
+
+`keys` is kept an antichain under `isPrefixOf` (no key extends another), and empty once
+`top` holds. That loses nothing: when `k₁` is a prefix of `k₂`, every key related to `k₂` is
+related to `k₁` (`hits` answers the same), and a key of length one is never dropped. It keeps
+kill sets small: a call copies its callee's kills into the caller (`cowCall`), so without it
+the same `st.field` keys of a `&mut` record threaded through hundreds of helpers multiplied
+down the call graph (11-30 GB in `cowSummaries` for a large JIT dispatcher, 0.3.0). -/
 structure CowKill where
   top : Bool := false
   keys : List CowKey := []
   deriving Inhabited
 
-def CowKill.add (k : CowKill) (key : CowKey) : CowKill := { k with keys := key :: k.keys }
-def CowKill.union (a b : CowKill) : CowKill := { top := a.top || b.top, keys := a.keys ++ b.keys }
+def CowKill.add (k : CowKill) (key : CowKey) : CowKill :=
+  if k.top || k.keys.any (·.isPrefixOf key) then k
+  else { k with keys := key :: k.keys.filter (!key.isPrefixOf ·) }
+def CowKill.union (a b : CowKill) : CowKill :=
+  if a.top || b.top then { top := true } else b.keys.foldl CowKill.add a
 def CowKill.hits (k : CowKill) (key : CowKey) : Bool := k.top || k.keys.any (cowRelated key)
 
 /-- A function's copy-on-write summary (above). Keys start with a parameter name. -/
@@ -1095,7 +1105,7 @@ partial def cowE (look : CowLook) (acc : CowKill) (e : Core.Expr) : CowKill :=
     | some c => acc.add c
     | none => cowPl look acc p
   | .sliceOp _ _ op ps as _ =>
-    let acc := if op.isRaw then { acc with top := true } else acc
+    let acc := if op.isRaw then { top := true } else acc
     let acc := ps.foldl (fun acc p =>
       let acc := cowPl look acc p
       if cowKeeps op then acc else
@@ -1124,9 +1134,9 @@ it (everything when `g` is unknown or may reach anything). -/
 partial def cowCall (look : CowLook) (acc : CowKill) (g : String) (args : List Core.CallArg) :
     CowKill :=
   match look g with
-  | none => { acc with top := true }
+  | none => { top := true }
   | some (ps, sum) =>
-    if sum.top || ps.length != args.length then { acc with top := true } else
+    if sum.top || ps.length != args.length then { top := true } else
     (ps.zip args).foldl (fun acc (p, a) => match a with
       | .val e | .refTemp e => cowE look acc e
       | .ref pl | .refMut pl =>
