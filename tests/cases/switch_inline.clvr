@@ -1,0 +1,116 @@
+// Ladders that only fold when `switchFold` sees the whole module and every copy a `when`
+// leaves (SPEC-v3 §6.15): a ladder in a helper the optimizer inlines (one switch per copy,
+// traps in its arms keep their sites), a `when` whose value is a tuple (one `outer := inner`
+// copy per component), constants that are computed first (`(K +% 1).truncU8()`), and a second ladder
+// in an `else` that does other work before it (two switches, not none).
+
+// a pointer parameter: the heuristic inliner copies it into its callers
+fun opText(o: &mut Array<U32, 4>, i: U64, op: U32) {
+  var x = 0u32
+  when (op) {
+    1u32 -> { x = 43u32 }
+    2u32 -> { x = 45u32 }
+    3u32 -> { x = 42u32 }
+    4u32 -> { x = 47u32 }
+    5u32 -> { x = 37u32 }
+    else -> { x = 0x7C7Cu32 }
+  }
+  o[i & 3u64] = x
+}
+
+export fun twice(a: U32, b: U32): U32 {
+  var o = [0u32; 4]
+  opText(o, 0u64, a)
+  opText(o, 1u64, b)
+  o[0u64] * 65536u32 + o[1u64]
+}
+
+// an `inline fun` with a checked operation in an arm, copied into two functions
+inline fun step(t: &Array<U32, 4>, op: U8, i: U32, x: U32): U32 = when (op) {
+  0u8 -> x
+  1u8 -> t[i]
+  2u8 -> x + 4294967290u32
+  3u8 -> x / i
+  else -> 7u32
+}
+
+export fun stepA(op: U8, i: U32, x: U32): U32 {
+  val t = [10u32, 20u32, 30u32, 40u32]
+  step(t, op, i, x)
+}
+
+export fun stepB(op: U8, i: U32, x: U32): U32 {
+  val t = [1u32, 2u32, 3u32, 4u32]
+  val r = step(t, op, i, x)
+  step(t, 3u8 - (op & 3u8), i, r)
+}
+
+// three components: three copies after each level
+fun binop(k: U32): (U32, U32, U32) = when (k) {
+  42u32 -> (3u32, 10u32, 1u32)
+  47u32 -> (4u32, 10u32, 1u32)
+  37u32 -> (5u32, 10u32, 1u32)
+  43u32 -> (1u32, 9u32, 1u32)
+  45u32 -> (2u32, 9u32, 1u32)
+  133u32 -> (8u32, 8u32, 2u32)
+  else -> (0u32, 0u32, 0u32)
+}
+
+export fun prec(k: U32): U32 {
+  val (a, b, c) = binop(k)
+  a * 10000u32 + b * 100u32 + c
+}
+
+// the components swap places on the way out
+fun ends(k: U8): (U32, U32) {
+  val (a, b) = when (k) {
+    0u8 -> (1u32, 2u32)
+    1u8 -> (3u32, 4u32)
+    2u8 -> (5u32, 6u32)
+    3u8 -> (7u32, 8u32)
+    else -> (9u32, k.toU32())
+  }
+  (b, a)
+}
+
+export fun swapped(k: U8): U32 {
+  val (x, y) = ends(k)
+  x * 1000u32 + y
+}
+
+// constants converted to the width of the scrutinee, on either side; 0x1FF wraps to 0xFF
+const K_A: U32 = 0x10u32
+const K_B: U32 = 0x1FFu32
+const K_C: U8 = 0x7Fu8
+
+export fun convU8(op: U8): U32 =
+  if (op == K_A.truncU8()) 1u32
+  else if (K_B.truncU8() == op) 2u32
+  else if (op == K_C) 3u32
+  else if (op == 0u8 || op == (K_A +% 1u32).truncU8()) 4u32
+  else 5u32
+
+export fun convU64(x: U64): U32 =
+  if (x == K_A.toU64()) 1u32
+  else if (x == K_B.toU64()) 2u32
+  else if (K_C.toU64() == x) 3u32
+  else if (x < K_A.toU64()) 4u32
+  else 5u32
+
+// the second ladder follows a write the program reads: the first one ends there
+export fun twoLadders(ch: U32): U32 {
+  var v = 4u32
+  var st = 1u32
+  if (ch == 120u32) { v = 0u32 }
+  else if (ch == 121u32) { v = 1u32 }
+  else if (ch == 122u32) { v = 2u32 }
+  else if (ch == 119u32) { v = 3u32 }
+  else {
+    st = 2u32
+    if (ch == 114u32) { v = 0u32 }
+    else if (ch == 103u32) { v = 1u32 }
+    else if (ch == 98u32) { v = 2u32 }
+    else if (ch == 97u32) { v = 3u32 }
+  }
+  st * 10u32 + v
+}

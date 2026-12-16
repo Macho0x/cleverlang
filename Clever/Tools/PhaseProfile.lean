@@ -63,40 +63,53 @@ def Row.total (r : Row) : Float := r.steps.foldl (fun a (_, t) => a + t) 0
 
 /-- `Optimize.optimizeFunc` for the C target, step by step (keep in step with it). -/
 def profileFunc (m : Module) (opts : Optimize.Options) (sites : Array Site) (f : Func)
-    (kept : Optimize.ParamSets := {}) : IO (Func × Array Site × Row) := do
+    (kept : Optimize.ParamSets) (vkept : Validate.ParamUse) (ix : Optimize.FuncIx) :
+    IO (Func × Array Site × Row) := do
   let open_ := Optimize.Options.on opts
   let facts : Optimize.Facts := { boolSelect := false, useFacts := open_ "facts" }
   let foldFunc := fun (facts : Optimize.Facts) (f : Func) =>
     if open_ "fold" then (Optimize.foldFunc facts f).1 else f
   let mut steps : Array (String × Float) := #[]
   let before := Optimize.cost f.body
-  let ((body, st), t) ← timed fun _ => (Optimize.inlineAlways m 64 f.body).run
+  let ((body, st), t) ← timed fun _ => (Optimize.inlineAlways ix 64 f.body).run
     { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap }
   steps := steps.push ("inlineAlways", t)
+  let pre0 := f
+  let inlAlways := st.log.toList
   let f := { f with body := st.hoisted ++ body, locals := st.locals }
-  let ((body, st), t) ← timed fun _ => if open_ "inline" then (Optimize.inlineBody m 2 f.body).run
-      { locals := f.locals, next := f.nextLocalId, budget := 4000, sites := st.sites }
-    else (f.body, st)
+  let ((body, st), t) ← timed fun _ => if open_ "inline" then (Optimize.inlineBody ix 2 f.body).run
+      { locals := f.locals, next := f.nextLocalId, budget := 4000, sites := st.sites,
+        keep := opts.inlineKeep, copied := st.copied }
+    else (f.body, { st with log := #[] })
   steps := steps.push ("inline", t)
   let sites := st.sites
+  let inlBody := st.log.toList
   let f := { f with body, locals := st.locals }
+  let pre := f
   let (f, t) ← timed fun _ => foldFunc facts f
   steps := steps.push ("fold1", t)
   let (f, t) ← timed fun _ => Optimize.prune f
   steps := steps.push ("prune1", t)
-  let (f, t) ← timed fun _ => if open_ "promote" then Optimize.promote f else f
+  let ((f, cert), t) ← timed fun _ => if open_ "promote" then Optimize.promoteCert f else (f, [])
   steps := steps.push ("promote", t)
-  let (f, t) ← timed fun _ => if open_ "shadow" then (Optimize.shadowCert kept f).1 else f
+  let ((f, shadowC, shadowHeads), t) ← timed fun _ =>
+    if open_ "shadow" then Optimize.shadowCert kept f else (f, [], [])
   steps := steps.push ("shadow", t)
   let (f, t) ← timed fun _ => Optimize.prune (foldFunc facts f)
   steps := steps.push ("fold2", t)
-  let (f, t) ← timed fun _ => if opts.linear && open_ "linear" then
-      (Linear.runFunc f opts.checkElisions).func else f
+  let ((f, linSites), t) ← timed fun _ => if opts.linear && open_ "linear" then
+      let r := Linear.runFunc f opts.checkElisions
+      (r.func, r.removed.map (·.1)) else (f, [])
   steps := steps.push ("linear", t)
   let (f, t) ← timed fun _ => Optimize.prune (foldFunc facts { f with body := stripGhost f.body })
   steps := steps.push ("fold3", t)
   let (f, t) ← timed fun _ => if open_ "fold" then Optimize.dropZeroFills f else f
   steps := steps.push ("zeroFills", t)
+  let callees : Module := { m with funcs := st.copied.filterMap ix.find? }
+  let (_, t) ← timed fun _ => Validate.verdict pre0 pre f
+    { cert := cert ++ shadowC, linSites, module := some callees, inlAlways, inlBody,
+      kept := vkept.kept, written := vkept.written, shadows := shadowC.map (·.1), shadowHeads }
+  steps := steps.push ("validate", t)
   pure (f, sites, { name := f.name, before, after := Optimize.cost f.body, steps })
 
 def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
@@ -114,12 +127,16 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
   progress "lower" tLower
+  let ((m, _), tSwitch) ← timed fun _ => Optimize.switchFoldModule opts m
+  progress "switch" tSwitch
+  let vkept := Validate.paramUse m
+  let ix := Optimize.FuncIx.of m
   let mut rows : Array Row := #[]
   let mut funcs : Array Func := #[]
   let mut sites := m.sites
   let (kept, tKept) ← timed fun _ => if opts.on "shadow" then Optimize.paramSets m else ({} : Optimize.ParamSets)
   for f in m.funcs do
-    let (g, s, row) ← profileFunc m opts sites f kept
+    let (g, s, row) ← profileFunc m opts sites f kept vkept ix
     sites := s
     funcs := funcs.push g
     rows := rows.push row

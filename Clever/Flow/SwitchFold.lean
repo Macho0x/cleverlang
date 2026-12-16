@@ -1,4 +1,5 @@
 import Clever.Flow.IR
+import Clever.Flow.Interp
 
 /-!
 # Clever.Flow.SwitchFold — `if (x == c1) .. else if (x == c2) ..` chains as one `switch`
@@ -18,10 +19,10 @@ t1 := eq_w x k1; ite t1 [o := 1] [t2 := eq_w x k2; o := t2]   -- `x == k1 || x =
 
 The prefix is evaluated symbolically (`evalPre`): every boolean local it writes is `x ∈ K` for
 a set of constants `K`, `lo ≤ x ≤ hi` (an unsigned comparison with a constant, or `&&` of
-two), or a constant; an interval of at most 256 values is the set of its values, so
+two), or a constant (a constant computed first, as in `x == (K +% 1).truncU8()`, counts); an interval of at most 256 values is the set of its values, so
 `op >= 16 && op <= 19 || op == 224` is a test too. A test whose condition is `x ∈ K` is the arm `(K, then)`
 of the switch, and its `else` is the next test. What follows an `ite` in the `else` branch
-(Lower's `outer := inner` of a value `when`) is pushed into both of its arms
+(Lower's `outer := inner` of a value `when`, one per component of a tuple) is pushed into both of its arms
 (`ite c T E; P = ite c (T; P) (E; P)`), so each level is again "prefix, `ite`".
 
 The rewrite drops the prefixes. It is done only when every local a prefix writes is read
@@ -34,13 +35,16 @@ from later ones (switch keys are distinct).
 
 namespace Clever.Flow.SwitchFold
 
-/-- What a prefix computes for a boolean local. -/
+/-- What a prefix computes for a local: a boolean, or a constant number. -/
 inductive BV where
   /-- `x ∈ ks`, `x` read at width `w`. -/
   | inSet (x : LocalId) (w : W) (ks : List Nat)
   /-- `lo ≤ x ≤ hi` (unsigned), an interval of more than 256 values. -/
   | rng (x : LocalId) (w : W) (lo hi : Nat)
   | const (b : Bool)
+  /-- The number `n` (wider than one bit), as conversions and arithmetic of constants compute
+  it (`(K +% 1).truncU8()`: this pass runs before constant folding). -/
+  | num (n : Nat)
   deriving BEq, Inhabited
 
 /-- The largest interval kept as a set of keys. -/
@@ -70,6 +74,7 @@ def BV.and : BV → BV → Option BV
     if x == y && w == w' then some (BV.range x w (max lo lo') (min hi hi')) else none
   | .const false, _ | _, .const false => some (.const false)
   | .const true, v | v, .const true => some v
+  | _, _ => none
 
 /-- `x op k` for an unsigned comparison or `==` (`k op x` is passed swapped). -/
 def cmpBV (op : BinOp) (x : LocalId) (w : W) (k : Nat) : Option BV :=
@@ -88,20 +93,53 @@ def opBV (env : Env) : Operand → Option BV
   | .local t => env.lookup t
   | .imm _ n => some (.const (n != 0))
 
-/-- The values of the locals `xs` writes, if `xs` is a prefix: `eq` of a local with a
-constant, `or` at `bv 1`, `mov` of such values, and `ite`s on such conditions whose arms
+/-- The number an operand holds, when the prefix makes it a constant. -/
+def opNum (env : Env) : Operand → Option Nat
+  | .local t => match env.lookup t with
+    | some (.num n) => some n
+    | _ => none
+  | .imm _ n => some n
+
+/-- `k op x` is `x (swapOp op) k`. -/
+def swapOp : BinOp → Option BinOp
+  | .eq => some .eq
+  | .ult => some .ugt | .ule => some .uge
+  | .ugt => some .ult | .uge => some .ule
+  | _ => none
+
+/-- Wrapping arithmetic on numbers wider than one bit, as `K +% 1` computes one. -/
+def isArith : BinOp → Bool
+  | .add | .sub | .mul | .and | .or | .xor | .shl | .lshr => true
+  | _ => false
+
+/-- A comparison of `a` with `b`, one of them a local the prefix does not know and the other
+a constant. -/
+def cmpOps (env : Env) (op : BinOp) (w : W) (a b : Operand) : Option BV :=
+  match opNum env a, opNum env b with
+  | none, some k => match a with
+    | .local x => cmpBV op x w k
+    | _ => none
+  | some k, none => match b with
+    | .local x => do cmpBV (← swapOp op) x w k
+    | _ => none
+  | _, _ => none
+
+/-- The values of the locals `xs` writes, if `xs` is a prefix: comparisons of a local with a
+constant, conversions and arithmetic of constants, `or` at `bv 1`, `mov` of such values, and `ite`s on such conditions whose arms
 are prefixes writing the same locals. -/
 partial def evalPre (env : Env) : List Inst → Option Env
   | [] => some env
   | i :: rest => do
     let env ← match i with
-      | .bin d op w (.local x) (.imm _ k) => do some ((d, ← cmpBV op x w k) :: env)
-      | .bin d op w (.imm _ k) (.local x) => do
-        some ((d, ← cmpBV (← match op with
-          | .eq => some .eq | .ult => some .ugt | .ule => some .uge
-          | .ugt => some .ult | .uge => some .ule | _ => none) x w k) :: env)
       | .bin d .or .w1 a b => do some ((d, ← (← opBV env a).or (← opBV env b)) :: env)
       | .bin d .and .w1 a b => do some ((d, ← (← opBV env a).and (← opBV env b)) :: env)
+      | .bin d op w a b =>
+        if w != .w1 && isArith op then do
+          some ((d, .num (Interp.binNat op w (← opNum env a) (← opNum env b))) :: env)
+        else do some ((d, ← cmpOps env op w a b) :: env)
+      | .trunc d _ to a => do some ((d, .num ((← opNum env a) % 2 ^ to.bits)) :: env)
+      | .zext d _ _ a => do some ((d, .num (← opNum env a)) :: env)
+      | .mov d (.imm w n) => some ((d, if w == .w1 then .const (n != 0) else .num n) :: env)
       | .mov d a => do some ((d, ← opBV env a) :: env)
       | .ite c t e => do
         let cv ← opBV env c
@@ -135,21 +173,36 @@ structure Level where
   pre : List Inst
   cond : LocalId
 
-/-- `a := b; c := a` is `c := b` when `a` is read nowhere else in the function (`total`
+/-- In `ms`, the `mov`s after `a := _`: the first `c := a`, as `c` and the `mov`s without it,
+when `c := _` can move to the front (the `mov`s before it neither mention `c` nor write `a`). -/
+def forward (a : LocalId) (pre : List Inst) : List Inst → Option (LocalId × List Inst)
+  | .mov c y :: rest =>
+    if y == .local a then
+      if c != a && pre.all (fun i => match i with
+          | .mov d z => d != c && z != .local c
+          | _ => false) then some (c, pre.reverse ++ rest) else none
+    else if c == a then none
+    else forward a (.mov c y :: pre) rest
+  | _ => none
+
+/-- `a := b; ..; c := a` is `c := b; ..` when `a` is read nowhere else in the function (`total`
 counts the reads of the whole body): the `outer := inner` copies a value `when` leaves after
-each level collapse to one copy, so pushing them into the arms adds one instruction to each
-arm instead of one per enclosing level. -/
-def squash (total : Std.HashMap LocalId Nat) : List Inst → List Inst
-  | .mov a b :: .mov c (.local a') :: rest =>
-    if a == a' && c != a && b != .local a && total.getD a 0 == 1 then
-      squash total (.mov c b :: rest)
-    else .mov a b :: squash total (.mov c (.local a') :: rest)
-  | i :: rest => i :: squash total rest
-  | [] => []
-termination_by xs => xs.length
+each level (one per component of a tuple) collapse to one set, so pushing them into the arms
+adds one set to each arm instead of one per enclosing level. `fuel`: the length of the list. -/
+def squash (total : Std.HashMap LocalId Nat) : Nat → List Inst → List Inst
+  | fuel + 1, .mov a b :: rest =>
+    match if b != .local a && total.getD a 0 == 1 then forward a [] rest else none with
+    | some (c, rest') => squash total fuel (.mov c b :: rest')
+    | none => .mov a b :: squash total fuel rest
+  | fuel + 1, i :: rest => i :: squash total fuel rest
+  | _, xs => xs
+
+/-- The most `mov`s after an `ite` that `splitTest` pushes into its arms. They replace the ones
+each level of the chain had, so a switch holds no more copies than the chain did. -/
+def maxPost : Nat := 16
 
 /-- `xs` as a test of `x` at width `w` (when given): prefix, `ite`, and the `mov`s after it
-(at most 4 once squashed), the prefix evaluating the condition to `x ∈ K`. The last `ite` of
+(at most `maxPost` once squashed), the prefix evaluating the condition to `x ∈ K`. The last `ite` of
 `xs` that works is taken (a multi-key prefix has `ite`s of its own). -/
 def splitTest (total : Std.HashMap LocalId Nat) (want : Option (LocalId × W)) (xs : List Inst) :
     Option (LocalId × W × List Nat × List Inst × LocalId × List Inst × List Inst × List Inst) :=
@@ -158,45 +211,54 @@ def splitTest (total : Std.HashMap LocalId Nat) (want : Option (LocalId × W)) (
   idxs.firstM fun j => do
     let .ite (.local c) t e := arr[j]! | none
     let pre := (arr.extract 0 j).toList
-    let post := squash total (arr.extract (j + 1) arr.size).toList
-    guard (post.length ≤ 4 && post.all (· matches .mov ..))
+    let post := (arr.extract (j + 1) arr.size).toList
+    let post := squash total post.length post
+    guard (post.length ≤ maxPost && post.all (· matches .mov ..))
     let env ← evalPre [] pre
     let .inSet x w ks ← env.lookup c | none
     if let some (x', w') := want then guard (x == x' && w == w')
     guard (!(writes pre).contains x)
     some (x, w, ks, pre, c, t, e, post)
 
-/-- The tests of `x` at width `w` from `xs` on: the levels, and the default. -/
-partial def levels (total : Std.HashMap LocalId Nat) (x : LocalId) (w : W) (xs : List Inst) :
-    List Level × List Inst :=
-  match splitTest total (some (x, w)) xs with
-  | some (_, _, ks, pre, c, t, e, post) =>
-    let (lv, d) := levels total x w (e ++ post)
-    ({ keys := ks, arm := t ++ post, pre, cond := c } :: lv, d)
-  | none => ([], xs)
-
 /-- How often each local is read in `xs` (once per mention). -/
 def readCounts (xs : List Inst) : Std.HashMap LocalId Nat :=
   (reads xs).foldl (fun m x => m.insert x (m.getD x 0 + 1)) {}
 
+/-- Is every local `dropped` writes read by `dropped` and the conditions `conds` only
+(`total`: the reads of the whole body)? -/
+def isPrivate (total : Std.HashMap LocalId Nat) (dropped : List Inst) (conds : List LocalId) : Bool :=
+  let inner := conds.foldl (fun m c => m.insert c (m.getD c 0 + 1)) (readCounts dropped)
+  (writes dropped).all fun y => total.getD y 0 == inner.getD y 0
+
+/-- The tests of `x` at width `w` from `xs` on: the levels, and the default. A test whose prefix
+computes something the program reads elsewhere (`else { st = 2; if (x == ..) ..`) is not one:
+the chain ends before it, and the code from there on is the default. -/
+partial def levels (total : Std.HashMap LocalId Nat) (x : LocalId) (w : W) (xs : List Inst) :
+    List Level × List Inst :=
+  match splitTest total (some (x, w)) xs with
+  | some (_, _, ks, pre, c, t, e, post) =>
+    if !isPrivate total pre [c] then ([], xs) else
+    let (lv, d) := levels total x w (e ++ post)
+    ({ keys := ks, arm := t ++ post, pre, cond := c } :: lv, d)
+  | none => ([], xs)
+
 /-- The minimum number of tests a chain needs to become a switch. -/
 def minTests : Nat := 4
+
+/-- The arms of the switch for a chain of tests, each its keys and its code: the keys below
+`2^w`, once, that no earlier test (`seen`) took, and no arm without keys. -/
+def armsOf (w : W) (seen : List Nat) : List (List Nat × List Inst) → List (List Nat × List Inst)
+  | [] => []
+  | (ks, b) :: rest =>
+    let ks := (ks.filter (· < 2 ^ w.bits)).eraseDups.filter (!seen.contains ·)
+    if ks.isEmpty then armsOf w seen rest else (ks, b) :: armsOf w (seen ++ ks) rest
 
 /-- The switch for the chain made of `lv` and `d`, if its dropped code is private. -/
 def toSwitch (total : Std.HashMap LocalId Nat) (x : LocalId) (w : W) (lv : List Level)
     (d : List Inst) : Option Inst := do
   guard (lv.length ≥ minTests)
-  let dropped := lv.flatMap (·.pre)
-  let inner := readCounts dropped
-  let inner := lv.foldl (fun m l => m.insert l.cond (m.getD l.cond 0 + 1)) inner
-  -- every dropped local is read only by the dropped code and the conditions
-  guard ((writes dropped).all fun y => total.getD y 0 == inner.getD y 0)
-  -- (a key an earlier arm takes never reaches a later one)
-  let (arms, _) := lv.foldl (fun (acc, seen) l =>
-    let ks := (l.keys.filter (· < 2 ^ w.bits)).eraseDups.filter (!seen.contains ·)
-    (if ks.isEmpty then acc else acc.push (ks, l.arm), seen ++ ks))
-    ((#[] : Array (List Nat × List Inst)), ([] : List Nat))
-  some (.switch (.local x) w arms.toList d)
+  guard (isPrivate total (lv.flatMap (·.pre)) (lv.map (·.cond)))
+  some (.switch (.local x) w (armsOf w [] (lv.map fun l => (l.keys, l.arm))) d)
 
 /-- Fold every chain of `xs` (nested code included); `total`: the read counts of the whole
 function body. -/

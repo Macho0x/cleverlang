@@ -69,6 +69,23 @@ fi
 grep -q 'pickAt: FAILED (sites pickAt: index out of bounds' out/checks_switch_bad.err ||
   { echo "checks_switch_bad: want pickAt's noabort obligation to fail"; cat out/checks_switch_bad.err; exit 1; }
 echo "switch arms: facts per arm discharge pick's checks; pickAt's check in an arm is kept and rejected under @noabort"
+# every ladder of switch_inline.clvr folds, the ones in inlined helpers once per copy: the
+# number of C switches of each function (a ladder left as nested `if`s compiles and runs the
+# same, so only this notices)
+"$C" c tests/cases/switch_inline.clvr -o out/checks_switch_inline.c
+python3 - <<'PY'
+import re, sys
+fn, got = None, {}
+for l in open("out/checks_switch_inline.c"):
+    if not l.startswith(" ") and l.rstrip().endswith("{") and "(" in l:
+        fn = re.sub(r"^clv_f\d+_", "", re.search(r"(\w+)\(", l).group(1))
+    elif "switch (" in l:
+        got[fn] = got.get(fn, 0) + 1
+want = {"twice": 2, "stepA": 1, "stepB": 2, "binop": 1, "ends": 1, "convU8": 1, "convU64": 1, "twoLadders": 2}
+if got != want:
+    sys.exit(f"checks switch_inline.clvr: switches per function: got {got}, want {want}")
+PY
+echo "switch folding: inlined helpers, tuple values, converted constants, a ladder after other work"
 # the GPU printers take a `switch` back as its `ite` chain (before legalization)
 "$C" cuda --cu tests/cases/switch_gpu.clvr -o out/switch_gpu.cu
 "$C" wgsl tests/cases/switch_gpu.clvr -o out/switch_gpu.wgsl

@@ -1225,6 +1225,8 @@ def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat :=
   let removed := e.removed.toList ++ measured.map fun (k, n) => (k, TrapReason.measure, n)
   let kept := measured.foldl (fun m (k, _) => m.erase k) e.kept
   return { func := { f with body }, queries := e.queries, removed
-           kept := kept.toList, errors := e.errors.toList, trace := e.trace.toList }
+           -- by site: a map's own order depends on the numbers, which shift with the functions
+           -- optimized before this one
+           kept := kept.toList.mergeSort (fun a b => a.1 ≤ b.1), errors := e.errors.toList, trace := e.trace.toList }
 
 end Clever.Flow.Linear
