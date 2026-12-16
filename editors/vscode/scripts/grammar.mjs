@@ -48,6 +48,8 @@ export const contextual = {
   language: ["this", "it", "result"],
   // `once (..) -> R` function types (v3 §3.5)
   typeWord: ["once"],
+  // `where T: Share, K: Eq + Hash` after a `fun` or `impl` header (v3 §3.2)
+  boundWord: ["where"],
   // `@limits(heap = 64 MiB, stack = 1 MiB)`, `@budget(code = 200 KiB)`, `@sandbox(connect = [443])`
   limitsWord: ["heap", "stack", "code", "B", "KiB", "MiB"],
 };
@@ -448,6 +450,11 @@ function grammar() {
           {
             match: "\\b(scope|spawn)\\b(?=\\s*\\{)",
             name: "keyword.control.concurrency.clever",
+          },
+          {
+            // `where T: Share`, or `where` at the end of a line with the bounds on the next
+            match: "\\b(where)\\b(?=\\s+[A-Z][A-Za-z0-9_]*\\s*:|\\s*$)",
+            name: "keyword.other.where.clever",
           },
           {
             match: "\\b(once)\\b(?=\\s*\\()",

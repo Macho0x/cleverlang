@@ -612,6 +612,10 @@
           "name": "keyword.control.concurrency.clever"
         },
         {
+          "match": "\\b(where)\\b(?=\\s+[A-Z][A-Za-z0-9_]*\\s*:|\\s*$)",
+          "name": "keyword.other.where.clever"
+        },
+        {
           "match": "\\b(once)\\b(?=\\s*\\()",
           "name": "storage.modifier.once.clever"
         },

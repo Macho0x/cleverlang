@@ -115,13 +115,13 @@ class Row:
 def hash_rows():
     rows = []
     algos = [
-        ("sha256", "SHA-256", "lib/crypto/sha256.clvr", "sha256", 32,
+        ("sha256", "SHA-256", "lib/crypto/src/hash/sha256.clvr", "sha256", 32,
          [("Rust sha2 hw", "rust-sha2", "rust_sha256"), ("OpenSSL", "openssl", "ossl_sha256")]),
-        ("sha512", "SHA-512", "lib/crypto/sha512.clvr", "sha512", 64,
+        ("sha512", "SHA-512", "lib/crypto/src/hash/sha512.clvr", "sha512", 64,
          [("Rust sha2 hw", "rust-sha2", "rust_sha512"), ("OpenSSL", "openssl", "ossl_sha512")]),
-        ("blake2b", "BLAKE2b-512", "lib/crypto/blake2b.clvr", "blake2b512", 64,
+        ("blake2b", "BLAKE2b-512", "lib/crypto/src/hash/blake2b.clvr", "blake2b512", 64,
          [("blake2b_simd", "rust-hash", "rs_blake2b512")]),
-        ("sha3-256", "SHA3-256", "lib/crypto/keccak.clvr", "sha3_256", 32,
+        ("sha3-256", "SHA3-256", "lib/crypto/src/hash/keccak.clvr", "sha3_256", 32,
          [("Rust sha3", "rust-hash", "rs_sha3_256")]),
     ]
     for key, name, src, sym, dlen, comps in algos:
@@ -133,21 +133,21 @@ def hash_rows():
 
 
 ROWS = hash_rows() + [
-    Row("x25519", "x25519", "X25519 (RFC 7748 iteration)", "lib/crypto/x25519.clvr", "x25519",
+    Row("x25519", "x25519", "X25519 (RFC 7748 iteration)", "lib/crypto/src/ec/x25519.clvr", "x25519",
         "x25519", lambda it: [str(it)], 200,
         [("dalek", "dalek", "base_x25519"), ("AWS-LC _alt", "awslc", "awslcalt_x25519")]),
-    Row("ed25519", "ed25519", "Ed25519 verify (32 keys, 32-156 B messages)", "lib/crypto/ed25519.clvr",
+    Row("ed25519", "ed25519", "Ed25519 verify (32 keys, 32-156 B messages)", "lib/crypto/src/ec/ed25519.clvr",
         "ed25519", "ed25519_verify", lambda it: [str(it)], 200,
         [("dalek", "dalek", "base_ed25519_verify"), ("AWS-LC _alt", "awslc", "awslcalt_ed25519_verify")]),
 ] + [
-    # written blind from RFC 8439 (lib/crypto/chacha20poly1305.clvr); no competitor yet
+    # written blind from RFC 8439 (lib/crypto/src/aead/chacha20poly1305.clvr); no competitor yet
     Row(f"chacha20poly1305-{sname.replace(' ', '').lower()}", "chacha20poly1305",
-        f"ChaCha20-Poly1305 seal, {sname}", "lib/crypto/chacha20poly1305.clvr", "aead",
+        f"ChaCha20-Poly1305 seal, {sname}", "lib/crypto/src/aead/chacha20poly1305.clvr", "aead",
         "chacha20poly1305_seal", (lambda s: lambda it: [str(s), str(it)])(size),
         max(4, 2_000_000 // (size + 64)), size=size)
     for size, sname in ((64, "64 B"), (1024, "1 KiB"), (1048576, "1 MiB"))
 ] + [
-    Row(f"mlkem768-{op}", "mlkem768", f"ML-KEM-768 {op}", "lib/crypto/mlkem768.clvr", "mlkem", None,
+    Row(f"mlkem768-{op}", "mlkem768", f"ML-KEM-768 {op}", "lib/crypto/src/pq/mlkem768.clvr", "mlkem", None,
         (lambda o: lambda it: [o, str(it)])(op), 200, [("libcrux neon", "libcrux", "rs_")])
     for op in ("keygen", "encaps", "decaps")
 ] + [
@@ -158,34 +158,34 @@ ROWS = hash_rows() + [
         "examples/poseidon2_lazy.clvr", "perm", "perm_chain_xor_fast", lambda it: ["1000", str(it)], 4,
         [("Plonky3", "poseidon", "perm_chain_xor")], per_iter=1000),
 ] + [
-    Row(f"{f}-{op}", "pasta", f"Pasta {f.upper()} {title}", "lib/crypto/pasta.clvr", "pasta", None,
+    Row(f"{f}-{op}", "pasta", f"Pasta {f.upper()} {title}", "lib/crypto/src/zk/pasta.clvr", "pasta", None,
         (lambda f, op: lambda it: ["field", "@impl", f, op, str(it)])(f, op), 200_000,
         [("Zakura", "zakura", "zakura")])
     for f in ("fp", "fq")
     for op, title in (("mul", "multiply latency"), ("sq", "square latency"),
                       ("tput", "multiply throughput (4 chains)"))
 ] + [
-    Row(f"msm-{n}", "msm", f"Vesta MSM, {n:,} terms, one thread (c = {c})", "lib/crypto/vesta.clvr",
+    Row(f"msm-{n}", "msm", f"Vesta MSM, {n:,} terms, one thread (c = {c})", "lib/crypto/src/zk/vesta.clvr",
         "pasta", None, (lambda n, c: lambda it: ["msm", "@impl", f"@data{n}", str(n), str(c), str(it)])(n, c),
         2, [("Zakura", "zakura", "zakura")], unit="us")
     for n, c in MSM_C.items()
 ] + [
     # the curve kit (SPEC-v3 §16, bench/scoreboard/curve.c): ECDH = SEC 1 decoding of a fixed
     # point and the constant-time variable-base multiplication, chained d <- x([d] Q)
-    Row("k256-ecdh", "curves", "secp256k1 ECDH (decode Q, constant-time [d] Q)", "lib/crypto/ecdsa.clvr",
+    Row("k256-ecdh", "curves", "secp256k1 ECDH (decode Q, constant-time [d] Q)", "lib/crypto/src/ec/ecdsa.clvr",
         "curve", "k256_ecdh", lambda it: ["k256", str(it)], 20,
         [("RustCrypto k256", "rust-curves", "rs_k256_ecdh"), ("AWS-LC", "rust-curves", "awslc_k256_ecdh")],
         unit="us"),
-    Row("p256-ecdh", "curves", "P-256 ECDH (decode Q, constant-time [d] Q)", "lib/crypto/ecdsa.clvr",
+    Row("p256-ecdh", "curves", "P-256 ECDH (decode Q, constant-time [d] Q)", "lib/crypto/src/ec/ecdsa.clvr",
         "curve", "p256_ecdh", lambda it: ["p256", str(it)], 20,
         [("RustCrypto p256", "rust-curves", "rs_p256_ecdh"), ("AWS-LC", "rust-curves", "awslc_p256_ecdh")],
         unit="us"),
-    Row("bls12381-pairing", "curves", "BLS12-381 pairing e(G1, G2) from encodings", "lib/crypto/bls12381.clvr",
+    Row("bls12381-pairing", "curves", "BLS12-381 pairing e(G1, G2) from encodings", "lib/crypto/src/zk/bls12381.clvr",
         "curve-pair", "bls_pair", lambda it: ["pair", str(it)], 2, [("blst asm", "rust-curves", "blst_pair")],
         unit="us"),
 ] + [
     Row(f"msm-fixed-{n}", "msm-fixed", f"Vesta fixed-base MSM, {n:,} terms, one thread (c = {c})",
-        "lib/crypto/vesta.clvr", "pasta", None,
+        "lib/crypto/src/zk/vesta.clvr", "pasta", None,
         (lambda n, c: lambda it: ["msm", "@impl", f"@data{n}", str(n), str(c), str(it)])(n, c),
         2, [("Zakura prepared", "zakura", "prepared")] if n < 16384 else [], unit="us",
         carg="fixed", needs="vesta_msm_fixed")
@@ -268,6 +268,8 @@ def generate(o, rows, trees):
         srcs = {}
         for src in sorted({r.src for r in rows}):
             path = os.path.join(tree, src)
+            if not os.path.exists(path):  # a checkout from before lib/crypto/src/ (0.2.0 and older)
+                path = os.path.join(tree, "lib/crypto", os.path.basename(src))
             if not os.path.exists(path):
                 srcs[src] = None
                 continue
