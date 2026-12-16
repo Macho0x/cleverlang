@@ -10,46 +10,58 @@ the same results.
     bench/switch/run.py --base /path/to/clever-0.3.1 --iters 100000000 --reps 5
 
 Measured on 16 Dec 2026, Apple M5 Max, Apple clang 21. The machine was shared (load average
-14 to 28), and figures are medians of 5 runs.
+9 to 27 during these runs), and figures are medians of 5 runs.
 
 | N = 256 | 0.3.1 (`ite` chain) | 0.3.2 (`switch`) |
 |---|---|---|
-| `clever c` | 3.45 s, 86 MB | 0.29 s, 65 MB |
+| `clever c` | 2.10 s, 80 MB | 0.11 s, 68 MB |
 | C | 0 `switch`, nesting depth 257 | 3 `switch`, nesting depth 3 |
-| `runSum` | 14.53 ns/dispatch | 11.63 ns/dispatch (1.25×) |
-| `runInt` | 15.84 ns/dispatch | 10.81 ns/dispatch (1.47×) |
+| `runSum` | 9.41 ns/dispatch | 7.20 ns/dispatch (1.31×) |
+| `runInt` | 9.74 ns/dispatch | 7.45 ns/dispatch (1.31×) |
 
 Random dispatch mostly costs an indirect-branch mispredict, and clang already turns some
 `==` chains into a switch itself, so the run-time gain is smaller than the change in shape.
 
-## clever-wasm (`fbf49ce`)
+## clever-wasm
 
-The two units that go through `clever c --require-noabort`, built with each compiler:
+Its four units through `clever c --require-noabort`, median of 3 runs that alternate between
+the compilers, and the range of the peak RSS. "Switch only" is the first commit of 0.3.2,
+before functions were optimized in parallel and ladders folded ahead of inlining:
 
-| | 0.3.1 | 0.3.2 |
-|---|---|---|
-| `jit_api.clvr`: compile, peak RSS | 18.9–24.3 s, 171–195 MB | 17.7–24.7 s, 186–226 MB |
-| `jit_x86_64_api.clvr`: compile, peak RSS | 15.6–25.7 s, 175–202 MB | 15.8–17.2 s, 171–228 MB |
-| trap sites (`clever checks`), both units | 0 | 0 |
-| `jit_api` C: `switch` / `case` labels / `} else {` / deepest nesting | 0 / 0 / 15,656 / 79 | 44 / 1,352 / 15,073 / 25 |
-| `jit_x86_64_api` C: the same | 0 / 0 / 14,028 / 79 | 43 / 1,266 / 13,427 / 17 |
+| | 0.3.1 | 0.3.2, switch only | 0.3.2 |
+|---|---|---|---|
+| `jit_x86_64_api.clvr` | 25.78 s, 368–374 MB | 24.72 s, 358–369 MB | 3.02 s, 383–384 MB |
+| `jit_api.clvr` | 19.12 s, 317–331 MB | 21.28 s, 314–330 MB | 2.49 s, 338–342 MB |
+| `api.clvr` | 6.51 s, 266–267 MB | 5.94 s, 259–260 MB | 1.26 s, 269–286 MB |
+| `webgpu_wgsl_msl.clvr` | 2.64 s, 261–270 MB | 2.19 s, 262–267 MB | 1.00 s, 258–262 MB |
 
-Compile times are the ranges of two runs, alternating between the compilers. They are equal
-within the machine's noise. The harness built with `tools/build_jit_bin.sh` (`CLEVER_TV=strict`:
-every function passes the translation validator) was run on clever-wasm's
-`bench/bench_all.py` workloads. Figures are the minimum over 7 launches that alternate
-between the builds:
+These are wall-clock times on 18 cores, so they depend on how many are free. CPU time fell
+too: 38.4 → 17.5 s for `jit_x86_64_api`, 29.2 → 15.0 s for `jit_api`, 8.5 → 4.7 s for `api`
+and 3.7 → 3.2 s for `webgpu_wgsl_msl` (user time, one run each). Every unit has 0 trap sites (`clever checks`).
 
-| Workload | verified interpreter, 0.3.1 → 0.3.2 | JIT compile |
-|---|---|---|
-| fib | 35.07 → 35.10 ms (1.00×) | 98 → 116 µs |
-| sieve | 5.92 → 5.06 ms (1.17×) | 129 → 132 µs |
-| sha256 | 2.28 → 1.53 ms (1.49×) | 418 → 380 µs |
-| crc32 | 10.46 → 7.82 ms (1.34×) | 220 → 240 µs |
-| quicksort | 4.71 → 3.71 ms (1.27×) | 734 → 720 µs |
-| memscan | 0.85 → 0.70 ms (1.22×) | 231 → 236 µs |
-| bsearch | 6.03 → 5.04 ms (1.19×) | 237 → 238 µs |
+`switch` statements / `case` labels / `} else {` in the C:
 
-The interpreter's opcode dispatch (`vmRunFrames`, an `if`/`else if` ladder on the opcode)
-is now a set of C `switch`es. The JIT's machine code is byte-identical between the two
-builds (compared with `jit_bench --dump`), so its run time does not change.
+| | 0.3.1 | 0.3.2, switch only | 0.3.2 |
+|---|---|---|---|
+| `jit_x86_64_api` | 0 / 0 / 27,399 | 59 / 1,498 / 26,632 | 211 / 2,449 / 25,663 |
+| `jit_api` | 0 / 0 / 23,839 | 56 / 1,494 / 23,124 | 185 / 2,794 / 21,881 |
+| `api` | 0 / 0 / 4,414 | 42 / 1,292 / 3,748 | 43 / 1,297 / 3,743 |
+| `webgpu_wgsl_msl` | 0 / 0 / 2,647 | 16 / 245 / 2,490 | 37 / 494 / 2,318 |
+
+The verified interpreter (`api.clvr`, clang -O3) on the workloads of clever-wasm's
+`bench/bench_all.py`, minimum over 9 launches that alternate between the builds. Results and
+fuel are the same in all of them:
+
+| Workload | 0.3.1 | 0.3.2 | |
+|---|---|---|---|
+| fib | 28.85 ms | 26.06 ms | 1.11× |
+| sieve | 4.79 ms | 3.98 ms | 1.20× |
+| sha256 | 1.55 ms | 1.15 ms | 1.35× |
+| crc32 | 7.14 ms | 5.84 ms | 1.22× |
+| quicksort | 3.00 ms | 2.37 ms | 1.27× |
+| memscan | 0.58 ms | 0.46 ms | 1.26× |
+| bsearch | 3.98 ms | 3.28 ms | 1.21× |
+
+The gain is the `switch` itself: the interpreter's opcode dispatch (`vmRunFrames`, an
+`if`/`else if` ladder on the opcode) is a C `switch`. The later commits change its speed by
+no more than the noise (0.97× to 1.03×).

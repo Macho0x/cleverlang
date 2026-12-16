@@ -4645,14 +4645,20 @@ Who makes one:
 - Lower, for `when` on an enum with three branches or more (the tag load, then one switch on
   the tag; the keys of an arm are the discriminants of its variants; the last arm of an
   exhaustive `when` is the default, an absent one a `trap unreachable`).
-- `switchFold`, the optimizer's first pass (`Clever/Flow/SwitchFold.lean`, `--opt-off
-  switch` turns it off): a chain of four tests or more of one local against constants, as an
+- `switchFold` (`Clever/Flow/SwitchFold.lean`, `--opt-off switch` turns it off), run on every
+  function of the module before any function is optimized, so a ladder in a helper is
+  already a switch when the helper is inlined: a chain of four tests or more of one local against constants, as an
   integer `when` or an `if`/`else if` ladder makes it, at one width. A test is `x == c` or
   `c == x`, an unsigned comparison with a constant, and `||` / `&&` of tests; an interval of at
   most 256 values becomes that many keys (`op >= 0x10 && op <= 0x13 || op == 0xE0`), a wider
-  one ends the chain. It folds a test only when the locals the test computes are read nowhere
-  else in the function, so a condition used again later keeps its chain. The `outer := inner`
-  copy a value `when` leaves after each level is collapsed into one copy per arm.
+  one ends the chain. The constant may be computed from constants (`K.toU8()`, `(K +% 1)`).
+  It folds a test only when the locals the test computes are read nowhere else in the
+  function: the chain ends at a condition used again later, and the levels above it still
+  fold. The `outer := inner` copies a value `when` leaves after each level (one per component
+  of a tuple, at most 16) are collapsed into one set per arm. Proven
+  (`Clever/Flow/SwitchFoldProofs.lean`): the key set of a comparison, of an interval and of
+  `||` / `&&` is the condition's, against the normative arithmetic, and the switch's arms run
+  the code of the first test that holds. The walk over the chain's instructions is tested.
 
 Who reads one: the optimizer's facts give each arm the incoming facts and the scrutinee's
 value (one key) or the interval of its keys, the default only the incoming facts, and the
