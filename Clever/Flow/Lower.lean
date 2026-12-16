@@ -1179,22 +1179,24 @@ partial def cowS (look : CowLook) (acc : CowKill) : Core.Stmt → CowKill
   | .brk _ => acc
 end
 
-mutual
-/-- Does `s` contain a `return`? -/
-partial def cowRetS : Core.Stmt → Bool
+/-- Is `s` a `return`, or a loop with one in its body, outside any expression? -/
+partial def cowRetHere : Core.Stmt → Bool
   | .ret .. => true
-  | .let _ _ _ _ e | .letTuple _ _ e | .expr _ e => cowRetE e
-  | .assign _ _ v => cowRetE v
-  | .forRange _ _ _ lo hi b => cowRetE lo || cowRetE hi || b.any cowRetS
-  | .forChunks _ _ _ _ b => b.any cowRetS
-  | .while _ c m b => cowRetE c || m.any cowRetE || b.any cowRetS
-  | .brk _ => false
+  | .forRange _ _ _ _ _ b | .forChunks _ _ _ _ b | .while _ _ _ b => b.any cowRetHere
+  | _ => false
 
-partial def cowRetE (e : Core.Expr) : Bool :=
-  Core.foldExpr (fun b e => b || match e with
-    | .block _ ss _ => ss.any cowRetS
-    | _ => false) false e
-end
+/-- The visitor of `cowRetE`/`cowRetS`. The fold reaches the blocks inside a block by itself:
+looking further than the block's own statements here would walk every level twice, 2^depth
+steps for nested `if`s. -/
+def cowRetV (b : Bool) : Core.Expr → Bool
+  | .block _ ss _ => b || ss.any cowRetHere
+  | _ => b
+
+/-- Does `e` contain a `return`? -/
+def cowRetE (e : Core.Expr) : Bool := Core.foldExpr cowRetV false e
+
+/-- Does `s` contain a `return`? -/
+def cowRetS (s : Core.Stmt) : Bool := cowRetHere s || Core.foldStmt cowRetV false s
 
 /-- The `Buf` place a write to `p` makes unique (its outermost buffer with a chain). -/
 partial def cowWriteChain : Core.Place → Option CowKey
