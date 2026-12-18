@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.3.3] — 2026-12-19
+
+### Compiler & Soundness
+
+- **`&Buf<T>`, owned `Buf<T>`, `&Slice<T>`, `Array<T, N>`, and `Option<T>` host-boundary validation (#73, #80):** `Lower.hostChecks` and `checkHostValue` now exhaustively walk all `Core.Ty` constructors — including runtime-length `Buf<T>` and `Slice<T>` element loops (skipping empty buffers/slices without dereferencing data pointers) — validating enum tags, `Bool` bytes, and `value class` invariants (`C$ok`) at export boundaries before proven bounds-check elimination can rely on them. Plain buffers/slices (`Bytes`, `&Slice<U8>`, `&Slice<U32>`, freestanding hardware structs) incur zero overhead (`0` traps, `0` instructions).
+- **`while`-condition heap move soundness (#75, #80):** `Core.Moves` now tracks moves performed inside `while (cond)` conditions on the loop's false-exit path (`whileLoop`), rejecting post-loop uses of moved heap bindings that previously caused proven laws to fail at runtime and `--use-proofs` to violate `__builtin_assume`.
+- **Generic record & generic enum value-class boundary checks (#76, #80):** `Elab.hostValuePaths` resolves `RecordEnv.genericRecord?` fields (`Wrap<U8>`, `Wrap<U8, U8>`), and `Lower.checkHostValue` validates value-class fields inside generic/concrete enum payloads (`enum Wrap<T>`).
+- **`extern fun` boundary validation (#77, #80):** `tyHasEnum`, `tyHasMap`, and `tyHasValueReq` are exhaustive over `Core.Ty` (rejecting enums inside `Buf`/`Record` and value classes in `&mut` parameters of `extern fun`); `extern fun` calls returning or mutating `Bool` aggregates/`&mut Bool` (and widened scalar `Bool` returns on JS/Wasm) now validate `{0, 1}` on return (trap `boundary`).
+- **Per-parameter secrecy in Wasm `Bool` boundary checks (#78, #80):** `Flow.Func.secretParams` tracks secrecy per parameter so `Legalize.checkExportBools` only skips `Secret<Bool>` parameters on Wasm while still validating public `Bool` parameters of functions that also take another `Secret<T>` parameter.
+- **`String` UTF-8 host-boundary validation (#79, #81):** `Flow.Lower` uses pre-erasure `Func.hostSig` types to validate `Ty.str` via `strIsUtf8` (trap `boundary` on invalid UTF-8: `0xFF`, overlong encodings, UTF-16 surrogates, truncated sequences) across `String`, `&String`, `&mut String`, `Option<String>`/`Result<String, E>`, and `extern` `String` returns / `&mut String` out-parameters.
+- **Adversarial boundary test harness:** added `tools/fuzz_boundary.py` covering 20 hostile C (`-O0`, `-O2`, ASan+UBSan), JS, Wasm, and Wasm-direct boundary cases plus 7 compile-time rejection cases.
+
 ## [0.3.2] — 2026-12-18
 
 ### Compiler
