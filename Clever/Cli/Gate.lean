@@ -87,7 +87,7 @@ structure Opts where
   cache    : Option String := none
   stamp    : Bool := false
 
-def compilerVersion : String := "0.3.0"
+def compilerVersion : String := "0.3.2"
 
 /-- What every check needs. -/
 structure Env where

@@ -1,5 +1,5 @@
 name = "clever"
-version = "0.3.0"
+version = "0.3.2"
 defaultTargets = ["Clever", "clever"]
 
 [[lean_lib]]
