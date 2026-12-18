@@ -1,0 +1,14 @@
+// Codex review on PR #70 (issue #67): an instantiated generic record holding a heap field
+// (`Box<Bytes>`) is still represented as `Ty.adt` during elaboration. Moving it by value inside
+// a lambda must still classify the capture as owned heap and require a `once` function parameter.
+
+data Box<T>(val item: T)
+
+fun consume(b: Box<Bytes>): U64 = b.item.len
+
+fun run(f: () -> U64): U64 = f()
+
+export fun f(): U64 {
+  val b = Box(Bytes.zeros(4u64))
+  run { consume(b) }
+}

@@ -215,6 +215,29 @@ private def percentDecode (s : String) : String := Id.run do
     i := i + 1
   return (String.fromUTF8? bytes).getD s
 
+private def hexChar (n : Nat) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('A'.toNat + (n - 10))
+
+/-- RFC 3986 percent-encoding of a POSIX file path so round-trips with `percentDecode` preserve
+special characters such as `#`, `?`, `%`, spaces, and UTF-8 bytes. -/
+private def percentEncodePath (p : String) : String := Id.run do
+  let bytes := p.toUTF8
+  let mut out : Array Char := #[]
+  for i in [:bytes.size] do
+    let b := bytes.get! i
+    let c := b.toNat
+    let unreserved :=
+      (c ≥ 'A'.toNat && c ≤ 'Z'.toNat) || (c ≥ 'a'.toNat && c ≤ 'z'.toNat) ||
+      (c ≥ '0'.toNat && c ≤ '9'.toNat) || c == '-'.toNat || c == '.'.toNat ||
+      c == '_'.toNat || c == '~'.toNat || c == '/'.toNat
+    if unreserved then
+      out := out.push (Char.ofNat c)
+    else
+      out := out.push '%'
+      out := out.push (hexChar (c / 16))
+      out := out.push (hexChar (c % 16))
+  return String.ofList out.toList
+
 def pathOfUri (uri : String) : String :=
   let s :=
     if uri.startsWith "file://localhost/" then String.ofList (uri.toList.drop 16)
@@ -222,7 +245,7 @@ def pathOfUri (uri : String) : String :=
     else uri
   percentDecode s
 
-def uriOfPath (p : String) : String := "file://" ++ p.replace " " "%20"
+def uriOfPath (p : String) : String := "file://" ++ percentEncodePath p
 
 /-- The text the compiler sees for a document: the editor's text, or, for a file of a
 package build (SPEC-v3 §8.1), the combined source of its build with the editor's live buffer
