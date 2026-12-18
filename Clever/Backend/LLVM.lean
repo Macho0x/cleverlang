@@ -213,7 +213,7 @@ private def simple (c : Context) : Inst → M Unit
     let next ← fresh "bb"
     condBr c cond (← destLabel c l) next
     label next
-  | .ite .. | .block .. | .loop .. => throw "LLVM: expected simple instruction"
+  | .ite .. | .block .. | .loop .. | .switch .. => throw "LLVM: expected simple instruction"
 
 /-- Flatten structured control without conflating the exit of a block
 with the back edge of a loop. A musttail call terminates its own block. -/
@@ -251,6 +251,27 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
         assumeEdge c facts cond false
       else if endsInTrapOrRet e && !endsInTrapOrRet t && t.isEmpty then
         assumeEdge c facts cond true
+    | .switch cond w arms defBody =>
+      let sv ← value c cond
+      let defLbl ← fresh "swdef"
+      let done ← fresh "swdone"
+      let mut armLbls : List (List Nat × List Inst × String) := []
+      let mut cases : List String := []
+      for (ks, body) in arms do
+        let lbl ← fresh "sw"
+        armLbls := armLbls ++ [(ks, body, lbl)]
+        for k in ks do
+          cases := cases ++ [s!"    {w} {k}, label %{lbl}"]
+      emit s!"switch {w} {sv}, label %{defLbl} [\n{"\n".intercalate cases}\n  ]"
+      modify fun s => { s with closed := true }
+      for (_, body, lbl) in armLbls do
+        label lbl
+        instructions c body facts
+        jump done
+      label defLbl
+      instructions c defBody facts
+      jump done
+      label done
     | .bin d k w a b =>
       if let some x := flags.get? d then
         assign c d x
@@ -291,6 +312,7 @@ private partial def usesFma (xs : List Inst) : Bool := xs.any fun
   | .prim _ (.float p) _ => (p.exact matches .fma _)
   | .block _ b | .loop _ b => usesFma b
   | .ite _ t e => usesFma t || usesFma e
+  | .switch _ _ arms d => arms.any (fun (_, b) => usesFma b) || usesFma d
   | _ => false
 
 private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
@@ -345,19 +367,20 @@ private partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
   | .par n .. => [n]
   | .block _ b | .loop _ b => callbacks b
   | .ite _ t e => callbacks t ++ callbacks e
+  | .switch _ _ arms d => (arms.flatMap fun (_, b) => callbacks b) ++ callbacks d
   | _ => []
 
 private def conventions (m : Flow.Module) (arm system : Bool) :
     Std.HashMap String String × Std.HashSet String := Id.run do
   let cb := Std.HashSet.ofList ("clv$dispatch" :: m.funcs.flatMap (callbacks ·.body))
   let abi (f : Func) := f.export_.isSome || cb.contains f.name
-  let preserve := !m.funcs.any (fun f => f.musttail && abi f)
+  let preserve := !m.funcs.any (fun f => (f.musttail || f.preserveNone) && abi f)
   let mut cc := {}
   let mut cold := {}
   for f in m.funcs do
     let slow := f.cold || (system && ["die", "mapPages", "unmap"].contains f.name)
     if slow then cold := Std.HashSet.insert cold f.name
-    let conv := if abi f then "" else if f.musttail then (if preserve then "cc 21 " else "")
+    let conv := if abi f then "" else if f.musttail || f.preserveNone then (if preserve then "cc 21 " else "")
       else if slow then coldCC arm else "fastcc "
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)

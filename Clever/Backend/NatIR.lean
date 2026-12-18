@@ -364,6 +364,25 @@ partial def body (is : List Inst) : Emit Unit := do
       start b
       body e
       start j
+    | .switch c w arms defBody =>
+      let sv ← operand c
+      let j ← blockId
+      for (ks, armBody) in arms do
+        let armBlk ← blockId
+        for k in ks do
+          let nxt ← blockId
+          let cmp ← valOf s!"icmp i1 eq {sv}, {← constOf k (toString w)}"
+          term s!"cbr {cmp}, b{armBlk}, b{nxt}"
+          start nxt
+        let skipBlk ← blockId
+        term s!"br b{skipBlk}"
+        start armBlk
+        body armBody
+        term s!"br b{j}"
+        start skipBlk
+      body defBody
+      term s!"br b{j}"
+      start j
     | .br l => term s!"br b{← label l}"
     | .brIf c l =>
       let b ← blockId

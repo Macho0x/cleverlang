@@ -2974,13 +2974,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if allInsts.any (· matches .assume ..) then assumePrelude freestanding ++ [""] else []) ++
     (if !wasm && m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
       musttailPrelude ++ [""] else []) ++
-<<<<<<< HEAD
     (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
       musttailCCPrelude ++ [""] else []) ++
-||||||| parent of ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
-=======
     (if !wasm && m.funcs.any (·.preserveNone) then preserveNonePrelude ++ [""] else []) ++
->>>>>>> ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
       zeroizePrelude wasm (freestanding || linuxBare) (measured := !scrubMeasured.isEmpty) ++ [""]) ++
@@ -3123,14 +3119,8 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   if host.trapReturn || host.heapHost then throw "split units: not with --trap=return or --heap=host"
   if host.debugFile.isSome then throw "split units: not with -g"
   if m.target != some .c then throw "C backend: module not legalized for target c"
-<<<<<<< HEAD
-  let m := dropUnreachable m
-  let (m, hwPlan) := if freestanding then (m, {}) else hwDispatch m
-||||||| parent of ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
-  let m := dropUnreachable m
-=======
   let m := keepPreserveNone false (dropUnreachable m)
->>>>>>> ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
+  let (m, hwPlan) := if freestanding then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !freestanding)
   let guarded := stackGuarded m
   if freestanding && !(CallGraph.recursive m).isEmpty then
