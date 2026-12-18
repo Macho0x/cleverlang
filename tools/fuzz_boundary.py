@@ -100,6 +100,10 @@ export fun checkPublicBoolWithSecret(x: Bool, y: Secret<U32>): Secret<U32> = if 
 
 export fun checkBufFlagSlot(b: &Buf<FlagSlot>): U32 =
   if (b.len == 0u64) { 0u32 } else if (b[0].flag) { pick(b[0].slot) } else { 1u32 }
+
+export fun checkOwnStr(s: String): U64 = s.utf8.len
+export fun checkRefStr(s: &String): U64 = s.utf8.len
+export fun checkMutStr(s: &mut String): U64 = s.utf8.len
 """
 
 C_HARNESS = r"""
@@ -163,6 +167,29 @@ static void t_gen_enum_bad(void) {
   struct { uint8_t tag; uint8_t pad[3]; uint32_t slot; } w = {0, {0, 0, 0}, 4};
   (void)checkGenEnum((const uint8_t *)&w);
 }
+static uint8_t *mk_raw_bytes(const uint8_t *src, size_t n) {
+  uint8_t *h = clv_bytes_new((uint64_t)n);
+  if (n > 0) memcpy(clv_bytes_data(h), src, n);
+  return h;
+}
+static void t_own_str_ff(void) {
+  uint8_t bad[1] = {0xFF};
+  (void)checkOwnStr(mk_raw_bytes(bad, 1));
+}
+static void t_ref_str_overlong(void) {
+  uint8_t bad[2] = {0xC0, 0x80};
+  uint8_t *h = mk_raw_bytes(bad, 2);
+  (void)checkRefStr(&h);
+}
+static void t_ref_str_surrogate(void) {
+  uint8_t bad[3] = {0xED, 0xA0, 0x80};
+  uint8_t *h = mk_raw_bytes(bad, 3);
+  (void)checkRefStr(&h);
+}
+static void t_own_str_truncated(void) {
+  uint8_t bad[2] = {0xE2, 0x82};
+  (void)checkOwnStr(mk_raw_bytes(bad, 2));
+}
 int main(void) {
   /* Valid inputs + empty slices/bufs */
   void *be = mkU8Buf(2);
@@ -187,6 +214,12 @@ int main(void) {
   if (checkOptSlot((const uint8_t *)&none_o) != 0) return 15;
   struct { uint8_t tag; uint8_t pad[3]; uint32_t v; } some_o = {1, {0, 0, 0}, 3};
   if (checkOptSlot((const uint8_t *)&some_o) != 40) return 16;
+  /* Valid UTF-8 strings (empty, ASCII, 4-byte emoji) */
+  if (checkOwnStr(mk_raw_bytes(NULL, 0)) != 0) return 17;
+  uint8_t utf8_ok[9] = {'h','i',' ',0xF0,0x9F,0x9A,0x80,'!','!'};
+  uint8_t *hs = mk_raw_bytes(utf8_ok, 9);
+  if (checkRefStr(&hs) != 9) return 18;
+  if (checkOwnStr(hs) != 9) return 19;
 
   /* Hostile inputs MUST trap */
   int ok = 1;
@@ -206,8 +239,12 @@ int main(void) {
   ok &= expect_trap(t_opt_slot_bad_tag, "opt_slot(tag=5)");
   ok &= expect_trap(t_gen_wrap_bad, "gen_wrap(4)");
   ok &= expect_trap(t_gen_enum_bad, "gen_enum(K(4))");
+  ok &= expect_trap(t_own_str_ff, "own_str(0xFF)");
+  ok &= expect_trap(t_ref_str_overlong, "ref_str(overlong C0 80)");
+  ok &= expect_trap(t_ref_str_surrogate, "ref_str(surrogate ED A0 80)");
+  ok &= expect_trap(t_own_str_truncated, "own_str(truncated E2 82)");
   if (!ok) return 100;
-  printf("ok: all 16 hostile C boundary checks trapped cleanly\n");
+  printf("ok: all 20 hostile C boundary checks trapped cleanly\n");
   return 0;
 }
 """
@@ -280,6 +317,17 @@ function runChecks(m, memBuf, alloc, label, isWasm) {
   const hugeBufS = m.mkU32Buf(100000000);
   const cellH = writeU32s([Number(hugeBufS), 0]);
   expectTrap(`${label}: &Buf<Slot>(1e8)`, () => m.checkRefBufSlot(cellH));
+
+  // Hostile UTF-8 String (0xFF) vs valid UTF-8 ("A")
+  const u64 = (v) => Array.isArray(v) ? v[0] : Number(v);
+  const okStr = m.mkU8Buf(65);
+  const cellOkStr = writeU32s([Number(okStr), 0]);
+  if (u64(m.checkRefStr(cellOkStr)) !== 1) throw new Error(`${label}: valid &String`);
+  if (u64(m.checkOwnStr(okStr)) !== 1) throw new Error(`${label}: valid String`);
+  const badStr = m.mkU8Buf(0xFF);
+  const cellBadStr = writeU32s([Number(badStr), 0]);
+  expectTrap(`${label}: &String(0xFF)`, () => m.checkRefStr(cellBadStr));
+  expectTrap(`${label}: String(0xFF)`, () => m.checkOwnStr(badStr));
 
   console.log(`ok: ${label} hostile boundary checks trapped cleanly`);
 }
