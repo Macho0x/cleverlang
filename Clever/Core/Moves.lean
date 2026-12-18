@@ -121,6 +121,55 @@ partial def movesRecv (env : Ty → Bool) (r : String) : Expr → Bool
   | e => movesE env r e
 end
 
+mutual
+/-- Does evaluating `e` move variable `r` by value (as `.var t r .own`, excluding `share()`
+and excluding in-place scalar field or `when`-scrutinee reads)? Used to validate lambda and
+`spawn` captures so a heap variable cannot be moved out of a `&mut` or `&` capture. -/
+partial def movedByVal (env : Ty → Bool) (r : String) : Expr → Bool
+  | .var t n .own => env t && n == r
+  | .sliceOp _ _ _ ps as _ => ps.any (movedByValP env r) || as.any (movedByVal env r)
+  | .field ft a .. | .variantField ft a .. =>
+    if env ft then movedByVal env r a else movedByValRecv env r a
+  | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => movedByVal env r a
+  | .binary _ _ _ a b | .index _ _ a b _ => movedByVal env r a || movedByVal env r b
+  | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as =>
+    as.any (movedByVal env r)
+  | .call _ _ _ args => args.any fun
+    | .val e | .refTemp e => movedByVal env r e
+    | .ref p | .refMut p => movedByValP env r p
+  | .ite _ c a b => movedByVal env r c || movedByVal env r a || movedByVal env r b
+  | .block _ ss res => ss.any (movedByValS env r) || movedByVal env r res
+  | .ofPlace _ p => movedByValP env r p
+  | .construct _ _ as => as.any (movedByVal env r)
+  | .cases _ sc arms d =>
+    movedByValRecv env r sc || arms.any (movedByVal env r ·.body) || d.any (movedByVal env r)
+  | .lit .. | .boolLit .. | .unit _ | .var _ _ .ref | .var _ _ .refMut
+  | .const .. | .unreachable _ | .unwrapFail .. => false
+
+partial def movedByValP (env : Ty → Bool) (r : String) : Place → Bool
+  | .var .. | .const .. => false
+  | .index _ _ b i _ => movedByValP env r b || movedByVal env r i
+  | .field _ b .. | .variantField _ b _ _ => movedByValP env r b
+  | .sub _ _ b o n _ | .records _ _ b o n _ =>
+    movedByValP env r b || movedByVal env r o || movedByVal env r n
+
+partial def movedByValS (env : Ty → Bool) (r : String) : Stmt → Bool
+  | .let _ _ _ _ e | .letTuple _ _ e | .ret _ e | .expr _ e => movedByVal env r e
+  | .assign _ p v => movedByValP env r p || movedByVal env r v
+  | .forRange _ _ _ lo hi body =>
+    movedByVal env r lo || movedByVal env r hi || body.any (movedByValS env r)
+  | .forChunks _ _ _ srcs body =>
+    srcs.any (fun s => movedByValP env r s.src) || body.any (movedByValS env r)
+  | .while _ c m body =>
+    movedByVal env r c || m.any (movedByVal env r) || body.any (movedByValS env r)
+  | .brk _ => false
+
+partial def movedByValRecv (env : Ty → Bool) (r : String) : Expr → Bool
+  | .var .. => false
+  | .field _ a .. | .variantField _ a _ _ => movedByValRecv env r a
+  | e => movedByVal env r e
+end
+
 /-- Writes, moves or shares `r` (anything that may change or free its block). -/
 def touchesE (env : Ty → Bool) (r : String) (e : Expr) : Bool :=
   Ownership.writesE r e || movesE env r e

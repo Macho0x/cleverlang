@@ -1,0 +1,20 @@
+// Moving an outer mutable heap variable out of a &mut spawn capture must be rejected
+// (same root cause as issue #67 in lambda captures).
+fun mkBytes(byte: U8): Bytes {
+  var b = Bytes()
+  b.push(byte)
+  b
+}
+
+export suspend fun leakViaSpawnRefMutMove(): Bytes {
+  var out = Bytes()
+  var buf = mkBytes(65u8)
+  scope {
+    val t = spawn {
+      buf = mkBytes(66u8)
+      out = buf
+    }
+    t.await()
+  }
+  out
+}
