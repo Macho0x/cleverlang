@@ -59,6 +59,8 @@ extern fun sysabi_darwin___error(): RawPtr
 extern fun sysabi_darwin__exit(code: U64)
 extern fun sysabi_darwin_mmap(p: U64, n: U64, prot: U64, flags: U64, fd: U64, off: U64): U64
 extern fun sysabi_darwin_munmap(p: U64, n: U64): U32
+extern fun sysabi_darwin_pthread_jit_write_protect_np(enabled: U32)
+extern fun sysabi_darwin_sys_icache_invalidate(start: RawPtr, len: U64)
 extern fun sysabi_darwin_clock_gettime(which: U64, ts: U64): U32
 extern fun sysabi_darwin_arc4random_buf(dst: U64, n: U64)
 extern fun sysabi_darwin_os_sync_wait_on_address_with_timeout(p: U64, v: U64, size: U64, flags: U64, clock: U64, ns: U64): U32
@@ -199,5 +201,17 @@ unsafe partial fun sysio_thread(t: RawPtr): RawPtr {
   ptr(0)
 }
 
+unsafe fun jitPageSize(): U64 = 16384u64
+unsafe fun jitAllocCopy(src: RawPtr, len: U64, mapped: U64): U64 {
+  val p = sysabi_darwin_mmap(0, mapped, 7, 0x1802, sysFail, 0)
+  if (p == sysFail) { return 0 }
+  sysabi_darwin_pthread_jit_write_protect_np(0u32)
+  sysio_memcpy(ptr(p), src, len)
+  sysabi_darwin_pthread_jit_write_protect_np(1u32)
+  sysabi_darwin_sys_icache_invalidate(ptr(p), len)
+  p
+}
+
 // Clang can lower zero initializers to bzero even in a freestanding TU.
 unsafe fun sysio_bzero(p: RawPtr, n: U64) { sysio_memset(p, 0, n) }
+

@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 15). -/
+Keep in sync with the embedded files (include_str revision 16). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -97,6 +97,7 @@ def linuxSources : List (String × String) := [
   ("mem.clvr", include_str "../../lib/std/src/sys/cleverlibc/mem.clvr"),
   ("threads.clvr", include_str "../../lib/std/src/sys/cleverlibc/threads.clvr"),
   ("io.clvr", include_str "../../lib/std/src/sys/cleverlibc/io.clvr"),
+  ("jit.clvr", include_str "../../lib/std/src/sys/cleverlibc/jit.clvr"),
   ("fs.clvr", include_str "../../lib/std/src/sys/cleverlibc/fs.clvr"),
   ("mapping.clvr", include_str "../../lib/std/src/sys/cleverlibc/mapping.clvr"),
   ("scan.clvr", include_str "../../lib/std/src/sys/cleverlibc/scan.clvr"),
@@ -222,6 +223,32 @@ static inline void sysabi_invoke(uint64_t fn,uint64_t ctx,uint64_t lo,uint64_t h
 static inline uint64_t sysabi_dispatch(uint64_t cb,uint64_t fn,uint8_t *frame,uint8_t *s) {
   return ((uint64_t(*)(uint64_t,uint8_t *,uint8_t *))cb)(fn,frame,s);
 }
+static inline uint64_t sysabi_jit_call4(uint64_t fn,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3) {
+  return ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t))fn)(a0,a1,a2,a3);
+}
+static inline uint64_t sysabi_jit_call_mem(uint64_t fn,uint8_t *mem,uint64_t len,uint64_t a0,uint64_t a1) {
+  return ((uint64_t(*)(uint8_t *,uint64_t,uint64_t,uint64_t))fn)(mem,len,a0,a1);
+}
+static inline void sysabi_clear_cache(uint8_t *p,uint64_t n) {
+#if !defined(__APPLE__) && defined(__aarch64__)
+  if (n) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint64_t dstep = 4ull << ((ctr >> 16) & 15u);
+    uint64_t istep = 4ull << (ctr & 15u);
+    uintptr_t start = (uintptr_t)p, end = start + (uintptr_t)n;
+    for (uintptr_t a = start & ~(uintptr_t)(dstep - 1u); a < end; a += dstep)
+      __asm__ volatile("dc cvau, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uintptr_t a = start & ~(uintptr_t)(istep - 1u); a < end; a += istep)
+      __asm__ volatile("ic ivau, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb ish\n isb" ::: "memory");
+  }
+#else
+  (void)p; (void)n;
+#endif
+}
+
 #define __builtin_sqrt(x) clv_f64(sysio_sqrt(clv_b64(x)))
 #define clv_tasks_lock sysio_taskLock
 #define clv_tasks_unlock sysio_taskUnlock

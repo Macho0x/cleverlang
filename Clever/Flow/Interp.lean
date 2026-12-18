@@ -1796,6 +1796,23 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   -- the interpreter's output and input are not terminals (the model's `OutLog.term`, `InPos.raw`)
   | "clever_io_term", [.ptr _] => some (pure (.returned [.bv .w64 0], M))
   | "clever_io_raw", [.ptr _, .bv _ _] => some (pure (.returned [.bv .w64 fsFail], M))
+  | "clever_jit_alloc", [.ptr j, .ptr _, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [.bv .w64 0], M)
+  | "clever_jit_call4", [.ptr j, .bv _ _, .bv _ _, .bv _ _, .bv _ _, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [.bv .w64 0], M)
+  | "clever_jit_call_mem", [.ptr j, .bv _ _, .ptr _, .bv _ _, .bv _ _, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [.bv .w64 0], M)
+  | "clever_jit_free", [.ptr j, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [.bv .w64 fsFail], M)
+
   | "ioCpuCount", [] => some (pure (.returned [.bv .w64 (max 1 w.cpus)], M))
   | "ioArgCount", [] => some (pure (.returned [.bv .w64 w.args.size], M))
   | "ioArgLen", [.bv _ i] => some (pure (.returned [.bv .w64 ((w.args[i]?).map (·.size) |>.getD 0)], M))

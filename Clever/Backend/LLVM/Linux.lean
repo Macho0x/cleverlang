@@ -97,6 +97,41 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   | "sysabi_dispatch" =>
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, ptr {args[2]!}, ptr {args[3]!})"
+  | "sysabi_jit_call4" =>
+    let fn ← cast "inttoptr" "i64" "ptr" args[0]!
+    bindVal s!"call i64 {fn}(i64 {args[1]!}, i64 {args[2]!}, i64 {args[3]!}, i64 {args[4]!})"
+  | "sysabi_jit_call_mem" =>
+    let fn ← cast "inttoptr" "i64" "ptr" args[0]!
+    bindVal s!"call i64 {fn}(ptr {args[1]!}, i64 {args[2]!}, i64 {args[3]!}, i64 {args[4]!})"
+  | "sysabi_clear_cache" =>
+    if c.arm && !c.darwin then
+      let asm :=
+        "cbz $1, 3f\\0A" ++
+        "mrs x9, ctr_el0\\0A" ++
+        "ubfx x10, x9, #16, #4\\0A" ++
+        "mov x11, #4\\0A" ++
+        "lsl x10, x11, x10\\0A" ++
+        "sub x12, x10, #1\\0A" ++
+        "add x13, $0, $1\\0A" ++
+        "bic x12, $0, x12\\0A" ++
+        "1: dc cvau, x12\\0A" ++
+        "add x12, x12, x10\\0A" ++
+        "cmp x12, x13\\0A" ++
+        "b.lo 1b\\0A" ++
+        "dsb ish\\0A" ++
+        "and x10, x9, #15\\0A" ++
+        "lsl x10, x11, x10\\0A" ++
+        "sub x12, x10, #1\\0A" ++
+        "bic x12, $0, x12\\0A" ++
+        "2: ic ivau, x12\\0A" ++
+        "add x12, x12, x10\\0A" ++
+        "cmp x12, x13\\0A" ++
+        "b.lo 2b\\0A" ++
+        "dsb ish\\0A" ++
+        "isb\\0A" ++
+        "3:"
+      emit s!"call void asm sideeffect \"{asm}\", \"r,r,~\{x9},~\{x10},~\{x11},~\{x12},~\{x13},~\{cc},~\{memory}\"(ptr {args[0]!}, i64 {args[1]!})"
+    return ""
   | _ =>
     let op := (name.drop 7).toString
     let narrow := op.endsWith "32"
@@ -151,14 +186,15 @@ def stackCheck (c : Context) : M Unit := do
 
 /-- Precomputed byte images for the initial Io and capability records. -/
 def entry (arm darwin : Bool) (args : List (Array UInt8)) (results : List VTy)
-    (sandbox : Option (Bool × Bool)) : M Unit := do
+    (sandbox : Option (Bool × Bool × Bool)) : M Unit := do
   line (if darwin then Darwin.entry else start arm)
   for (bs, i) in args.zipIdx do
     line s!"@cap{i} = internal global [{bs.size} x i8] {byteString bs}, align 16"
   line "define internal i64 @sysabi_main() {"
-  if let some (fs, net) := sandbox then
+  if let some (fs, net, jit) := sandbox then
     if darwin then throw "cleverlibc --sandbox requires Linux Landlock"
-    emit s!"call void @sysio_sandbox(i64 {if fs then 1 else 0}, i64 {if net then 1 else 0})"
+    emit s!"call void @sysio_sandbox(i64 {if fs then 1 else 0}, i64 {if net then 1 else 0}, i64 {if jit then 1 else 0})"
+
   let actual := ", ".intercalate (args.zipIdx.map fun (_, i) => s!"ptr @cap{i}")
   let call := s!"call {resultTy results} @clever_main({actual})"
   match results with

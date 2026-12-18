@@ -6,6 +6,7 @@
 @sys_global Atomic<U64> 768 sysabi_pool
 @sys_global Atomic<U32> 8 sysabi_once
 @sys_global Atomic<U64> 65536 sysabi_handles
+@sys_global Atomic<U64> 65536 sysabi_jit
 @sys_tls 262144 sysabi_tls
 @entry("_start") sysio_boot
 
@@ -80,3 +81,7 @@ unsafe fun die(code: U64) { k3(nr(94, 231), code, 0, 0) }
 unsafe fun sysabi_present(p: RawPtr): Bool = addr(p) != 0
 unsafe fun failed(x: U64): Bool = x >= 0xfffffffffffff001u64
 extern fun sysabi_dispatch(cb: U64, fn: U64, frame: RawPtr, state: RawPtr): U64
+extern fun sysabi_jit_call4(fn: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64
+extern fun sysabi_jit_call_mem(fn: U64, mem: RawPtr, len: U64, a0: U64, a1: U64): U64
+extern fun sysabi_clear_cache(p: RawPtr, n: U64)
+

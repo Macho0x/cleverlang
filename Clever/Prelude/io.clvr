@@ -846,11 +846,59 @@ fun Args.env(&this, name: &Bytes): Bytes? {
 }
 // (as a String: `io.env("NAME")` of lib/std/io.clvr)
 
+// ---- JIT executable memory --------------------------------------------------------------
+
+// The world's JIT oracle: the `n`-th answer of stream `stream`, and byte `k` written to
+// linear memory by `callMem`.
+pure extern fun ioJitAnswer(stream: U64, n: U64): U64
+pure extern fun ioJitByte(stream: U64, n: U64, k: U64): U64
+
+data JitAt(val stream: U64, val ops: U64)
+
+fun JitAt.answer(&mut this): U64 {
+  val r = ioJitAnswer(this.stream, this.ops)
+  this = JitAt(this.stream, this.ops + 1)
+  r
+}
+fun JitAt.allocExec(&mut this, code: &Bytes): U64 = this.answer()
+fun JitAt.call4(&mut this, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 = this.answer()
+fun JitAt.callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 {
+  val r = ioJitAnswer(this.stream, this.ops)
+  for (k in 0u64 until mem.len) {
+    mem[k] = ioJitByte(this.stream, this.ops, k).truncU8()
+  }
+  this = JitAt(this.stream, this.ops + 1)
+  r
+}
+fun JitAt.freeExec(&mut this, h: U64): U64 = this.answer()
+
+// Executable JIT memory backed by an internal generational handle table (prevents UAF).
+@world
+cap class Jit models JitAt {
+  // Allocate page-aligned executable JIT memory (MAP_JIT RWX on macOS ARM64, RW->RX on Linux),
+  // copy `code`, flush icache, and return opaque handle `h > 0` (or 0 on failure).
+  extern fun allocExec(&mut this, code: &Bytes): U64 = "clever_jit_alloc"
+  // Validate handle `h` and invoke `((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t))ptr)(a0, a1, a2, a3)`.
+  // Returns 0 if `h` is invalid or freed.
+  extern fun call4(&mut this, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 = "clever_jit_call4"
+  // Validate handle `h` and invoke `((uint64_t(*)(uint8_t*,uint64_t,uint64_t,uint64_t))ptr)(mem.data, mem.len, a0, a1)`
+  // directly on `mem` with zero copies. Returns 0 if `h` is invalid or freed.
+  extern fun callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 = "clever_jit_call_mem"
+  // Unmap and invalidate handle `h` (0 on success, `fsFail` on invalid/already-freed handle).
+  extern fun freeExec(&mut this, h: U64): U64 = "clever_jit_free"
+
+  // Two independent JIT capabilities for concurrent users (attenuation: consumes this one).
+  fun split(this): (Jit, Jit) =
+    (Jit(2u64 *% this.stream +% 1u64, 0), Jit(2u64 *% this.stream +% 2u64, 0))
+}
+
 // ---- the root ---------------------------------------------------------------------------
 
-// what `main` receives
+// what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` via `main(io: Io, jit: Jit)`)
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
+
+
 
 // Decode a borrowed entry from Fs.scanReadNames. Only offsets escape the borrow.
 // Pass the byte count without flags as end. Darwin stores an aligned record length

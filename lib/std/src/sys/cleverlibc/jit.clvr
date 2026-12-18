@@ -1,0 +1,119 @@
+// Handle table for executable JIT code blocks in sysabi_jit (2048 * 32 = 65536 bytes).
+// Slot 0: [lock, next_gen, 0, 0]. Slots 1..2047: [state, ptr, size, 0].
+// state = (gen << 32) | ALIVE (bit 31) | active_calls (bits 0..30); 0 = free.
+const jitSlots: U64 = 2048u64
+const jitAlive: U64 = 0x80000000u64
+const jitUses: U64 = 0x7fffffffu64
+const jitMaxCode: U64 = 0x10000000u64
+
+unsafe fun jitSlot(i: U64): RawPtr = offset(sysabi_jit(), i *% 32)
+
+unsafe partial fun jitAcquire(h: U64): U64 {
+  val slot = h & 0xffffffffu64
+  val gen = h >> 32
+  if (slot == 0 || slot >= jitSlots || gen == 0 || gen > 0x7fffffffu64) { return 0 }
+  val s = jitSlot(slot)
+  while (true) {
+    val st = sysabi_load(s, acquire)
+    if ((st >> 32) != gen || (st & jitAlive) == 0) { return 0 }
+    if ((st & jitUses) >= jitUses) { return 0 }
+    if (sysabi_cas(s, st, st +% 1, acqRel)) { return wordAt(s, 8) }
+  }
+  0
+}
+
+unsafe fun jitRelease(h: U64) {
+  val s = jitSlot(h & 0xffffffffu64)
+  val prev = sysabi_fetchAdd(s, 0xffffffffffffffffu64, acqRel)
+  if ((prev & jitAlive) == 0 && (prev & jitUses) == 1) {
+    val p = wordAt(s, 8)
+    val sz = wordAt(s, 16)
+    putWord(s, 8, 0)
+    putWord(s, 16, 0)
+    sysabi_store(s, 0, release)
+    if (p != 0 && sz != 0) { unmap(ptr(p), sz) }
+  }
+}
+
+unsafe partial fun clever_jit_alloc(jit: RawPtr, code: RawPtr, len: U64): U64 {
+  advance(jit, 8, 1)
+  if (!sysabi_present(code) || len == 0 || len > jitMaxCode) { return 0 }
+  val pg = jitPageSize()
+  val mapped = (len +% pg -% 1) & ~(pg -% 1)
+  val p = jitAllocCopy(code, len, mapped)
+  if (p == 0) { return 0 }
+  val hdr = sysabi_jit()
+  sysio_lock(hdr)
+  var slot = 0u64
+  for (i in 1u64 until jitSlots) {
+    if (sysabi_load(jitSlot(i), acquire) == 0) {
+      slot = i
+      break
+    }
+  }
+  if (slot == 0) {
+    sysio_unlock(hdr)
+    unmap(ptr(p), mapped)
+    return 0
+  }
+  var gen = (wordAt(hdr, 8) +% 1) & 0x7fffffffu64
+  if (gen == 0) { gen = 1 }
+  putWord(hdr, 8, gen)
+  val s = jitSlot(slot)
+  putWord(s, 8, p)
+  putWord(s, 16, mapped)
+  sysabi_store(s, (gen << 32) | jitAlive, release)
+  sysio_unlock(hdr)
+  (gen << 32) | slot
+}
+
+unsafe partial fun clever_jit_call4(jit: RawPtr, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 {
+  advance(jit, 8, 1)
+  val fn = jitAcquire(h)
+  if (fn == 0) { return 0 }
+  val res = sysabi_jit_call4(fn, a0, a1, a2, a3)
+  jitRelease(h)
+  res
+}
+
+unsafe partial fun clever_jit_call_mem(jit: RawPtr, h: U64, mem: RawPtr, len: U64, a0: U64, a1: U64): U64 {
+  advance(jit, 8, 1)
+  val fn = jitAcquire(h)
+  if (fn == 0) { return 0 }
+  val res = sysabi_jit_call_mem(fn, mem, len, a0, a1)
+  jitRelease(h)
+  res
+}
+
+unsafe partial fun clever_jit_free(jit: RawPtr, h: U64): U64 {
+  advance(jit, 8, 1)
+  val slot = h & 0xffffffffu64
+  val gen = h >> 32
+  if (slot == 0 || slot >= jitSlots || gen == 0 || gen > 0x7fffffffu64) { return sysFail }
+  val hdr = sysabi_jit()
+  val s = jitSlot(slot)
+  sysio_lock(hdr)
+  while (true) {
+    val st = sysabi_load(s, acquire)
+    if ((st >> 32) != gen || (st & jitAlive) == 0) {
+      sysio_unlock(hdr)
+      return sysFail
+    }
+    val next = st & ~jitAlive
+    if (sysabi_cas(s, st, next, acqRel)) {
+      if ((next & jitUses) == 0) {
+        val p = wordAt(s, 8)
+        val sz = wordAt(s, 16)
+        putWord(s, 8, 0)
+        putWord(s, 16, 0)
+        sysabi_store(s, 0, release)
+        sysio_unlock(hdr)
+        if (p != 0 && sz != 0) { unmap(ptr(p), sz) }
+      } else {
+        sysio_unlock(hdr)
+      }
+      return 0
+    }
+  }
+  sysFail
+}

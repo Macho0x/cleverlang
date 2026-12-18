@@ -52,6 +52,9 @@
 #else
 #include <sys/event.h>
 #endif
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#endif
 
 /* clang lowers a checked 128-bit signed multiply (__builtin_mul_overflow on __int128) to a
    call of __muloti4, which compiler-rt has and libgcc, the default runtime library of clang
@@ -1018,3 +1021,173 @@ static uint64_t sysabi_recvFrom(uint64_t s, uint8_t *buf, uint64_t bn, uint8_t *
   }
   return (uint64_t)r;
 }
+
+/* ---- JIT executable memory ---------------------------------------------------------- */
+
+#define CLV_JIT_SLOTS 2048u
+#define CLV_JIT_ALIVE (1ull << 31)
+#define CLV_JIT_USES  0x7fffffffull
+#define CLV_JIT_MAX_CODE (256ull * 1024ull * 1024ull)
+
+typedef struct {
+  _Atomic uint64_t st;
+  void *ptr;
+  size_t size;
+} clv_jit_slot_t;
+
+static pthread_mutex_t clv_jit_mu = PTHREAD_MUTEX_INITIALIZER;
+static clv_jit_slot_t clv_jit_slots[CLV_JIT_SLOTS];
+static uint64_t clv_jit_gen = 0;
+
+static void clv_jit_advance(uint8_t *jit) {
+  if (!jit) return;
+  uint64_t ops;
+  memcpy(&ops, jit + 8, 8);
+  ops += 1;
+  memcpy(jit + 8, &ops, 8);
+}
+
+static size_t clv_jit_page_align(size_t n) {
+  long pg = sysconf(_SC_PAGESIZE);
+  size_t p = (pg > 0) ? (size_t)pg : 16384u;
+  if (p < 4096u) p = 4096u;
+  return (n + p - 1u) & ~(p - 1u);
+}
+
+static void *clv_jit_acquire(uint64_t h, size_t *out_slot) {
+  size_t slot = (size_t)(h & 0xffffffffu);
+  uint64_t gen = h >> 32;
+  if (slot == 0 || slot >= CLV_JIT_SLOTS || gen == 0 || gen > 0x7fffffffu) return NULL;
+  clv_jit_slot_t *s = &clv_jit_slots[slot];
+  uint64_t st = atomic_load_explicit(&s->st, memory_order_acquire);
+  for (;;) {
+    if ((st >> 32) != gen || (st & CLV_JIT_ALIVE) == 0) return NULL;
+    if ((st & CLV_JIT_USES) >= CLV_JIT_USES) return NULL;
+    if (atomic_compare_exchange_weak_explicit(&s->st, &st, st + 1u,
+                                              memory_order_acq_rel, memory_order_acquire)) {
+      *out_slot = slot;
+      return s->ptr;
+    }
+  }
+}
+
+static void clv_jit_release(size_t slot) {
+  clv_jit_slot_t *s = &clv_jit_slots[slot];
+  uint64_t prev = atomic_fetch_sub_explicit(&s->st, 1u, memory_order_acq_rel);
+  if ((prev & CLV_JIT_ALIVE) == 0 && (prev & CLV_JIT_USES) == 1u) {
+    void *p = s->ptr;
+    size_t sz = s->size;
+    s->ptr = NULL;
+    s->size = 0;
+    atomic_store_explicit(&s->st, 0u, memory_order_release);
+    if (p && sz) munmap(p, sz);
+  }
+}
+
+uint64_t clever_jit_alloc(uint8_t *jit, uint8_t *code, uint64_t len) {
+  clv_jit_advance(jit);
+  if (!code || len == 0 || len > CLV_JIT_MAX_CODE) return 0;
+  size_t mapped = clv_jit_page_align((size_t)len);
+#if defined(__APPLE__) && defined(__aarch64__)
+  void *p = mmap(NULL, mapped, PROT_READ | PROT_WRITE | PROT_EXEC,
+                 MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  pthread_jit_write_protect_np(0);
+  memcpy(p, code, (size_t)len);
+  pthread_jit_write_protect_np(1);
+  sys_icache_invalidate(p, (size_t)len);
+#else
+  void *p = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  memcpy(p, code, (size_t)len);
+  if (mprotect(p, mapped, PROT_READ | PROT_EXEC) != 0) {
+    munmap(p, mapped);
+    return 0;
+  }
+#if defined(__APPLE__)
+  sys_icache_invalidate(p, (size_t)len);
+#else
+  __builtin___clear_cache((char *)p, (char *)p + len);
+#endif
+#endif
+  pthread_mutex_lock(&clv_jit_mu);
+  size_t slot = 0;
+  for (size_t i = 1; i < CLV_JIT_SLOTS; i++) {
+    if (atomic_load_explicit(&clv_jit_slots[i].st, memory_order_acquire) == 0) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot == 0) {
+    pthread_mutex_unlock(&clv_jit_mu);
+    munmap(p, mapped);
+    return 0;
+  }
+  clv_jit_gen = (clv_jit_gen + 1u) & 0x7fffffffu;
+  if (clv_jit_gen == 0) clv_jit_gen = 1u;
+  uint64_t gen = clv_jit_gen;
+  clv_jit_slots[slot].ptr = p;
+  clv_jit_slots[slot].size = mapped;
+  atomic_store_explicit(&clv_jit_slots[slot].st, (gen << 32) | CLV_JIT_ALIVE, memory_order_release);
+  pthread_mutex_unlock(&clv_jit_mu);
+  return (gen << 32) | (uint64_t)slot;
+}
+
+uint64_t clever_jit_call4(uint8_t *jit, uint64_t h, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+  clv_jit_advance(jit);
+  size_t slot = 0;
+  void *p = clv_jit_acquire(h, &slot);
+  if (!p) return 0;
+  typedef uint64_t (*clv_jit_fn4_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+  clv_jit_fn4_t fn;
+  memcpy(&fn, &p, sizeof fn);
+  uint64_t res = fn(a0, a1, a2, a3);
+  clv_jit_release(slot);
+  return res;
+}
+
+uint64_t clever_jit_call_mem(uint8_t *jit, uint64_t h, uint8_t *mem, uint64_t len, uint64_t a0, uint64_t a1) {
+  clv_jit_advance(jit);
+  size_t slot = 0;
+  void *p = clv_jit_acquire(h, &slot);
+  if (!p) return 0;
+  typedef uint64_t (*clv_jit_fnmem_t)(uint8_t *, uint64_t, uint64_t, uint64_t);
+  clv_jit_fnmem_t fn;
+  memcpy(&fn, &p, sizeof fn);
+  uint64_t res = fn(mem, len, a0, a1);
+  clv_jit_release(slot);
+  return res;
+}
+
+uint64_t clever_jit_free(uint8_t *jit, uint64_t h) {
+  clv_jit_advance(jit);
+  size_t slot = (size_t)(h & 0xffffffffu);
+  uint64_t gen = h >> 32;
+  if (slot == 0 || slot >= CLV_JIT_SLOTS || gen == 0 || gen > 0x7fffffffu) return UINT64_MAX;
+  clv_jit_slot_t *s = &clv_jit_slots[slot];
+  pthread_mutex_lock(&clv_jit_mu);
+  uint64_t st = atomic_load_explicit(&s->st, memory_order_acquire);
+  for (;;) {
+    if ((st >> 32) != gen || (st & CLV_JIT_ALIVE) == 0) {
+      pthread_mutex_unlock(&clv_jit_mu);
+      return UINT64_MAX;
+    }
+    uint64_t next = st & ~CLV_JIT_ALIVE;
+    if (atomic_compare_exchange_weak_explicit(&s->st, &st, next,
+                                              memory_order_acq_rel, memory_order_acquire)) {
+      if ((next & CLV_JIT_USES) == 0) {
+        void *p = s->ptr;
+        size_t sz = s->size;
+        s->ptr = NULL;
+        s->size = 0;
+        atomic_store_explicit(&s->st, 0u, memory_order_release);
+        pthread_mutex_unlock(&clv_jit_mu);
+        if (p && sz) munmap(p, sz);
+      } else {
+        pthread_mutex_unlock(&clv_jit_mu);
+      }
+      return 0;
+    }
+  }
+}
+

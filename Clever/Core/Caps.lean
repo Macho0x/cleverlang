@@ -368,7 +368,8 @@ def checkPlatformNames (p : Program) : Except String Unit := do
       let sym := match p.caps.find? (fun (c, _) => f.name.startsWith (c ++ "$")) with
         | some (c, _) => hostSymbol c f
         | none => f.name
-      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_"].any (sym.startsWith ·) ||
+      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_"].any (sym.startsWith ·) ||
+
           ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then
         throw (f.pos.errorAt s!"private platform symbol `{sym}` is reserved for compiler-embedded I/O")
 

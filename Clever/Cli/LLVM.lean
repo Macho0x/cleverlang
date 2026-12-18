@@ -22,8 +22,9 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   let args ← Driver.initialCapabilities core
   let sandbox := if o.host.sandbox then
       let caps := Backend.Sandbox.capsOf m
-      some (caps.fs, caps.net)
+      some (caps.fs, caps.net, caps.jit)
     else none
+
   let rt : Runtime := {
     sandbox, single := !u.sharedHeap
     flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
