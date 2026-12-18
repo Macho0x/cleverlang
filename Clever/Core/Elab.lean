@@ -2664,6 +2664,29 @@ partial def shareOwned (p : Pos) (pl : Place) (inHeap : Bool := false) : ElabM E
   let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k) true
   pure (.record t rn fs)
 
+/-- Pure heap-type predicate usable during elaboration (before monomorphization): like
+`RecordEnv.isHeapTy`, and also resolves instantiated generic records (`Ty.adt`) via
+`RecordEnv.genericRecord?` without misclassifying scalar fields as heap values. -/
+private partial def isHeapTyElab (datas : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
+  if datas.isHeapTy t then true
+  else match t with
+    | .record n =>
+      if seen.contains n then false
+      else match datas.find? n with
+        | some d => !d.isEnum && d.fields.any fun f => isHeapTyElab datas f.ty (n :: seen)
+        | none => false
+    | .array e n => n > 0 && isHeapTyElab datas e seen
+    | .adt n _ =>
+      if seen.contains n then false
+      else match datas.genericRecord? t with
+        | some d => d.fields.any fun f => isHeapTyElab datas f.ty (n :: seen)
+        | none =>
+          match datas.enumDef? t with
+          | some d => d.variants.any fun v => v.fields.any fun f =>
+              f.boxed || isHeapTyElab datas f.ty (n :: seen)
+          | none => false
+    | _ => false
+
 /-- A heap value of any kind: a handle (`Buf`, `Bytes`, `String`, `Map`, `Set`), a heap
 record or a heap enum. -/
 partial def heapTyE (t : Ty) : ElabM Bool := do
@@ -4432,9 +4455,12 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | _ => acc) [] body
   if let some c := caps.find? (fun c => shared.contains c.name) then
     throwAt p s!"`{Tasks.display c.name}` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
+  let mut capHeaps : List (Tasks.Capture × Bool) := []
   for c in caps do
-    let cHeap ← heapTyE c.ty
-    if cHeap && c.mode != .own && Moves.movedByVal (fun _ => true) c.name body then
+    capHeaps := capHeaps ++ [(c, ← heapTyE c.ty)]
+  let isHeap := isHeapTyElab (← get).datas
+  for (c, cHeap) in capHeaps do
+    if cHeap && c.mode != .own && Moves.movedByVal isHeap c.name body then
       let x := Tasks.display c.name
       let how := if c.mode == .refMut then "a `&mut` capture" else "a borrowed capture"
       throwAt p s!"cannot move `{x}` out of {how} in this task"
@@ -5388,10 +5414,12 @@ partial def elabLambda (lp : Pos) (ps? : Option (List (Pos × String))) (body : 
   -- an owned heap value read as a value inside is moved into the lambda: captured by value,
   -- which makes the lambda `once` (§3.5); a capture that stays borrowed (`&mut` or `&`)
   -- cannot be moved out of (doing so would alias the outer slot and cause a double-free)
-  let mut moved : List String := []
+  let mut capHeaps : List (Tasks.Capture × Bool) := []
   for c in caps do
-    if (← heapTyE c.ty) && Moves.movedByVal (fun _ => true) c.name e then
-      moved := moved ++ [c.name]
+    capHeaps := capHeaps ++ [(c, ← heapTyE c.ty)]
+  let isHeap := isHeapTyElab (← get).datas
+  let moved := capHeaps.filterMap fun (c, cHeap) =>
+    if cHeap && Moves.movedByVal isHeap c.name e then some c.name else none
   let caps := caps.map fun c =>
     if moved.contains c.name && c.binder == .own && c.mode != .refMut then { c with mode := .own }
     else c

@@ -1,0 +1,27 @@
+// Codex review on PR #74: reading a scalar field of an owned/borrowed concrete or generic
+// heap record inside a reusable (non-`once`) lambda or `spawn` task must NOT be treated as a
+// move of the record.
+
+data Rec(val buf: Bytes, val count: U64)
+data Boxed<T>(val item: T, val count: U64)
+
+fun runTwice(f: () -> U64): U64 = f() + f()
+
+export fun f(): U64 {
+  val r = Rec(Bytes.zeros(3u64), 10u64)
+  val b = Boxed(Bytes.zeros(5u64), 20u64)
+  val a = runTwice { r.count }
+  val c = runTwice { b.count }
+  a + c + r.buf.len + b.item.len
+}
+
+export suspend fun g(): U64 {
+  val r = Rec(Bytes.zeros(3u64), 10u64)
+  val b = Boxed(Bytes.zeros(5u64), 20u64)
+  var t = 0u64
+  scope {
+    val h = spawn { r.count + b.count }
+    t = h.await()
+  }
+  t + r.buf.len + b.item.len
+}

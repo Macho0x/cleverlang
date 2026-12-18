@@ -480,7 +480,9 @@ def loadSourceText (file : String) (text : String)
   let path : FilePath := file
   let h ← match headerResult text with
     | .ok h => pure h
-    | .error e => throw (IO.userError e)
+    | .error e =>
+      refuseTextual path text
+      throw (IO.userError e)
   let textImportsStd := h.imports.any (·.path.head? == some "std")
   if h.pkg.isNone && h.imports.isEmpty then
     refuseTextual path text
