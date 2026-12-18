@@ -1438,39 +1438,87 @@ where
       | .switch _ _ as d => do as.forM (go fn ·.2); go fn d
       | _ => pure ()
 
+/-- Insert `{0, 1}` boundary checks after widened scalar `Bool` calls to `extern` imports. -/
+private partial def rwExtBools (boolImps : Std.HashSet String) (is : List Inst)
+    (n : LocalId) (ex : Array Local) (ss : Array Site) :
+    List Inst × LocalId × Array Local × Array Site :=
+  is.foldl (init := ([], n, ex, ss)) fun (acc, n, ex, ss) inst =>
+    match inst with
+    | .call .extern [r] callee _ =>
+      if boolImps.contains callee then
+        let badId := n
+        let n := n + 1
+        let ex := ex.push { id := badId, name := "bad_ext_bool", ty := .bv .w32 }
+        let siteId := ss.size
+        let ss := ss.push { reason := .boundary, text := s!"result of extern `{callee}`" }
+        let chk : List Inst := [
+          inst,
+          .bin badId .ugt .w32 (.local r) (.imm .w32 1),
+          .ite (.local badId) [.trap .boundary siteId] []
+        ]
+        (acc ++ chk, n, ex, ss)
+      else (acc ++ [inst], n, ex, ss)
+    | .ite c t e =>
+      let (t', n, ex, ss) := rwExtBools boolImps t n ex ss
+      let (e', n, ex, ss) := rwExtBools boolImps e n ex ss
+      (acc ++ [.ite c t' e'], n, ex, ss)
+    | .block lbl b =>
+      let (b', n, ex, ss) := rwExtBools boolImps b n ex ss
+      (acc ++ [.block lbl b'], n, ex, ss)
+    | .loop lbl b =>
+      let (b', n, ex, ss) := rwExtBools boolImps b n ex ss
+      (acc ++ [.loop lbl b'], n, ex, ss)
+    | .switch w sc arms dflt =>
+      let (arms', n, ex, ss) := arms.foldl (init := ([], n, ex, ss)) fun (aa, n, ex, ss) (k, b) =>
+        let (b', n, ex, ss) := rwExtBools boolImps b n ex ss
+        (aa ++ [(k, b')], n, ex, ss)
+      let (dflt', n, ex, ss) := rwExtBools boolImps dflt n ex ss
+      (acc ++ [.switch w sc arms' dflt'], n, ex, ss)
+    | other => (acc ++ [other], n, ex, ss)
+
 /-- Validate widened scalar `Bool` parameters (`bv 1` → `bv 32`) of exported functions at
-entry (SPEC-v3 §1.2, §1.5): any host value other than `0` or `1` traps `boundary`.
-When `skipSecret` is set (wasm targets), functions in `orig.secretFns` are skipped so
-constant-time `Secret<Bool>` exports keep zero secret-dependent branches (SPEC-v1 §9). -/
+entry and widened scalar `Bool` results of `extern` imports on return (SPEC-v3 §1.2, §1.5):
+any host value other than `0` or `1` traps `boundary`.
+When `skipSecret` is set (wasm targets), only parameters in `f.secretParams` are skipped so
+constant-time `Secret<Bool>` exports keep zero secret-dependent branches (SPEC-v1 §9) while
+public `Bool` parameters of functions that also take another `Secret` parameter are still
+validated (issue #78). -/
 def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Module := Id.run do
   let mut byName : Std.HashMap String (List (LocalId × String)) := {}
   for f in orig.funcs do
-    if f.export_.isSome && (!skipSecret || !orig.secretFns.contains f.name) then
+    if f.export_.isSome then
       let bps := f.params.filterMap fun id =>
-        match f.locals.find? (·.id == id) with
-        | some l => if l.ty == .bv .w1 then some (id, l.name) else none
-        | none => none
+        if skipSecret && f.secretParams.contains id then none
+        else match f.locals.find? (·.id == id) with
+          | some l => if l.ty == .bv .w1 then some (id, l.name) else none
+          | none => none
       if !bps.isEmpty then byName := byName.insert f.name bps
-  if byName.isEmpty then return leg
+  -- Extern imports that return a scalar `Bool` (`bv 1` → `bv 32`, issue #77)
+  let mut boolImps : Std.HashSet String := {}
+  for imp in orig.imports do
+    if imp.results == [.bv .w1] then boolImps := boolImps.insert imp.name
+  if byName.isEmpty && boolImps.isEmpty then return leg
   let mut sites := leg.sites
   let mut fs : Array Func := #[]
   for f in leg.funcs do
-    match byName[f.name]? with
-    | none => fs := fs.push f
-    | some bps =>
-      let mut next := f.nextLocalId
-      let mut extra : Array Local := #[]
-      let mut checks : Array Inst := #[]
-      for (pid, pname) in bps do
-        if f.params.contains pid then
-          let badId := next
-          next := next + 1
-          extra := extra.push { id := badId, name := "bad_bool", ty := .bv .w32 }
-          let siteId := sites.size
-          sites := sites.push { reason := .boundary, text := s!"parameter {pname} from the host" }
-          checks := checks.push (.bin badId .ugt .w32 (.local pid) (.imm .w32 1))
-          checks := checks.push (.ite (.local badId) [.trap .boundary siteId] [])
-      fs := fs.push { f with locals := f.locals ++ extra.toList, body := checks.toList ++ f.body }
+    let bps := byName[f.name]?.getD []
+    let mut next := f.nextLocalId
+    let mut extra : Array Local := #[]
+    let mut checks : Array Inst := #[]
+    for (pid, pname) in bps do
+      if f.params.contains pid then
+        let badId := next
+        next := next + 1
+        extra := extra.push { id := badId, name := "bad_bool", ty := .bv .w32 }
+        let siteId := sites.size
+        sites := sites.push { reason := .boundary, text := s!"parameter {pname} from the host" }
+        checks := checks.push (.bin badId .ugt .w32 (.local pid) (.imm .w32 1))
+        checks := checks.push (.ite (.local badId) [.trap .boundary siteId] [])
+    let (body', _, extra', sites') :=
+      if boolImps.isEmpty then (f.body, next, extra, sites)
+      else rwExtBools boolImps f.body next extra sites
+    sites := sites'
+    fs := fs.push { f with locals := f.locals ++ extra'.toList, body := checks.toList ++ body' }
   return { leg with funcs := fs.toList, sites }
 
 /-- Legalize for `Target.wasm`, but keep `mulhiU 64` (also inside 128-bit multiplies) as one

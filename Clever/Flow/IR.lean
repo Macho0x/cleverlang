@@ -424,6 +424,10 @@ structure Func where
   both write), borrows of a `Locked<A>` (a member call writes through `&`) and the pointers of
   the runtime helpers. The C printer declares them neither `restrict` nor `const`. -/
   aliased : List LocalId := []
+  /-- Parameters that carry secret data (used by `Legalize.checkExportBools` so only
+  `Secret<Bool>` parameters skip boundary branches on Wasm, not public `Bool` parameters
+  of functions that also take another `Secret` parameter; issue #78). -/
+  secretParams : List LocalId := []
   /-- `inline fun` (v1 §4.7): the optimized pipeline replaces every call by the body. -/
   inline_ : Bool := false
   /-- Never inlined: a backend calls this function by name (the lane body of a GPU warp
