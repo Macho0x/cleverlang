@@ -5423,7 +5423,7 @@ theorem replayI_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx
     simp only [Validate.replayI] at h
     obtain ⟨as', st1, hrepa, hrest⟩ := stateT_bind_ok h
     obtain ⟨d', st2, hrepd, hret⟩ := stateT_bind_ok hrest
-    simp only [pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at hret
+    simp only [pure, StateT.pure, StateT.run] at hret
     obtain ⟨rfl, rfl⟩ := hret
     have hSc : OpIn S c := by
       cases c with | imm _ _ => trivial | «local» id => exact hS id (by simp [Validate.readsOfI])
@@ -5828,14 +5828,14 @@ theorem replayA_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx
     (∀ l ∈ st'.locals.toList, l ∈ st.locals.toList ∨ st.usedLocals.contains l.id = false) ∧
     ArmsSim m D S as as'
   | [], as', st, st', S, h, hSul, hS, hUb => by
-    simp only [Validate.replayA, pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
+    simp only [Validate.replayA, pure, StateT.pure, StateT.run] at h
     obtain ⟨rfl, rfl⟩ := h
     exact ⟨rfl, fun _ hx => hx, fun _ hl => hl, fun _ hl => Or.inl hl, trivial⟩
   | (k, b) :: rest, as', st, st', S, h, hSul, hS, hUb => by
     simp only [Validate.replayA] at h
     obtain ⟨b', st1, hrepb, hrest⟩ := stateT_bind_ok h
     obtain ⟨r', st2, hrepr, hret⟩ := stateT_bind_ok hrest
-    simp only [pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at hret
+    simp only [pure, StateT.pure, StateT.run] at hret
     obtain ⟨rfl, rfl⟩ := hret
     have hSb : ∀ x ∈ Validate.readsOf b ++ Validate.writesOf b, S x := fun x hx => by
       apply hS x; simp only [Validate.readsOfArms, Validate.writesOfArms, List.mem_append] at hx ⊢

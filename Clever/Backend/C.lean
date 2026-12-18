@@ -2882,16 +2882,17 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let tasksPar := !wasm && !freestanding && !host.trapReturn && m.funcs.any (·.name == "clv$sched$run")
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
     throw "C backend (--freestanding): suspend/task runtime is forbidden in freestanding mode"
-  let mut bodies : List String := []
-  for f in m.funcs do
+  -- every function on its own, in parallel tasks, in module order (the first error is the error)
+  let defs ← Par.parMapE (fun f => do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     if linuxBare && (f.name == Locked.lockFn || f.name == Locked.unlockFn) then
       let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
       let some p := f.params.head?.bind locals.get? | throw "missing lock address"
       let op := if f.name == Locked.lockFn then "sysio_lock" else "sysio_unlock"
-      bodies := bodies ++ [(← signature cname f locals) ++ " { " ++ op ++ "(" ++ lname p ++ "); }"]
+      pure [(← signature cname f locals) ++ " { " ++ op ++ "(" ++ lname p ++ "); }"]
     else
-      bodies := bodies ++ (← funcDefLines mc funcs wasm tasksPar cname f)
+      funcDefLines mc funcs wasm tasksPar cname f) m.funcs.toArray
+  let mut bodies : List String := defs.toList.flatten
   -- `--trap=return`: the export wrappers, `clv_trap_status` and `clv_reset`
   if host.trapReturn then
     for ((fname, e), k) in wrapped.zipIdx do

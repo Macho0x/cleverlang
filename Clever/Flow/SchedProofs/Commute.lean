@@ -168,7 +168,7 @@ theorem infoListOk (env : Env) : ∀ (acc : Info) (l : List Inst), InfoOk acc �
 
 theorem infoArmsOk (env : Env) : ∀ (acc : Info) (as : List (List Nat × List Inst)), InfoOk acc →
     InfoOk (infoArms env acc as)
-  | acc, [], h => h
+  | _, [], h => h
   | acc, (_, b) :: rest, h => infoArmsOk env _ rest (infoListOk env acc b h)
 end
 

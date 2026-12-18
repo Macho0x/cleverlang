@@ -4,6 +4,7 @@ import Clever.Flow.Facts
 import Clever.Flow.Linear.Query
 import Clever.Flow.Validate
 import Clever.Flow.SwitchFold
+import Clever.Par
 import Std.Data.HashMap
 
 /-!
@@ -106,6 +107,21 @@ structure InlineState where
   its visit index, the base its callee's locals were renamed by, and the first trap site
   of the cloned sites. -/
   log : Array (Nat × Nat × Nat) := #[]
+  /-- The functions whose bodies were copied. -/
+  copied : List String := []
+
+/-- What the inliners look up in a module, computed once for all its functions: they ask for a
+callee at every call, and `Module.findFunc?` walks the function list. -/
+structure FuncIx where
+  fns : Std.HashMap String Func := {}
+  /-- The `Mmio.withWindow` instances: `inlineBody` leaves their callers alone. -/
+  mmio : List String := []
+
+def FuncIx.of (m : Module) : FuncIx where
+  fns := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
+  mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none
+
+def FuncIx.find? (ix : FuncIx) (n : String) : Option Func := ix.fns.get? n
 
 /-- Give the trap sites of an inlined copy of `callee`'s body new sites, each recording the
 callee in its inlining chain. -/
@@ -147,13 +163,13 @@ partial def hoistAllocas (xs : List Inst) : List Inst × List Inst :=
 /-- The cost of `xs` after `inlineAlways` with the cap `cap` (`Options.inlineCap`): a call of
 an `inline fun` counts as that function's body, itself counted so, unless that exceeds
 `cap` (then it stays a call and counts 1). Counting stops once the total exceeds `cap`. -/
-partial def inlinedCost (m : Module) (cap : Nat) (depth : Nat) (xs : List Inst) : Nat :=
+partial def inlinedCost (m : FuncIx) (cap : Nat) (depth : Nat) (xs : List Inst) : Nat :=
   xs.foldl (fun n i => if n > cap then n else n + match i with
     | .block _ b | .loop _ b => 1 + inlinedCost m cap depth b
     | .ite _ t e => 1 + inlinedCost m cap depth t + inlinedCost m cap depth e
     | .switch _ _ as d =>
       1 + as.foldl (fun n a => n + inlinedCost m cap depth a.2) 0 + inlinedCost m cap depth d
-    | .call .direct _ name _ => match m.findFunc? name with
+    | .call .direct _ name _ => match m.find? name with
       | some f =>
         if f.inline_ && f.hw.isNone && !f.noinline && depth > 0 then
           let c := inlinedCost m cap (depth - 1) f.body
@@ -168,7 +184,7 @@ bodies with loops and stack slots included. It runs before interval and fact ana
 constant arguments and the caller's facts reach the body's checks, and a wrapper's
 `requires` guards sit in the caller. Functions are total (no recursion), so this ends;
 `depth` only bounds a malformed module. -/
-partial def inlineAlways (m : Module) (depth : Nat) (xs : List Inst) :
+partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
   let mut out := []
   for i in xs do
@@ -176,7 +192,7 @@ partial def inlineAlways (m : Module) (depth : Nat) (xs : List Inst) :
     | .call .direct ds name args =>
       let visit := (← get).visits
       modify fun s => { s with visits := s.visits + 1 }
-      if let some f := m.findFunc? name then
+      if let some f := m.find? name then
         let isVec (t : VTy) : Bool := t matches .vec ..
         let capped := match (← get).alwaysMax with
           | some cap => inlinedCost m cap depth f.body > cap &&
@@ -191,7 +207,8 @@ partial def inlineAlways (m : Module) (depth : Nat) (xs : List Inst) :
           set ({ st with locals := locals ++ newLocals, next := base + f.nextLocalId } : InlineState)
           let exit := s!"inl_{base}_exit"
           let body := rename (base + ·) (fun l => s!"inl_{base}_{l}") f.body
-          modify fun s => { s with log := s.log.push (visit, base, s.sites.size) }
+          modify fun s => { s with log := s.log.push (visit, base, s.sites.size),
+                                   copied := if s.copied.contains name then s.copied else name :: s.copied }
           let body ← cloneSites name body
           let (body, hs) := hoistAllocas (inlineReturns ds exit body)
           modify fun s => { s with hoisted := s.hoisted ++ hs }
@@ -221,7 +238,7 @@ partial def callsAny (names : List String) : List Inst → Bool
       | .switch _ _ as d => as.any (callsAny names ·.2) || callsAny names d
       | _ => false) || callsAny names is
 
-partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) :
+partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
   let mut out := []
   for i in xs do
@@ -230,7 +247,7 @@ partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) :
       let visit := (← get).visits
       modify fun s => { s with visits := s.visits + 1 }
       let st : InlineState ← get
-      if let some f := m.findFunc? name then
+      if let some f := m.find? name then
         -- never an intrinsic (v1 §8.1): the C printer replaces its body by the instruction
         -- nor the task lock and dispatch (SPEC-v3 §10.9 C5): the C printer gives the lock the
         -- runtime mutex and hands the dispatch to the runtime
@@ -246,9 +263,7 @@ partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) :
         -- nor a callee that calls a function of `keep` (`Options.inlineKeep`): the copy
         -- would keep those calls (`inlineAlways` has run), where the callee's own body has
         -- them inlined
-        let mmioKeep := m.funcs.filterMap fun g =>
-          if g.name.startsWith "Mmio$withWindow" then some g.name else none
-        let keepAll := st.keep ++ mmioKeep
+        let keepAll := st.keep ++ m.mmio
         let partial_ := !keepAll.isEmpty && callsAny keepAll f.body
         if depth > 0 && f.hw.isNone && !f.noinline && !f.cold && !lockName && !coldName && !partial_ && cost f.body ≤ 180 &&
             cost f.body ≤ st.budget && f.paramTys.contains .ptr && !hasStackOrLoop f.body then
@@ -260,7 +275,8 @@ partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) :
                          budget := st.budget - cost f.body } : InlineState)
           let exit := s!"opt_inline_{base}_exit"
           let body := rename (base + ·) (fun l => s!"opt_inline_{base}_{l}") f.body
-          modify fun s => { s with log := s.log.push (visit, base, s.sites.size) }
+          modify fun s => { s with log := s.log.push (visit, base, s.sites.size),
+                                   copied := if s.copied.contains name then s.copied else name :: s.copied }
           let body ← cloneSites name body
           let body := inlineReturns ds exit body
           let init := (f.params.zip args).map fun (p, a) => Inst.mov (base + p) a
@@ -357,10 +373,10 @@ def scalarLimit : Nat := 48
 
 /-- Flatten `name` callee first (memoized in the state). Recursive cycles are cut: a
 function under construction is never inlined into itself or its callees. -/
-partial def flattenFunc (m : Module) (visiting : List String) (name : String) :
+partial def flattenFunc (m : FuncIx) (visiting : List String) (name : String) :
     StateM (Std.HashMap String Func × Array Site) Unit := do
   if (← get).1.contains name || visiting.contains name then return
-  let some f := m.findFunc? name | return
+  let some f := m.find? name | return
   for c in (directCallees f.body).eraseDups do flattenFunc m (name :: visiting) c
   let (done, sites) ← get
   let (body, st) := (inlineScalarBody done.get? scalarLimit f.body).run
@@ -368,7 +384,8 @@ partial def flattenFunc (m : Module) (visiting : List String) (name : String) :
   set (done.insert name { f with body, locals := st.locals }, st.sites)
 
 def inlineScalars (m : Module) : Module :=
-  let (done, sites) := ((m.funcs.forM fun f => flattenFunc m [] f.name).run ({}, m.sites)).2
+  let ix := FuncIx.of m
+  let (done, sites) := ((m.funcs.forM fun f => flattenFunc ix [] f.name).run ({}, m.sites)).2
   { m with funcs := m.funcs.map (fun f => (done.get? f.name).getD f), sites }
 
 structure Range where
@@ -1942,8 +1959,23 @@ structure LinearLog where
   /-- The translation validator's verdict on each optimized function (SPEC-v3 §6.12). -/
   tv : List Validate.Verdict := []
 
+/-- `SwitchFold` over the whole module (`--opt-off switch`: none), and the names of the
+functions it changed. It runs before any function is optimized, not on each as its turn comes:
+the inliners copy callees out of the module, so an inlined helper's ladder is a `switch` only
+if the helper was folded first. The validator then sees the switch on both sides. -/
+def switchFoldModule (opts : Options) (m : Module) : Module × Std.HashSet String := Id.run do
+  if !opts.on "switch" then return (m, {})
+  let rs := Par.parMap (fun f =>
+    let g := SwitchFold.foldFunc f
+    (g, g.body != f.body)) m.funcs.toArray
+  let changed := rs.foldl (fun s (g, c) => if c then s.insert g.name else s) {}
+  return ({ m with funcs := rs.toList.map (·.1) }, changed)
+
+/-- Optimize one function of `m`, a module `switchFoldModule` has been over (`folded`: the
+functions it changed). -/
 def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site) (f : Func)
-    (kept : ParamSets := {}) (vkept : Validate.ParamUse := {}) :
+    (kept : ParamSets := {}) (vkept : Validate.ParamUse := {}) (folded : Std.HashSet String := {})
+    (ix : FuncIx := FuncIx.of m) :
     ((Func × List Elision) × LinearLog) × Array Site := Id.run do
   let facts : Facts := { boolSelect := wasm, useFacts := opts.on "facts" }
   -- `--opt-off fold` skips the folding passes (SPEC-v2 §7.2)
@@ -1951,25 +1983,22 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
     if opts.on "fold" then foldFuncAlways facts f else ((f, []), [])
   -- `inline fun`s and `requires` wrappers first, so that everything below sees their bodies
   -- (always: `--opt-off inline` turns off only the heuristic inliner below)
-  -- `if (x == c1) .. else if (x == c2) ..` chains (an integer `when`) as one `switch`, before
-  -- anything else: the validator then sees the switch on both sides
-  let fs := if opts.on "switch" then SwitchFold.foldFunc f else f
-  let folded := fs.body != f.body
-  let f := fs
   -- the inputs the validator compares the result with (SPEC-v3 §6.12): before inlining,
   -- and after it
   let pre0 := f
-  let (body, st) := (inlineAlways m 64 f.body).run
+  let (body, st) := (inlineAlways ix 64 f.body).run
     { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap }
   let inlAlways := st.log.toList
+  let copied := st.copied
   let f := { f with body := st.hoisted ++ body, locals := st.locals }
   let (body, st, inlBody) := if opts.on "inline" then
-      let (b, st') := (inlineBody m 2 f.body).run
+      let (b, st') := (inlineBody ix 2 f.body).run
         { locals := f.locals, next := f.nextLocalId, budget := 4000, sites := st.sites,
-          keep := opts.inlineKeep }
+          keep := opts.inlineKeep, copied }
       (b, st', st'.log.toList)
     else (f.body, st, [])
   let sites := st.sites
+  let copied := st.copied
   let f := { f with body, locals := st.locals }
   let pre := f
   let ((f, l1), a1) := foldFunc facts f
@@ -1996,7 +2025,10 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let f := prune f
   let f := if opts.on "fold" then dropZeroFills f else f
   let ls := l1 ++ l2 ++ ll ++ l3
-  let tv := if opts.validate then [{ Validate.verdict pre0 pre f { cert, linSites, module := some m, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, shadows, shadowHeads } opts.tvLog with switchFold := folded }] else []
+  -- the callees the validator expands again are the ones copied: it needs no other function
+  -- (a call its log names that is not among them is an error there)
+  let callees : Module := { m with funcs := copied.filterMap ix.find? }
+  let tv := if opts.validate then [{ Validate.verdict pre0 pre f { cert, linSites, module := some callees, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, shadows, shadowHeads } opts.tvLog with switchFold := folded.contains f.name || copied.any folded.contains }] else []
   let tvRejected := tv.any fun v => !v.ok || !v.inlining
   if tvRejected && !opts.tvStrict then
     return (((pre0, []), { errors := lg.errors, tv }), sites)
@@ -2006,18 +2038,40 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let ((f, l4), a4) := foldFunc facts f
   return (((prune f, ls ++ l4), { lg with always := lg.always ++ a4.map (f.name, ·) }), sites)
 
+/-- A result of `optimizeFunc` whose appended trap sites (from `base` up) move up by `d`. -/
+def shiftSites (base d : Nat) (r : (Func × List Elision) × LinearLog) :
+    (Func × List Elision) × LinearLog :=
+  if d == 0 then r else
+  let k (n : Nat) : Nat := if n < base then n else n + d
+  let fn (f : Func) : Func := { f with body := mapSites k f.body }
+  let ((f, es), lg) := r
+  ((fn f, es), { lg with
+    kept := lg.kept.map fun (n, s, why) => (n, k s, why)
+    always := lg.always.map fun (n, s) => (n, k s)
+    tv := lg.tv.map fun v => { v with pair := v.pair.map fun (a, b) => (fn a, fn b) } })
+
 /-- `optimize` with the elision log (SPEC-v1 §12): every trap site the optimizer removed,
 with the function it was in and the justification. -/
 def optimizeFull (m : Module) (wasm : Bool := false) (opts : Options := {}) :
     Except String (Module × List Elision × LinearLog) := do
   let m := if wasm then inlineScalars m else m
+  let (m, folded) := switchFoldModule opts m
   -- which parameters each function may keep a pointer to: once per module, for the pass
   -- (`shadowCert`) and, computed by the validator itself, for its check of it
   let kept : ParamSets := if opts.on "shadow" then paramSets m else {}
   let vkept : Validate.ParamUse := if opts.validate then Validate.paramUse m else {}
-  let (rs, sites) := m.funcs.foldl (fun (rs, sites) f =>
-    let (r, sites) := optimizeFunc m wasm opts sites f kept vkept
-    (rs.push r, sites)) ((#[] : Array ((Func × List Elision) × LinearLog)), m.sites)
+  -- every function in its own task, against the module's own site table: `optimizeFunc` reads
+  -- only the sites its inputs name, all in that table, and appends after whatever table it is
+  -- given. Placed in module order, the sites each one appended move up by what the functions
+  -- before it appended (`shiftSites`), so the module is the one a sequential run makes
+  let base := m.sites
+  let ix := FuncIx.of m
+  let results := Par.parMapBig (fun f => cost f.body) (fun f =>
+    let (r, sites) := optimizeFunc m wasm opts base f kept vkept folded ix
+    (r, sites.extract base.size sites.size)) m.funcs.toArray
+  let (rs, sites) := results.foldl (fun (rs, sites) (r, fresh) =>
+    (rs.push (shiftSites base.size (sites.size - base.size) r), sites ++ fresh))
+    ((#[] : Array ((Func × List Elision) × LinearLog)), base)
   let rs := rs.toList
   let m := { m with funcs := rs.map (·.1.1), sites }
   let lg : LinearLog := { kept := rs.flatMap (·.2.kept), errors := rs.flatMap (·.2.errors),
