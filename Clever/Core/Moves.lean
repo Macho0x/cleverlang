@@ -461,6 +461,32 @@ partial def loop (p : Pos) (body : MM Unit) : MM Unit := do
     err p "move analysis did not converge on loop (too many chained moves across iterations)"
   modify fun s => { s with cur := join inS exits, brks := outer }
 
+/-- A `while (cond) { body }` loop always evaluates `cond` at least once; when `cond` is false
+control exits with the post-condition state (including any moves performed by `cond`), without
+running `body` (issue #75). -/
+partial def whileLoop (p : Pos) (cond : MM Unit) (body : MM Unit) : MM Unit := do
+  let outer := (← get).brks
+  let mut inS := (← get).cur
+  let mut exits : State := none
+  let mut converged := false
+  for _ in [0:64] do
+    modify fun s => { s with cur := inS, brks := none }
+    let afterC ← withReader ({ · with inLoop := true }) do
+      cond
+      let afterC := (← get).cur
+      body
+      pure afterC
+    let st ← get
+    exits := join exits (join afterC st.brks)
+    let next := join inS st.cur
+    if next == inS then
+      converged := true
+      break
+    inS := next
+  unless converged do
+    err p "move analysis did not converge on loop (too many chained moves across iterations)"
+  modify fun s => { s with cur := exits, brks := outer }
+
 partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
   let q := pick s.pos p
   match s with
@@ -488,8 +514,7 @@ partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
     expr q hi
     loop q (body.forM (stmt q))
   | .while _ c m body => do
-    loop q do
-      expr q c
+    whileLoop q (expr q c) do
       if let some m := m then expr q m
       body.forM (stmt q)
   | .forChunks _ _ _ srcs body => do

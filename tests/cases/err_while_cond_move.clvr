@@ -1,0 +1,9 @@
+// Issue #75: moving an outer heap variable in a `while` condition must be tracked on the
+// loop's false-exit path so post-loop uses are rejected.
+fun take(x: Bytes): Bool = false
+
+export fun probe(): U64 {
+  var b = x"01"
+  while (take(b)) decreases (1u64) { b = Bytes() }
+  b.len
+}
