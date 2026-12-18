@@ -685,7 +685,10 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
     -- a chain of `eq tmp c k; brnz tmp arm` in table order, then the default arm; every arm
     -- starts from the state at the switch, and they meet at its end
     charge
-    let fc ← opnd c
+    let two := match c with
+      | .imm (.v _ hi) => hi != 0 || tbl.toList.any (fun (k, _) => k ≥ 2 ^ 64)
+      | _ => false
+    let fc ← opnd c two
     let tmp ← modifyGet fun s => (slotOff s.next, { s with next := s.next + 1 })
     let ls' ← arms.mapM fun _ => newLabel
     let lDflt ← newLabel
@@ -695,7 +698,9 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
       | .s2 o =>
         let kc ← const2 (UInt64.ofNat k) (UInt64.ofNat (k >>> 64))
         emit (.cmp2 tmp o kc .eq)
-      | x => emit (.eq tmp x.o (← const1 (UInt64.ofNat k)))
+      | x =>
+        if k ≥ 2 ^ 64 then continue
+        emit (.eq tmp x.o (← const1 (UInt64.ofNat k)))
       emitJ (.brnz tmp 0 0) ls'[ai]!
     emitJ (.jmp 0) lDflt
     let s0 ← get

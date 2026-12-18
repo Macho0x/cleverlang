@@ -595,6 +595,32 @@ private def parallelTests : IO Unit := do
       "optimizeFull: another site log than the sequential optimizer"
   IO.println "parallel optimizer = sequential optimizer (functions, sites, logs): ok"
 
+/-- Fast interpreter matches reference interpreter on 128-bit immediate switch scrutinees
+(both 64-bit words preserved; a single-word scrutinee never matches keys ≥ 2^64). -/
+private def switch128FastTest : IO Unit := do
+  let kHi : Nat := 1 <<< 64
+  let mkMod (scrut : Nat) : Module := {
+    funcs := [{
+      name := "sw128", params := [], results := [.bv .w64], locals := [],
+      body := [.switch (.imm .w128 scrut) .w128
+        [([0], [.ret [.imm .w64 10]]), ([kHi], [.ret [.imm .w64 20]])]
+        [.ret [.imm .w64 30]]],
+      export_ := some "sw128"
+    }]
+  }
+  for (scrut, want) in [(0, 10), (kHi, 20), (kHi + 1, 30)] do
+    let m := mkMod scrut
+    let cfg : Interp.Config := { fuel := 10000 }
+    let rSpec := match Interp.callFuncWith cfg m "sw128" [] ByteArray.empty {} [] with
+      | .ok r => match r.outcome with | .returned [.bv .w64 v] => v | _ => 999
+      | .error _ => 999
+    let rFast := match InterpFast.callFuncWith cfg m "sw128" [] ByteArray.empty {} [] (strict := true) with
+      | .ok r => match r.outcome with | .returned [.bv .w64 v] => v | _ => 888
+      | .error _ => 888
+    check (rSpec == want) s!"sw128 spec({scrut}): got {rSpec}, want {want}"
+    check (rFast == want) s!"sw128 fast({scrut}): got {rFast}, want {want}"
+  IO.println "InterpFast 128-bit immediate switch scrutinee: ok"
+
 def main : IO Unit := do
   memoryTests
   shadowTests
@@ -607,4 +633,5 @@ def main : IO Unit := do
   factsAndProvenEnsuresTests
   gpuRegisterLeanTests
   parallelTests
+  switch128FastTest
   IO.println "optimizer tests: ALL OK"
