@@ -108,6 +108,9 @@ structure Prep where
   opts   : Optimize.Options
   kept   : Optimize.ParamSets
   vkept  : Validate.ParamUse
+  /-- The functions `switchFoldModule` changed (`m` is the module after it). -/
+  folded : Std.HashSet String
+  ix     : Optimize.FuncIx
   /-- Key of each function, in `m.funcs` order. -/
   keys   : Array String
   prims  : Std.HashMap String Prim
@@ -133,9 +136,10 @@ def selfBytes (p : Optimize.ParamSets) (v : Validate.ParamUse) (sites : Array Si
   return b
 
 /-- Keys for every function of `m` (the module `optimizeFull` optimizes, after
-`inlineScalars` for wasm). `compiler` identifies the compiler binary. -/
+`inlineScalars` for wasm and `switchFoldModule`). `compiler` identifies the compiler binary. -/
 def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String) : Prep := Id.run do
   let m := if wasm then Optimize.inlineScalars m0 else m0
+  let (m, folded) := Optimize.switchFoldModule opts m
   let kept : Optimize.ParamSets := if opts.on "shadow" then Optimize.paramSets m else {}
   let vkept : Validate.ParamUse := if opts.validate then Validate.paramUse m else {}
   -- each function's own hash, in parallel tasks
@@ -159,11 +163,11 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     let text := "\n".intercalate (members.map fun n => n ++ " " ++ selfH.getD n "") ++ "\n--\n" ++
       "\n".intercalate extL
     compH := compH.push (Hash.Fast.hexStr text)
-  let global := Hash.Fast.hexStr (s!"clever-flow-cache v1\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
+  let global := Hash.Fast.hexStr (s!"clever-flow-cache v3\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))
-  return { m, wasm, opts, kept, vkept, keys, prims := primTable m.funcs }
+  return { m, wasm, opts, kept, vkept, folded, ix := Optimize.FuncIx.of m, keys, prims := primTable m.funcs }
 
 /-! ## Entries -/
 
@@ -300,7 +304,7 @@ structure Miss where
 
 def optimizeMiss (p : Prep) (byName : Std.HashMap String Func) (f : Func) : Miss :=
   let base := p.m.sites
-  let (((g, e), l), sites') := Optimize.optimizeFunc p.m p.wasm p.opts base f p.kept p.vkept
+  let (((g, e), l), sites') := Optimize.optimizeFunc p.m p.wasm p.opts base f p.kept p.vkept p.folded p.ix
   let fresh := sites'.extract base.size sites'.size
   let entry := if !l.errors.isEmpty then none else
     match entryOf byName base f g fresh with
@@ -427,7 +431,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
         | none =>
           -- in order, exactly as `optimizeFull`
           let base := sites
-          let (((g, e), l), sites') := Optimize.optimizeFunc m p.wasm p.opts sites f p.kept p.vkept
+          let (((g, e), l), sites') := Optimize.optimizeFunc m p.wasm p.opts sites f p.kept p.vkept p.folded p.ix
           out := out.push g
           els := els ++ e.toArray
           lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,

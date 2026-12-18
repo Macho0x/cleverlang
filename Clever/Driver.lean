@@ -571,7 +571,9 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
   let ks ← r.kernels.mapM fun k => do
     let km ← if optimize then Flow.Optimize.optimize k.module else pure k.module
     let km := if optimize then Flow.CopySplit.run km true else km
-    let km ← Flow.Legalize.legalizeWasmC km
+    -- MSL is printed with structured `if`s only: every `switch` becomes its `ite` chain
+    -- before legalization widens the chain's `bv 1` tests
+    let km ← Flow.Legalize.legalizeWasmC (Flow.Unswitch.unswitchModule km)
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
     pure (k, ← Backend.Metal.emitMSL k km allowF64)
   pure (host, ks)

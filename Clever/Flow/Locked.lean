@@ -96,6 +96,7 @@ partial def direct (xs : List Inst) : List Inst := xs.map fun i => match i with
   | .block l b => .block l (direct b)
   | .loop l b => .loop l (direct b)
   | .ite c t e => .ite c (direct t) (direct e)
+  | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, direct b)) (direct d)
   | i => i
 
 /-- Give every locked member extern its body (SPEC-v3 §10.12). -/

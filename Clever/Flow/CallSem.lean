@@ -87,6 +87,13 @@ def exec (call : Oracle) : Nat → List Inst → State → Out
         | .next σ' => exec call fuel rest σ'
         | o => o
       | none => .err
+    | .switch c _ as d =>
+      match opnd σ c with
+      | some v =>
+        match exec call fuel (Inst.pick v as d) σ with
+        | .next σ' => exec call fuel rest σ'
+        | o => o
+      | none => .err
     | .block l body =>
       match exec call fuel body σ with
       | .next σ' => exec call fuel rest σ'
@@ -199,6 +206,18 @@ theorem exec_mono {call call' : Oracle} (hc : OLe call call') : ∀ (n m : Nat) 
             intro he; rw [he] at h; exact h rfl
           rw [ih m _ _ hb]
           cases hx : exec call n (if v ≠ 0 then t else e) σ with
+          | next σ' => simp only [hx] at h ⊢; exact ih m _ _ h
+          | _ => rfl
+      | switch c w as d =>
+        simp only [exec] at h ⊢
+        cases hc : opnd σ c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h ⊢
+          have hb : exec call n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [ih m _ _ hb]
+          cases hx : exec call n (Inst.pick v as d) σ with
           | next σ' => simp only [hx] at h ⊢; exact ih m _ _ h
           | _ => rfl
       | block l body =>
@@ -368,6 +387,14 @@ theorem exec_append_le (call : Oracle) : ∀ (n : Nat) (xs ys : List Inst) (σ :
           simp only [hc] at h ⊢
           cases hx : exec call n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h ⊢ <;>
             first | rfl | exact rest _ h
+      | switch c w as d =>
+        simp only [exec] at h ⊢
+        cases hc : opnd σ c with
+        | none => rfl
+        | some v =>
+          simp only [hc] at h ⊢
+          cases hx : exec call n (Inst.pick v as d) σ <;> simp only [hx] at h ⊢ <;>
+            first | rfl | exact rest _ h
       | block l body =>
         simp only [exec] at h ⊢
         cases hx : exec call n body σ with
@@ -489,6 +516,18 @@ theorem exec_append_ge (call : Oracle) : ∀ (n m : Nat) (xs ys : List Inst) (σ
             intro he; rw [he] at h; exact h rfl
           rw [mono n m _ σ ha]
           cases hx : exec call n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h hk ⊢
+          case next σ' => exact go _ h hk
+          all_goals (simp only [thenK] at hk; exact hk)
+      | switch c w as d =>
+        simp only [exec] at h hk ⊢
+        cases hc : opnd σ c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h hk ⊢
+          have ha : exec call n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [mono n m _ σ ha]
+          cases hx : exec call n (Inst.pick v as d) σ <;> simp only [hx] at h hk ⊢
           case next σ' => exact go _ h hk
           all_goals (simp only [thenK] at hk; exact hk)
       | block l body =>
@@ -615,6 +654,7 @@ theorem reach_nil_iff {call : Oracle} {σ : State} {o : Out} :
 
 /-! ## Code without calls is `FlowSem` -/
 
+mutual
 /-- No `call` at any depth. -/
 def NoCall : List Inst → Prop
   | [] => True
@@ -623,7 +663,22 @@ def NoCall : List Inst → Prop
       | .call .. => False
       | .block _ b | .loop _ b => NoCall b
       | .ite _ t e => NoCall t ∧ NoCall e
+      | .switch _ _ as d => NoCallArms as ∧ NoCall d
       | _ => True
+
+/-- No `call` in any arm of a switch. -/
+def NoCallArms : List (List Nat × List Inst) → Prop
+  | [] => True
+  | (_, b) :: rest => NoCall b ∧ NoCallArms rest
+end
+
+theorem NoCallArms.mem : ∀ {as : List (List Nat × List Inst)}, NoCallArms as → ∀ a ∈ as, NoCall a.2
+  | [], _, _, h => by cases h
+  | (_, b) :: rest, h, a, ha => by
+    unfold NoCallArms at h
+    rcases List.mem_cons.1 ha with rfl | ha
+    · exact h.1
+    · exact NoCallArms.mem h.2 a ha
 
 /-- On code without calls, `exec` is `FlowSem.exec`, whatever the oracle: what is proved of
 `FlowSem` holds of it. -/
@@ -666,6 +721,15 @@ theorem exec_eq_flowSem (call : Oracle) : ∀ (n : Nat) (xs : List Inst) (σ : S
             · exact hi.2
           rw [ih _ _ hb]
           cases FlowSem.exec n (if v ≠ 0 then t else e) σ <;> simp only [ih _ _ hr]
+      | switch c w as d =>
+        simp only [exec, FlowSem.exec]
+        cases opnd σ c with
+        | none => rfl
+        | some v =>
+          simp only
+          have hb : NoCall (Inst.pick v as d) := Inst.pick_of v (NoCallArms.mem hi.1) hi.2
+          rw [ih _ _ hb]
+          cases FlowSem.exec n (Inst.pick v as d) σ <;> simp only [ih _ _ hr]
       | block l body =>
         simp only [exec, FlowSem.exec]
         rw [ih _ _ hi]

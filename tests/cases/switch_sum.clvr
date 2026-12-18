@@ -1,0 +1,83 @@
+// `when` on a sum type with three branches or more lowers to one Flow `switch` on the tag
+// (a C `switch`, a wasm `br_table`): multi-variant arms, payload arms with smart casts,
+// `else`, the last arm of an exhaustive `when` as the default, statement form, a `return`
+// and a `break` inside an arm, a trap inside an arm, nested switches.
+
+enum Op { Nop, Push(val v: U64), Add, Sub, Mul, Dup, Drop, Swap, Jmp(val to: U32), Halt }
+
+enum Small { A, B, C }
+
+fun cost(o: Op): U32 = when (o) {
+  Op.Nop, Op.Halt -> 0u32
+  is Op.Push -> 1u32 + (o.v % 7u64).truncU32()
+  Op.Add, Op.Sub -> 2u32
+  Op.Mul -> 5u32
+  is Op.Jmp -> 10u32 + o.to
+  else -> 3u32
+}
+
+fun mkOp(k: U32, x: U64): Op = when (k % 10u32) {
+  0u32 -> Op.Nop
+  1u32 -> Op.Push(x)
+  2u32 -> Op.Add
+  3u32 -> Op.Sub
+  4u32 -> Op.Mul
+  5u32 -> Op.Dup
+  6u32 -> Op.Drop
+  7u32 -> Op.Swap
+  8u32 -> Op.Jmp(x.truncU32())
+  else -> Op.Halt
+}
+
+export fun costOf(k: U32, x: U64): U32 = cost(mkOp(k, x))
+
+fun rank(s: Small): U64 = when (s) {
+  Small.A -> 10u64
+  Small.B -> 20u64
+  Small.C -> 30u64
+}
+
+export fun rankOf(k: U32): U64 = rank(when (k) { 0u32 -> Small.A
+  1u32 -> Small.B
+  else -> Small.C })
+
+// statement form, with `return` and `break` in arms, inside a loop
+export fun run(n: U32, seed: U64): U64 {
+  var acc = seed
+  for (i in 0u32 until n) {
+    val o = mkOp(i, acc)
+    when (o) {
+      Op.Nop -> {}
+      is Op.Push -> { acc = acc +% o.v }
+      Op.Add -> { acc = acc +% 3u64 }
+      Op.Sub -> { acc = acc -% 1u64 }
+      Op.Mul -> { acc = acc *% 3u64 }
+      Op.Halt -> { return acc +% 1000u64 }
+      is Op.Jmp -> { if (o.to % 2u32 == 0u32) { break } }
+      else -> { acc = acc ^ 5u64 }
+    }
+  }
+  return acc
+}
+
+// a trap inside an arm: the division by `d` is checked there only
+export fun divArm(k: U32, d: U64): U64 = when (mkOp(k, d)) {
+  Op.Nop -> 1u64
+  Op.Add -> 100u64 / d
+  Op.Sub -> 2u64
+  Op.Mul -> 3u64
+  else -> 4u64
+}
+
+// a switch inside an arm of a switch
+export fun nested(a: U32, b: U32): U32 = when (mkOp(a, 0u64)) {
+  Op.Add -> when (mkOp(b, 0u64)) {
+    Op.Add -> 11u32
+    Op.Sub -> 12u32
+    Op.Mul -> 13u32
+    else -> 19u32
+  }
+  Op.Sub -> 2u32
+  Op.Mul -> 3u32
+  else -> 9u32
+}

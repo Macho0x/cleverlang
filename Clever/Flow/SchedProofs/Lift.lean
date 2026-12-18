@@ -95,6 +95,30 @@ theorem refines_ite (σ : Ctx) (env : Env) (c : Operand) {t t' e e' : List Inst}
   · rename_i hc; simp only [hc, ↓reduceIte] at hne; exact ht fuel s hne
   · rename_i hc; simp only [hc, Bool.false_eq_true, ↓reduceIte] at hne; exact he fuel s hne
 
+/-- Arms with the same keys whose bodies refine pairwise. -/
+def ArmRef (σ : Ctx) (env : Env) (a a' : List Nat × List Inst) : Prop :=
+  a.1 = a'.1 ∧ RefinesL σ env a.2 a'.2
+
+theorem refines_arms (σ : Ctx) (env : Env) (fuel v : Nat) (s : St) :
+    ∀ {as as' : List (List Nat × List Inst)} {dr dr' : Res}, All2 (ArmRef σ env) as as' →
+    (dr.out ≠ .err → dr'.out = dr.out) →
+    (execArms σ env fuel v as dr s).out ≠ .err →
+    (execArms σ env fuel v as' dr' s).out = (execArms σ env fuel v as dr s).out
+  | _, _, _, _, .nil, hd, hne => hd hne
+  | (ks, b) :: _, (ks', b') :: _, _, _, .cons ⟨hk, hb⟩ hr, hd, hne => by
+    simp only at hk; subst hk
+    simp only [execArms] at hne ⊢
+    split
+    · rename_i hc; simp only [hc, ↓reduceIte] at hne; exact hb fuel s hne
+    · rename_i hc; simp only [hc, Bool.false_eq_true, ↓reduceIte] at hne
+      exact refines_arms σ env fuel v s hr hd hne
+
+theorem refines_switch (σ : Ctx) (env : Env) (c : Operand) (w : W)
+    {as as' : List (List Nat × List Inst)} {d d' : List Inst}
+    (ha : All2 (ArmRef σ env) as as') (hd : RefinesL σ env d d') :
+    RefinesI σ env (.switch c w as d) (.switch c w as' d') := fun fuel s hne =>
+  refines_arms σ env fuel _ s ha (hd fuel s) hne
+
 theorem refines_cons (σ : Ctx) (env : Env) {x y : Inst} {xs ys : List Inst}
     (h1 : RefinesI σ env x y) (h2 : RefinesL σ env xs ys) : RefinesL σ env (x :: xs) (y :: ys) := by
   intro fuel s hne
@@ -205,6 +229,41 @@ theorem checkList_sound (σ : Ctx) (hσ : σ.Good) (env : Env) (fn : String) :
           subst heq
           obtain ⟨v, hv, h⟩ := bind_ok h
           exact refines_ite σ env c (ih t t' (by simp at hx; omega) hv) (ih e e' (by simp at hx; omega) h)
+        · exact absurd h (bind_fail_ne_ok _ _ _ _)
+      · rename_i c w as d c' w' as' d'
+        split at h
+        · rename_i heq
+          simp only [decide_eq_true_eq] at heq
+          obtain ⟨rfl, rfl⟩ := heq
+          obtain ⟨v, hv, h⟩ := bind_ok h
+          have hsz : sizeOf as + sizeOf d < n := by simp at hx; omega
+          -- the arms, pairwise, by the outer induction (each body is smaller than `x`)
+          have arms : ∀ (bs bs' : List (List Nat × List Inst)), sizeOf bs < n →
+              checkArms env fn bs bs' = .ok () → All2 (ArmRef σ env) bs bs' := by
+            intro bs
+            induction bs with
+            | nil =>
+              intro bs' _ hc
+              cases bs' with
+              | nil => exact .nil
+              | cons _ _ => unfold checkArms at hc; exact absurd hc (fail_ne_ok _ _ _)
+            | cons a bs ihb =>
+              intro bs' hb hc
+              obtain ⟨ks, b⟩ := a
+              cases bs' with
+              | nil => unfold checkArms at hc; exact absurd hc (fail_ne_ok _ _ _)
+              | cons a' bs' =>
+                obtain ⟨ks', b'⟩ := a'
+                unfold checkArms at hc
+                simp only at hc
+                split at hc
+                · rename_i hk
+                  simp only [decide_eq_true_eq] at hk
+                  obtain ⟨u, hu, hc⟩ := bind_ok hc
+                  simp only [List.cons.sizeOf_spec, Prod.mk.sizeOf_spec] at hb
+                  exact .cons ⟨hk, ih b b' (by omega) hu⟩ (ihb bs' (by omega) hc)
+                · exact absurd hc (bind_fail_ne_ok _ _ _ _)
+          exact refines_switch σ env c w (arms as as' (by omega) hv) (ih d d' (by omega) h)
         · exact absurd h (bind_fail_ne_ok _ _ _ _)
       · split at h
         · rename_i heq; rw [eqb_sound _ _ heq]; exact refines_eq σ env _

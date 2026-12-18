@@ -79,12 +79,18 @@ def walkI (temps : Std.HashSet LocalId) (segs : Std.HashMap String (Array UInt8)
     | _, _ => a
   | .block _ b | .loop _ b => walkL temps segs a b
   | .ite _ t e => walkL temps segs (walkL temps segs a t) e
+  | .switch _ _ as d => walkL temps segs (walkA temps segs a as) d
   | _ => a
 
 def walkL (temps : Std.HashSet LocalId) (segs : Std.HashMap String (Array UInt8)) (a : An) :
     List Inst → An
   | [] => a
   | i :: is => walkL temps segs (walkI temps segs a i) is
+
+def walkA (temps : Std.HashSet LocalId) (segs : Std.HashMap String (Array UInt8)) (a : An) :
+    List (List Nat × List Inst) → An
+  | [] => a
+  | (_, b) :: rest => walkA temps segs (walkL temps segs a b) rest
 end
 
 /-- The segment bytes an address reads, and the fixed offset it reads them at. -/
@@ -120,12 +126,18 @@ def foldI (segs : Std.HashMap String (Array UInt8)) (dt : An) :
   | .block l b => .block l (foldL segs dt b)
   | .loop l b => .loop l (foldL segs dt b)
   | .ite c t e => .ite c (foldL segs dt t) (foldL segs dt e)
+  | .switch c w as d => .switch c w (foldA segs dt as) (foldL segs dt d)
   | i => i
 
 def foldL (segs : Std.HashMap String (Array UInt8)) (dt : An) :
     List Inst → List Inst
   | [] => []
   | i :: is => foldI segs dt i :: foldL segs dt is
+
+def foldA (segs : Std.HashMap String (Array UInt8)) (dt : An) :
+    List (List Nat × List Inst) → List (List Nat × List Inst)
+  | [] => []
+  | (ks, b) :: rest => (ks, foldL segs dt b) :: foldA segs dt rest
 end
 
 def foldFn (segs : Std.HashMap String (Array UInt8)) (f : Func) : Func :=

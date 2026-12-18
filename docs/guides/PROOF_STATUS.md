@@ -598,7 +598,7 @@ run took, `Env.pick`). To make this possible the walker is total (structural rec
 fuel, `Std.TreeMap`/`Std.HashMap` with lemmas). What it rests
 on: `Clever/Flow/ValidateSem.lean` (`FlowSem`), a total semantics of Flow written from
 `Interp`, which matches the interpreter by reading, not by proof. Not proven yet: `block`,
-`br`, `brIf`, loops, memory (regions and the world), calls and the other events, `assume`,
+`br`, `brIf`, `switch`, loops, memory (regions and the world), calls and the other events, `assume`,
 the guards the linear engine removed, ghost blocks and the replay of inlining; for those the
 walker stays trusted as before (`Validate.lean`'s header).
 

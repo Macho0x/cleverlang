@@ -1,0 +1,40 @@
+// A `when` inside a GPU kernel (0.3.2): the optimizer folds it into a Flow `switch`, and
+// the GPU printers (CUDA, Metal, WGSL), which print structured `if`s only, get it back as
+// its `ite` chain (`Flow.Unswitch`, before legalization). On every target but the GPU ones
+// the loop is the sequential chunk loop; tests/metal/run.sh runs the same calls on the GPU,
+// and tests/checks/run.sh requires `clever cuda --cu` and `clever wgsl` to accept it.
+
+enum Kind { Zero, Small, Mid, Big, Huge }
+
+kernel fun cls(i: U64, out: &mut U32, a: &Slice<U32>) {
+  out = when (a[i]) {
+    0u32 -> 10u32
+    1u32, 2u32 -> 20u32
+    3u32 -> 30u32
+    4u32 -> 40u32
+    5u32 -> 50u32
+    else -> a[i] *% 3u32
+  }
+}
+
+fun kindOf(x: U32): Kind =
+  if (x == 0u32) Kind.Zero else if (x < 10u32) Kind.Small else if (x < 100u32) Kind.Mid
+else if (x < 1000u32) Kind.Big else Kind.Huge
+
+kernel fun weigh(i: U64, out: &mut U32, a: &Slice<U32>) {
+  out = when (kindOf(a[i])) {
+    Kind.Zero -> 1u32
+    Kind.Small -> 2u32
+    Kind.Mid -> 3u32
+    Kind.Big -> 4u32
+    Kind.Huge -> 5u32
+  }
+}
+
+export fun run(out: &mut Slice<U32>, a: &Slice<U32>) {
+  par(gpu) for (i, o in out.elements()) { cls(i, o, a) }
+}
+
+export fun runKinds(out: &mut Slice<U32>, a: &Slice<U32>) {
+  par(gpu) for (i, o in out.elements()) { weigh(i, o, a) }
+}

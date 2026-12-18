@@ -91,6 +91,10 @@ def rwI (c : Ctx) (env : List (String × Cont)) (k : Cont) : Inst → St → Lis
     let (t', kt, st) := rwL c env k t st
     let (e', ke, st) := rwL c env k e st
     ([.ite cnd t' e'], if kt == ke then kt else none, st)
+  | .switch cnd w as d, st =>
+    let (as', ks, st) := rwA c env k as st
+    let (d', kd, st) := rwL c env k d st
+    ([.switch cnd w as' d'], if ks.all (· == kd) then kd else none, st)
   | i, st => ([i], none, st)
 
 /-- `rwI` over a list whose end continuation is `k`. -/
@@ -100,6 +104,15 @@ def rwL (c : Ctx) (env : List (String × Cont)) (k : Cont) : List Inst → St �
     let (is', ka, st) := rwL c env k is st
     let (i', kb, st) := rwI c env ka i st
     (i' ++ is', kb, st)
+
+/-- `rwL` on each arm of a switch, all continuing with `k`. -/
+def rwA (c : Ctx) (env : List (String × Cont)) (k : Cont) :
+    List (List Nat × List Inst) → St → List (List Nat × List Inst) × List Cont × St
+  | [], st => ([], [], st)
+  | (ks, b) :: rest, st =>
+    let (b', kb, st) := rwL c env k b st
+    let (rest', kr, st) := rwA c env k rest st
+    ((ks, b') :: rest', kb :: kr, st)
 end
 
 mutual
@@ -108,11 +121,16 @@ def blockerI (l : String) : Inst → Bool
   | .alloca .. => true
   | .block l' b | .loop l' b => l' == l || blockerL l b
   | .ite _ t e => blockerL l t || blockerL l e
+  | .switch _ _ as d => blockerA l as || blockerL l d
   | _ => false
 
 def blockerL (l : String) : List Inst → Bool
   | [] => false
   | i :: is => blockerI l i || blockerL l is
+
+def blockerA (l : String) : List (List Nat × List Inst) → Bool
+  | [] => false
+  | (_, b) :: rest => blockerL l b || blockerA l rest
 end
 
 /-- The self tail calls of `f` as a loop (`f` unchanged when it has none, has an `alloca`,

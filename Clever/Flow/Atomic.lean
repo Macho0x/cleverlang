@@ -57,6 +57,7 @@ partial def calledNames : List Inst → List String
      | .call _ _ n _ => [n]
      | .block _ b | .loop _ b => calledNames b
      | .ite _ t e => calledNames t ++ calledNames e
+     | .switch _ _ as d => calledNames (as.flatMap (·.2) ++ d)
      | _ => []) ++ calledNames is
 
 /-- The helpers a module calls. -/

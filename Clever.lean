@@ -59,6 +59,7 @@ import Clever.Flow.ValidateMemSem
 import Clever.Flow.ValidateSound
 import Clever.Prim.BoundsProofs
 import Clever.Flow.Optimize
+import Clever.Flow.SwitchFoldProofs
 import Clever.Flow.Serial
 import Clever.Flow.Cache
 import Clever.Hash.Fast

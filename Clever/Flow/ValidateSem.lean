@@ -119,6 +119,13 @@ def exec : Nat → List Inst → State → Out
         | .next σ' => exec fuel rest σ'
         | o => o
       | none => .err
+    | .switch c _ as d =>
+      match opnd σ c with
+      | some v =>
+        match exec fuel (Inst.pick v as d) σ with
+        | .next σ' => exec fuel rest σ'
+        | o => o
+      | none => .err
     | .block l body =>
       match exec fuel body σ with
       | .next σ' => exec fuel rest σ'
@@ -208,10 +215,12 @@ def InstTy (tm : Std.HashMap LocalId VTy) (results : List VTy) : Inst → Prop
   | .mov d a => ∃ t, OpTy tm a t ∧ tm.get? d = some t
   | .ret vs => vs.length = results.length ∧ ∀ p ∈ vs.zip results, OpTy tm p.1 p.2
   | .ite c _ _ => ∃ v, OpTy tm c (.bv v)
+  | .switch c w _ _ => OpTy tm c (.bv w)
   | .brIf c _ => ∃ v, OpTy tm c (.bv v)
   | .assume c _ => ∃ v, OpTy tm c (.bv v)
   | _ => True
 
+mutual
 /-- Every instruction of `xs` (at any depth) is well typed. -/
 def AllTy (tm : Std.HashMap LocalId VTy) (results : List VTy) : List Inst → Prop
   | [] => True
@@ -219,7 +228,15 @@ def AllTy (tm : Std.HashMap LocalId VTy) (results : List VTy) : List Inst → Pr
       match i with
       | .block _ b | .loop _ b => AllTy tm results b
       | .ite _ t e => AllTy tm results t ∧ AllTy tm results e
+      | .switch _ _ as d => AllTyArms tm results as ∧ AllTy tm results d
       | _ => True
+
+/-- Every arm of a switch is well typed. -/
+def AllTyArms (tm : Std.HashMap LocalId VTy) (results : List VTy) :
+    List (List Nat × List Inst) → Prop
+  | [] => True
+  | (_, b) :: rest => AllTy tm results b ∧ AllTyArms tm results rest
+end
 
 def WellTyped (f : Func) : Prop := AllTy (tyMap f) f.results f.body
 
@@ -277,6 +294,18 @@ theorem exec_mono : ∀ (n m : Nat) (xs : List Inst) (σ : State), exec n xs σ 
             intro he; rw [he] at h; exact h rfl
           rw [ih m _ _ hb]
           cases hx : exec n (if v ≠ 0 then t else e) σ with
+          | next σ' => simp only [hx] at h ⊢; exact ih m _ _ h
+          | _ => rfl
+      | switch c w as d =>
+        simp only [exec] at h ⊢
+        cases hc : opnd σ c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h ⊢
+          have hb : exec n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [ih m _ _ hb]
+          cases hx : exec n (Inst.pick v as d) σ with
           | next σ' => simp only [hx] at h ⊢; exact ih m _ _ h
           | _ => rfl
       | block l body =>
@@ -409,6 +438,14 @@ theorem exec_append_le : ∀ (n : Nat) (xs ys : List Inst) (σ : State),
           simp only [hc] at h ⊢
           cases hx : exec n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h ⊢ <;>
             first | rfl | exact rest _ h
+      | switch c w as d =>
+        simp only [exec] at h ⊢
+        cases hc : opnd σ c with
+        | none => rfl
+        | some v =>
+          simp only [hc] at h ⊢
+          cases hx : exec n (Inst.pick v as d) σ <;> simp only [hx] at h ⊢ <;>
+            first | rfl | exact rest _ h
       | block l body =>
         simp only [exec] at h ⊢
         cases hx : exec n body σ with
@@ -512,6 +549,18 @@ theorem exec_append_ge : ∀ (n m : Nat) (xs ys : List Inst) (σ : State) (o : O
           cases hx : exec n (if v ≠ 0 then t else e) σ <;> simp only [hx] at h hk ⊢
           case next σ' => exact go _ h hk
           all_goals (simp only [thenK] at hk; exact hk)
+      | switch c w as d =>
+        simp only [exec] at h hk ⊢
+        cases hc : opnd σ c with
+        | none => simp [hc] at h
+        | some v =>
+          simp only [hc] at h hk ⊢
+          have ha : exec n (Inst.pick v as d) σ ≠ .err := by
+            intro he; rw [he] at h; exact h rfl
+          rw [exec_mono n m _ σ ha]
+          cases hx : exec n (Inst.pick v as d) σ <;> simp only [hx] at h hk ⊢
+          case next σ' => exact go _ h hk
+          all_goals (simp only [thenK] at hk; exact hk)
       | block l body =>
         simp only [exec] at h hk ⊢
         have hb : exec n body σ ≠ .err := by intro he; rw [he] at h; exact h rfl
@@ -576,6 +625,29 @@ theorem reach_ite {c : Operand} {t e rest : List Inst} {σ : State} {v : Nat} {o
   · rintro ⟨N, hN, ho⟩
     refine ⟨N + 1, ?_, ho⟩
     rw [exec_ite hc, ← exec_append_le N _ rest σ (by rw [hN]; exact ho), hN]
+
+theorem exec_switch {n : Nat} {c : Operand} {w : W} {as : List (List Nat × List Inst)}
+    {d rest : List Inst} {σ : State} {v : Nat} (hc : opnd σ c = some v) :
+    exec (n + 1) (Inst.switch c w as d :: rest) σ = thenK n rest (exec n (Inst.pick v as d) σ) := by
+  simp only [exec, hc]
+  cases exec n (Inst.pick v as d) σ <;> rfl
+
+/-- A switch whose scrutinee is `v`: the arm `v` picks, then the rest. -/
+theorem reach_switch {c : Operand} {w : W} {as : List (List Nat × List Inst)} {d rest : List Inst}
+    {σ : State} {v : Nat} {o : Out} (hc : opnd σ c = some v) :
+    Reach (Inst.switch c w as d :: rest) σ o ↔ Reach (Inst.pick v as d ++ rest) σ o := by
+  constructor
+  · rintro ⟨N, hN, ho⟩
+    cases N with
+    | zero => simp [exec] at hN; exact absurd hN.symm ho
+    | succ N =>
+      rw [exec_switch hc] at hN
+      have harm : exec N (Inst.pick v as d) σ ≠ .err := by
+        intro he; rw [he] at hN; exact ho (by rw [← hN]; rfl)
+      exact ⟨N + N, exec_append_ge N N _ rest σ o harm hN ho, ho⟩
+  · rintro ⟨N, hN, ho⟩
+    refine ⟨N + 1, ?_, ho⟩
+    rw [exec_switch hc, ← exec_append_le N _ rest σ (by rw [hN]; exact ho), hN]
 
 /-- `xs ++ ys` ends in `o`: `xs` ends in some `r`, and `o` is `ys` from there if `r` falls
 through, else `r`. -/
@@ -715,12 +787,18 @@ def dropGI (ks : Nat → Bool) : Inst → Inst
     | none => .ite c (dropG ks t) (dropG ks e)
   | .block l b => .block l (dropG ks b)
   | .loop l b => .loop l (dropG ks b)
+  | .switch c w as d => .switch c w (dropGA ks as) (dropG ks d)
   | i => i
 
 /-- `xs` with the guards at the sites `ks` ruled out (`deadGuard`). -/
 def dropG (ks : Nat → Bool) : List Inst → List Inst
   | [] => []
   | i :: rest => dropGI ks i :: dropG ks rest
+
+/-- `dropG` on every arm of a switch. -/
+def dropGA (ks : Nat → Bool) : List (List Nat × List Inst) → List (List Nat × List Inst)
+  | [] => []
+  | (k, b) :: rest => (k, dropG ks b) :: dropGA ks rest
 end
 
 /-- `f` with the guards at the sites `ks` (the linear engine's removals) ruled out. -/
@@ -739,6 +817,7 @@ theorem dropGI_none : ∀ (i : Inst), dropGI (fun _ => false) i = i
     · rw [dropG_none t, dropG_none e]
   | .block l b => by unfold dropGI; rw [dropG_none b]
   | .loop l b => by unfold dropGI; rw [dropG_none b]
+  | .switch c w as d => by unfold dropGI; rw [dropGA_none as, dropG_none d]
   | .bin .. | .not .. | .zext .. | .trunc .. | .sext .. | .select .. | .mov .. | .alloca ..
   | .dataAddr .. | .addr .. | .load .. | .store .. | .memcpy .. | .memset .. | .prim ..
   | .vload .. | .vstore .. | .assume .. | .par .. | .copyBytes .. | .fillBytes .. | .call ..
@@ -749,6 +828,10 @@ theorem dropGI_none : ∀ (i : Inst), dropGI (fun _ => false) i = i
 theorem dropG_none : ∀ (xs : List Inst), dropG (fun _ => false) xs = xs
   | [] => rfl
   | i :: rest => by simp only [dropG, dropGI_none i, dropG_none rest]
+
+theorem dropGA_none : ∀ (as : List (List Nat × List Inst)), dropGA (fun _ => false) as = as
+  | [] => rfl
+  | (k, b) :: rest => by simp only [dropGA, dropG_none b, dropGA_none rest]
 end
 
 theorem dropGuards_nil (f : Func) : dropGuards [] f = f := by

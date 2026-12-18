@@ -88,7 +88,7 @@ def usage : String :=
   clever wgsl F [-o out.wgsl] [--no-opt] [--use-proofs M]
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
   clever expand [--derive] F
-    --opt-off phases: inline, fold, facts, linear, promote, shadow, expand, sched (SPEC-v2 §7.2)"
+    --opt-off phases: switch, inline, fold, facts, linear, promote, shadow, expand, sched (SPEC-v2 §7.2)"
 
 def readSource (file : String) : IO (Option String) := do
   try

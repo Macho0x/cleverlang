@@ -1,0 +1,8 @@
+{ "version": 1, "lean": "4.34.0", "source": "tests/cases/vec_tbl16.clvr", "source_sha256": "sha256:6b900a64bac9a131710a75f2e8211039bba66282800d237882363eb67808a080",
+  "laws": [
+    { "name": "eor3_is_xor", "kind": "law", "key": "sha256:f7334f9a555342cc323b5dc7454c8e3f951075afddcd0f1386952f277063f7eb", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "pshufb_index", "kind": "law", "key": "sha256:43f112099b03e84daa28cb4d4732647bebbda634767dcef0e5c512e2423e6b6b", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "tree_in_range", "kind": "law", "key": "sha256:d28a1133ff6c0ff5a55632991dd5b3ed76491633bd143b661e8569fd2a18f558", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "tree_out_of_range", "kind": "law", "key": "sha256:6869b9991aa99f0a79687d9cd72cde3cea062a668ac668cbe436a0d48701b5ea", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "tbl16_rule", "kind": "law", "key": "sha256:99be65c5e281678ba7357e7ad96ca350ddf810e7aaa25fcf63170f30fb250464", "status": "proven", "axioms": ["propext", "Classical.choice", "Quot.sound"], "native": false },
+    { "name": "eor3_vec_is_xor", "kind": "law", "key": "sha256:de1b1085631def528eca9765cc6df840a94c7e18eb89c7020ca5144fcd1bce20", "status": "proven", "axioms": ["propext", "Classical.choice", "Quot.sound"], "native": false } ] }

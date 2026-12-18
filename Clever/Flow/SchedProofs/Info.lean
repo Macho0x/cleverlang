@@ -22,6 +22,10 @@ theorem eqb_sound : ∀ (a b : Inst), Inst.eqb a b = true → a = b
   | .ite c t e, b, h => by
     cases b <;> simp only [Inst.eqb, Bool.and_eq_true, decide_eq_true_eq, reduceCtorEq] at h
     rw [h.1.1, eqbList_sound _ _ h.1.2, eqbList_sound _ _ h.2]
+  | .switch c w as d, b, h => by
+    cases b <;> simp only [Inst.eqb, Bool.and_eq_true, decide_eq_true_eq, reduceCtorEq] at h
+    obtain ⟨⟨⟨rfl, rfl⟩, ha⟩, hd⟩ := h
+    rw [eqbArms_sound _ _ ha, eqbList_sound _ _ hd]
   | .bin .., b, h | .not .., b, h | .zext .., b, h | .trunc .., b, h | .sext .., b, h
   | .select .., b, h | .mov .., b, h | .alloca .., b, h | .dataAddr .., b, h | .addr .., b, h
   | .load .., b, h | .store .., b, h | .memcpy .., b, h | .memset .., b, h | .prim .., b, h
@@ -40,6 +44,15 @@ theorem eqbList_sound : ∀ (a b : List Inst), Inst.eqbList a b = true → a = b
   | a :: as, b :: bs, h => by
     simp only [Inst.eqbList, Bool.and_eq_true] at h
     rw [eqb_sound _ _ h.1, eqbList_sound _ _ h.2]
+
+theorem eqbArms_sound : ∀ (a b : List (List Nat × List Inst)), Inst.eqbArms a b = true → a = b
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp [Inst.eqbArms] at h
+  | _ :: _, [], h => by simp [Inst.eqbArms] at h
+  | (ks, a) :: as, (ks', b) :: bs, h => by
+    simp only [Inst.eqbArms, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨rfl, h1⟩, h2⟩ := h
+    rw [eqbList_sound _ _ h1, eqbArms_sound _ _ h2]
 end
 
 /-! ## `info` of containers -/
@@ -133,7 +146,10 @@ def noLoop : Inst → Bool
   | .loop .. => false
   | .block _ b => noLoopL b
   | .ite _ t e => noLoopL t && noLoopL e
+  -- never in a unit (`instOk`); not looked into
+  | .switch .. => false
   | _ => true
+
 
 def noLoopL : List Inst → Bool
   | [] => true

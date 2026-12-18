@@ -53,6 +53,7 @@ partial def localsOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   | .call _ ds _ vs => ds ++ vs.flatMap op
   | .block _ b | .loop _ b => localsOf b
   | .ite c t e => op c ++ localsOf t ++ localsOf e
+  | .switch s _ as d => op s ++ as.flatMap (localsOf ·.2) ++ localsOf d
   | .brIf c _ => op c
   | .ret vs => vs.flatMap op
   | .br _ | .trap .. => []
@@ -65,6 +66,7 @@ partial def writesOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writesOf b
   | .ite _ t e => writesOf t ++ writesOf e
+  | .switch _ _ as d => as.flatMap (writesOf ·.2) ++ writesOf d
   | _ => []
 
 /-- Rename every local. -/
@@ -102,6 +104,7 @@ partial def rename (id : LocalId → LocalId) (xs : List Inst) : List Inst := xs
   | .block l b => .block l (rename id b)
   | .loop l b => .loop l (rename id b)
   | .ite c t e => .ite (op c) (rename id t) (rename id e)
+  | .switch s w as d => .switch (op s) w (as.map fun (ks, b) => (ks, rename id b)) (rename id d)
   | .br l => .br l
   | .brIf c l => .brIf (op c) l
   | .ret vs => .ret (vs.map op)

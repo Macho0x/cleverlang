@@ -101,6 +101,9 @@ def instOk (bound : List String) : Inst → Bool
   | .br l | .brIf _ l => bound.contains l
   | .block l b => unitOk (l :: bound) b
   | .ite _ t e => unitOk bound t && unitOk bound e
+  -- a switch ends a region (`checkOther`); kept out of units so that their footprint stays
+  -- that of straight-line code, guards and blocks (`SchedProofs.Footprint`)
+  | .switch .. => false
   | _ => true
 
 /-- Every instruction of the list is `instOk` (a unit's own label is added by the caller). -/
@@ -205,6 +208,9 @@ def info (env : Env) : Inst → Info
   | .ite c t e =>
     let inner := infoList env (infoList env {} t) e
     { inner with reads := opLocals c ++ inner.reads }
+  | .switch c _ as d =>
+    let inner := infoArms env (infoList env {} d) as
+    { inner with reads := opLocals c ++ inner.reads }
   | .brIf c _ => { reads := opLocals c }
   | .ret vs => { reads := vs.toArray.flatMap opLocals, barrier := true }
   | .block _ b => infoList env {} b
@@ -216,6 +222,11 @@ def info (env : Env) : Inst → Info
 def infoList (env : Env) (acc : Info) : List Inst → Info
   | [] => acc
   | j :: js => infoList env (acc.union (info env j)) js
+
+/-- `acc` united with the `Info` of every arm of a switch. -/
+def infoArms (env : Env) (acc : Info) : List (List Nat × List Inst) → Info
+  | [] => acc
+  | (_, b) :: rest => infoArms env (infoList env acc b) rest
 end
 
 /-! ## The dependency table -/
@@ -282,6 +293,7 @@ private partial def countWrites (env : Env) (m : Std.HashMap LocalId Nat) :
     let m := match i with
       | .block _ b | .loop _ b => countWrites env m b
       | .ite _ t e => countWrites env (countWrites env m t) e
+      | .switch _ _ as d => as.foldl (fun m a => countWrites env m a.2) (countWrites env m d)
       | _ => (info env i).writes.foldl (fun m d => m.insert d (m.getD d 0 + 1)) m
     countWrites env m rest
 
@@ -292,6 +304,7 @@ private partial def defsOf (acc : Std.HashMap LocalId Inst) : List Inst → Std.
       | .alloca d .. | .dataAddr d _ | .addr d _ | .mov d _ => acc.insert d i
       | .block _ b | .loop _ b => defsOf acc b
       | .ite _ t e => defsOf (defsOf acc t) e
+      | .switch _ _ as d => as.foldl (fun acc a => defsOf acc a.2) (defsOf acc d)
       | _ => acc
     defsOf acc rest
 
@@ -411,6 +424,8 @@ def Inst.eqb : Inst → Inst → Bool
   | .block l b, .block l' b' => decide (l = l') && Inst.eqbList b b'
   | .loop l b, .loop l' b' => decide (l = l') && Inst.eqbList b b'
   | .ite c t e, .ite c' t' e' => decide (c = c') && Inst.eqbList t t' && Inst.eqbList e e'
+  | .switch c w as d, .switch c' w' as' d' =>
+    decide (c = c' ∧ w = w') && Inst.eqbArms as as' && Inst.eqbList d d'
   | .br l, .br l' => decide (l = l')
   | .brIf c l, .brIf c' l' => decide (c = c' ∧ l = l')
   | .ret vs, .ret vs' => decide (vs = vs')
@@ -425,6 +440,12 @@ def Inst.eqb : Inst → Inst → Bool
 def Inst.eqbList : List Inst → List Inst → Bool
   | [], [] => true
   | a :: as, b :: bs => Inst.eqb a b && Inst.eqbList as bs
+  | _, _ => false
+
+/-- The arms of two switches are equal, decided arm by arm. -/
+def Inst.eqbArms : List (List Nat × List Inst) → List (List Nat × List Inst) → Bool
+  | [], [] => true
+  | (ks, a) :: as, (ks', b) :: bs => decide (ks = ks') && Inst.eqbList a b && Inst.eqbArms as bs
   | _, _ => false
 end
 
@@ -514,10 +535,29 @@ def checkOther (env : Env) (fn : String) (x y : Inst) : Except String Unit :=
     unless decide (c = c') do fail fn "an `ite` condition changed"
     checkList env fn t t'
     checkList env fn e e'
+  | .switch c w as d, .switch c' w' as' d' => do
+    unless decide (c = c' ∧ w = w') do fail fn "a `switch` scrutinee changed"
+    checkArms env fn as as'
+    checkList env fn d d'
   | _, _ => unless Inst.eqb x y do fail fn s!"an instruction that ends a region changed"
 termination_by (sizeOf x, 2, 0)
 decreasing_by
-  all_goals exact Prod.Lex.left _ _ (by simp only [Inst.block.sizeOf_spec, Inst.loop.sizeOf_spec, Inst.ite.sizeOf_spec]; omega)
+  all_goals exact Prod.Lex.left _ _ (by simp only [Inst.block.sizeOf_spec, Inst.loop.sizeOf_spec, Inst.ite.sizeOf_spec, Inst.switch.sizeOf_spec]; omega)
+
+/-- The arms of two switches: the same keys, bodies validated pairwise. -/
+def checkArms (env : Env) (fn : String) (as as' : List (List Nat × List Inst)) :
+    Except String Unit :=
+  match as, as' with
+  | [], [] => pure ()
+  | (ks, b) :: rest, (ks', b') :: rest' => do
+    unless decide (ks = ks') do fail fn "the keys of a `switch` arm changed"
+    checkList env fn b b'
+    checkArms env fn rest rest'
+  | _, _ => fail fn "a `switch` gained or lost an arm"
+termination_by (sizeOf as, 2, 0)
+decreasing_by
+  all_goals exact Prod.Lex.left _ _ (by simp only [List.cons.sizeOf_spec, Prod.mk.sizeOf_spec]; omega)
+
 
 /-- One region: a permutation of the input (units matched by label and validated inside)
 that keeps the input order of every dependent pair. -/

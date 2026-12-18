@@ -487,6 +487,22 @@ def RecordEnv.shorter : List DataDef → Nat → Bool
   | _ :: _, 0 => false
   | _ :: xs, k + 1 => RecordEnv.shorter xs k
 
+/-- Do the definitions of `env` hold fewer than `k` names in all (types, fields and variants)?
+A layout query walks every field of the records it meets, so it is the size of the
+definitions, not their number, that makes one worth keeping. -/
+def RecordEnv.light : List DataDef → Nat → Bool
+  | [], _ => true
+  | _ :: _, 0 => false
+  | d :: ds, k + 1 =>
+    RecordEnv.few d.fields k && RecordEnv.few d.variants k &&
+      RecordEnv.light ds (k - d.fields.length - d.variants.length)
+where
+  /-- At most `k` elements? -/
+  RecordEnv.few {α : Type} : List α → Nat → Bool
+    | [], _ => true
+    | _ :: _, 0 => false
+    | _ :: xs, k + 1 => RecordEnv.few xs k
+
 /-- The calling thread's slot. -/
 def RecordEnv.slot : BaseIO (Option (IO.Ref (Array RecordEnv.Cached))) := do
   return RecordEnv.slots[((← IO.getTID) % 64).toNat]?
@@ -532,7 +548,7 @@ file: 0 `Ty.sizeOf`, 1 `Ty.alignOf`, 2 `handleOffsets`, 3 `isHeapEnum`, 4 `holds
 5 `dropItems`, 6 `resetOffsets`). -/
 unsafe def RecordEnv.memoImpl {α : Type} (env : RecordEnv) (kind : UInt8) (t : Ty)
     (compute : Unit → α) : α :=
-  if RecordEnv.shorter env 16 then compute () else
+  if RecordEnv.light env 32 then compute () else
   unsafeBaseIO do
     let some ref ← RecordEnv.slot | return compute ()
     for c in ← ref.get do

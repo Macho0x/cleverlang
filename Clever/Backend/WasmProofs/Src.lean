@@ -170,6 +170,8 @@ def exec (Γ : Ctx) (fuel : Nat) : Inst → St → Out
     match opnd s c with
     | some v => if v ≠ 0 then execL Γ fuel t s else execL Γ fuel e s
     | none => .err
+  -- outside the proved fragment: `emitRaw` unswitches first
+  | .switch .., _ => .err
   | .bin d op w a b, s => step Γ (.bin d op w a b) s
   | .not d w a, s => step Γ (.not d w a) s
   | .zext d f t a, s => step Γ (.zext d f t a) s

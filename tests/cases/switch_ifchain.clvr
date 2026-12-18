@@ -1,0 +1,61 @@
+// `if (x == c1) .. else if (x == c2) ..` ladders of four tests or more fold into one Flow
+// `switch` (SwitchFold); constants on either side, a repeated constant (the first test wins),
+// and ladders that must not fold: a test of another variable, a condition kept for later.
+
+export fun ladder(x: U32): U32 {
+  if (x == 3u32) { return 30u32 }
+  else if (7u32 == x) { return 70u32 }
+  else if (x == 3u32) { return 999u32 }
+  else if (x == 11u32) { return 110u32 }
+  else if (x == 13u32) { return 130u32 }
+  else { return 0u32 }
+}
+
+export fun value(x: U64): U64 =
+  if (x == 1u64) 100u64
+else if (x == 2u64 || x == 3u64) 200u64
+else if (x == 5u64) 500u64
+else if (x == 8u64) 800u64
+else 1u64
+
+// the third test is on `y`: the chain stops there
+export fun mixed(x: U32, y: U32): U32 =
+  if (x == 1u32) 1u32
+else if (x == 2u32) 2u32
+else if (y == 3u32) 3u32
+else if (x == 4u32) 4u32
+else if (x == 5u32) 5u32
+else 0u32
+
+// a test whose condition is used again after the ladder
+export fun kept(x: U32): U32 {
+  val a = x == 1u32
+  var r = 0u32
+  if (a) { r = 1u32 }
+  else if (x == 2u32) { r = 2u32 }
+  else if (x == 3u32) { r = 3u32 }
+  else if (x == 4u32) { r = 4u32 }
+  if (a) { r = r + 100u32 }
+  return r
+}
+
+// ranges: `&&` of comparisons with constants, in either order, `<`, `<=`, `>`, `>=`, an
+// interval of more than 256 values (ends the chain), and the full range of the width
+export fun ranges(op: U8): U32 {
+  if (op == 0x20u8) { return 1u32 }
+  else if (op >= 0x10u8 && op <= 0x13u8 || op == 0xE0u8) { return 2u32 }
+  else if (op < 3u8) { return 3u32 }
+  else if (0x40u8 < op && 0x44u8 >= op) { return 4u32 }
+  else if (op > 0xF0u8) { return 5u32 }
+  else if (op >= 0u8 && op == 0x30u8) { return 6u32 }
+  else { return 0u32 }
+}
+
+export fun wide(x: U32): U32 =
+  if (x == 7u32) 1u32
+else if (x >= 100u32 && x < 110u32) 2u32
+else if (x == 9u32 || x == 8u32) 3u32
+else if (x >= 1000u32) 4u32
+else if (x == 500u32) 5u32
+else if (x == 501u32) 6u32
+else 0u32

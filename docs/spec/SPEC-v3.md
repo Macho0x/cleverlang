@@ -585,7 +585,7 @@ layout (no niche optimisation in v3: layout must be computable without knowing w
 values are impossible). An enum value received from the host (export parameter, extern
 or capability-member result) is **validated** before use: its tag must be a declared
 discriminant and every `Bool` byte inside it 0 or 1, else trap `boundary` (otherwise an
-out-of-range tag would fall through the `ite` chain into the last arm and read the
+out-of-range tag would fall through the dispatch into the last arm and read the
 payload of the wrong variant, a value the Lean `inductive` cannot represent). Padding
 bytes of received values are not read and need not be zero.
 
@@ -602,7 +602,7 @@ of the expressions involved.
 | Stage | Lowering |
 |---|---|
 | Core | `Expr.construct ty variant args`, `Expr.cases ty scrut arms default` (each arm: the variant numbers it matches and its body; `match` is a Lean keyword, and a tag test is a `cases` with two arms, so there is no separate `Expr.tag`), `Expr.variantField ty e variant i` (unchecked; only under a smart cast, on the smart-cast name itself, so no binder is needed), `Expr.unwrapFail ty pos` (the trap `unwrap`). `?.`, `?:`, `?`, `!!`, `is`, `==` on enums, defaults, named arguments and extension calls are desugared by Elab into these and ordinary calls; Core has no Kotlin sugar |
-| Flow | An enum value lives in memory (`alloca`), like a record; construct = `memset 0` + tag store + field stores; `match` = tag load + `ite` chain in arm order (a `switch` instruction is not added; the optimizer may turn dense chains into a jump table later); field read = load at the variant's offset. By-value enum parameters and results use the record ABI (pointer / `sret`) |
+| Flow | An enum value lives in memory (`alloca`), like a record; construct = `memset 0` + tag store + field stores; `match` = tag load + one `switch` on the tag when there are three branches or more (an `ite` chain in arm order otherwise; the last arm of an exhaustive `when` is the switch's default, §6.15); field read = load at the variant's offset. By-value enum parameters and results use the record ABI (pointer / `sret`) |
 | interp | nothing new (Flow loads, stores, branches) |
 | C | as records; tag as `uint8_t`/`uint16_t`/repr type |
 | wasm-c | as records |
@@ -4440,7 +4440,7 @@ log and no trap sites removed by the linear engine, the output refines the input
 of every branch (the arm a run takes, `walk_br`, and the arm it skips, `walk_ip`) and joins
 (`join_live`; a `phi` takes the value of the path the run took). That `FlowSem` means what
 `Interp` runs is a reading of the same definitions, not a theorem. Beyond that fragment
-(`block`, `br`, `brIf`, loops, memory, calls and the other events, `assume`, the guards the
+(`block`, `br`, `brIf`, `switch`, loops, memory, calls and the other events, `assume`, the guards the
 linear engine removed, ghost blocks, the replay of inlining) the walker is **not** proven:
 it relies on each instruction's symbolic meaning matching `Interp`, on the region discipline (a non-escaping buffer is
 reached only through the pointers it tracks; a callee lent one, and what it calls, reach it
@@ -4468,6 +4468,7 @@ are therefore "validated (unproved checker, proven value rules)".
 | `sched` (C) | validated per build by its own unproved checker (SPEC-v2 §6.2) |
 | inlining (`inlineAlways`, `inlineBody`) | validated (unproved checker: the passes emit a certificate, the checker re-expands the calls and requires the same function) |
 | loop expansion (Lower, SPEC-v2 §7.2) | not validated (tested): it happens while lowering, so there is no Flow input to compare with |
+| `switchFold` (§6.15) | not validated (tested): it runs before the validator's input is taken; the report names it for a function it changed |
 | `inlineScalars`, `ifConvert` (wasm direct, JS) | not validated (tested) |
 | `cleanup` (folding after legalization, wasm) | not validated (tested) |
 | `Legalize` | the rewrites with a lemma are proven (§6.2), their emission and the rest tested |
@@ -4631,6 +4632,44 @@ says what is meant (`clever mutate`, SPEC-v1 §11.2).
 
 
 ---
+
+### 6.15 `switch` in Flow (0.3.2)
+
+`switch x : w { case K1: B1 … default: D }` runs the first arm whose key list holds the value
+of `x` (a `bv w`), else `D`. Keys are below `2^w` and distinct across the arms; an arm may
+have several keys and no arm needs any. Arms nest like `ite`'s: a `br` inside one leaves to
+an enclosing `block`, and control that falls off an arm continues after the switch.
+
+Who makes one:
+
+- Lower, for `when` on an enum with three branches or more (the tag load, then one switch on
+  the tag; the keys of an arm are the discriminants of its variants; the last arm of an
+  exhaustive `when` is the default, an absent one a `trap unreachable`).
+- `switchFold` (`Clever/Flow/SwitchFold.lean`, `--opt-off switch` turns it off), run on every
+  function of the module before any function is optimized, so a ladder in a helper is
+  already a switch when the helper is inlined: a chain of four tests or more of one local against constants, as an
+  integer `when` or an `if`/`else if` ladder makes it, at one width. A test is `x == c` or
+  `c == x`, an unsigned comparison with a constant, and `||` / `&&` of tests; an interval of at
+  most 256 values becomes that many keys (`op >= 0x10 && op <= 0x13 || op == 0xE0`), a wider
+  one ends the chain. The constant may be computed from constants (`K.toU8()`, `(K +% 1)`).
+  It folds a test only when the locals the test computes are read nowhere else in the
+  function: the chain ends at a condition used again later, and the levels above it still
+  fold. The `outer := inner` copies a value `when` leaves after each level (one per component
+  of a tuple, at most 16) are collapsed into one set per arm. Proven
+  (`Clever/Flow/SwitchFoldProofs.lean`): the key set of a comparison, of an interval and of
+  `||` / `&&` is the condition's, against the normative arithmetic, and the switch's arms run
+  the code of the first test that holds. The walk over the chain's instructions is tested.
+
+Who reads one: the optimizer's facts give each arm the incoming facts and the scrutinee's
+value (one key) or the interval of its keys, the default only the incoming facts, and the
+arms join after the switch; the linear engine does the same with its order facts. The
+validator (§6.12) compares a switch with a switch of the same scrutinee term and keys, arm
+by arm. The C printer emits a C `switch` (an `if` chain at 128 bits), so the LLVM routes
+(native and wasm) get a jump table or a `br_table`; the direct wasm emitter, JS, CUDA, Metal,
+WGSL, the GPU kernel extraction, the coroutine transform and the split width of `Legalize`
+first turn it back into the `ite` chain it stands for (`Clever/Flow/Unswitch.lean`). The
+scheduler's validator and the memory-semantics proofs cover `switch`; the value proofs of
+the validator (§6.12.3) and of `Legalize` (§6.2) leave it outside their fragment.
 
 ## 7. script: CleverScript, comptime, tools
 

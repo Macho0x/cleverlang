@@ -1,0 +1,86 @@
+// Integer `when` (SPEC-v3 §1.1): four tests or more of one value against constants fold into
+// one Flow `switch` (SwitchFold): every width, signed keys (two's complement), comma cases,
+// the largest key of a width, `else`, statement and expression form, a chain too short to
+// fold, and a trap inside an arm.
+
+export fun u8k(x: U8): U32 = when (x) {
+  0u8 -> 1u32
+  1u8, 2u8 -> 2u32
+  0x7fu8 -> 3u32
+  0x80u8 -> 4u32
+  0xffu8 -> 5u32
+  else -> 9u32
+}
+
+export fun u16k(x: U16): U32 = when (x) {
+  0u16 -> 10u32
+  300u16 -> 11u32
+  0x8000u16, 0x8001u16 -> 12u32
+  65535u16 -> 13u32
+  else -> 19u32
+}
+
+export fun u32k(x: U32): U32 = when (x) {
+  1u32 -> 21u32
+  10u32 -> 22u32
+  100u32 -> 23u32
+  1000u32, 2000u32, 3000u32 -> 24u32
+  4294967295u32 -> 25u32
+  else -> 29u32
+}
+
+export fun u64k(x: U64): U64 = when (x) {
+  0x20u64, 0x21u64 -> 1u64
+  0x30u64 -> 2u64
+  0x40u64 -> 3u64
+  0x50u64 -> 4u64
+  0xffffffffffffffffu64 -> 5u64
+  else -> 9u64
+}
+
+export fun i32k(x: I32): I32 = when (x) {
+  -1i32 -> 1i32
+  0i32 -> 2i32
+  1i32 -> 3i32
+  -2147483648i32 -> 4i32
+  2147483647i32, -7i32 -> 5i32
+  else -> 9i32
+}
+
+export fun i64k(x: I64): I64 = when (x) {
+  -1i64 -> 10i64
+  -9223372036854775808i64 -> 11i64
+  9223372036854775807i64 -> 12i64
+  42i64 -> 13i64
+  else -> 19i64
+}
+
+// statement form: arms that write, one that returns
+export fun stmt(x: U32, y: U32): U32 {
+  var r = y
+  when (x) {
+    5u32 -> { r = r + 1u32 }
+    6u32 -> { r = r * 2u32 }
+    7u32 -> { return 777u32 }
+    8u32, 9u32 -> { r = 0u32 }
+    else -> {}
+  }
+  return r + 1000u32
+}
+
+// too short to fold (three tests): stays an `if` chain
+export fun few(x: U32): U32 = when (x) {
+  1u32 -> 1u32
+  2u32 -> 2u32
+  3u32 -> 3u32
+  else -> 0u32
+}
+
+// a trap inside an arm: the subtraction is checked only there
+export fun trapArm(x: U32, y: U32): U32 = when (x) {
+  1u32 -> y - 10u32
+  2u32 -> 2u32
+  3u32 -> 3u32
+  4u32 -> 4u32
+  else -> 0u32
+}

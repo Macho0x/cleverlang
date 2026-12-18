@@ -86,29 +86,46 @@ partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
         let (r, seen, n1) := scan m fn (r, seen) t
         let (r, seen, n2) := scan m fn (r, seen) e
         (r, seen, n1 ++ n2)
+      | .switch _ _ as d =>
+        let (r, seen, n) := scan m fn (r, seen) (as.flatMap (·.2) ++ d)
+        (r, seen, n)
       | _ => (r, seen, [])
     let (r, seen, more) := scan m fn (r, seen) rest
     (r, seen, next ++ more)
 end
 
-/-- Everything reachable from the Flow functions `roots`. -/
-partial def reach (m : Module) (roots : List String) : Reach :=
-  go roots [] {}
-where
-  go : List String → List String → Reach → Reach
-    | [], _, r => r
-    | n :: work, seen, r =>
-      if seen.contains n then go work seen r
-      else match m.funcs.find? (·.name == n) with
-        | none => go work (n :: seen) r
-        | some f =>
-          let (r, _, next) := scan m n (r, []) f.body
-          go (work ++ next) (n :: seen) { r with funcs := r.funcs ++ [n] }
+/-- What each function contributes to a `Reach` on its own, and the functions it calls (each
+once, in order of first call). Computed once per module: the obligations of a module's
+functions walk the same callees again and again. -/
+abbrev Scans := Std.HashMap String (Reach × List String)
 
-/-- The functions of `names` on a cycle of `m`'s call graph (`CallGraph.recursive`). -/
-def recursive (m : Module) (names : List String) : List String :=
-  let r := CallGraph.recursive m
-  names.filter r.contains
+def scans (m : Module) : Scans :=
+  m.funcs.foldl (fun h f =>
+    let (r, _, next) := scan m f.name ({}, []) f.body
+    h.insertIfNew f.name (r, next.eraseDups)) {}
+
+/-- Everything reachable from the Flow functions `roots`, breadth first. -/
+partial def reachIn (t : Scans) (roots : List String) : Reach :=
+  let (r, sites, funcs) := go roots.toArray 0 {} {} #[] #[]
+  { r with sites := sites.toList, funcs := funcs.toList }
+where
+  go (work : Array String) (i : Nat) (seen : Std.HashSet String) (r : Reach)
+      (sites : Array SiteRef) (funcs : Array String) : Reach × Array SiteRef × Array String :=
+    match work[i]? with
+    | none => (r, sites, funcs)
+    | some n =>
+      if seen.contains n then go work (i + 1) seen r sites funcs
+      else match t.get? n with
+        | none => go work (i + 1) (seen.insert n) r sites funcs
+        | some (own, next) =>
+          go (work ++ next) (i + 1) (seen.insert n)
+            { r with allocates := r.allocates || own.allocates
+                     checkPoints := r.checkPoints + own.checkPoints
+                     hostCalls := r.hostCalls + own.hostCalls }
+            (sites ++ own.sites) (funcs.push n)
+
+/-- Everything reachable from the Flow functions `roots`. -/
+def reach (m : Module) (roots : List String) : Reach := reachIn (scans m) roots
 
 /-- The Flow entry points of Core function `f`. A `suspend` function is its frame's
 constructor and its step function (`Flow.Coro`; `f$body` for an exported one, whose own name
@@ -131,9 +148,14 @@ structure Verdict where
 
 /-- The verdict of every `@noabort` function of `core` on the module `m`. -/
 def verdicts (core : Core.Program) (m : Module) : List Verdict :=
-  (core.funcs.filter (·.noabort)).map fun f =>
-    let r := reach m (roots f)
-    let recs := recursive m r.funcs
+  let fs := core.funcs.filter (·.noabort)
+  if fs.isEmpty then [] else
+  let table := scans m
+  -- the functions on a cycle of the call graph
+  let cyclic := CallGraph.recursive m
+  fs.map fun f =>
+    let r := reachIn table (roots f)
+    let recs := r.funcs.filter cyclic.contains
     let r := { r with checkPoints := r.checkPoints + recs.length }
     let recNote := if recs.isEmpty then "" else s!"; recursive: {", ".intercalate recs}"
     let counts := s!"allocates: {if r.allocates then "yes" else "no"}, check points: {r.checkPoints}, host calls: {r.hostCalls}"
@@ -167,8 +189,9 @@ allocations, zero `par`/task runtime calls, and zero non-MMIO external calls. -/
 def checkFreestanding (m : Module) : List String × Bool := Id.run do
   let mut errs : List String := []
   let recSet := CallGraph.recursive m
+  let table := scans m
   for (_, f) in m.exports do
-    let r := reach m [f.name]
+    let r := reachIn table [f.name]
     if !r.sites.isEmpty then
       let sites := r.sites.map fun s =>
         let whereAt := if s.info.pos.line == 0 then "" else s!" at {s.info.pos.line}:{s.info.pos.col}"

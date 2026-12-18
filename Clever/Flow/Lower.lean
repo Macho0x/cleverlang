@@ -1176,22 +1176,24 @@ partial def cowS (look : CowLook) (acc : CowKill) : Core.Stmt → CowKill
   | .brk _ => acc
 end
 
-mutual
-/-- Does `s` contain a `return`? -/
-partial def cowRetS : Core.Stmt → Bool
+/-- Is `s` a `return`, or a loop with one in its body, outside any expression? -/
+partial def cowRetHere : Core.Stmt → Bool
   | .ret .. => true
-  | .let _ _ _ _ e | .letTuple _ _ e | .expr _ e => cowRetE e
-  | .assign _ _ v => cowRetE v
-  | .forRange _ _ _ lo hi b => cowRetE lo || cowRetE hi || b.any cowRetS
-  | .forChunks _ _ _ _ b => b.any cowRetS
-  | .while _ c m b => cowRetE c || m.any cowRetE || b.any cowRetS
-  | .brk _ => false
+  | .forRange _ _ _ _ _ b | .forChunks _ _ _ _ b | .while _ _ _ b => b.any cowRetHere
+  | _ => false
 
-partial def cowRetE (e : Core.Expr) : Bool :=
-  Core.foldExpr (fun b e => b || match e with
-    | .block _ ss _ => ss.any cowRetS
-    | _ => false) false e
-end
+/-- The visitor of `cowRetE`/`cowRetS`. The fold reaches the blocks inside a block by itself:
+looking further than the block's own statements here would walk every level twice, 2^depth
+steps for nested `if`s. -/
+def cowRetV (b : Bool) : Core.Expr → Bool
+  | .block _ ss _ => b || ss.any cowRetHere
+  | _ => b
+
+/-- Does `e` contain a `return`? -/
+def cowRetE (e : Core.Expr) : Bool := Core.foldExpr cowRetV false e
+
+/-- Does `s` contain a `return`? -/
+def cowRetS (s : Core.Stmt) : Bool := cowRetHere s || Core.foldStmt cowRetV false s
 
 /-- The `Buf` place a write to `p` makes unique (its outermost buffer with a chain). -/
 partial def cowWriteChain : Core.Place → Option CowKey
@@ -1978,9 +1980,10 @@ partial def scalar (e : Core.Expr) : M (Option Operand) := do
       casesChain scrut arms dflt fun b => do emit (.mov s (← need (← scalar b)))
       pure (some (.local s))
 
-/-- `when` on a sum type (SPEC-v3 §1.4): load the tag once, then an `ite` chain in arm order;
-the last arm of an exhaustive `when` (no `default`) is taken without a test. `body` lowers
-an arm body into the current block. -/
+/-- `when` on a sum type (SPEC-v3 §1.4): load the tag once, then one `switch` on it (three
+branches or more) or an `ite` chain in arm order; the last arm of an exhaustive `when` (no
+`default`) is taken without a test, as the switch's default. `body` lowers an arm body into
+the current block. -/
 partial def casesChain (scrut : Core.Expr) (arms : List Core.CaseArm)
     (dflt : Option Core.Expr) (body : Core.Expr → M Unit) : M Unit := do
   let d ← enumDef scrut.ty
@@ -1992,6 +1995,25 @@ partial def casesChain (scrut : Core.Expr) (arms : List Core.CaseArm)
 
 partial def casesArms (d : Core.DataDef) (tw : W) (tag : LocalId) (arms : List Core.CaseArm)
     (dflt : Option Core.Expr) (body : Core.Expr → M Unit) : M Unit := do
+  if arms.length + (if dflt.isSome then 1 else 0) ≥ 3 then
+    -- a flat dispatch on the tag: O(1) depth however many variants (a C `switch`)
+    let (keyed, last) := match dflt with
+      | some e => (arms, some e)
+      | none => (arms.dropLast, arms.getLast?.map (Core.CaseArm.body ·))
+    let mut seen : List Nat := []
+    let mut swArms : Array (List Nat × List Inst) := #[]
+    for arm in keyed do
+      let ks := (arm.variants.map fun v => ((d.variants[v]?).map (Core.VariantDef.discr ·)).getD 0).eraseDups
+      -- a variant an earlier arm takes never reaches this one (switch keys are distinct)
+      let ks := ks.filter (!seen.contains ·)
+      seen := seen ++ ks
+      let (_, b) ← collect (withHeapScope (body arm.body))
+      if !ks.isEmpty then swArms := swArms.push (ks, b)
+    let (_, db) ← collect (withHeapScope (match last with
+      | some e => body e
+      | none => trapNow .unreachable))
+    emit (.switch (.local tag) tw swArms.toList db)
+    return
   match arms with
   | [] => match dflt with
     | some e => body e

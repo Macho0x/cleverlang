@@ -102,6 +102,7 @@ const probes = {
   lanes: "lanes for (l in 0u32 until 4) {", scope: "scope {", spawn: "  spawn { f() }",
   proof: "  proof by bv", exists: "    exists by", by: "  proof by bv",
   this: "fun H.f(this): U64 = this.x", it: "xs.map { it + 1 }", result: "  ensures result > 0",
+  where: "fun maxOf<T>(a: T, b: T): T where T: Ord {",
   once: "fun f(g: once () -> U64): U64", heap: "@limits(heap = 64 MiB)", stack: "@limits(stack = 1 MiB)",
   code: "@budget(code = 200 KiB)",
 };

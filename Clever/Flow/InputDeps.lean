@@ -87,6 +87,9 @@ where
         let (t1, m1, c1) := step a t mem
         let (t2, m2, c2) := step b t1 m1
         t := t2; mem := m2; calls := calls ++ c1 ++ c2
+      | .switch _ _ as d =>
+        let (t1, m1, c1) := step (as.flatMap (·.2) ++ d) t mem
+        t := t1; mem := m1; calls := calls ++ c1
       | _ => pure ()
     pure (t, mem, calls)
 
@@ -97,6 +100,7 @@ partial def inputGuards (t : Std.HashSet LocalId) (xs : List Inst) : List Nat :=
       if t.contains c then [k] else []
     | .block _ b | .loop _ b => inputGuards t b
     | .ite _ a b => inputGuards t a ++ inputGuards t b
+    | .switch _ _ as d => inputGuards t (as.flatMap (·.2) ++ d)
     | _ => []
 
 /-- The trap sites of `m` whose condition depends on the parameters of an export. -/

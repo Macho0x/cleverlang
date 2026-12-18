@@ -98,6 +98,7 @@ partial def anyInst (p : Flow.Inst → Bool) (xs : List Flow.Inst) : Bool := xs.
   p i || match i with
     | .block _ b | .loop _ b => anyInst p b
     | .ite _ t e => anyInst p t || anyInst p e
+    | .switch _ _ as d => as.any (anyInst p ·.2) || anyInst p d
     | _ => false
 
 def Flow.Module.anyInst (m : Flow.Module) (p : Flow.Inst → Bool) : Bool :=
@@ -404,6 +405,7 @@ partial def usesSigned (xs : List Flow.Inst) : Bool := xs.any fun
   | .sext .. => true
   | .block _ b | .loop _ b => usesSigned b
   | .ite _ t e => usesSigned t || usesSigned e
+  | .switch _ _ as d => as.any (usesSigned ·.2) || usesSigned d
   | _ => false
 
 def mib (n : Nat) : String :=
@@ -823,7 +825,8 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
     ["Effects", "Secrecy"] ++ (if par then ["ParOutline"] else []) ++
     ["Ownership", "Moves"] ++ (if insts.isEmpty then [] else ["Mono"]) ++ ["Lower"] ++
     (if i.optimize then ["Optimize (" ++ (if tv.any (!·.inlining) then "inlining in some functions, " else "") ++
-      "loop expansion in Lower: not validated)"] else []) ++
+      "loop expansion in Lower" ++ (if tv.any (·.switchFold) then ", switch folding" else "") ++
+      ": not validated)"] else []) ++
     (if built.sched.isEmpty then [] else ["Sched"]) ++ ["Legalize"] ++
     [match i.route with
      | .c => "C printer" | .wasmC => "C printer (wasm32)"]

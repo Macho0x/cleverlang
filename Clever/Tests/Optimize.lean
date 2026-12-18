@@ -555,6 +555,72 @@ private def gpuRegisterLeanTests : IO Unit := do
   check (!hasSub cu "clv_u32 m") "CUDA kernel failed to promote by-value V3 stack buffers to registers"
   IO.println "gpu register-lean (CopySplit uniform tiling, Metal/CUDA codegen): ok"
 
+/-- `optimizeFull` optimizes the functions in parallel, each against the module's own site
+table, and moves the sites each one appended to their place (`shiftSites`): the module, the
+logs and the site table must be the ones of a sequential run, where every function starts from
+the table the one before it left. -/
+private def parallelTests : IO Unit := do
+  let src := "fun at(t: &Array<U32, 8>, i: U32, op: U32): U32 = when (op) {\n" ++
+    "  0u32 -> t[i]\n  1u32 -> t[i] + i\n  2u32 -> t[i] * 3u32\n  3u32 -> i / t[i]\n  else -> 0u32\n}\n" ++
+    String.join ((List.range 24).map fun k =>
+      s!"export fun f{k}(t: &Array<U32, 8>, i: U32): U32 = at(t, i, {k}u32 % 5u32) + at(t, i + {k}u32, i)\n")
+  let .ok core := Clever.Driver.frontend src | throw (IO.userError "parallel test: frontend failed")
+  for wasm in [false, true] do
+    let .ok lw := Clever.Driver.lowerStage core (if wasm then .wasm else .c)
+      | throw (IO.userError "parallel test: lowering failed")
+    let .ok (m, es, lg) := Optimize.optimizeFull lw.module wasm
+      | throw (IO.userError "parallel test: optimizeFull failed")
+    let m0 := if wasm then Optimize.inlineScalars lw.module else lw.module
+    let (m0, folded) := Optimize.switchFoldModule {} m0
+    check (folded.contains "at") "switchFoldModule left the helper's `when` a chain"
+    let (kept, vkept) := (Optimize.paramSets m0, Validate.paramUse m0)
+    let mut sites := m0.sites
+    let mut fs : Array Func := #[]
+    let mut es0 : List Elision := []
+    let mut always : List (String × Nat) := []
+    let mut keptSites : List (String × Nat) := []
+    for f in m0.funcs do
+      let (((g, e), l), s) := Optimize.optimizeFunc m0 wasm {} sites f kept vkept folded
+      fs := fs.push g
+      es0 := es0 ++ e
+      always := always ++ l.always
+      keptSites := keptSites ++ l.kept.map fun (n, k, _) => (n, k)
+      sites := s
+    check (sites.size > m0.sites.size + 24) "parallel test: the inliner appended no sites"
+    check (m.funcs == fs.toList) "optimizeFull differs from the sequential optimizer"
+    check (m.sites == sites) "optimizeFull: another site table than the sequential optimizer"
+    check (es.map (fun e => (e.func, e.reason, e.by_)) == es0.map fun e => (e.func, e.reason, e.by_))
+      "optimizeFull: another elision log than the sequential optimizer"
+    check (lg.always == always && lg.kept.map (fun (n, k, _) => (n, k)) == keptSites)
+      "optimizeFull: another site log than the sequential optimizer"
+  IO.println "parallel optimizer = sequential optimizer (functions, sites, logs): ok"
+
+/-- Fast interpreter matches reference interpreter on 128-bit immediate switch scrutinees
+(both 64-bit words preserved; a single-word scrutinee never matches keys ≥ 2^64). -/
+private def switch128FastTest : IO Unit := do
+  let kHi : Nat := 1 <<< 64
+  let mkMod (scrut : Nat) : Module := {
+    funcs := [{
+      name := "sw128", params := [], results := [.bv .w64], locals := [],
+      body := [.switch (.imm .w128 scrut) .w128
+        [([0], [.ret [.imm .w64 10]]), ([kHi], [.ret [.imm .w64 20]])]
+        [.ret [.imm .w64 30]]],
+      export_ := some "sw128"
+    }]
+  }
+  for (scrut, want) in [(0, 10), (kHi, 20), (kHi + 1, 30)] do
+    let m := mkMod scrut
+    let cfg : Interp.Config := { fuel := 10000 }
+    let rSpec := match Interp.callFuncWith cfg m "sw128" [] ByteArray.empty {} [] with
+      | .ok r => match r.outcome with | .returned [.bv .w64 v] => v | _ => 999
+      | .error _ => 999
+    let rFast := match InterpFast.callFuncWith cfg m "sw128" [] ByteArray.empty {} [] (strict := true) with
+      | .ok r => match r.outcome with | .returned [.bv .w64 v] => v | _ => 888
+      | .error _ => 888
+    check (rSpec == want) s!"sw128 spec({scrut}): got {rSpec}, want {want}"
+    check (rFast == want) s!"sw128 fast({scrut}): got {rFast}, want {want}"
+  IO.println "InterpFast 128-bit immediate switch scrutinee: ok"
+
 def main : IO Unit := do
   memoryTests
   shadowTests
@@ -566,4 +632,6 @@ def main : IO Unit := do
   noAbortAndChecksTests
   factsAndProvenEnsuresTests
   gpuRegisterLeanTests
+  parallelTests
+  switch128FastTest
   IO.println "optimizer tests: ALL OK"

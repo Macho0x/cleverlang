@@ -1455,6 +1455,10 @@ theorem scalar_not_ite {i : Inst} (h : ScalarInst i) {c : Operand} {t e : List I
     i ≠ .ite c t e := by
   rintro rfl; exact absurd h (by simp [ScalarInst])
 
+theorem scalar_not_switch {i : Inst} (h : ScalarInst i) {c : Operand} {w : W}
+    {ar : List (List Nat × List Inst)} {d : List Inst} : i ≠ .switch c w ar d := by
+  rintro rfl; exact absurd h (by simp [ScalarInst])
+
 theorem scalar_not_brIf {i : Inst} (h : ScalarInst i) {c : Operand} {l : String} :
     i ≠ .brIf c l := by
   rintro rfl; exact absurd h (by simp [ScalarInst])
@@ -1502,6 +1506,7 @@ theorem advanceF_spec {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resu
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           have hinv1 : Inv E st1.store := by rw [hs1]; exact hinv
@@ -3552,6 +3557,7 @@ theorem advanceF_br {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {result
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           have hinv1 : Inv E st1.store := by rw [hs1]; exact hinv
@@ -3721,6 +3727,7 @@ theorem advanceF_ip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {result
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           obtain ⟨g2, hs2, hr2⟩ := exec1_ip hsc g0.inv hs0 hti h2
@@ -5313,6 +5320,7 @@ theorem advanceF_cfip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resu
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           obtain ⟨g2, hs2, hr2⟩ := exec1_ip hsc g0.inv hs0 hti h2
@@ -5518,6 +5526,7 @@ theorem advanceF_cf {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {result
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           have hinv1 : Inv E st1.store := by rw [hs1]; exact hinv
@@ -5791,6 +5800,10 @@ theorem writesOfI_dropGI (K : Nat → Bool) : ∀ (i : Inst) (x : LocalId),
       · exact hx
     · simp only [writesOfI, List.mem_append] at hx ⊢
       exact hx.elim (fun h => Or.inl (writesOf_dropG K t x h)) (fun h => Or.inr (writesOf_dropG K e x h))
+  | .switch c w ar d, x, hx => by
+    unfold FlowSem.dropGI at hx
+    simp only [writesOfI, List.mem_append] at hx ⊢
+    exact hx.elim (fun h => Or.inl (writesOfArms_dropGA K ar x h)) (fun h => Or.inr (writesOf_dropG K d x h))
   | .block l b, x, hx => by
     unfold FlowSem.dropGI at hx
     simp only [writesOfI] at hx ⊢
@@ -5813,6 +5826,13 @@ theorem writesOf_dropG (K : Nat → Bool) : ∀ (xs : List Inst) (x : LocalId),
   | i :: rest, x, hx => by
     simp only [FlowSem.dropG, writesOf, List.mem_append] at hx ⊢
     exact hx.elim (fun h => Or.inl (writesOfI_dropGI K i x h)) (fun h => Or.inr (writesOf_dropG K rest x h))
+
+theorem writesOfArms_dropGA (K : Nat → Bool) : ∀ (ar : List (List Nat × List Inst)) (x : LocalId),
+    x ∈ writesOfArms (FlowSem.dropGA K ar) → x ∈ writesOfArms ar
+  | [], _, hx => by simpa [FlowSem.dropGA] using hx
+  | (ks, b) :: rest, x, hx => by
+    simp only [FlowSem.dropGA, writesOfArms, List.mem_append] at hx ⊢
+    exact hx.elim (fun h => Or.inl (writesOf_dropG K b x h)) (fun h => Or.inr (writesOfArms_dropGA K rest x h))
 end
 
 mutual
@@ -7410,6 +7430,7 @@ theorem dropGI_ghost (K : Nat → Bool) : ∀ (bound : List String) (i : Inst), 
     simp only [ghostPureI] at h
     unfold FlowSem.dropGI; rw [dropG_ghost K (l :: bound) b h]
   | _, .loop _ _, h => by simp [ghostPureI] at h
+  | _, .switch .., h => by simp [ghostPureI] at h
   | _, .bin .., _ | _, .not .., _ | _, .zext .., _ | _, .trunc .., _ | _, .sext .., _
   | _, .select .., _ | _, .mov .., _ | _, .alloca .., _ | _, .dataAddr .., _ | _, .addr .., _
   | _, .load .., _ | _, .store .., _ | _, .memcpy .., _ | _, .memset .., _ | _, .prim .., _
@@ -7684,6 +7705,22 @@ theorem exec_frame : ∀ (N : Nat) (xs : List Inst) (σ σ' : FlowSem.State),
           | br l σb | ret vs σb | trap r σb =>
             rw [hb] at h; simp only [FlowSem.Out.state?, Option.some.injEq] at h; subst h
             exact ih _ σ _ (by rw [hb]; rfl) x (hwa v)
+      | switch c w ar d =>
+        have hwa : ∀ v : Nat, x ∉ writesOf (Inst.pick v ar d) := fun v hm => by
+          rcases Clever.Flow.Validate.pick_writes hm with h2 | h2 <;> exact hx (by simp [writesOf, writesOfI, h2])
+        simp only [FlowSem.exec] at h
+        cases hc : FlowSem.opnd σ c with
+        | none => simp [hc, FlowSem.Out.state?] at h
+        | some v =>
+          simp only [hc] at h
+          cases hb : FlowSem.exec N (Inst.pick v ar d) σ with
+          | next σb =>
+            rw [hb] at h
+            rw [ih rest σb σ' h x hr, ih _ σ σb (by rw [hb]; rfl) x (hwa v)]
+          | err => rw [hb] at h; simp [FlowSem.Out.state?] at h
+          | br l σb | ret vs σb | trap r σb =>
+            rw [hb] at h; simp only [FlowSem.Out.state?, Option.some.injEq] at h; subst h
+            exact ih _ σ _ (by rw [hb]; rfl) x (hwa v)
       | block l b =>
         have hb' : x ∉ writesOf b := fun hm => hx (writes_block hm)
         simp only [FlowSem.exec] at h
@@ -7782,6 +7819,18 @@ theorem exec_dom_mono : ∀ (N : Nat) (xs : List Inst) (σ σ' : FlowSem.State),
         | some v =>
           simp only [hc] at h
           cases hb : FlowSem.exec N (if v ≠ 0 then t else e) σ with
+          | next σb => rw [hb] at h; exact ih rest σb σ' h x (ih _ σ σb (by rw [hb]; rfl) x hx)
+          | err => rw [hb] at h; simp [FlowSem.Out.state?] at h
+          | br l σb | ret vs σb | trap r σb =>
+            rw [hb] at h; simp only [FlowSem.Out.state?, Option.some.injEq] at h; subst h
+            exact ih _ σ _ (by rw [hb]; rfl) x hx
+      | switch c w ar d =>
+        simp only [FlowSem.exec] at h
+        cases hc : FlowSem.opnd σ c with
+        | none => simp [hc, FlowSem.Out.state?] at h
+        | some v =>
+          simp only [hc] at h
+          cases hb : FlowSem.exec N (Inst.pick v ar d) σ with
           | next σb => rw [hb] at h; exact ih rest σb σ' h x (ih _ σ σb (by rw [hb]; rfl) x hx)
           | err => rw [hb] at h; simp [FlowSem.Out.state?] at h
           | br l σb | ret vs σb | trap r σb =>

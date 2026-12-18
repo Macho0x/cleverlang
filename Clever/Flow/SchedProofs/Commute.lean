@@ -26,9 +26,10 @@ theorem step_shape (σ : Ctx) (env : Env) (i : Inst) (s : St) :
     simp [info]
 
 theorem exec_eq_step (σ : Ctx) (env : Env) (fuel : Nat) (i : Inst) (s : St)
-    (h1 : ∀ l b, i ≠ .block l b) (h2 : ∀ l b, i ≠ .loop l b) (h3 : ∀ c t e, i ≠ .ite c t e) :
+    (h1 : ∀ l b, i ≠ .block l b) (h2 : ∀ l b, i ≠ .loop l b) (h3 : ∀ c t e, i ≠ .ite c t e)
+    (h4 : ∀ c w as d, i ≠ .switch c w as d) :
     exec σ env fuel i s = step σ env i s := by
-  cases i <;> first | rfl | (exfalso; simp_all)
+  cases i <;> first | rfl | exact absurd rfl (h4 _ _ _ _) | (exfalso; simp_all)
 
 theorem step_br {σ : Ctx} {env : Env} {i : Inst} {s s' : St} {l : String}
     (h : (step σ env i s).out = .br l s') : i = .br l ∨ ∃ c, i = .brIf c l := by
@@ -144,6 +145,11 @@ theorem infoOk (env : Env) : ∀ (i : Inst), InfoOk (info env i)
     refine ⟨h.mem, h.call, h.trapper, fun a ha x hx => ?_, h.calltrap⟩
     simp only [info, Array.toList_append, List.mem_append]
     exact Or.inr (h.locals a ha x hx)
+  | .switch c _ as d => by
+    have h := infoArmsOk env _ as (infoListOk env {} d infoOk_empty)
+    refine ⟨h.mem, h.call, h.trapper, fun a ha x hx => ?_, h.calltrap⟩
+    simp only [info, Array.toList_append, List.mem_append]
+    exact Or.inr (h.locals a ha x hx)
   | .load .. | .vload .. | .store .. | .vstore .. | .memcpy .. | .memset .. | .copyBytes ..
   | .fillBytes .. => by
     refine ⟨by simp [info], by simp [info], by simp [info], ?_, by simp [info]⟩
@@ -159,6 +165,11 @@ theorem infoOk (env : Env) : ∀ (i : Inst), InfoOk (info env i)
 theorem infoListOk (env : Env) : ∀ (acc : Info) (l : List Inst), InfoOk acc → InfoOk (infoList env acc l)
   | acc, [], h => h
   | acc, j :: js, h => infoListOk env _ js (infoOk_union h (infoOk env j))
+
+theorem infoArmsOk (env : Env) : ∀ (acc : Info) (as : List (List Nat × List Inst)), InfoOk acc →
+    InfoOk (infoArms env acc as)
+  | _, [], h => h
+  | acc, (_, b) :: rest, h => infoArmsOk env _ rest (infoListOk env acc b h)
 end
 
 /-! ## Items -/
@@ -173,13 +184,15 @@ theorem isGuard_cases {i : Inst} (h : isGuard i = true) :
 
 theorem isItem_cases {i : Inst} (h : isItem i = true) :
     (∀ l b, i ≠ .block l b) ∧ (∀ l b, i ≠ .loop l b) ∧ (∀ c t e, i ≠ .ite c t e) ∧
-      (∀ l, i ≠ .br l) ∧ (∀ c l, i ≠ .brIf c l) ∧ (∀ vs, i ≠ .ret vs) ∨
+      (∀ l, i ≠ .br l) ∧ (∀ c l, i ≠ .brIf c l) ∧ (∀ vs, i ≠ .ret vs) ∧
+      (∀ c w as d, i ≠ .switch c w as d) ∨
     (∃ c r n, i = .ite c [.trap r n] [] ∨ i = .ite c [] [.trap r n]) ∨
     (∃ l b, i = .block l b ∧ unitOk [l] b = true) := by
   cases i with
   | ite c t e => right; left; exact isGuard_cases (by simpa [isItem] using h)
   | block l b => right; right; exact ⟨l, b, rfl, by simpa [isItem, isUnit] using h⟩
-  | loop | br | brIf | ret | alloca | par | halloc | hfree | hrealloc | trap => simp [isItem] at h
+  | loop | br | brIf | ret | alloca | par | halloc | hfree | hrealloc | trap | switch =>
+    simp [isItem] at h
   | _ => left; simp
 
 mutual
@@ -190,6 +203,7 @@ theorem noLoop_of_instOk : ∀ (bound : List String) (i : Inst), instOk bound i 
     simp only [noLoop, Bool.and_eq_true]
     exact ⟨noLoopL_of_unitOk _ _ h.1, noLoopL_of_unitOk _ _ h.2⟩
   | _, .loop .., h => by simp [instOk] at h
+  | _, .switch .., h => by simp [instOk] at h
   | _, .bin .., _ | _, .not .., _ | _, .zext .., _ | _, .trunc .., _ | _, .sext .., _
   | _, .select .., _ | _, .mov .., _ | _, .alloca .., _ | _, .dataAddr .., _ | _, .addr .., _
   | _, .load .., _ | _, .store .., _ | _, .memcpy .., _ | _, .memset .., _ | _, .prim .., _
@@ -207,8 +221,8 @@ theorem noLoopL_of_unitOk : ∀ (bound : List String) (b : List Inst), unitOk bo
 end
 
 theorem isItem_noLoop {i : Inst} (h : isItem i = true) : noLoop i = true := by
-  rcases isItem_cases h with ⟨h1, h2, h3, -⟩ | ⟨c, r, n, rfl | rfl⟩ | ⟨l, b, rfl, hb⟩
-  · cases i <;> first | rfl | (exfalso; simp_all)
+  rcases isItem_cases h with ⟨h1, h2, h3, -, -, -, h7⟩ | ⟨c, r, n, rfl | rfl⟩ | ⟨l, b, rfl, hb⟩
+  · cases i <;> first | rfl | exact absurd rfl (h7 _ _ _ _) | (exfalso; simp_all)
   · rfl
   · rfl
   · simp only [noLoop]; exact noLoopL_of_unitOk _ _ hb
@@ -220,8 +234,8 @@ theorem item_out {σ : Ctx} {env : Env} {fuel : Nat} {i : Inst} (hi : isItem i =
     (∃ s', (exec σ env fuel i s).out = .ok s') ∨ (exec σ env fuel i s).out = .err ∨
     (∃ r M, (exec σ env fuel i s).out = .trap r M) := by
   have hf := frame σ env fuel i s hb (isItem_noLoop hi)
-  rcases isItem_cases hi with ⟨h1, h2, h3, h4, h5, -⟩ | ⟨c, r, n, rfl | rfl⟩ | ⟨l, b, rfl, hub⟩
-  · rw [exec_eq_step σ env fuel i s h1 h2 h3] at hf ⊢
+  rcases isItem_cases hi with ⟨h1, h2, h3, h4, h5, -, h7⟩ | ⟨c, r, n, rfl | rfl⟩ | ⟨l, b, rfl, hub⟩
+  · rw [exec_eq_step σ env fuel i s h1 h2 h3 h7] at hf ⊢
     rcases step_shape σ env i s with h | h | ⟨r, M, h, -⟩ | ⟨l, s', h, hbr⟩ | ⟨vs, M, h⟩
     · exact Or.inl h
     · exact Or.inr (Or.inl h)
@@ -520,6 +534,7 @@ theorem mem_indep (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St) 
         (fun j hj => (sub_infoList_mem env {} e j hj).trans (sub_ite_e ..)) hm hc
         (fun j hj => sub_barrier_false ((sub_infoList_mem env {} e j hj).trans (sub_ite_e ..)) hb) hl.2
   | .loop .., _, _, _, _, _, hl => by simp [noLoop] at hl
+  | .switch .., _, _, _, _, _, hl => by simp [noLoop] at hl
   | .bin .., _, _, _, _, _, _ | .not .., _, _, _, _, _, _ | .zext .., _, _, _, _, _, _
   | .trunc .., _, _, _, _, _, _ | .sext .., _, _, _, _, _, _ | .select .., _, _, _, _, _, _
   | .mov .., _, _, _, _, _, _ | .dataAddr .., _, _, _, _, _, _
@@ -599,6 +614,7 @@ theorem exec_trap (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St) 
     · exact execL_trap σ env fuel e _ s r M (fun j hj => (sub_infoList_mem env {} e j hj).trans (sub_ite_e ..))
         (fun j hj => sub_barrier_false ((sub_infoList_mem env {} e j hj).trans (sub_ite_e ..)) hb) hl.2 h
   | .loop .., _, _, _, _, hl, _ => by simp [noLoop] at hl
+  | .switch .., _, _, _, _, hl, _ => by simp [noLoop] at hl
   | .bin .., _, _, _, _, _, h | .not .., _, _, _, _, _, h | .zext .., _, _, _, _, _, h
   | .trunc .., _, _, _, _, _, h | .sext .., _, _, _, _, _, h | .select .., _, _, _, _, _, h
   | .mov .., _, _, _, _, _, h | .alloca .., _, _, _, _, _, h | .dataAddr .., _, _, _, _, _, h

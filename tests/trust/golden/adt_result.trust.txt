@@ -2,7 +2,7 @@ build      program                  sha256:51f00b84abe1407cd79ecef95ca48a2ba420a
 target     route                    c (native; C printed for the host's C compiler)
 proven     removed checks           2 (bounds 1, overflow 1)
 checked    trap sites               20 (overflow 15, unreachable 4, unwrap 1)
-           scheduled order          17 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
+           scheduled order          16 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                11 of 11 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 11 of 11; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
 trusted    C compiler               the host's C compiler (identity left out: --no-env)
@@ -20,7 +20,7 @@ function errCode  (tests/cases/adt_result.clvr:25)
   schedule    reordered      1 regions (14 items), validated
 function parseCode  (tests/cases/adt_result.clvr:31)
   checks      remaining      overflow 5
-  schedule    reordered      3 regions (42 items), validated
+  schedule    reordered      2 regions (36 items), validated
 function sumTwo  (tests/cases/adt_result.clvr:40)
   checks      remaining      unreachable 3, overflow 1
   schedule    reordered      2 regions (30 items), validated
@@ -35,7 +35,7 @@ function inRecord  (tests/cases/adt_result.clvr:62)
   schedule    reordered      3 regions (30 items), validated
 function eqRes  (tests/cases/adt_result.clvr:70)
   checks      remaining      none
-  schedule    reordered      1 regions (4 items), validated
+  schedule    reordered      1 regions (3 items), validated
 function showParse  (tests/cases/adt_result.clvr:74)
   checks      remaining      none
   schedule    reordered      1 regions (15 items), validated

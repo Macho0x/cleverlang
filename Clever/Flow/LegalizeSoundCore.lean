@@ -1652,12 +1652,23 @@ theorem Grows.legInst : (i : Inst) → Grows c (legInst i)
     unfold Legalize.legInst; dsimp only; grows [Grows.rd, Grows.rdOne, Grows.repOf, Grows.catOf, Grows.cond, Grows.cmpLV, Grows.writeBool,
       Grows.writeOne, Grows.writeTwo, Grows.pairBin, Grows.narrowBin, Grows.nativeBin, Grows.zextL,
       Grows.truncL, Grows.legAddr, Grows.countOf, Grows.bn, Grows.selL, Grows.boolToLimb]
+  | .switch x w as d => by
+    have := Grows.legArms as; have := Grows.legInsts d
+    unfold Legalize.legInst; dsimp only; grows [Grows.rd, Grows.rdOne, Grows.repOf, Grows.catOf, Grows.cond, Grows.cmpLV, Grows.writeBool,
+      Grows.writeOne, Grows.writeTwo, Grows.pairBin, Grows.narrowBin, Grows.nativeBin, Grows.zextL,
+      Grows.truncL, Grows.legAddr, Grows.countOf, Grows.bn, Grows.selL, Grows.boolToLimb]
 
 theorem Grows.legInsts : (is : List Inst) → Grows c (legInsts is)
   | [] => by unfold Legalize.legInsts; grows []
   | i :: is => by
     have := Grows.legInst i; have := Grows.legInsts is
     unfold Legalize.legInsts; grows []
+
+theorem Grows.legArms : (as : List (List Nat × List Inst)) → Grows c (legArms as)
+  | [] => by unfold Legalize.legArms; grows []
+  | (ks, b) :: rest => by
+    have := Grows.legInsts b; have := Grows.legArms rest
+    unfold Legalize.legArms; grows []
 end
 end
 
@@ -2371,6 +2382,8 @@ theorem execP_exec (c : Cfg) (call : Oracle) : ∀ (n : Nat) (xs : List Inst) (�
                 split
                 · next hl => simp only [hl, ↓reduceIte] at h; exact ih _ _ h
                 · rfl
+      -- outside `execP`'s fragment (`sim_all` does not describe a switch)
+      | switch x w as d => exact absurd rfl h
       | _ => rfl
 
 /-- `CallSem.runF` with `execP`. -/
