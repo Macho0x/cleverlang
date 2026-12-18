@@ -41,17 +41,17 @@ typedef struct {
   uint16_t sqHead;
   uint16_t sqId;
   uint16_t cid;
-  bool phase;
+  uint8_t phase;
   uint8_t statusCode;
   uint8_t statusCodeType;
   uint8_t crd;
-  bool more;
-  bool dnr;
+  uint8_t more;
+  uint8_t dnr;
 } NvmeCqe;
 
 typedef struct {
   uint16_t head;
-  bool phase;
+  uint8_t phase;
 } NvmeCqCursor;
 
 extern void nvme_build_identify(uint8_t *sret, uint16_t cid, uint32_t nsid, uint64_t prp1, uint32_t cns);
@@ -115,13 +115,13 @@ int main(void) {
 
   NvmeCqeRaw cq[16];
   memset(cq, 0, sizeof cq); /* Initial phase = 0 */
-  NvmeCqCursor cur = { 0u, true }; /* Controller starts writing phase = 1 */
+  NvmeCqCursor cur = { 0u, 1u }; /* Controller starts writing phase = 1 */
 
   for (uint32_t i = 0; i < 64; i++) {
     uint16_t slot = (uint16_t)(i & 15u);
     assert(cur.head == slot);
     /* Before controller writes entry, phase does not match */
-    assert(!nvme_cqe_is_ready((const uint8_t *)&cq[slot], cur.phase));
+    assert(!nvme_cqe_is_ready((const uint8_t *)&cq[slot], cur.phase != 0u));
 
     /* Controller posts CQE (every 17th entry injects an error status to test decoding) */
     NvmeCqe posted = {
@@ -133,13 +133,13 @@ int main(void) {
       .statusCode = (i % 17u == 0u && i > 0u) ? 0x02u : 0x00u,
       .statusCodeType = (i % 17u == 0u && i > 0u) ? 0x01u : 0x00u,
       .crd = (uint8_t)(i & 3u),
-      .more = (i & 1u) != 0,
-      .dnr = (i % 17u == 0u && i > 0u)
+      .more = (uint8_t)((i & 1u) != 0 ? 1u : 0u),
+      .dnr = (uint8_t)((i % 17u == 0u && i > 0u) ? 1u : 0u)
     };
     nvme_encode_cqe((uint8_t *)&cq[slot], (const uint8_t *)&posted);
 
     /* Driver polls CQE and validates every field */
-    assert(nvme_cqe_is_ready((const uint8_t *)&cq[slot], cur.phase));
+    assert(nvme_cqe_is_ready((const uint8_t *)&cq[slot], cur.phase != 0u));
     NvmeCqe got;
     nvme_decode_cqe((uint8_t *)&got, (const uint8_t *)&cq[slot]);
     assert(got.dw0 == posted.dw0 && got.sqHead == posted.sqHead && got.sqId == posted.sqId);
@@ -156,7 +156,7 @@ int main(void) {
     assert(nvme_ring_doorbell((uint8_t *)&mmio, 1ULL, cur.head));
     assert(bar0[(0x1000 + 4) / 4] == cur.head);
   }
-  assert(cur.head == 0u && cur.phase == true); /* 4 wraparounds -> phase flipped 4 times -> true */
+  assert(cur.head == 0u && cur.phase == 1u); /* 4 wraparounds -> phase flipped 4 times -> 1 */
 
   /* Undersized BAR safely rejected */
   MmioRegion smallBar = { (uint64_t)(uintptr_t)bar0, 0x1000ULL, 0ULL };
