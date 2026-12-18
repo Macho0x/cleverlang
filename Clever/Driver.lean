@@ -212,18 +212,7 @@ initialize loadMemoOn : IO.Ref Bool ← IO.mkRef false
 /-- Read `file` as a program (see above). Throws on an unreadable file or a bad package.
 A single-file program with `generate` lines (SPEC-v3 §7.4) gets its expansions appended,
 after checking that they equal the checked-in `F.gen.clv`. -/
-def loadSource (file : String) : IO String := do
-  -- a command reads its program once: `@budget` (`Cli.Trust.checkBudget`) and the trust
-  -- report read it again after the build, and get the text the build compiled
-  unless ← loadMemoOn.get do return ← loadSourceUncached file
-  let key := s!"{file}\x00{← consensusBuild.get}"
-  if let some src := (← loadMemo.get).lookup key then return src
-  let src ← loadSourceUncached file
-  loadMemo.modify ((key, src) :: ·)
-  return src
-where loadSourceUncached (file : String) : IO String := do
-  -- marked as consensus code there when the build is (`--consensus`, `[build] consensus`)
-  let src ← Pkg.loadSource file
+private def finishLoadSource (file src : String) : IO String := do
   if Pkg.isCombined src then
     -- package builds do not run macros yet (SPEC-v3 §7.9)
     return src
@@ -236,6 +225,21 @@ where loadSourceUncached (file : String) : IO String := do
     if onDisk != gen then
       throw (IO.userError s!"{genPath} is out of date with the `generate` lines of {file}; run `clever gen --update {file}`")
     return blanked ++ s!"\n// ---- generated: {genPath} ----\n" ++ gen
+
+def loadSource (file : String) : IO String := do
+  -- a command reads its program once: `@budget` (`Cli.Trust.checkBudget`) and the trust
+  -- report read it again after the build, and get the text the build compiled
+  unless ← loadMemoOn.get do return ← finishLoadSource file (← Pkg.loadSource file)
+  let key := s!"{file}\x00{← consensusBuild.get}"
+  if let some src := (← loadMemo.get).lookup key then return src
+  let src ← finishLoadSource file (← Pkg.loadSource file)
+  loadMemo.modify ((key, src) :: ·)
+  return src
+
+/-- Like `loadSource`, but uses `text` as the contents of `file` (for `clever lsp`, where
+the editor's buffer may differ from disk or not be saved yet). -/
+def loadSourceText (file text : String) : IO String := do
+  finishLoadSource file (← Pkg.loadSourceText file text)
 
 /-! ## The intrinsic prelude (SPEC-v1 §8.1)
 

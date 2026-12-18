@@ -192,24 +192,51 @@ structure Analysis where
   /-- The last version of this document that elaborated (this one, when it does). -/
   good : Option Good := none
 
+private def hexDigit? (c : Char) : Option UInt8 :=
+  if '0' ≤ c && c ≤ '9' then some (UInt8.ofNat (c.toNat - '0'.toNat))
+  else if 'a' ≤ c && c ≤ 'f' then some (UInt8.ofNat (10 + c.toNat - 'a'.toNat))
+  else if 'A' ≤ c && c ≤ 'F' then some (UInt8.ofNat (10 + c.toNat - 'A'.toNat))
+  else none
+
+/-- RFC 3986 percent-decoding into UTF-8. -/
+private def percentDecode (s : String) : String := Id.run do
+  let cs := s.toList.toArray
+  let mut bytes : ByteArray := .empty
+  let mut i := 0
+  while i < cs.size do
+    if cs[i]! == '%' && i + 2 < cs.size then
+      match hexDigit? cs[i + 1]!, hexDigit? cs[i + 2]! with
+      | some hi, some lo =>
+        bytes := bytes.push ((hi <<< 4) ||| lo)
+        i := i + 3
+        continue
+      | _, _ => pure ()
+    bytes := bytes ++ (String.singleton cs[i]!).toUTF8
+    i := i + 1
+  return (String.fromUTF8? bytes).getD s
+
 def pathOfUri (uri : String) : String :=
-  let s := if uri.startsWith "file://" then String.ofList (uri.toList.drop 7) else uri
-  -- minimal percent-decoding (spaces)
-  s.replace "%20" " "
+  let s :=
+    if uri.startsWith "file://localhost/" then String.ofList (uri.toList.drop 16)
+    else if uri.startsWith "file://" then String.ofList (uri.toList.drop 7)
+    else uri
+  percentDecode s
 
 def uriOfPath (p : String) : String := "file://" ++ p.replace " " "%20"
 
 /-- The text the compiler sees for a document: the editor's text, or, for a file of a
-package build (SPEC-v3 §8.1), the combined source of its build with the editor's text in
-place of the file's (the entry file comes first in a combined source, `Pkg.Load.combine`),
-and the line ranges of the build's other files. -/
-def expand (path text : String) : IO (String × List (Nat × String)) := do
-  let disk ← try IO.FS.readFile path catch _ => pure text
-  let combined ← try Driver.loadSource path catch _ => pure disk
-  if !Pkg.isCombined combined || !combined.startsWith disk then return (text, [])
-  let full := text ++ String.ofList (combined.toList.drop disk.length)
-  let (segs, _) := Pkg.segments full
-  return (full, segs.filterMap fun s => if s.isEntry then none else some (s.start, s.path))
+package build (SPEC-v3 §8.1), the combined source of its build with the editor's live buffer
+in place of the file's bytes on disk (`Pkg.loadSourceText`), and the line ranges of the
+build's other files. If package loading fails (e.g. a missing dependency in the store or a
+bad `clever.toml`), returns that error instead of falling back to uncombined parsing. -/
+def expand (path text : String) : IO (Except String (String × List (Nat × String))) := do
+  try
+    let full ← Driver.loadSourceText path text
+    if !Pkg.isCombined full then return .ok (full, [])
+    let (segs, _) := Pkg.segments full
+    return .ok (full, segs.filterMap fun s => if s.isEntry then none else some (s.start, s.path))
+  catch e =>
+    return .error (toString e)
 
 def analyze (path text : String) (prev : Option Good := none) : IO Analysis := do
   -- a script (SPEC-v3 §7.1): elaborated as `clever script` does, top-level statements in
@@ -226,18 +253,21 @@ def analyze (path text : String) (prev : Option Good := none) : IO Analysis := d
                ast := some a, path, good }
     | .error e =>
       return { text, full := text, mainLines, error := some e, toks, ast, path, good := prev }
-  let (full, regions) ← expand path text
   let mainLines := (text.splitOn "\n").length
   let toks := (Syntax.Lexer.tokenize (Fmt.hideImports text)).toOption.getD #[]
-  let ast := (Driver.parse full).toOption
-  match Driver.frontendWith full true with
-  | .ok (core, ix) =>
-    let good := match ast with
-      | some a => some { text, core, index := ix, ast := a, mainLines : Good }
-      | none => prev
-    return { text, full, regions, mainLines, core := some core, index := ix, toks, ast, path, good }
+  match ← expand path text with
   | .error e =>
-    return { text, full, regions, mainLines, error := some e, toks, ast, path, good := prev }
+    return { text, full := text, mainLines, error := some e, toks, ast := none, path, good := prev }
+  | .ok (full, regions) =>
+    let ast := (Driver.parse full).toOption
+    match Driver.frontendWith full true with
+    | .ok (core, ix) =>
+      let good := match ast with
+        | some a => some { text, core, index := ix, ast := a, mainLines : Good }
+        | none => prev
+      return { text, full, regions, mainLines, core := some core, index := ix, toks, ast, path, good }
+    | .error e =>
+      return { text, full, regions, mainLines, error := some e, toks, ast, path, good := prev }
 
 /-- Split `"L:C: msg"` into a position and the message. -/
 def splitError (e : String) : Option Pos × String :=

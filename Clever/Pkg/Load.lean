@@ -179,13 +179,44 @@ def storeRoot : IO FilePath := do
 def storeDir (hash : String) : IO FilePath := do
   return (← storeRoot) / ("sha256-" ++ (hash.drop 7).toString)
 
+/-- Prefix of `text` covering leading comments, blank lines, `package` and `import` lines
+(including multiline `import ... { ... }`), so a lex error later in an unsaved buffer
+does not hide the file's header. -/
+private def headerPrefix (text : String) : String := Id.run do
+  let mut out : Array String := #[]
+  let mut inBrace := false
+  let mut inBlockComment := false
+  for l in text.splitOn "\n" do
+    let t := l.trimAscii.toString
+    if inBlockComment then
+      out := out.push l
+      if (t.splitOn "*/").length > 1 then inBlockComment := false
+    else if t.isEmpty || t.startsWith "//" then
+      out := out.push l
+    else if t.startsWith "/*" then
+      out := out.push l
+      if (t.splitOn "*/").length ≤ 1 then inBlockComment := true
+    else if inBrace then
+      out := out.push l
+      if t.contains '}' then inBrace := false
+    else if t.startsWith "package " || t.startsWith "package\t" ||
+        t.startsWith "import " || t.startsWith "import\t" ||
+        t.startsWith "public import " || t.startsWith "public import\t" then
+      out := out.push l
+      if t.contains '{' && !t.contains '}' then inBrace := true
+    else
+      break
+  return "\n".intercalate out.toList
+
 /-- The header of a source text (`package`, imports), if it lexes. -/
 def headerOf (text : String) : Syntax.Parse.Packages.Header :=
-  match Syntax.Lexer.tokenize text with
-  | .ok toks => match Syntax.Parse.Packages.splitHeader toks with
-    | .ok (h, _) => h
-    | .error _ => {}
-  | .error _ => {}
+  let fromText (s : String) : Option Syntax.Parse.Packages.Header :=
+    match Syntax.Lexer.tokenize s with
+    | .ok toks => match Syntax.Parse.Packages.splitHeader toks with
+      | .ok (h, _) => some h
+      | .error _ => none
+    | .error _ => none
+  (fromText text).orElse (fun _ => fromText (headerPrefix text)) |>.getD {}
 
 /-- Does a source of `dir` import `std` (`import std..` or `public import std..`)? -/
 def importsStd (dir : FilePath) : IO Bool := do
@@ -197,19 +228,19 @@ def importsStd (dir : FilePath) : IO Bool := do
 one, a `std` in `[deps]` is replaced by it, and a package that imports `std` without listing
 it gets it, as every Rust crate gets the `std` of its compiler. Package `std` itself and
 builds with no toolchain `std` keep their manifests. -/
-def withToolchainStd (dir : FilePath) (m : Manifest) : IO Manifest := do
+def withToolchainStd (dir : FilePath) (m : Manifest) (extraStd : Bool := false) : IO Manifest := do
   if m.name == some "std" then return m
   let some s ← Toolchain.stdDir | return m
   let others := m.deps.filter (·.name != "std")
-  let wants := m.deps.any (·.name == "std") || (← importsStd dir)
+  let wants := extraStd || m.deps.any (·.name == "std") || (← importsStd dir)
   return { m with deps := others ++ (if wants then [{ name := "std", path := some s.toString }] else []) }
 
-def readManifest (dir : FilePath) : IO Manifest := do
+def readManifest (dir : FilePath) (extraStd : Bool := false) : IO Manifest := do
   let f := dir / manifestFile
   let shown ← display f
   unless ← f.pathExists do throw (IO.userError s!"{shown}: no such file")
   match parseManifest shown (← IO.FS.readFile f) with
-  | .ok m => withToolchainStd dir m
+  | .ok m => withToolchainStd dir m extraStd
   | .error e => throw (IO.userError e)
 
 /-- The nearest directory at or above `dir` that has a `clever.toml`. -/
@@ -388,11 +419,16 @@ def refuseTextual (file : FilePath) (text : String) : IO Unit := do
     throw (IO.userError s!"{← display file}:{ln}:1: textual `import \"{rel}\"` was replaced by package imports (SPEC-v3 §8.1): {hint}")
 
 /-- The files of a build as a combined source (`Pkg.Resolve`). `entry` is the program's
-first file; `rootPkg` its package (`""` for a single file); `pkgs` every package. -/
+first file; `rootPkg` its package (`""` for a single file); `pkgs` every package. When
+`entryText?` is given (e.g. an editor buffer in `clever lsp`), it replaces the entry file's
+bytes on disk. -/
 def combine (entry : FilePath) (rootPkg : String) (rootDeps : List String) (mode : String)
-    (pkgs : List PkgInfo) (entryMod : String := "") : IO String := do
+    (pkgs : List PkgInfo) (entryMod : String := "") (entryText? : Option String := none) :
+    IO String := do
   let entryReal ← try IO.FS.realPath entry catch _ => pure entry
-  let mut out := ← IO.FS.readFile entry
+  let mut out ← match entryText? with
+    | some t => pure t
+    | none => IO.FS.readFile entry
   refuseTextual entry out
   for p in pkgs do
     for f in p.files do
@@ -431,12 +467,14 @@ initialize consensusBuild : IO.Ref Bool ← IO.mkRef false
 def withConsensus (manifest : Bool) (src : String) : IO String := do
   return if manifest || (← consensusBuild.get) then markConsensus src else src
 
-/-- Read the program rooted at `file`: the file itself when it uses no package, else the
-combined source of its build. `override` replaces dependency directories (update review). -/
-def loadSource (file : String) (override : List (String × FilePath) := []) : IO String := do
+/-- Load the program rooted at `file` using `text` as its contents (instead of reading `file`
+from disk): the text itself when it uses no package, else the combined source of its build.
+`override` replaces dependency directories (update review). -/
+def loadSourceText (file : String) (text : String)
+    (override : List (String × FilePath) := []) : IO String := do
   let path : FilePath := file
-  let text ← IO.FS.readFile path
   let h := headerOf text
+  let textImportsStd := h.imports.any (·.path.head? == some "std")
   if h.pkg.isNone && h.imports.isEmpty then
     refuseTextual path text
     return ← withConsensus false text
@@ -455,13 +493,13 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
         | none => pure (dir0, "")
     unless ← (dir / manifestFile).pathExists do
       throw (IO.userError s!"{← display path}: `package {name}` needs a {manifestFile} with `name = \"{name}\"` in {← display dir}")
-    let m ← readManifest dir
+    let m ← readManifest dir textImportsStd
     unless m.name == some name do
       throw (IO.userError s!"{← display path}: the file says `package {name}` but {← display (dir / manifestFile)} is package `{m.name.getD "(none)"}`")
     let t0 ← IO.monoNanosNow
     let pkgs ← collect dir m override
     let t1 ← IO.monoNanosNow
-    let r ← combine path name (m.deps.map (·.name)) "file" pkgs entryMod
+    let r ← combine path name (m.deps.map (·.name)) "file" pkgs entryMod (some text)
     let r ← withConsensus m.consensus r
     if (← IO.getEnv "CLEVER_LOAD_TIMING") == some "1" then
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
@@ -471,22 +509,27 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
     let found ← findManifestUp dir
     -- a single file that imports only `std` needs no manifest: the toolchain's `std` is its dependency
     let (mdir, m) ← match found with
-      | some mdir => pure (mdir, ← readManifest mdir)
+      | some mdir => pure (mdir, ← readManifest mdir textImportsStd)
       | none =>
         let std ← Toolchain.stdDir
-        if std.isSome && (headerOf text).imports.any (·.path.head? == some "std") then
-          pure (dir, ← withToolchainStd dir {})
+        if std.isSome && textImportsStd then
+          pure (dir, ← withToolchainStd dir {} true)
         else
           throw (IO.userError s!"{← display path}: `import` needs a {manifestFile} with [deps] in this directory or above")
     let t0 ← IO.monoNanosNow
     let pkgs ← collect mdir m override
     let t1 ← IO.monoNanosNow
     let deps := m.deps.map (·.name) ++ (m.name.map ([·])).getD []
-    let r ← combine path "" deps "file" pkgs
+    let r ← combine path "" deps "file" pkgs "" (some text)
     let r ← withConsensus m.consensus r
     if (← IO.getEnv "CLEVER_LOAD_TIMING") == some "1" then
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
     return r
+
+/-- Read the program rooted at `file`: the file itself when it uses no package, else the
+combined source of its build. `override` replaces dependency directories (update review). -/
+def loadSource (file : String) (override : List (String × FilePath) := []) : IO String := do
+  loadSourceText file (← IO.FS.readFile file) override
 
 /-- The combined source of a whole package (`clever build`, `clever lock`): every file of
 the package in `dir` is a root. -/
