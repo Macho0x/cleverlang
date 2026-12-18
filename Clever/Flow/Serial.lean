@@ -148,7 +148,8 @@ def encodeFuncInto (site : Nat → Nat) (prim : Prim → String) (b : ByteArray)
   let b := pushBool b f.noinline
   let b := pushBool b f.cold
   let b := pushBool b f.alwaysInline
-  pushBool b f.musttail
+  let b := pushBool b f.musttail
+  pushBool b f.preserveNone
 
 def primText (p : Prim) : String := reprStr p
 
@@ -324,8 +325,9 @@ def func (site : Nat → Option Nat) (prims : Std.HashMap String Prim) : D Func 
   let cold ← bool bytes
   let alwaysInline ← bool bytes
   let musttail ← bool bytes
+  let preserveNone ← bool bytes
   return { name, params, results, locals, body, export_, sret, hw, readOnly, aliased, extents, loadBounds,
-           inline_, noinline, cold, alwaysInline, musttail }
+           inline_, noinline, cold, alwaysInline, musttail, preserveNone }
 
 end
 

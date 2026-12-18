@@ -442,6 +442,9 @@ structure Func where
   /-- `@musttail` (SPEC-v3 §6.13): every call into the function's own recursive group is a
   tail call (`Flow.TailCall`). -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): `__attribute__((preserve_none))` in native C, where
+  the compiler has it; nothing on any other target. -/
+  preserveNone : Bool := false
   deriving Repr, BEq, Inhabited
 
 namespace Func

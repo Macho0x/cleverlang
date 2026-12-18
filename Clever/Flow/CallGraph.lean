@@ -39,6 +39,8 @@ structure St where
   onStack : Std.HashSet String := {}
   /-- The functions on a cycle. -/
   out     : Std.HashSet String := {}
+  /-- The cycles' strongly connected components. -/
+  comps   : List (List String) := []
 
 /-- Tarjan's algorithm from `v`. -/
 partial def visit (succ : Std.HashMap String (List String)) (v : String) : StateM St Unit := do
@@ -59,8 +61,9 @@ partial def visit (succ : Std.HashMap String (List String)) (v : String) : State
     let s ← get
     let comp := s.stack.takeWhile (· != v)
     let out := if comp.isEmpty then s.out else (v :: comp).foldl (·.insert ·) s.out
+    let comps := if comp.isEmpty && !s.out.contains v then s.comps else (v :: comp) :: s.comps
     set { s with stack := s.stack.drop (comp.length + 1),
-                 onStack := (v :: comp).foldl (·.erase ·) s.onStack, out }
+                 onStack := (v :: comp).foldl (·.erase ·) s.onStack, out, comps }
 
 /-- The recursive functions of `m`: the members of call graph cycles. -/
 def recursive (m : Module) : Std.HashSet String :=
@@ -68,6 +71,19 @@ def recursive (m : Module) : Std.HashSet String :=
   let go : StateM St Unit := m.funcs.forM fun f => do
     unless (← get).num.contains f.name do visit succ f.name
   (go.run {}).2.out
+
+/-- The recursive functions of `m` whose whole strongly connected component is `@musttail`
+(SPEC-v3 §6.13): every call that goes round the cycle is a tail call (`TailCall.check`; a self
+call is a loop, `TailCall.loops`), so on a target that makes C tail calls (native C, not wasm)
+the cycle runs in one frame. Such a function is no stack check point there: the C printer gives
+it no stack check (`Backend.C.stackGuarded`), and `NoAbort` does not count it when the group
+is also total (no `partial fun`). -/
+def tailBounded (m : Module) : Std.HashSet String :=
+  let succ := edges m
+  let go : StateM St Unit := m.funcs.forM fun f => do
+    unless (← get).num.contains f.name do visit succ f.name
+  let mt : Std.HashSet String := m.funcs.foldl (fun h f => if f.musttail then h.insert f.name else h) {}
+  (go.run {}).2.comps.foldl (fun acc c => if c.all mt.contains then c.foldl (·.insert ·) acc else acc) {}
 
 /-- `recursive`, in module order. -/
 def recursiveNames (m : Module) : List String :=

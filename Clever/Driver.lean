@@ -657,7 +657,8 @@ def checkLemmaGraph (core : Core.Program) : Except String Unit := do
 
 /-- `@inline(always)` and `@musttail` (SPEC-v3 §6.13) against the call graph. An always-inlined
 function is not recursive. A `musttail` function is recursive, every function of its group is
-`musttail` too (one that is not would grow the stack each time round), and every call it makes
+`musttail` too (one that is not would grow the stack each time round) and agrees with it on
+`@preserve_none` (clang's `musttail` needs one calling convention), and every call it makes
 into the group is a tail call, decided on its unoptimized Flow code (`Flow.TailCall.check`),
 so that the verdict depends neither on the target nor on the build's options. -/
 def checkLayoutAttrs (core : Core.Program) : Except String Unit := do
@@ -674,6 +675,11 @@ def checkLayoutAttrs (core : Core.Program) : Except String Unit := do
       unless g.musttail do
         let p := ((f.body.map Core.Recursion.callsOf).getD []).find? (·.1 == n) |>.map (·.2)
         throw ((p.getD f.pos).errorAt s!"`@musttail fun {f.name}`: `{n}` is in the same recursive group and is not `@musttail`, so the stack would still grow; mark it too")
+      -- a tail call needs the caller's and the callee's calling conventions to be the same
+      unless g.preserveNone == f.preserveNone do
+        let p := ((f.body.map Core.Recursion.callsOf).getD []).find? (·.1 == n) |>.map (·.2)
+        let (pn, other) := if f.preserveNone then (f.name, n) else (n, f.name)
+        throw ((p.getD f.pos).errorAt s!"`@musttail fun {f.name}`: `{pn}` is `@preserve_none` and `{other}`, in the same recursive group, is not; a tail call needs the same calling convention on both sides, so mark every function of the group or none")
   let (m, _) ← Flow.Lower.lowerProgramWith core false false false []
   for (fn, b) in Flow.TailCall.check m do
     let base (n : String) : String := if n.endsWith "$impl" then (n.dropEnd 5).toString else n

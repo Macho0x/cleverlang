@@ -265,7 +265,10 @@ partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
         -- them inlined
         let keepAll := st.keep ++ m.mmio
         let partial_ := !keepAll.isEmpty && callsAny keepAll f.body
-        if depth > 0 && f.hw.isNone && !f.noinline && !f.cold && !lockName && !coldName && !partial_ && cost f.body ≤ 180 &&
+        -- nor a `@musttail` function (SPEC-v3 §6.13): the handlers of a threaded interpreter
+        -- are jump targets, and copying one into another (and its successors into it) only
+        -- multiplies the code by the number of handlers per level; LLVM decides as it likes
+        if depth > 0 && f.hw.isNone && !f.noinline && !f.cold && !f.musttail && !lockName && !coldName && !partial_ && cost f.body ≤ 180 &&
             cost f.body ≤ st.budget && f.paramTys.contains .ptr && !hasStackOrLoop f.body then
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }

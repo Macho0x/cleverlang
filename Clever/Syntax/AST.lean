@@ -430,6 +430,8 @@ structure FunDecl where
   inlineAlways : Bool := false
   /-- `@musttail` (SPEC-v3 §6.13): calls into the recursive group are tail calls. -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): the C calling convention that saves no register. -/
+  preserveNone : Bool := false
   /-- `pure extern fun` (SPEC-v3 §4.5, §4.7): deterministic, no side effects. -/
   isPure   : Bool := false
   /-- `models g` on a `pure extern` (SPEC-v3 §4.7): `g` is its meaning. -/

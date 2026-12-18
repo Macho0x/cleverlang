@@ -3754,6 +3754,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     cold := f.cold && part matches .body _
     alwaysInline := f.inlineAlways && part matches .body _
     musttail := f.musttail
+    preserveNone := f.preserveNone
     params := ps
     results := if sret then [] else resultVTys f.ret
     locals := locals.toList

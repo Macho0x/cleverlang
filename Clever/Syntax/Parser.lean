@@ -2291,6 +2291,14 @@ partial def parseDecl : P Decl := do
     match ← parseDecl with
     | .func f => return .func { f with musttail := true }
     | d => failAt d.pos "`@musttail` must be followed by a function declaration"
+  | .attr "preserve_none" arg =>
+    -- `@preserve_none` (SPEC-v3 §6.13)
+    bump_
+    if arg.isSome then failAt t.pos "`@preserve_none` takes no argument"
+    skipNls
+    match ← parseDecl with
+    | .func f => return .func { f with preserveNone := true }
+    | d => failAt d.pos "`@preserve_none` must be followed by a function declaration"
   | .ident "cap" =>
     -- `cap class C models M { extern fun m(&this, ...): T ... }` (SPEC-v3 §4.4)
     let s ← get

@@ -77,7 +77,10 @@ limit, else the trap `stack overflow` (`__builtin_trap()`, status 14 with `--tra
 The limit is a hidden last parameter: the function's body is the C function `clv_g_NAME`, and
 `NAME` itself is a wrapper that passes `clv_stack_limit()` (`stackPrelude`), so that a call
 from one recursive function to another is one compare and no thread-local access. Every other
-function is printed as without the check. In the wasm32 dialect the limit is the bottom of
+function is printed as without the check, and so is a cycle of `@musttail` functions
+(`CallGraph.tailBounded`): its calls are jumps, so it runs in one frame like a function that
+is not recursive (under `-DCLEVER_NO_MUSTTAIL` they are calls again, whose stack is then
+neither bounded nor checked). In the wasm32 dialect the limit is the bottom of
 the module's own stack, which the linker places first (`stackPreludeWasm`); the engine's call
 stack limit may end a recursion before it. Freestanding C rejects recursion. The check is tested, not proven: the reserve below the limit (`stackReserve`) is an
 estimate of the frames clang makes.
@@ -1246,6 +1249,19 @@ def aliasedParams (f : Func) : List LocalId :=
 def layoutAttrs (f : Func) : List String :=
   (if f.cold then ["cold", "noinline"] else []) ++ (if f.alwaysInline then ["always_inline"] else [])
 
+/-- `@preserve_none` (SPEC-v3 §6.13): clang's calling convention that saves no register
+(clang 19 on x86-64 and AArch64), nothing where the compiler lacks it; `-DCLV_PRESERVE_NONE=`
+turns it off. Printed when a function of a native unit has it. -/
+def preserveNonePrelude : List String :=
+  ["#if !defined(CLV_PRESERVE_NONE) && defined(__has_attribute)",
+   "#if __has_attribute(preserve_none)",
+   "#define CLV_PRESERVE_NONE __attribute__((preserve_none))",
+   "#endif",
+   "#endif",
+   "#if !defined(CLV_PRESERVE_NONE)",
+   "#define CLV_PRESERVE_NONE",
+   "#endif"]
+
 /-- C prototype of a function. -/
 def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
     (extra : List String := []) : Except String String := do
@@ -1255,7 +1271,10 @@ def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
     | none => .error s!"C backend: function {f.name}: parameter {id} is not a declared local"
   let ps := ps ++ extra
   let ps := if ps.isEmpty then "void" else ", ".intercalate ps
-  return s!"{retTyName f.results} {cname}({ps})"
+  -- `@preserve_none` (SPEC-v3 §6.13) on every declaration of the function: a calling
+  -- convention, so prototype and definition must agree (`preserveNonePrelude`)
+  let cc := if f.preserveNone then "CLV_PRESERVE_NONE " else ""
+  return s!"{cc}{retTyName f.results} {cname}({ps})"
 
 /-- The C prototype of the body of a function with a stack check (module doc). -/
 def guardSignature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local) :
@@ -1997,7 +2016,9 @@ def heapHostPrelude (m : Flow.Module) (host : HostOpts) (arenas : Bool := false)
 `clv$sched$run` is printed as a call of the executor (`runtime/clever_rt.c`); the functions it
 calls back are checked at their own entry. -/
 def stackGuarded (m : Flow.Module) : Std.HashSet String :=
-  (CallGraph.recursive m).erase "clv$sched$run"
+  -- a cycle of `@musttail` functions runs in one frame (`CallGraph.tailBounded`)
+  let tb := CallGraph.tailBounded m
+  ((CallGraph.recursive m).erase "clv$sched$run").filter (!tb.contains ·)
 
 /-- An estimate of the stack frame clang makes for `f` without optimization: its `alloca`s, 16
 bytes per local (a vector twice its size), 8 per instruction for spilled temporaries, and the
@@ -2022,7 +2043,9 @@ runtime of `par`, 256 KiB when the module calls the host or runs tasks (the capa
 largest frame is 64 KiB, and libc's name resolution needs more). -/
 partial def stackReserve (m : Flow.Module) (guarded : Std.HashSet String) : Nat := Id.run do
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
-  -- the functions without a check form no cycle, except through `clv$sched$run`
+  -- the functions without a check form no cycle, except through `clv$sched$run` and the
+  -- cycles of `@musttail` functions (`CallGraph.tailBounded`), whose frames replace each other:
+  -- adding them up along a path is an overestimate
   let rec chain (n : String) (path : List String) : StateM (Std.HashMap String Nat) Nat := do
     if path.contains n then return 0
     let some f := byName.get? n | return 0
@@ -2672,6 +2695,17 @@ def hwDispatch (m : Flow.Module) : Flow.Module × HwPlan := Id.run do
     funcs := ((funcs.push tramp).push ref).push hw
   return ({ m with funcs := (funcs.push pred).toList, secretFns }, { copies, split, dispatchers })
 
+/-- `m` with `@preserve_none` kept only where native C can honour it: never in the wasm32
+dialect, and not on a function the runtime calls through a pointer of the default convention
+(a `par` thunk, the scheduler's `clv$dispatch`). -/
+def keepPreserveNone (wasm : Bool) (m : Flow.Module) : Flow.Module :=
+  if !m.funcs.any (·.preserveNone) then m else
+  let ptrCalled := (m.funcs.flatMap fun f => flatInsts f.body).filterMap fun
+    | .par c _ _ => some c | _ => none
+  { m with funcs := m.funcs.map fun f =>
+      if f.preserveNone && (wasm || f.name == "clv$dispatch" || ptrCalled.contains f.name) then
+        { f with preserveNone := false } else f }
+
 /-- Print a legalized module as one self-contained C11 translation unit.
 
 `.native` (`emitC`): the module must be legalized for `Target.c`; compiles with
@@ -2708,7 +2742,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     if m.target != some .wasm then throw "C backend (wasm32): module not legalized for target wasm"
   else if m.target != some .c then throw "C backend: module not legalized for target c"
   -- only what an export reaches: the unit is entered through its exports alone
-  let m := dropUnreachable m
+  let m := keepPreserveNone wasm (dropUnreachable m)
   -- the AES group chosen at run time (SPEC-v1 §8.6): hosted native C only
   let (m, hwPlan) := if wasm || freestanding || linuxBare then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !wasm && !freestanding)
@@ -2730,7 +2764,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let recs := stackGuarded m
   let guarded := if wasm then {} else recs
   let wasmStackCheck := if wasm then wasmStackChecked m recs else {}
-  if freestanding && !guarded.isEmpty then
+  if freestanding && !wasm && !(CallGraph.recursive m).isEmpty then
     throw s!"C backend (--freestanding): recursion is forbidden in freestanding mode, there is no stack check (recursive: {", ".intercalate (CallGraph.recursiveNames m)})"
   let mayTrap := if host.trapReturn then trapClosure m (if wasm then wasmStackCheck else guarded) else {}
   let mut globals : Std.HashMap String Unit := {}
@@ -2940,8 +2974,13 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if allInsts.any (· matches .assume ..) then assumePrelude freestanding ++ [""] else []) ++
     (if !wasm && m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
       musttailPrelude ++ [""] else []) ++
+<<<<<<< HEAD
     (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
       musttailCCPrelude ++ [""] else []) ++
+||||||| parent of ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
+=======
+    (if !wasm && m.funcs.any (·.preserveNone) then preserveNonePrelude ++ [""] else []) ++
+>>>>>>> ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
       zeroizePrelude wasm (freestanding || linuxBare) (measured := !scrubMeasured.isEmpty) ++ [""]) ++
@@ -3084,11 +3123,17 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   if host.trapReturn || host.heapHost then throw "split units: not with --trap=return or --heap=host"
   if host.debugFile.isSome then throw "split units: not with -g"
   if m.target != some .c then throw "C backend: module not legalized for target c"
+<<<<<<< HEAD
   let m := dropUnreachable m
   let (m, hwPlan) := if freestanding then (m, {}) else hwDispatch m
+||||||| parent of ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
+  let m := dropUnreachable m
+=======
+  let m := keepPreserveNone false (dropUnreachable m)
+>>>>>>> ca34d515 (@preserve_none; total @musttail cycles are no stack check point)
   let (scrubFns, ditFns) := secretEntries m host (dit := !freestanding)
   let guarded := stackGuarded m
-  if freestanding && !guarded.isEmpty then
+  if freestanding && !(CallGraph.recursive m).isEmpty then
     throw s!"C backend (--freestanding): recursion is forbidden in freestanding mode, there is no stack check (recursive: {", ".intercalate (CallGraph.recursiveNames m)})"
   let mut globals : Std.HashMap String Unit := {}
   let mut imports : Std.HashMap String (String × Import) := {}
@@ -3330,6 +3375,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (let p := Prim.cPrelude false prims; if p.isEmpty then [] else p ++ [""]) ++
       (if m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
         musttailPrelude ++ [""] else []) ++
+      (if m.funcs.any (·.preserveNone) then preserveNonePrelude ++ [""] else []) ++
       (if insts.any (fun | .assume _ o => o.startsWith "elided:" | _ => false) then
         ["#ifndef CLEVER_CHECK_ASSUMES",
          "#error \"built with --check-elisions: compile with -DCLEVER_CHECK_ASSUMES\"",

@@ -3091,6 +3091,10 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
     throwAt d.pos s!"function `{d.name}`: `@inline(always)` cannot be combined with `export` (an export is called through its symbol)"
   if d.musttail && d.isInline then
     throwAt d.pos s!"function `{d.name}`: `@musttail` cannot be combined with `inline`"
+  -- a calling convention is for calls the compiler prints itself: nothing outside the program
+  -- calls the function, and it is not expanded away
+  if d.preserveNone && (host || d.isInline || d.hw.isSome || d.isSuspend || d.isComptime || d.isMacro || d.isKernel) then
+    throwAt d.pos s!"`@preserve_none fun {d.name}`: `@preserve_none` is for a plain `fun` (no `export`, `extern`, `inline`, `@hw`, `suspend`, `kernel`, `comptime` or `macro`)"
   if d.hw.isSome && (host || d.isInline || !d.requires.isEmpty || !d.ensures.isEmpty) then
     throwAt d.pos s!"`@hw fun {d.name}`: an intrinsic is a plain `fun` (no `export`, `extern`, `inline`, `requires` or `ensures`)"
   -- SPEC-v1 §8.5: the reference of a native alternative is a plain function; what the pair
@@ -3252,6 +3256,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
                      isPartial := d.isPartial, isKernel := d.isKernel, isSuspend := d.isSuspend,
                      noabort := d.noabort, noabortStrict := d.noabortStrict,
                      cold := d.cold, inlineAlways := d.inlineAlways, musttail := d.musttail,
+                     preserveNone := d.preserveNone,
                      isPure := d.isPure, models := d.models.map (·.2), comptime := d.isComptime,
                      existsProof := d.existsProof.map (·.2), hostSymbol := d.hostSymbol, varArgs,
                      eff := { «partial» := d.isPartial },
