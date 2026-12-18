@@ -3498,24 +3498,23 @@ def negated (c : Core.Expr) : M Operand := do
     emit (.not d .w1 v)
     pure (.local d)
 
-/-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.3)? It
-does for every enum inside it (its tag), and, inside an enum's payload (`inAdt`), for every
-`Bool` (its byte). `Bool`s outside enums are not checked (v0, unchanged). -/
-partial def hostChecks (env : RecordEnv) (inAdt : Bool) : Ty → Bool
-  | .adt .. => true
-  | .bool => inAdt
+/-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.2, §1.3)?
+It does for every enum (its tag) and every `Bool` (its byte), at any depth inside records,
+arrays and enum payloads. -/
+partial def hostChecks (env : RecordEnv) : Ty → Bool
+  | .adt .. | .bool => true
   | .record r => match env.find? r with
-    | some d => d.fields.any (hostChecks env inAdt ·.ty)
+    | some d => d.fields.any (hostChecks env ·.ty)
     | none => false
-  | .array e _ => hostChecks env inAdt e
+  | .array e _ => hostChecks env e
   | _ => false
 
-/-- Check a value of type `t` at `a` received from the host (SPEC-v3 §1.3): every enum tag in
-it is a declared discriminant and every `Bool` byte inside an enum is 0 or 1; otherwise trap
+/-- Check a value of type `t` at `a` received from the host (SPEC-v3 §1.2, §1.3): every enum
+tag in it is a declared discriminant and every `Bool` byte is 0 or 1; otherwise trap
 `boundary`. The payload of a variant is checked only under its tag; padding is not read. -/
-partial def checkHostValue (inAdt : Bool) (t : Ty) (a : Addr) : M Unit := do
+partial def checkHostValue (t : Ty) (a : Addr) : M Unit := do
   let env := (← read).env
-  unless hostChecks env inAdt t do return
+  unless hostChecks env t do return
   match t with
   | .bool =>
     let b ← fresh (.bv .w8) "byte"
@@ -3524,11 +3523,11 @@ partial def checkHostValue (inAdt : Bool) (t : Ty) (a : Addr) : M Unit := do
   | .record r =>
     let some d := env.find? r | fail s!"unknown record {r}"
     for (fd, o) in d.fields.zip (Core.fieldOffsets env d) do
-      checkHostValue inAdt fd.ty (addOffset a o)
+      checkHostValue fd.ty (addOffset a o)
   | .array e n =>
     let stride := Core.Ty.sizeOf env e
     for i in List.range n do
-      checkHostValue inAdt e (addOffset a (i * stride))
+      checkHostValue e (addOffset a (i * stride))
   | .adt .. =>
     let d ← enumDef t
     let tw := wOf d.tagWidth
@@ -3542,17 +3541,23 @@ partial def checkHostValue (inAdt : Bool) (t : Ty) (a : Addr) : M Unit := do
         | some b0 => some <$> bin .and .w1 b0 c "bad"
     trapIf (← need bad) .boundary
     for vd in d.variants do
-      unless vd.fields.any (hostChecks env true ·.ty) do continue
+      unless vd.fields.any (hostChecks env ·.ty) do continue
       let isV ← bin .eq tw (.local tag) (.imm tw vd.discr) "is"
       let (_, code) ← collect do
         for (fd, o) in vd.fields.zip (Core.variantFieldOffsets env d vd) do
-          checkHostValue true fd.ty (addOffset a o)
+          checkHostValue fd.ty (addOffset a o)
       emit (.ite isV code [])
   | _ => pure ()
 
-/-- Does the export `f` check what the host passes (enums inside its parameters)? -/
+/-- Does export parameter `q` carry enum tags or `Bool` bytes in memory to validate on entry?
+Owned scalar `Bool` parameters travel by value (`.bv .w1`) and are checked after widening in
+`Flow.Legalize.checkExportBools`. -/
+def hostCheckedParam (env : RecordEnv) (q : Core.Param) : Bool :=
+  hostChecks env q.ty && (q.mode != .own || q.ty.isAggregate)
+
+/-- Does the export `f` check what the host passes in memory (enums and `Bool` bytes)? -/
 def hostChecked (env : RecordEnv) (f : Core.Func) : Bool :=
-  f.isExport && f.params.any fun q => hostChecks env false q.ty
+  f.isExport && f.params.any (hostCheckedParam env)
 
 /-- Does a value of type `t` hold a `Locked<A>` (the record `Locked$A`, SPEC-v3 §10.12)? -/
 partial def holdsLocked (env : RecordEnv) (t : Ty) : Bool :=
@@ -3702,13 +3707,13 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
             pure (← stabilize v, ← wOfTy m.ty)
           withReader ({ · with recGroup := f.recGroup, measure := ms }) (atLine b (cowUnit b (retE b)) f.pos)
     | .wrapper target kind =>
-      -- an export first checks the enums the host passed (SPEC-v3 §1.3)
+      -- an export first checks the enum tags and `Bool` bytes the host passed (SPEC-v3 §1.2, §1.3)
       if exported then
         for q in f.params do
-          if hostChecks (← read).env false q.ty then
+          if hostCheckedParam (← read).env q then
             atSite f.pos s!"parameter {q.name} from the host" do
               match (← get).vars[q.name]? with
-              | some (.mem ptr) => checkHostValue false q.ty { base := ptr }
+              | some (.mem ptr) => checkHostValue q.ty { base := ptr }
               | _ => fail s!"Lower: parameter {q.name} of {f.name} is not in memory"
       for r in f.requires do
         atSite (if r.pos.isNone then f.pos else r.pos) s!"requires {r.text}" do

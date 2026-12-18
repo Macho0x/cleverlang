@@ -1438,12 +1438,48 @@ where
       | .switch _ _ as d => do as.forM (go fn ·.2); go fn d
       | _ => pure ()
 
+/-- Validate widened scalar `Bool` parameters (`bv 1` → `bv 32`) of exported functions at
+entry (SPEC-v3 §1.2, §1.5): any host value other than `0` or `1` traps `boundary`.
+When `skipSecret` is set (wasm targets), functions in `orig.secretFns` are skipped so
+constant-time `Secret<Bool>` exports keep zero secret-dependent branches (SPEC-v1 §9). -/
+def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Module := Id.run do
+  let mut byName : Std.HashMap String (List (LocalId × String)) := {}
+  for f in orig.funcs do
+    if f.export_.isSome && (!skipSecret || !orig.secretFns.contains f.name) then
+      let bps := f.params.filterMap fun id =>
+        match f.locals.find? (·.id == id) with
+        | some l => if l.ty == .bv .w1 then some (id, l.name) else none
+        | none => none
+      if !bps.isEmpty then byName := byName.insert f.name bps
+  if byName.isEmpty then return leg
+  let mut sites := leg.sites
+  let mut fs : Array Func := #[]
+  for f in leg.funcs do
+    match byName[f.name]? with
+    | none => fs := fs.push f
+    | some bps =>
+      let mut next := f.nextLocalId
+      let mut extra : Array Local := #[]
+      let mut checks : Array Inst := #[]
+      for (pid, pname) in bps do
+        if f.params.contains pid then
+          let badId := next
+          next := next + 1
+          extra := extra.push { id := badId, name := "bad_bool", ty := .bv .w32 }
+          let siteId := sites.size
+          sites := sites.push { reason := .boundary, text := s!"parameter {pname} from the host" }
+          checks := checks.push (.bin badId .ugt .w32 (.local pid) (.imm .w32 1))
+          checks := checks.push (.ite (.local badId) [.trap .boundary siteId] [])
+      fs := fs.push { f with locals := f.locals ++ extra.toList, body := checks.toList ++ f.body }
+  return { leg with funcs := fs.toList, sites }
+
 /-- Legalize for `Target.wasm`, but keep `mulhiU 64` (also inside 128-bit multiplies) as one
 instruction, for the LLVM wasm route (`Backend.C.emitCWith .wasm32`), which prints it as a
 helper clang compiles to straight-line `i64` code. The result is valid wasm Flow (the direct
 backend expands a kept `mulhiU 64` the same way Legalize does). -/
 def legalizeWasmC (m : Module) : Except String Module := do
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec := true } m
+  let m' := checkExportBools m m' (skipSecret := true)
   validate (some .wasm) m' (allowVec := true)
   pure m'
 
@@ -1459,6 +1495,7 @@ def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true)
   let m := Unswitch.unswitchModule m
   let m ← if keepVec then pure m else Scalarize.run m
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
+  let m' := checkExportBools m m' (skipSecret := true)
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1471,6 +1508,7 @@ def legalizeWasmDirectSelective (m : Module) (keepFns : Std.HashSet String)
   let m ← if anyKept then Scalarize.runSelective m keepFns.contains else Scalarize.run m
   let keepVec := anyKept || !m.funcs.any (fun f => f.locals.any (·.ty matches .vec ..))
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
+  let m' := checkExportBools m m' (skipSecret := true)
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1508,7 +1546,9 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
   | .wasm => do
     -- the reference emitter has no SIMD: vectors become lanes first (`Scalarize`), and no
     -- `switch` (`WasmIsel`): each becomes its `ite` chain before the `bv 1` tests widen
-    let m' ← legalizeWith { wasmCfg with shortMulhi } (← Scalarize.run (Unswitch.unswitchModule m))
+    let m0 ← Scalarize.run (Unswitch.unswitchModule m)
+    let m' ← legalizeWith { wasmCfg with shortMulhi } m0
+    let m' := checkExportBools m0 m' (skipSecret := true)
     validate (some .wasm) m'
     pure m'
   | .w32 => do
@@ -1518,10 +1558,12 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     -- pass splits `bv 64`: every `switch` becomes its `ite` chain here, before the first
     -- pass widens the chain's `bv 1` tests
     let m := Unswitch.unswitchModule m
-    let m1 ← legalizeWith { wasmCfg with shortMulhi, keepMulhi := true, keepFloat := true } (← Scalarize.run m)
+    let m0 ← Scalarize.run m
+    let m1 ← legalizeWith { wasmCfg with shortMulhi, keepMulhi := true, keepFloat := true } m0
     -- `mulhiU 32` stays one instruction: the JS printer computes it exactly with two
     -- float products (`Backend.Js.binExpr`), the interpreter natively
     let m' ← legalizeWith { w32Cfg with shortMulhi, keepMulhi := true, keepFloat := true } m1
+    let m' := checkExportBools m0 m' (skipSecret := false)
     validate (some .w32) m'
     pure m'
 

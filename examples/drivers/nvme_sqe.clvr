@@ -47,17 +47,20 @@ data NvmeSqe(
 )
 
 // Decoded NVMe 2.0 CQE fields (NVMe 2.0 Figure 94 / §4.6).
+// 1-bit hardware flags (`phase`, `more`, `dnr`) use `U8` (0/1) so the exported freestanding
+// C struct boundary stays trap-free (`@noabort(strict)` / `--freestanding`) without `Bool`
+// byte validation traps.
 data NvmeCqe(
   val dw0: U32,
   val sqHead: U16,
   val sqId: U16,
   val cid: U16,
-  val phase: Bool,
+  val phase: U8,
   val statusCode: U8,
   val statusCodeType: U8,
   val crd: U8,
-  val more: Bool,
-  val dnr: Bool
+  val more: U8,
+  val dnr: U8
 )
 
 // Little-endian serialization helpers (total, trap-free when called with valid offsets).
@@ -317,7 +320,8 @@ export fun nvme_encode_cqe(cqe: &NvmeCqe): NvmeCqeRaw {
   putLe32_16(b, 4u64, 0u32)
   putLe32_16(b, 8u64, nvme_cqe_pack_dw2(cqe.sqHead, cqe.sqId))
   putLe32_16(b, 12u64, nvme_cqe_pack_dw3(
-    cqe.cid, cqe.phase, cqe.statusCode, cqe.statusCodeType, cqe.crd, cqe.more, cqe.dnr
+    cqe.cid, cqe.phase != 0u8, cqe.statusCode, cqe.statusCodeType, cqe.crd,
+    cqe.more != 0u8, cqe.dnr != 0u8
   ))
   NvmeCqeRaw(b)
 }
@@ -333,12 +337,12 @@ export fun nvme_decode_cqe(raw: &NvmeCqeRaw): NvmeCqe {
     nvme_cqe_dw2_sq_head(dw2),
     nvme_cqe_dw2_sq_id(dw2),
     nvme_cqe_dw3_cid(dw3),
-    nvme_cqe_dw3_phase(dw3),
+    if (nvme_cqe_dw3_phase(dw3)) { 1u8 } else { 0u8 },
     nvme_cqe_dw3_sc(dw3),
     nvme_cqe_dw3_sct(dw3),
     nvme_cqe_dw3_crd(dw3),
-    nvme_cqe_dw3_more(dw3),
-    nvme_cqe_dw3_dnr(dw3)
+    if (nvme_cqe_dw3_more(dw3)) { 1u8 } else { 0u8 },
+    if (nvme_cqe_dw3_dnr(dw3)) { 1u8 } else { 0u8 }
   )
 }
 
@@ -353,11 +357,15 @@ export fun nvme_cqe_is_ok(cqe: &NvmeCqe): Bool =
   cqe.statusCodeType == 0u8 && cqe.statusCode == 0u8
 
 // Completion queue phase-tag tracker across wraparound (queue depth `qDepth >= 1`).
-data NvmeCqCursor(val head: U16, val phase: Bool)
+// `phase` is a 1-bit tag (`0u8`/`1u8`) to keep the freestanding export boundary trap-free.
+data NvmeCqCursor(val head: U16, val phase: U8)
 
 @noabort(strict)
 export fun nvme_cq_advance(cur: NvmeCqCursor, qDepth: U16): NvmeCqCursor =
-  NvmeCqCursor(nvme_cq_next_head(cur.head, qDepth), nvme_cq_next_phase(cur.head, cur.phase, qDepth))
+  NvmeCqCursor(
+    nvme_cq_next_head(cur.head, qDepth),
+    if (nvme_cq_next_phase(cur.head, cur.phase != 0u8, qDepth)) { 1u8 } else { 0u8 }
+  )
 
 // Ring NVMe SQ tail or CQ head MMIO doorbell at `0x1000 + doorbellIdx * 4` (stride = 4B, DSTRD=0).
 @noabort(strict)
