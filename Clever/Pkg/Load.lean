@@ -208,15 +208,20 @@ private def headerPrefix (text : String) : String := Id.run do
       break
   return "\n".intercalate out.toList
 
-/-- The header of a source text (`package`, imports), if it lexes. -/
+/-- Parse the header (`package`, imports) of `text`, returning a header syntax error when the
+file has a malformed `package`/`import` header rather than silently discarding it. When the
+body below the header has a lex error (e.g. while editing), falls back to `headerPrefix text`. -/
+def headerResult (text : String) : Except String Syntax.Parse.Packages.Header :=
+  match Syntax.Lexer.tokenize text with
+  | .ok toks => (Syntax.Parse.Packages.splitHeader toks).map (·.1)
+  | .error _ =>
+    match Syntax.Lexer.tokenize (headerPrefix text) with
+    | .ok toks => (Syntax.Parse.Packages.splitHeader toks).map (·.1)
+    | .error _ => .ok {}
+
+/-- The header of a source text (`package`, imports), if it lexes and parses cleanly. -/
 def headerOf (text : String) : Syntax.Parse.Packages.Header :=
-  let fromText (s : String) : Option Syntax.Parse.Packages.Header :=
-    match Syntax.Lexer.tokenize s with
-    | .ok toks => match Syntax.Parse.Packages.splitHeader toks with
-      | .ok (h, _) => some h
-      | .error _ => none
-    | .error _ => none
-  (fromText text).orElse (fun _ => fromText (headerPrefix text)) |>.getD {}
+  (headerResult text).toOption.getD {}
 
 /-- Does a source of `dir` import `std` (`import std..` or `public import std..`)? -/
 def importsStd (dir : FilePath) : IO Bool := do
@@ -473,7 +478,9 @@ from disk): the text itself when it uses no package, else the combined source of
 def loadSourceText (file : String) (text : String)
     (override : List (String × FilePath) := []) : IO String := do
   let path : FilePath := file
-  let h := headerOf text
+  let h ← match headerResult text with
+    | .ok h => pure h
+    | .error e => throw (IO.userError e)
   let textImportsStd := h.imports.any (·.path.head? == some "std")
   if h.pkg.isNone && h.imports.isEmpty then
     refuseTextual path text

@@ -1,0 +1,1 @@
+12:7: cannot move `b` out of a `&mut` capture in this lambda; write `b.share()` for a second reference

@@ -4432,13 +4432,13 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | _ => acc) [] body
   if let some c := caps.find? (fun c => shared.contains c.name) then
     throwAt p s!"`{Tasks.display c.name}` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
-  let isHeap := RecordEnv.isHeapTy (← get).datas
   for c in caps do
-    if isHeap c.ty && c.mode != .own && Moves.movedByVal isHeap c.name body then
+    let cHeap ← heapTyE c.ty
+    if cHeap && c.mode != .own && Moves.movedByVal (fun _ => true) c.name body then
       let x := Tasks.display c.name
       let how := if c.mode == .refMut then "a `&mut` capture" else "a borrowed capture"
       throwAt p s!"cannot move `{x}` out of {how} in this task"
-    if isHeap c.ty && c.mode == .refMut && !(← taskLoanOk c.ty) then
+    if cHeap && c.mode == .refMut && !(← taskLoanOk c.ty) then
       throwAt p s!"not implemented yet: a task that changes the heap value `{Tasks.display c.name}` of its parent (a task may change a flat buffer or a record of such buffers)"
   let k := (← get).taskNext
   let base := if f0.fname.isEmpty then "task" else f0.fname
@@ -5388,9 +5388,10 @@ partial def elabLambda (lp : Pos) (ps? : Option (List (Pos × String))) (body : 
   -- an owned heap value read as a value inside is moved into the lambda: captured by value,
   -- which makes the lambda `once` (§3.5); a capture that stays borrowed (`&mut` or `&`)
   -- cannot be moved out of (doing so would alias the outer slot and cause a double-free)
-  let isHeap := RecordEnv.isHeapTy (← get).datas
-  let moved := caps.filterMap fun c =>
-    if isHeap c.ty && Moves.movedByVal isHeap c.name e then some c.name else none
+  let mut moved : List String := []
+  for c in caps do
+    if (← heapTyE c.ty) && Moves.movedByVal (fun _ => true) c.name e then
+      moved := moved ++ [c.name]
   let caps := caps.map fun c =>
     if moved.contains c.name && c.binder == .own && c.mode != .refMut then { c with mode := .own }
     else c

@@ -1,0 +1,1 @@
+13:7: this lambda moves `b` into itself, so it can run only once: the function parameter must be `once () -> U64` (SPEC-v3 §3.5)
