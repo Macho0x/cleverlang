@@ -1,0 +1,20 @@
+// Moving an outer mutable heap variable out of a &mut lambda capture must be rejected:
+// otherwise the outer slot and the destination alias the same allocation without bumping
+// the refcount, causing a heap-use-after-free when the outer scope drops it (issue #67).
+fun apply(f: () -> Unit) { f() }
+
+fun mkBytes(byte: U8): Bytes {
+  var b = Bytes()
+  b.push(byte)
+  b
+}
+
+export fun leakViaRefMutMove(): Bytes {
+  var out = Bytes()
+  var buf = mkBytes(65u8)
+  apply {
+    buf = mkBytes(66u8)
+    out = buf
+  }
+  out
+}

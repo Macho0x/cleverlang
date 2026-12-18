@@ -1,0 +1,1 @@
+err_poly_lambda_refmut_move.clvr:15:9: cannot move `buf` out of a `&mut` capture in this lambda; write `buf.share()` for a second reference

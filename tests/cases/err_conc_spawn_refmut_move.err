@@ -1,0 +1,1 @@
+err_conc_spawn_refmut_move.clvr:13:13: cannot move `buf` out of a `&mut` capture in this task
