@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 26). -/
+Keep in sync with the embedded files (include_str revision 35). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -256,6 +256,7 @@ static inline void sysabi_clear_cache(uint8_t *p,uint64_t n) {
 #define clv_tasks_unlock sysio_taskUnlock
 #define clv_tasks_signal sysio_signal
 #define clv_tasks_wait_key sysio_waitKey
+#define clv_tasks_io_key sysio_ioKey
 #define clv_tasks_run(s,f) sysio_tasks((s),(uintptr_t)(f))
 #define clv_par_for(n,c,f) sysio_parallel((n),(uintptr_t)(c),(uintptr_t)(f))
 #define clv_halloc sysio_alloc

@@ -2354,6 +2354,18 @@ def funcDefLines (mc : MCtx) (funcs : Std.HashMap String (String × Func)) (wasm
       | none => "0"
     return ["/* Flow function clv$sched$waitstatus: 1 in sim/seq, 3 in native OS reactor */",
       sig ++ " {", s!"  (void){st};", simGuard, "  return 1u;", "#else", "  return 3u;", "#endif", "}", ""]
+  else if tasksPar && f.name == "clv$sched$iokey" then
+    -- a read wait bounded by a deadline: cleverlibc combines readiness and expiry
+    -- (`clv_tasks_io_key`); the multi-core executor of `clever_rt.c` cannot, so it sleeps
+    -- until the caller's poll deadline (the timer key) instead
+    let sig ← signature cname f locals
+    let nm (i : Nat) := match f.params[i]? with
+      | some k => ((locals.get? k).map lname).getD "0"
+      | none => "0"
+    return ["/* Flow function clv$sched$iokey: a read wait bounded by a deadline */",
+      sig ++ " {", s!"  (void){nm 0};", simGuard, s!"  (void){nm 2}; (void){nm 3};", s!"  return {nm 1};",
+      "#elif defined(clv_tasks_io_key)", s!"  return clv_tasks_io_key({nm 1}, {nm 2}, {nm 3});",
+      "#else", s!"  (void){nm 1}; (void){nm 2};", s!"  return {nm 3};", "#endif", "}", ""]
   else if tasksPar && f.name == "clv$sched$run" then
     let some (dname, _) := funcs.get? "clv$dispatch" | throw "C backend: a scheduler without `clv$dispatch`"
     let simName := cname ++ "_sim"

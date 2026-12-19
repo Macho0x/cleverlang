@@ -32,10 +32,37 @@ unsafe fun track(fd: U64, kind: U64, view: U64): U64 {
   }
   val s = slot(fd)
   putWord(s, 8, view)
-  val gen = (wordAt(s, 16) +% 1) & 0x7fffffff
+  // 31-bit generation, never 0 in its low 10 bits (compact socket handles).
+  var gen = (wordAt(s, 16) +% 1) & 0x7fffffff
+  if (gen & 0x3ff == 0) { gen = (gen +% 1) & 0x7fffffff }
+  if (gen == 0) { gen = 1 }
   putWord(s, 16, gen)
   sysabi_store(s, kind, release)
   fd +% 1
+}
+
+// Socket handles carry the descriptor's generation: (gen << 32) | (fd + 1).
+// A handle that outlived its close never names the socket that reuses the
+// descriptor: every operation, wait and close resolves it here first.
+// Net.pair packs two handles in one word, so it hands out the compact form
+// ((gen & 0x3ff) << 22) | (fd + 1), checked on the low 10 bits. Both forms
+// keep fd + 1 in the low 22 bits, which is how async waits name the fd.
+unsafe fun trackSocket(fd: U64, kind: U64): U64 {
+  val h = track(fd, kind, 0)
+  if (h == 0) 0u64 else h | (wordAt(slot(fd), 16) << 32)
+}
+unsafe fun compactHandle(h: U64): U64 =
+  if (h == 0) 0u64 else ((h >> 32) & 0x3ff) << 22 | (h & 0x3fffff)
+// The descriptor of socket handle h if it is current and of kind lo..hi.
+unsafe fun handleFd(h: U64, lo: U64, hi: U64): U64 {
+  val low = h & 0xffffffff
+  val fd = (low & 0x3fffff) -% 1
+  val k = kindOf(fd)
+  if (k < lo || k > hi) { return sysFail }
+  val gen = wordAt(slot(fd), 16)
+  val top = h >> 32
+  val ok = if (top != 0) top == gen && low >> 22 == 0 else low >> 22 == gen & 0x3ff
+  if (ok) fd else sysFail
 }
 unsafe fun dropFd(fd: U64, kind: U64): U64 {
   if (kind == 0 || kindOf(fd) != kind || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }

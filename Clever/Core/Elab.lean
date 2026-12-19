@@ -4925,6 +4925,21 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
       else "clv$timer$wait"
     addConcExtern ext [{ name := "arg", ty := .u64 }] .unit
     return .call .unit p ext [.val e]
+  -- `clvWaitReadUntil(fd, deadline, poll)`: one suspension until `fd` is readable or the
+  -- monotonic `deadline` (ns) passes; a runtime without combined waits sleeps until `poll`
+  if f == "clvWaitReadUntil" && (← findDecl? f).isNone then
+    unless (← get).f.inSuspend do
+      throwAt p s!"`{f}` is only available in a `suspend fun` (SPEC-v3 §10.2)"
+    let [a, b, c] := args | throwAt p s!"`{f}` takes three `U64` arguments"
+    if args.any (·.name.isSome) then throwAt p s!"`{f}` takes positional arguments"
+    let ea ← elabExpr a.value (some .u64)
+    let eb ← elabExpr b.value (some .u64)
+    let ec ← elabExpr c.value (some .u64)
+    expectTy p exp .unit
+    let ext := "clv$io$waitReadUntil"
+    addConcExtern ext [{ name := "fd", ty := .u64 }, { name := "deadline", ty := .u64 },
+      { name := "poll", ty := .u64 }] .unit
+    return .call .unit p ext [.val ea, .val eb, .val ec]
   if let some op := Intrinsic.ofName? f then return ← elabIntrinsic p op args exp
   if Prim.names.contains f then
     if args.any (·.name.isSome) then throwAt p s!"`{f}` takes positional arguments"

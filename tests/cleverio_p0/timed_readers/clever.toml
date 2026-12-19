@@ -1,0 +1,5 @@
+[package]
+name = "timed_readers"
+
+[deps]
+std = { path = "../../../lib/std" }

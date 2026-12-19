@@ -56,6 +56,8 @@ inductive Op where
   | send (actor member : String)
   | chanNew | chanSend | chanRecv
   | ioWait (tag : Nat)
+  /-- a read wait bounded by a deadline (`clvWaitReadUntil`) -/
+  | ioWaitUntil
   | plain
 
 /-- An actor class as `Lower` lays it out: its state record's size and field offsets, and
@@ -117,6 +119,7 @@ def classify (c : Ctx) : Inst → Op
     else if n.startsWith "clv$chrecv$" then .chanRecv
     else if n == "clv$io$waitRead" then .ioWait keyIoRead
     else if n == "clv$io$waitWrite" then .ioWait keyIoWrite
+    else if n == "clv$io$waitReadUntil" then .ioWaitUntil
     else if n == "clv$timer$wait" then .ioWait keyTimer
     else if n.startsWith "clv$start$" then .start (String.ofList (n.toList.drop "clv$start$".length))
     else if n.startsWith "clv$send$" then
@@ -140,6 +143,8 @@ structure TS where
   rs     : LocalId := 0
   moved  : LocalId := 0
   allocs : Std.HashMap LocalId Nat := {}
+  /-- The destinations of the spawns whose `Task` nobody reads (`detachedSpawns`). -/
+  detached : List LocalId := []
 
 abbrev TM := ReaderT Ctx (StateT TS (Except String))
 
@@ -221,6 +226,79 @@ def readResult (ds : List LocalId) (f : Operand) (off : Nat := frResult) : TM (L
   | [d] => pure [loadAt d (← tyOf d) { base := f, offset := off }]
   | [] => pure []
   | _ => throw "Coro: a suspend function with several results"
+
+/-- The allocas of a body, in order. -/
+partial def allocasOf (xs : List Inst) : List (LocalId × Nat × Nat) := xs.flatMap fun
+  | .alloca d n a => [(d, n, a)]
+  | .block _ b | .loop _ b => allocasOf b
+  | .ite _ t e => allocasOf t ++ allocasOf e
+  | .switch _ _ as d => allocasOf (as.flatMap (·.2) ++ d)
+  | _ => []
+
+/-! ### Detached spawns
+
+A spawn's `Task` is read only through the record `Lower` stores it in. When every use of a
+spawn's destination is a store into an `alloca` that nothing ever reads (no load, address,
+copy or call), nobody can await the task: it is *detached*, and its frame and slot are
+freed once it finishes (`Executor.sweepFunc`) instead of at the end of its scope. Every
+instruction is matched (no wildcard), so a new kind of read cannot be missed. -/
+
+inductive Occ where
+  /-- the base of an address that is only written through -/
+  | wr
+  /-- the value of a store at offset `_` of local `b` (no index) -/
+  | val (b : LocalId)
+  | other
+  deriving BEq
+
+def opLocals : Operand → List LocalId
+  | .local x => [x]
+  | _ => []
+
+def occOther (os : List Operand) : List (LocalId × Occ) := (os.flatMap opLocals).map (·, Occ.other)
+def occRead (a : Addr) : List (LocalId × Occ) := occOther (a.base :: a.index.toList)
+def occWrite (a : Addr) : List (LocalId × Occ) :=
+  (opLocals a.base).map (·, Occ.wr) ++ occOther a.index.toList
+
+partial def occs : Inst → List (LocalId × Occ)
+  | .bin _ _ _ a b => occOther [a, b]
+  | .not _ _ a | .zext _ _ _ a | .trunc _ _ _ a | .sext _ _ _ a | .mov _ a => occOther [a]
+  | .select _ _ c a b => occOther [c, a, b]
+  | .alloca .. | .dataAddr .. | .trap .. | .br _ | .arenaEnter _ => []
+  | .addr _ a | .load _ _ a | .vload _ _ _ a => occRead a
+  | .store _ a v | .vstore _ _ a v =>
+    (match v, a.base, a.index with
+     | .local x, .local b, none => [(x, Occ.val b)]
+     | _, _, _ => occOther [v]) ++ occWrite a
+  | .memcpy d src _ => occWrite d ++ occRead src
+  | .memset d _ _ => occWrite d
+  | .prim _ _ args | .call _ _ _ args | .ret args => occOther args
+  | .assume c _ | .brIf c _ | .hfree c | .arenaExit c => occOther [c]
+  | .par _ c n => occOther [c, n]
+  | .copyBytes d src n => occWrite d ++ occRead src ++ occOther [n]
+  | .fillBytes d b n => occWrite d ++ occOther [b, n]
+  | .block _ b | .loop _ b => b.flatMap occs
+  | .ite c t e => occOther [c] ++ t.flatMap occs ++ e.flatMap occs
+  | .switch c _ arms d => occOther [c] ++ arms.flatMap (·.2.flatMap occs) ++ d.flatMap occs
+  | .halloc _ n _ => occOther [n]
+  | .hrealloc _ p n => occOther (n :: p.toList)
+
+/-- The spawn destinations of `body` that are detached. -/
+partial def detachedSpawns (c : Ctx) (body : List Inst) : List LocalId :=
+  let all := body.flatMap occs
+  let allocs := (allocasOf body).map (·.1)
+  let usesOf (x : LocalId) : List Occ := all.filterMap fun (y, o) => if y == x then some o else none
+  let deadRec (b : LocalId) : Bool := allocs.contains b && (usesOf b).all (· == Occ.wr)
+  let rec dests : Inst → List LocalId
+    | i@(.call _ ds _ _) => match classify c i with
+      | .spawn _ => ds
+      | _ => []
+    | .block _ b | .loop _ b => b.flatMap dests
+    | .ite _ t e => t.flatMap dests ++ e.flatMap dests
+    | .switch _ _ arms d => arms.flatMap (·.2.flatMap dests) ++ d.flatMap dests
+    | _ => []
+  (body.flatMap dests).filter fun d =>
+    (usesOf d).all fun | .val b => deadRec b | _ => false
 
 mutual
 partial def trList (xs : List Inst) : TM (List Inst × Option (Nat × Nat)) := do
@@ -413,13 +491,43 @@ partial def trInst (i : Inst) : TM (List Inst × Option (Nat × Nat)) := do
       pure ([.bin isk .eq .w64 (.local st.rs) (.imm .w64 k),
              .mov st.rs (.imm .w64 0),
              .ite (.local isk) [.mov st.moved (.imm .w1 1)] suspBody], some (k, k))
+    | .ioWaitUntil =>
+      -- as `ioWait keyIoRead`, the key coming from `ioKeyFn`: the runtime registers the
+      -- deadline with the readiness wait (one wake: data, close or expiry), or answers the
+      -- `poll` timer key when it cannot combine them
+      let k ← nextPoint
+      let [fd, dl, poll] := args | throw "Coro: clvWaitReadUntil takes three arguments"
+      let isk ← newLocal (.bv .w1) "resuming"
+      let masked ← newLocal (.bv .w64) "masked"
+      let key0 ← newLocal (.bv .w64) "key0"
+      let pm ← newLocal (.bv .w64) "pollmasked"
+      let keyT ← newLocal (.bv .w64) "keyT"
+      let key ← newLocal (.bv .w64) "key"
+      let wstatus ← newLocal (.bv .w64) "wstatus"
+      let maskVal : Nat := (1 <<< 60) - 1
+      let suspBody : List Inst :=
+        [.bin masked .and .w64 fd (.imm .w64 maskVal),
+         .bin key0 .or .w64 (.local masked) (.imm .w64 keyIoRead),
+         .bin pm .and .w64 poll (.imm .w64 maskVal),
+         .bin keyT .or .w64 (.local pm) (.imm .w64 keyTimer),
+         .call .direct [key] ioKeyFn [.local st.s, .local key0, dl, .local keyT],
+         .call .direct [] waitIdFn [.local st.s, .local key],
+         .call .direct [wstatus] waitStatusFn [.local st.s],
+         .call .direct [] saveMarker [],
+         .store .w64 { base := .local st.fr, offset := frState } (.imm .w64 k),
+         .ret [.local wstatus]]
+      pure ([.bin isk .eq .w64 (.local st.rs) (.imm .w64 k),
+             .mov st.rs (.imm .w64 0),
+             .ite (.local isk) [.mov st.moved (.imm .w1 1)] suspBody], some (k, k))
     | .scopeBegin => pure ([← lockI, .call .direct ds scopeBeginFn [.local st.s], ← unlockI], none)
     | .spawn task =>
       let some fid := c.fnids.lookup task | throw s!"Coro: unknown task function {task}"
       let f2 ← newLocal .ptr "taskfr"
       let some sc := args.head? | throw "Coro: spawn without a scope"
+      let det := if ds.all st.detached.contains then 1 else 0
       pure ([.call .direct [f2] (task ++ "$new") args.tail,
-             ← lockI, .call .direct ds addFn [.local st.s, .local f2, .imm .w64 fid, sc], ← unlockI], none)
+             ← lockI, .call .direct ds spawnFn [.local st.s, .local f2, .imm .w64 fid, sc, .imm .w64 det],
+             ← unlockI], none)
     | .await =>
       let k ← nextPoint
       let some id := args.head? | throw "Coro: await without a task"
@@ -429,9 +537,11 @@ partial def trInst (i : Inst) : TM (List Inst × Option (Nat × Nat)) := do
       let rd ← readResult ds (.local tf)
       let ul ← unlockI
       let wt ← keyed waitIdFn keyTask id
+      -- the result is in `aux` (the first await frees the frame), which a spawn on another
+      -- worker can move: read it before unlocking
       pure ([.mov st.rs (.imm .w64 0), ← lockI, .call .direct [dn] taskDoneFn [.local st.s, id],
-             .ite (.local dn) [] (wt ++ ul :: pend), .call .direct [tf] taskFrameFn [.local st.s, id], ul] ++ rd ++
-            [.mov st.moved (.imm .w1 1)], some (k, k))
+             .ite (.local dn) [] (wt ++ ul :: pend), .call .direct [tf] taskResultFn [.local st.s, id]] ++ rd ++
+            [ul, .mov st.moved (.imm .w1 1)], some (k, k))
     | .scopeEnd =>
       let k ← nextPoint
       let some sc := args.head? | throw "Coro: scopeEnd without a scope"
@@ -460,14 +570,6 @@ partial def trInst (i : Inst) : TM (List Inst × Option (Nat × Nat)) := do
             [.hfree (.local ch), .mov st.moved (.imm .w1 1)], some (k, k))
   | _ => pure ([i], none)
 end
-
-/-- The allocas of a body, in order. -/
-partial def allocasOf (xs : List Inst) : List (LocalId × Nat × Nat) := xs.flatMap fun
-  | .alloca d n a => [(d, n, a)]
-  | .block _ b | .loop _ b => allocasOf b
-  | .ite _ t e => allocasOf t ++ allocasOf e
-  | .switch _ _ as d => allocasOf (as.flatMap (·.2) ++ d)
-  | _ => []
 
 partial def replaceSave (save : List Inst) (xs : List Inst) : List Inst := xs.flatMap fun
   | .call .direct [] n [] => if n == saveMarker then save else [.call .direct [] n []]
@@ -596,7 +698,7 @@ def transform (c : Ctx) (f : Func) (wrappers : Std.HashMap String Func := {}) :
     off := alignUp off (max (min a 16) 1)
     allocs := allocs.insert d off
     off := off + n
-  let st0 : TS := { locals := locals0, next := base, allocs }
+  let st0 : TS := { locals := locals0, next := base, allocs, detached := detachedSpawns c f.body }
   let setup : TM Unit := do
     let fr ← newLocal .ptr "frame"
     let s ← newLocal .ptr "sched"
@@ -743,7 +845,8 @@ def run (m : Module) (susp tasks : List String) (seed : Nat) (actors : List Acto
     n == "clv$scopeBegin" || n == "clv$scopeEnd" || n.startsWith "clv$await$" || n.endsWith "$spawn" ||
     n.startsWith "clv$start$" || n.startsWith "clv$send$" || n == "clv$channel$new" ||
     n.startsWith "clv$chsend$" || n.startsWith "clv$chrecv$" ||
-    n == "clv$io$waitRead" || n == "clv$io$waitWrite" || n == "clv$timer$wait"
+    n == "clv$io$waitRead" || n == "clv$io$waitWrite" || n == "clv$timer$wait" ||
+    n == "clv$io$waitReadUntil"
   -- If no exported suspend entry, spawned task or actor exists (e.g. a non-suspend `Io`
   -- program that only imported `io.clv`'s async helpers), drop the unreachable suspend
   -- functions so we do not pull in the task scheduler or `clever_rt.c`.

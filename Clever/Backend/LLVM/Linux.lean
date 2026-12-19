@@ -211,6 +211,10 @@ def runtimeBody (c : Context) (f : Func) (args : List String) : M Bool := do
   | "clv$sched$waitstatus" =>
     terminate s!"ret {resultTy f.results} 3"
     return true
+  | "clv$sched$iokey" =>
+    let r ← bindVal s!"call i64 @sysio_ioKey(i64 {key}, i64 {args.getD 2 "0"}, i64 {args.getD 3 "0"})"
+    terminate s!"ret i64 {r}"
+    return true
   | "clv$sched$run" =>
     let some fn := c.names.get? "clv$dispatch" | throw "LLVM: missing coroutine dispatcher"
     emit s!"call void @sysio_tasks(ptr {p}, i64 ptrtoint (ptr {fn} to i64))"

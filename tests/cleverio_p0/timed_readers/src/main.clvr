@@ -1,0 +1,68 @@
+import std.async.{recvWithTimeoutAsync, sleepUntil}
+
+// P0-4 proof through the library: std.async.recvWithTimeoutAsync.
+// n idle timed readers (socket pairs, peer silent) with an ms deadline each,
+// plus `hot` readers whose peer sends after 50 ms. Exit 0 iff every idle
+// reader timed out and every hot one got its bytes.
+suspend fun reader(net: Net, clk: Clock, c: U64, ms: U64, expect: U64, ok: &Atomic<U64>) {
+  var n = net
+  var k = clk
+  var buf = Bytes.zeros(16u64)
+  val r = recvWithTimeoutAsync(n, k, c, buf, ms)
+  if (r == expect) { val _ = ok.fetchAdd(1u64) }
+}
+
+suspend fun sender(net: Net, clk: Clock, c: U64) {
+  var n = net
+  var k = clk
+  sleepUntil(k.deadlineMs(50u64))
+  val _ = n.send(c, b"data")
+}
+
+fun parseDec(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) { v = v *% 10u64 +% (b[i].toU64() -% 48u64) }
+  v
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock0, rng, net0, args) = io
+  var net = net0
+  var clock = clock0
+  val n = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 10000u64 }
+  val ms = if (args.len() >= 2u64) { parseDec(args.bytes(1u64)) } else { 2000u64 }
+  val hot = if (args.len() >= 3u64) { parseDec(args.bytes(2u64)) } else { 0u64 }
+  val ok = Atomic<U64>(0u64)
+  val t0 = clock.now()
+  scope {
+    var i = 0u64
+    while (i < n + hot) {
+      val pr = net.pair()
+      if (pr == 0u64) { out.print("pair failed\n"); break }
+      val a = pr >> 32u64
+      val b = pr & 0xffffffffu64
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      if (i < n) {
+        spawn { reader(n1, c1, a, ms, netAgain, ok) }
+      } else {
+        spawn { reader(n1, c1, a, 60000u64, 4u64, ok) }
+        val (n2, r2) = net.split()
+        val (c2, q2) = clock.split()
+        net = r2
+        clock = q2
+        spawn { sender(n2, c2, b) }
+      }
+      i = i + 1u64
+    }
+  }
+  val t1 = clock.now()
+  out.print("readers="); out.printU64(n + hot)
+  out.print("ok="); out.printU64(ok.load())
+  out.print("wall_ms="); out.printU64((t1 - t0) / 1000000u64)
+  if (ok.load() != n + hot) { out.print("TIMED_READERS_FAIL\n"); return 1u8 }
+  out.print("TIMED_READERS_OK\n")
+  0u8
+}

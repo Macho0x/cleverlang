@@ -2,15 +2,25 @@ extern fun sysabi_darwin_kqueue(): U32
 extern fun sysabi_darwin_kevent(kq: U64, changes: U64, n: U64, events: U64, cap: U64, ts: U64): U32
 
 // Darwin struct kevent is packed to four-byte alignment.
-unsafe fun change(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64): U64 {
+unsafe fun change(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64): U64 =
+  changeData(kq, id, filter, flags, notes, payload, id)
+// udata comes back with the event: a user poller's watched handle.
+unsafe fun changeData(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64, udata: U64): U64 {
   val ev = tls(1512)
   putWord(ev, 0, id)
   put32(ev, 8, filter | (flags << 16))
   put32(ev, 12, notes)
   putWord(ev, 16, payload)
-  putWord(ev, 24, id)
+  putWord(ev, 24, udata)
   result32(sysabi_darwin_kevent(kq, addr(ev), 1, 0, 0, 0))
 }
+// Stream sockets never raise SIGPIPE, sendfile included; accepted ones
+// inherit the option from their listener.
+unsafe fun noSigPipe(fd: U64) {
+  put32(tls(1408), 0, 1)
+  sysabi_darwin_setsockopt(fd, 65535, 0x1022, addr(tls(1408)), 4)
+}
+unsafe fun sendFileSignals() {}
 // When all workers are idle, kevent sleeps until the first deadline.
 // A nested blocking socket call can also be asleep in poll on this kqueue:
 // in that case maintain one one-shot filter to wake it on an earlier timer.
@@ -19,48 +29,8 @@ unsafe fun armFirst(deadline: U64) {
   val ns = if (deadline > now) deadline -% now else 1u64
   if (change(wordAt(team(128), 0), 0, 0xfff9, 17, 4, ns) != 0) { die(126) }
 }
-unsafe partial fun armTimer(id: U64, deadline: U64) {
-  var i = advance(team(728), 0, 1)
-  vectorEntry(team(712), i, 16)
-  val heap = getPtr(team(712), 0)
-  while (i > 0) {
-    val parent = (i -% 1) >> 1
-    val time = wordAt(heap, parent *% 16)
-    if (time <= deadline) { break }
-    putWord(heap, i *% 16, time)
-    putWord(heap, i *% 16 +% 8, wordAt(heap, parent *% 16 +% 8))
-    i = parent
-  }
-  putWord(heap, i *% 16, deadline)
-  putWord(heap, i *% 16 +% 8, id)
-  advance(team(136), 0, 1)
-  if (i == 0 && wordAt(team(744), 0) == 2) { armFirst(deadline) }
-}
-unsafe partial fun expireTimers() {
-  val heap = getPtr(team(712), 0)
-  var n = wordAt(team(728), 0)
-  val now = sysabi_clock(false)
-  while (n != 0 && wordAt(heap, 0) <= now) {
-    timerReady(wordAt(heap, 8))
-    n = n -% 1
-    val deadline = wordAt(heap, n *% 16)
-    val id = wordAt(heap, n *% 16 +% 8)
-    var i = 0u64
-    while (i *% 2 +% 1 < n) {
-      var c = i *% 2 +% 1
-      if (c +% 1 < n && wordAt(heap, c *% 16 +% 16) < wordAt(heap, c *% 16)) { c = c +% 1 }
-      val time = wordAt(heap, c *% 16)
-      if (time >= deadline) { break }
-      putWord(heap, i *% 16, time)
-      putWord(heap, i *% 16 +% 8, wordAt(heap, c *% 16 +% 8))
-      i = c
-    }
-    putWord(heap, i *% 16, deadline)
-    putWord(heap, i *% 16 +% 8, id)
-  }
-  putWord(team(728), 0, n)
-  if (n != 0 && wordAt(team(744), 0) != 0) { armFirst(wordAt(heap, 0)) }
-}
+// The kqueue vanishes with its one-shot timer filter.
+unsafe fun releaseTimer() {}
 
 unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
   val ts = tls(1480)
@@ -105,11 +75,11 @@ unsafe partial fun drainEvents(ms: U64) {
 extern fun sysabi_darwin_poll(fds: RawPtr, n: U32, ms: U32): U32
 unsafe fun waitEither(fds: RawPtr, ms: U64): U64 =
   result32(sysabi_darwin_poll(fds, 2u32, ms.truncU32()))
-unsafe fun watchFd(kq: U64, fd: U64, mask: U64): U64 {
+unsafe fun watchFd(kq: U64, fd: U64, mask: U64, udata: U64): U64 {
   for (i in 0u64 until 2u64) {
     val on = mask & (1u64 << (i *% 2)) != 0
     val flags = if (!on) 2u64 else if (mask & 0x80000000 != 0) 33u64 else 1u64
-    val r = change(kq, fd, 65535u64 -% i, flags, 0, 0)
+    val r = changeData(kq, fd, 65535u64 -% i, flags, 0, 0, udata)
     if (r != 0 && (on || r != missing)) { return r }
   }
   0
@@ -145,7 +115,7 @@ unsafe fun sockaddrIn(p: U64) {
 }
 unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 {
   if (id == 20) { return result32(sysabi_darwin_kqueue()) }
-  if (id == 21) { return watchFd(a, c, get32(ptr(d), 0)) }
+  if (id == 21) { return watchFd(a, c, get32(ptr(d), 0), wordAt(ptr(d), epoll_event_data)) }
   if (id == 22) {
     val n = pollEvents(a, c, d)
     if (failed(n)) { return n }
@@ -155,7 +125,8 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
       val flags = get16(ev, 10)
       val out = offset(ptr(b), i *% 16)
       put32(out, 0, mask | ((flags & 0x8000) >> 11) | ((flags & 0x4000) >> 11))
-      putWord(out, 8, wordAt(ev, 0) +% 1)
+      // epoll's data word: what the watch registered (fd + 1, or a handle)
+      putWord(out, 8, wordAt(ev, 24))
     }
     return n
   }
@@ -198,4 +169,3 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   sysFail
 }
 
-unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 = waitEvent(ep, ms)

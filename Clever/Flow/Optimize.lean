@@ -254,7 +254,7 @@ partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
         -- nor an atomic operation (SPEC-v3 §10.12): the C printer makes it one atomic step
         let lockName := name == "clv$dispatch" || name.startsWith "clv$atomic$" ||
           name == "clv$locked$lock" || name == "clv$locked$unlock" ||
-          ["lock", "unlock", "waitid", "waitptr", "sigid", "sigptr", "waitstatus"].any (name == "clv$sched$" ++ ·)
+          ["lock", "unlock", "waitid", "waitptr", "sigid", "sigptr", "waitstatus", "iokey"].any (name == "clv$sched$" ++ ·)
         -- nor the slow path of a Buf write (`clv$buf$reserve`: copy a shared block or grow
         -- it, SPEC-v3 §2.3): Lower already inlines its fast case (a unique block that fits),
         -- so a copy of the rest at every write only grows the caller, which LLVM then

@@ -159,36 +159,33 @@ unsafe fun launch(id: U64, epoch: U64) {
 }
 
 
-// A parked Flow frame stays claimed until its one-shot event. Store the
-// index, never a pointer into the movable task table. Caller holds task lock.
-unsafe fun armTimer(id: U64, deadline: U64) {
-  val fd = createTimer(deadline)
-  if (failed(fd)) { die(126) }
-  val ev = tls(1440)
-  put32(ev, 0, 1)
-  putWord(ev, epoll_event_data, 0x8000000000000000u64 | (id << 32) | fd)
-  if (kernel(nr(21, 233), wordAt(team(128), 0), 1, fd, addr(ev), 0, 0) != 0) { die(126) }
-  advance(team(136), 0, 1)
-}
-unsafe fun createTimer(deadline: U64): U64 {
-  val fd = k3(nr(85, 283), 1, 0x80800, 0)
-  if (failed(fd)) { return sysFail }
+// Timers live in the shared heap (threads.clvr); no descriptor per sleep.
+// team(752) holds one lazily created timerfd (fd + 1) per reactor, armed to
+// the earliest deadline only while a nested synchronous socket wait may
+// sleep in ppoll on the reactor. Its epoll payload has the top bit set.
+const timerPayload: U64 = 0x8000000000000000
+unsafe fun armFirst(deadline: U64) {
+  var h = wordAt(team(752), 0)
+  if (h == 0) {
+    val fd = k3(nr(85, 283), 1, 0x80800, 0)
+    if (failed(fd)) { die(126) }
+    val ev = tls(1440)
+    put32(ev, 0, 1)
+    putWord(ev, epoll_event_data, timerPayload)
+    if (kernel(nr(21, 233), wordAt(team(128), 0), 1, fd, addr(ev), 0, 0) != 0) { closeFd(fd); die(126) }
+    h = fd +% 1
+    putWord(team(752), 0, h)
+  }
+  // TFD_TIMER_ABSTIME on CLOCK_MONOTONIC; re-arming also clears readiness.
   val spec = sysio_memset(tls(1472), 0, 32)
   putWord(spec, 16, deadline / 1000000000)
-  putWord(spec, 24, deadline % 1000000000)
-  if (k3(nr(86, 286), fd, 1, addr(spec)) != 0) { closeFd(fd); return sysFail }
-  fd
+  // An all-zero it_value would disarm: a yield's deadline 0 fires at 1 ns.
+  putWord(spec, 24, if (deadline == 0) 1u64 else deadline % 1000000000)
+  if (k3(nr(86, 286), h -% 1, 1, addr(spec)) != 0) { die(126) }
 }
-unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 {
-  if (ms == 0 || ms == sysFail) { return waitEvent(ep, ms) }
-  val timer = createTimer(sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000)
-  if (failed(timer)) { return sysFail }
-  var result = sysFail
-  if (epollCtl(ep, timer, 1, 1) == 0 && waitEvent(ep, sysFail) == 1) {
-    result = if (wordAt(tls(32768), epoll_event_data) == fd +% 1) 1u64 else 0u64
-  }
-  closeFd(timer)
-  result
+unsafe fun releaseTimer() {
+  val h = wordAt(team(752), 0)
+  if (h != 0) { closeFd(h -% 1); putWord(team(752), 0, 0) }
 }
 unsafe fun armSocket(fd: U64, mask: U64): Bool {
   val ep = wordAt(team(128), 0)
@@ -196,18 +193,45 @@ unsafe fun armSocket(fd: U64, mask: U64): Bool {
   return epollCtl(ep, fd, events, 3) == 0 || epollCtl(ep, fd, events, 1) == 0
 }
 unsafe partial fun drainEvents(ms: U64) {
-  val n = epollWait(wordAt(team(128), 0), 256, ms)
+  var wait = ms
+  val timers = wordAt(team(728), 0)
+  if (wordAt(team(744), 0) == 1) {
+    if (timers != 0) { armFirst(wordAt(getPtr(team(712), 0), 0)) }
+    putWord(team(744), 0, 2)
+  }
+  if (timers != 0 && wordAt(team(744), 0) == 0) {
+    val deadline = wordAt(getPtr(team(712), 0), 0)
+    val now = sysabi_clock(false)
+    if (deadline <= now) { expireTimers(); wait = 0 }
+    // epoll_wait counts milliseconds: round up, never spin before a deadline.
+    else if (ms == sysFail) { wait = (deadline -% now +% 999999) / 1000000 }
+    if (wordAt(team(136), 0) == wordAt(team(728), 0) && wait == 0) { return }
+  }
+  val n = epollWait(wordAt(team(128), 0), 256, wait)
+  if (n == 0 && wait != 0 && wait != sysFail) { expireTimers() }
   if (n > 256) { die(126) }
   for (i in 0u64 until n) {
     val ev = tls(32768u64 +% i *% epoll_event_size)
     val payload = wordAt(ev, epoll_event_data)
-    if (payload >> 63 != 0) {
-      closeFd(payload & 0xffffffff)
-      timerReady((payload >> 32) & 0x7fffffff)
+    if (payload == timerPayload) {
+      // Consume the expiration count so a level-triggered fd goes quiet.
+      k3(nr(63, 0), wordAt(team(752), 0) -% 1, addr(tls(1472)), 8)
+      expireTimers()
     } else {
       val bits = get32(ev, 0)
       socketReady(payload -% 1, if (bits & 0x2018 != 0) 5u64 else bits)
     }
+  }
+}
+// Every send passes MSG_NOSIGNAL. sendfile cannot: ignore SIGPIPE once a
+// program first uses it (team(760)), so a peer's reset is an error result.
+unsafe fun noSigPipe(fd: U64) {}
+unsafe fun sendFileSignals() {
+  if (wordAt(team(760), 0) == 0) {
+    val act = sysio_memset(tls(1472), 0, 32)
+    putWord(act, 0, 1)
+    kernel(nr(134, 13), 13, addr(act), 0, 8, 0, 0)
+    putWord(team(760), 0, 1)
   }
 }
 // ppoll: a synchronous socket wait and the team's epoll are both pollable.
