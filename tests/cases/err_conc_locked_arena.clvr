@@ -1,0 +1,8 @@
+locked class Box(var b: Buf<U8>) {
+  fun keep(x: Buf<U8>) { b = x }
+}
+
+export fun f() {
+  val box = Box(Bytes()).share()
+  arena { box.keep(Bytes.zeros(8)) }
+}

@@ -1,0 +1,7 @@
+export suspend fun f(): U64 {
+  val escaped = scope {
+    val t = spawn { 42u64 }
+    [[[[[[[[[[[[[[[[t]]]]]]]]]]]]]]]]
+  }
+  0u64
+}

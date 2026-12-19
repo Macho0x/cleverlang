@@ -4039,7 +4039,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
             pidx := pidx + vtys.length
         if !recs.isEmpty then
           ownRecs := ownRecs.insert f.name recs
-  let m ← Coro.run m susp tasks p.concSeed actors ownRecs
+  let m ← Coro.run m susp tasks p.concSeed actors ownRecs (unroll && !debugLines)
   pure (m,
         { assumed := fs.toList.flatMap (·.2.assumed)
           notUsed := (fs.toList.flatMap (·.2.notUsed)).eraseDups

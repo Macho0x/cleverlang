@@ -1,4 +1,5 @@
 import Clever.Flow.Executor
+import Clever.Flow.ParThunk
 import Clever.Flow.Unswitch
 import Std.Data.HashMap
 
@@ -500,12 +501,82 @@ where
             if nw.getD x 0 == 1 && after.getD x 0 == nr.getD x 0 then acc.insert x else acc) acc
       (acc, count (reads [i]) after)) (acc, {})).1
 
+/-- A small straight-line wrapper with exactly one suspension. No labels, extra exits
+or nested scopes: splicing one preserves the order of scheduler calls, and a resumed
+step jumps past the parameter bindings, just as it skips child frame creation. -/
+private def waitWrapper (c : Ctx) (f : Func) : Bool := Id.run do
+  if f.noinline || f.cold || f.musttail || f.body.length > 16 then return false
+  let .ret _ :: rest := f.body.reverse | return false
+  let mut waits := 0
+  let mut bytes := (c.ownRecs.getD f.name []).foldl (fun n p => n + p.2) 0
+  for i in rest do
+    match i with
+    | .block .. | .loop .. | .ite .. | .switch .. | .br .. | .brIf .. | .ret .. | .trap .. =>
+      return false
+    | .alloca _ n _ => bytes := bytes + n
+    | .call .. =>
+      match classify c i with
+      | .plain => pure ()
+      | .child .. | .ioWait .. | .await | .send .. | .chanSend | .chanRecv => waits := waits + 1
+      | _ => return false
+    | _ => pure ()
+  return waits == 1 && bytes ≤ 128
+
+private structure Fusion where
+  next : LocalId
+  locals : Array Local
+  budget : Nat := 64
+
+/-- Splice before layout so the normal frame/save analysis handles all live values.
+Give by-value records the same private copies as `$new`. Bound growth per caller and
+never re-enter a wrapper already on this path (including mutual recursion). -/
+private partial def fuseWaits (c : Ctx) (wrappers : Std.HashMap String Func)
+    (path : List String) (xs : List Inst) : StateM Fusion (List Inst) := do
+  let visit := fuseWaits c wrappers path
+  let mut out : Array Inst := #[]
+  for i in xs do
+    match i with
+    | .block l b => out := out.push (.block l (← visit b))
+    | .loop l b => out := out.push (.loop l (← visit b))
+    | .ite v t e => out := out.push (.ite v (← visit t) (← visit e))
+    | .alloca d size _ =>
+      -- A reused child slot must start zeroed on every call, including in a loop.
+      out := out.push i
+      if !path.tail.isEmpty then out := out.push (.memset { base := .local d } 0 size)
+    | .call .direct ds n args =>
+      let some f := wrappers[n]? | out := out.push i; continue
+      let st ← get
+      let cost := f.body.length + f.params.length
+      if path.contains n || cost > st.budget then
+        out := out.push i
+        continue
+      let base := st.next
+      let ls := f.locals.map fun l => { l with id := base + l.id }
+      set { st with next := base + f.nextLocalId, locals := st.locals ++ ls.toArray, budget := st.budget - cost }
+      let copies := c.ownRecs.getD n []
+      for (p, v) in f.params.zip args do
+        if let some size := copies.lookup p then
+          out := out.push (.alloca (base + p) size 16)
+          out := out.push (.memcpy { base := .local (base + p) } { base := v } size)
+        else
+          out := out.push (.mov (base + p) v)
+      let .ret vs :: body := (ParThunk.rename (base + ·) f.body).reverse | unreachable!
+      out := out ++ (← fuseWaits c wrappers (n :: path) body.reverse).toArray
+      for (d, v) in ds.zip vs do out := out.push (.mov d v)
+    | _ => out := out.push i
+  return out.toList
+
 /-- `f` as `(f$new, f$step)`. -/
-def transform (c : Ctx) (f : Func) : Except String (Func × Func) := do
+def transform (c : Ctx) (f : Func) (wrappers : Std.HashMap String Func := {}) :
+    Except String (Func × Func) := do
   if f.results.length > 1 then throw s!"Coro: `{f.name}` has several results"
   -- the step function splits its body at suspension points through structured `ite`s only:
   -- a `switch` becomes its chain of `ite`s first
   let f := Unswitch.unswitchFunc f
+  let f := if wrappers.isEmpty then f else
+    let (body, st) := (fuseWaits c wrappers [f.name] f.body).run
+      { next := f.nextLocalId, locals := f.locals.toArray }
+    { f with body, locals := st.locals.toList }
   let name := bodyName c f.name
   let base := f.nextLocalId
   let locals0 := (f.locals.map fun l => { l with mutable := true }).toArray
@@ -664,7 +735,7 @@ def actorStep (m : Module) (a : ActorInfo) : Except String Func := do
 /-- Transform a lowered module. `susp`: the `suspend` functions with bodies (task bodies
 included); `tasks`: the task functions (spawn bodies); `seed`: the entry points' seed. -/
 def run (m : Module) (susp tasks : List String) (seed : Nat) (actors : List ActorInfo := [])
-    (ownRecs : Std.HashMap String (List (Nat × Nat)) := {}) :
+    (ownRecs : Std.HashMap String (List (Nat × Nat)) := {}) (fuse : Bool := false) :
     Except String Module := do
   if susp.isEmpty then return m
   let entries := (m.funcs.filter fun f => susp.contains f.name && f.export_.isSome).map (·.name)
@@ -689,10 +760,14 @@ def run (m : Module) (susp tasks : List String) (seed : Nat) (actors : List Acto
       let lay ← msgLayout f.results (f.paramTys.drop nf)
       actorMsgLayouts := actorMsgLayouts.insert fname lay
   let c : Ctx := { susp, entries, fnids := roots.zipIdx, actors, actorMsgLayouts, ownRecs }
+  let mut wrappers : Std.HashMap String Func := {}
+  if fuse then
+    for f in m.funcs do
+      if susp.contains f.name && waitWrapper c f then wrappers := wrappers.insert f.name f
   let mut out : List Func := []
   for f in m.funcs do
     if susp.contains f.name then
-      let (nf, sf) ← transform c f
+      let (nf, sf) ← transform c f wrappers
       out := out ++ [nf, sf]
       if entries.contains f.name then
         out := out ++ entryFuncs f seed ((c.fnids.lookup (f.name ++ "$body")).getD 0)

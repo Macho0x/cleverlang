@@ -31,6 +31,7 @@ const relaxed: U64 = 0
 const acquire: U64 = 2
 const release: U64 = 3
 const acqRel: U64 = 4
+const seqCst: U64 = 5
 
 // @repr(C) layout.field linux_arm64 linux_x86_64
 @repr(C) epoll_event size 16 12

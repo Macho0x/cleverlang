@@ -9,25 +9,85 @@ unsafe fun mapPages(n: U64): RawPtr {
 
 unsafe fun unmap(p: RawPtr, n: U64) { k3(nr(215, 11), addr(p), n, 0) }
 
-unsafe partial fun charge(n: U64, refund: U64) {
+unsafe fun charge(n: U64, refund: U64) {
   val h = sysabi_heap()
-  while (true) {
-    val before = sysabi_load(h, relaxed)
-    if (n > heapLimit || before -% refund > heapLimit -% n) { die(125) }
-    // Whole-program lowering can rule out a competing writer. Preserve
-    // both the budget check and the exact accounting in that case.
-    val next = before -% refund +% n
-    if (!sharedHeap) { sysabi_store(h, next, relaxed); return }
-    if (sysabi_cas(h, before, next, relaxed)) { return }
-  }
+  // The old value is the exact live charge at the reservation point.
+  // An over-budget reservation terminates before returning any storage.
+  val before = if (sharedHeap) sysabi_fetchAdd(h, n -% refund, relaxed) else sysabi_load(h, relaxed)
+  if (n > heapLimit || before -% refund > heapLimit -% n) { die(125) }
+  if (!sharedHeap) { sysabi_store(h, before -% refund +% n, relaxed) }
 }
 
 unsafe fun classOf(cost: U64): U64 = 64u64 -% clz((if (cost < 32) 31u64 else cost -% 1)).toU64()
+
+// Small coroutine frames use a bounded magazine per worker and size class.
+// The freeing worker owns the block, regardless of which worker allocated it.
+// Only detached batches cross the global list lock. Nothing in a magazine is
+// charged as live; the join returns any leftovers to their original classes.
+unsafe fun magazine(q: RawPtr, k: U64): RawPtr = offset(q, 144u64 +% (k -% 5) *% 16)
+unsafe partial fun flushMagazine(bin: RawPtr, k: U64) {
+  val head = wordAt(bin, 0)
+  if (head == 0) { return }
+  var tail = head
+  for (i in 1u64 until wordAt(bin, 8)) { tail = wordAt(ptr(tail), 0) }
+  val list = offset(sysabi_heap(), k *% 32)
+  sysio_lock(list)
+  putWord(ptr(tail), 0, wordAt(list, 8))
+  putWord(list, 8, head)
+  sysio_unlock(list)
+  putWord(bin, 0, 0)
+  putWord(bin, 8, 0)
+}
+unsafe partial fun refillMagazine(bin: RawPtr, list: RawPtr, k: U64): RawPtr {
+  sysio_lock(list)
+  var p = wordAt(list, 8)
+  if (p != 0) {
+    var tail = p
+    var count = 0u64
+    for (i in 1u64 until 16u64) {
+      val next = wordAt(ptr(tail), 0)
+      if (next == 0) { break }
+      tail = next
+      count = i
+    }
+    putWord(list, 8, wordAt(ptr(tail), 0))
+    sysio_unlock(list)
+    putWord(ptr(tail), 0, 0)
+    putWord(bin, 0, wordAt(ptr(p), 0))
+    putWord(bin, 8, count)
+  } else {
+    p = wordAt(list, 16)
+    if (p == wordAt(list, 24)) {
+      p = addr(mapPages(65536))
+      putWord(list, 24, p +% 65536)
+    }
+    val n = smaller(16, (wordAt(list, 24) -% p) >> k)
+    putWord(list, 16, p +% (n << k))
+    sysio_unlock(list)
+    var head = 0u64
+    for (i in 1u64 until n) {
+      val item = p +% (i << k)
+      putWord(ptr(item), 0, head)
+      head = item
+    }
+    putWord(bin, 0, head)
+    putWord(bin, 8, n -% 1)
+  }
+  ptr(p)
+}
 
 unsafe partial fun slab(cost: U64): RawPtr {
   if (cost > 8192) { return mapPages(cost) }
   val k = classOf(cost)
   val list = offset(sysabi_heap(), k *% 32)
+  if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
+    val bin = magazine(localDeque(), k)
+    val head = wordAt(bin, 0)
+    if (head == 0) { return refillMagazine(bin, list, k) }
+    putWord(bin, 0, wordAt(ptr(head), 0))
+    advance(bin, 8, sysFail)
+    return ptr(head)
+  }
   if (sharedHeap) { sysio_lock(list) }
   var p = wordAt(list, 8)
   if (p != 0) {
@@ -46,7 +106,16 @@ unsafe partial fun slab(cost: U64): RawPtr {
 
 unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
   if (cost > 8192) { unmap(p, cost); return }
-  val list = offset(sysabi_heap(), classOf(cost) *% 32)
+  val k = classOf(cost)
+  if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
+    val bin = magazine(localDeque(), k)
+    if (wordAt(bin, 8) == 32) { flushMagazine(bin, k) }
+    putWord(p, 0, wordAt(bin, 0))
+    putWord(bin, 0, addr(p))
+    advance(bin, 8, 1)
+    return
+  }
+  val list = offset(sysabi_heap(), k *% 32)
   if (sharedHeap) { sysio_lock(list) }
   putWord(p, 0, wordAt(list, 8))
   putWord(list, 8, addr(p))

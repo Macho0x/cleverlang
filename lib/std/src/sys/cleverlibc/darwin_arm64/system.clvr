@@ -11,10 +11,14 @@ extern fun sysabi_darwin_sysctlbyname(name: RawPtr, dst: RawPtr, len: RawPtr, v:
 extern fun sysabi_darwin_os_unfair_lock_lock(p: RawPtr)
 extern fun sysabi_darwin_os_unfair_lock_unlock(p: RawPtr)
 extern fun sysabi_darwin_os_sync_wait_on_address(p: RawPtr, v: U64, n: U64, flags: U32): U32
+extern fun sysabi_darwin_os_sync_wake_by_address_any(p: RawPtr, n: U64, flags: U32): U32
 extern fun sysabi_darwin_os_sync_wake_by_address_all(p: RawPtr, n: U64, flags: U32): U32
 
 unsafe fun park(p: RawPtr, v: U64) { sysabi_darwin_os_sync_wait_on_address(p, v, 4, 0) }
-unsafe fun wake(p: RawPtr, count: U64) { sysabi_darwin_os_sync_wake_by_address_all(p, 4, 0) }
+unsafe fun wake(p: RawPtr, count: U64) {
+  if (count == 1) { sysabi_darwin_os_sync_wake_by_address_any(p, 4, 0) }
+  else if (count > 1) { sysabi_darwin_os_sync_wake_by_address_all(p, 4, 0) }
+}
 unsafe fun sysio_lock(p: RawPtr) { sysabi_darwin_os_unfair_lock_lock(p) }
 unsafe fun sysio_unlock(p: RawPtr) { sysabi_darwin_os_unfair_lock_unlock(p) }
 unsafe fun sysabi_cpus(): U64 {
@@ -63,7 +67,6 @@ extern fun sysabi_darwin_pthread_jit_write_protect_np(enabled: U32)
 extern fun sysabi_darwin_sys_icache_invalidate(start: RawPtr, len: U64)
 extern fun sysabi_darwin_clock_gettime(which: U64, ts: U64): U32
 extern fun sysabi_darwin_arc4random_buf(dst: U64, n: U64)
-extern fun sysabi_darwin_os_sync_wait_on_address_with_timeout(p: U64, v: U64, size: U64, flags: U64, clock: U64, ns: U64): U32
 extern fun sysabi_darwin_tcgetattr(fd: U64, t: U64): U32
 extern fun sysabi_darwin_tcsetattr(fd: U64, mode: U64, t: U64): U32
 extern fun sysabi_darwin_cfmakeraw(t: RawPtr)
@@ -166,7 +169,6 @@ unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 
   if (id == 94) { sysabi_darwin__exit(a); return sysFail }
   if (id == 113) { return result32(sysabi_darwin_clock_gettime(if (a == 1) 6u64 else 0u64, b)) }
   if (id == 278) { sysabi_darwin_arc4random_buf(a, b); return b }
-  if (id == 98) { return result32(sysabi_darwin_os_sync_wait_on_address_with_timeout(a, c, 4, 0, 32, wordAt(ptr(d), 8))) }
   if (id == 29) { return result32(sysabi_darwin_tcgetattr(a, c)) }
   if (id == 56) { return result32(sysabi_darwin_openat(dirId(a), b, openFlags(c), d)) }
   if (id == 437) {

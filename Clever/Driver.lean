@@ -1948,11 +1948,12 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
   let arm := platform.arch == "aarch64"
-  -- The closed platform ABI can create kernel workers only via .par or
-  -- the coroutine scheduler. Include every reachable callback here.
+  -- Only specialize the allocator and TLS when both Core and the complete
+  -- lowered module exclude workers. Indirect callbacks need not be reachable
+  -- through the ordinary direct-call graph used for dead-code elimination.
+  let sharedHeap := !specializeHeap || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
+    f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
   let app := Backend.C.dropUnreachable m
-  let sharedHeap := !specializeHeap || app.funcs.any fun f =>
-    f.name == "clv$sched$run" || (Backend.C.flatInsts f.body).any (· matches .par ..)
   let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)

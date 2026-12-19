@@ -4317,16 +4317,29 @@ partial def taskData (p : Pos) (t : Ty) : ElabM String := do
 
 /-- Does a type contain a `Task$T` record (also inside records, enums and generic types,
 SPEC-v3 §10.1: a `Task<T>` may now be written in a field type)? -/
-partial def hasTaskTyIn (env : RecordEnv) (tys : List (String × Ty)) : Nat → Ty → Bool
-  | 0, _ => false
-  | d + 1, .record n => (tys.lookup n).isSome ||
-      ((env.find? n).map fun dd => dd.fields.any (hasTaskTyIn env tys d ·.ty)).getD false
-  | d + 1, .array e _ | d + 1, .buf e | d + 1, .slice e => hasTaskTyIn env tys d e
-  | d + 1, .tuple ts => ts.any (hasTaskTyIn env tys d)
-  | d + 1, t@(.adt _ as) => as.any (hasTaskTyIn env tys d) ||
-      ((RecordEnv.enumDef? env t).map fun dd =>
-        dd.variants.any (·.fields.any (hasTaskTyIn env tys d ·.ty))).getD false
-  | _, _ => false
+partial def hasTaskTyIn (env : RecordEnv) (tys : List (String × Ty)) (t : Ty) : Bool := Id.run do
+  -- Visit each instantiated type once. A recursive enum can revisit itself,
+  -- but no depth cutoff may hide a Task in another branch.
+  let mut seen : Std.HashSet Ty := {}
+  let mut work := [t]
+  while let x :: xs := work do
+    work := xs
+    if seen.contains x then continue
+    seen := seen.insert x
+    match x with
+    | .record n =>
+      if (tys.lookup n).isSome then return true
+      if let some d := env.find? n then
+        for f in d.fields do work := f.ty :: work
+    | .array e _ | .buf e | .slice e => work := e :: work
+    | .tuple ts => work := ts ++ work
+    | .adt _ ts =>
+      work := ts ++ work
+      if let some d := env.enumDef? x then
+        for v in d.variants do
+          for f in v.fields do work := f.ty :: work
+    | _ => pure ()
+  return false
 
 partial def hasTaskTy (tys : List (String × Ty)) : Ty → Bool
   | .record n => (tys.lookup n).isSome
@@ -4352,7 +4365,7 @@ partial def taskEscapes (env : RecordEnv) (tys : List (String × Ty)) (e : Expr)
     | .forRange _ v .. => [v]
     | .forChunks _ _ idx srcs _ => idx :: srcs.map (·.name)
     | _ => []
-  let hasT (t : Ty) : Bool := hasTaskTyIn env tys 16 t
+  let hasT (t : Ty) : Bool := hasTaskTyIn env tys t
   let checkStmt : Stmt → Option (Pos × String)
     | .assign q pl v =>
       if (hasT v.ty || hasT pl.ty) && !declared.contains pl.root then some (q, pl.root) else none
@@ -4397,7 +4410,7 @@ partial def elabScope (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
   if (ParOutline.evE body).any (· matches .ret) then
     throwAt p "`return` inside `scope { }`: a scope ends only after its tasks; return after it"
   let t := body.ty
-  if hasTaskTyIn (← get).datas (← get).taskTys 16 t then
+  if hasTaskTyIn (← get).datas (← get).taskTys t then
     throwAt p "a task cannot leave its `scope { }`: await it inside the scope"
   if let some (q, x) := taskEscapes (← get).datas (← get).taskTys body then
     throwAt q s!"a task cannot leave its `scope \{ }`: `{Tasks.display x}` is declared outside the scope, so the task stored in it would outlive the scope (SPEC-v3 §10.2)"

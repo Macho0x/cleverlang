@@ -470,8 +470,54 @@ partial def heapFuncs (prog : Program) : List String := Id.run do
         changed := true
   out.toList
 
+/-- Follow a captured borrow through the monomorphic call graph. Visiting
+each (function, parameter) once handles recursion and argument permutations.
+A share of a local or of another parameter is unrelated to this capture. -/
+private partial def checkSpawnShares (prog : Program) : Except String Unit := do
+  unless prog.funcs.any (·.name.endsWith "$spawn") do return
+  let funcs := prog.funcs.foldl (fun m f => m.insert f.name f) ({} : Std.HashMap String Func)
+  let mut seen : Std.HashSet (String × Nat) := {}
+  for task in prog.funcs do
+    unless task.isSuspend && funcs.contains (task.name ++ "$spawn") do continue
+    for (cap, i) in task.params.zipIdx do
+      if cap.mode == .own || !RecordEnv.isHeapTy prog.datas cap.ty then continue
+      let mut work := [(task.name, i)]
+      while let (name, idx) :: rest := work do
+        work := rest
+        if seen.contains (name, idx) then continue
+        seen := seen.insert (name, idx)
+        let some f := funcs[name]? | continue
+        let some param := f.params[idx]? | continue
+        for body in f.codeExprs do
+          let (shares, next) := Core.foldExpr (fun (hit, todo) e => Id.run do
+            match e with
+            | .sliceOp _ _ .bufShare ps _ _ =>
+              return (hit || ps.any (·.root == param.name), todo)
+            | .call _ _ callee args =>
+              let mut more := todo
+              for (arg, k) in args.zipIdx do
+                let some pl := (match arg with
+                  | .ref p | .refMut p => some p
+                  | _ => none) | continue
+                if pl.root != param.name then continue
+                if callee.startsWith "clv$locked$" then
+                  -- The locked state is protected by its mutex. Ordinary
+                  -- borrowed arguments follow the member's state parameters.
+                  if k != 0 then
+                    let member := (callee.drop "clv$locked$".length).toString
+                    if let some md := funcs[member]? then
+                      more := (member, md.params.length + k - args.length) :: more
+                else
+                  more := (callee, k) :: more
+              return (hit, more)
+            | _ => return (hit, todo)) (false, work) body
+          if shares then
+            throw (task.pos.errorAt s!"`{displayName cap.name}` is captured by this task; `share()` through `{name}` would change its parent's reference count from another task (SPEC-v3 §10.2)")
+          work := next
+
 /-- Check every function body (SPEC-v3 §2.3). -/
 def checkProgram (prog : Program) : Except String Unit := do
+  checkSpawnShares prog
   -- no heap work in a parallel region (SPEC-v3 §2.3): the body of every `par for` is an
   -- outlined function `..$$par..` (`ParOutline`), or a `par` chunk loop
   let heap := heapFuncs prog

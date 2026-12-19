@@ -141,6 +141,7 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
       | some "2" => pure "acquire"
       | some "3" => pure "release"
       | some "4" => pure "acq_rel"
+      | some "5" => pure "seq_cst"
       | _ => throw s!"LLVM: unknown private operation or memory ordering {name} {args}"
     atomic op (if narrow then 32 else 64) order args
 

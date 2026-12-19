@@ -166,7 +166,7 @@ unsafe fun armTimer(id: U64, deadline: U64) {
   if (failed(fd)) { die(126) }
   val ev = tls(1440)
   put32(ev, 0, 1)
-  putWord(ev, epoll_event_data, (id << 32) | fd)
+  putWord(ev, epoll_event_data, 0x8000000000000000u64 | (id << 32) | fd)
   if (kernel(nr(21, 233), wordAt(team(128), 0), 1, fd, addr(ev), 0, 0) != 0) { die(126) }
   advance(team(136), 0, 1)
 }
@@ -180,7 +180,7 @@ unsafe fun createTimer(deadline: U64): U64 {
   fd
 }
 unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 {
-  if (ms == 0 || ms == sysFail) { return epollWait(ep, 1, ms) }
+  if (ms == 0 || ms == sysFail) { return waitEvent(ep, ms) }
   val timer = createTimer(sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000)
   if (failed(timer)) { return sysFail }
   var result = sysFail
@@ -190,15 +190,32 @@ unsafe partial fun timedWait(ep: U64, fd: U64, ms: U64): U64 {
   closeFd(timer)
   result
 }
-unsafe partial fun drainTimers(tab: RawPtr, ms: U64) {
+unsafe fun armSocket(fd: U64, mask: U64): Bool {
+  val ep = wordAt(team(128), 0)
+  val events = mask | 0x40002000
+  return epollCtl(ep, fd, events, 3) == 0 || epollCtl(ep, fd, events, 1) == 0
+}
+unsafe partial fun drainEvents(ms: U64) {
   val n = epollWait(wordAt(team(128), 0), 256, ms)
   if (n > 256) { die(126) }
   for (i in 0u64 until n) {
-    val payload = wordAt(tls(32768u64 +% i *% epoll_event_size), epoll_event_data)
-    closeFd(payload & 0xffffffff)
-    putWord(tab, (payload >> 32) *% 32 +% 24, 0)
+    val ev = tls(32768u64 +% i *% epoll_event_size)
+    val payload = wordAt(ev, epoll_event_data)
+    if (payload >> 63 != 0) {
+      closeFd(payload & 0xffffffff)
+      timerReady((payload >> 32) & 0x7fffffff)
+    } else {
+      val bits = get32(ev, 0)
+      socketReady(payload -% 1, if (bits & 0x2018 != 0) 5u64 else bits)
+    }
   }
-  putWord(team(136), 0, wordAt(team(136), 0) -% n)
+}
+// ppoll: a synchronous socket wait and the team's epoll are both pollable.
+unsafe fun waitEither(fds: RawPtr, ms: U64): U64 {
+  val ts = tls(1480)
+  putWord(ts, 0, ms / 1000)
+  putWord(ts, 8, ms % 1000 *% 1000000)
+  kernel(nr(73, 271), addr(fds), 2, if (ms == sysFail) 0u64 else addr(ts), 0, 8, 0)
 }
 
 unsafe fun sysio_boot(stack: RawPtr) {

@@ -11,29 +11,100 @@ unsafe fun change(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload
   putWord(ev, 24, id)
   result32(sysabi_darwin_kevent(kq, addr(ev), 1, 0, 0, 0))
 }
-unsafe fun armTimer(id: U64, deadline: U64) {
+// When all workers are idle, kevent sleeps until the first deadline.
+// A nested blocking socket call can also be asleep in poll on this kqueue:
+// in that case maintain one one-shot filter to wake it on an earlier timer.
+unsafe fun armFirst(deadline: U64) {
   val now = sysabi_clock(false)
   val ns = if (deadline > now) deadline -% now else 1u64
-  if (change(wordAt(team(128), 0), id, 0xfff9, 17, 4, ns) != 0) { die(126) }
+  if (change(wordAt(team(128), 0), 0, 0xfff9, 17, 4, ns) != 0) { die(126) }
+}
+unsafe partial fun armTimer(id: U64, deadline: U64) {
+  var i = advance(team(728), 0, 1)
+  vectorEntry(team(712), i, 16)
+  val heap = getPtr(team(712), 0)
+  while (i > 0) {
+    val parent = (i -% 1) >> 1
+    val time = wordAt(heap, parent *% 16)
+    if (time <= deadline) { break }
+    putWord(heap, i *% 16, time)
+    putWord(heap, i *% 16 +% 8, wordAt(heap, parent *% 16 +% 8))
+    i = parent
+  }
+  putWord(heap, i *% 16, deadline)
+  putWord(heap, i *% 16 +% 8, id)
   advance(team(136), 0, 1)
+  if (i == 0 && wordAt(team(744), 0) == 2) { armFirst(deadline) }
+}
+unsafe partial fun expireTimers() {
+  val heap = getPtr(team(712), 0)
+  var n = wordAt(team(728), 0)
+  val now = sysabi_clock(false)
+  while (n != 0 && wordAt(heap, 0) <= now) {
+    timerReady(wordAt(heap, 8))
+    n = n -% 1
+    val deadline = wordAt(heap, n *% 16)
+    val id = wordAt(heap, n *% 16 +% 8)
+    var i = 0u64
+    while (i *% 2 +% 1 < n) {
+      var c = i *% 2 +% 1
+      if (c +% 1 < n && wordAt(heap, c *% 16 +% 16) < wordAt(heap, c *% 16)) { c = c +% 1 }
+      val time = wordAt(heap, c *% 16)
+      if (time >= deadline) { break }
+      putWord(heap, i *% 16, time)
+      putWord(heap, i *% 16 +% 8, wordAt(heap, c *% 16 +% 8))
+      i = c
+    }
+    putWord(heap, i *% 16, deadline)
+    putWord(heap, i *% 16 +% 8, id)
+  }
+  putWord(team(728), 0, n)
+  if (n != 0 && wordAt(team(744), 0) != 0) { armFirst(wordAt(heap, 0)) }
 }
 
-unsafe fun pollEvents(kq: U64, count: U64, ms: U64): U64 {
+unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
   val ts = tls(1480)
-  putWord(ts, 0, ms / 1000)
-  putWord(ts, 8, ms % 1000 *% 1000000)
-  result32(sysabi_darwin_kevent(kq, 0, 0, addr(tls(196608)), count, if (ms == sysFail) 0u64 else addr(ts)))
+  putWord(ts, 0, ns / 1000000000)
+  putWord(ts, 8, ns % 1000000000)
+  result32(sysabi_darwin_kevent(kq, 0, 0, addr(tls(196608)), count, if (ns == sysFail) 0u64 else addr(ts)))
 }
-unsafe fun drainTimers(tab: RawPtr, ms: U64) {
-  val n = pollEvents(wordAt(team(128), 0), 256, ms)
+unsafe fun pollEvents(kq: U64, count: U64, ms: U64): U64 =
+  pollNanos(kq, count, if (ms == sysFail) sysFail else ms *% 1000000)
+unsafe fun armSocket(fd: U64, mask: U64): Bool {
+  val ep = wordAt(team(128), 0)
+  if (mask & 1 != 0 && change(ep, fd, 65535, 17, 0, 0) != 0) { return false }
+  if (mask & 4 != 0 && change(ep, fd, 65534, 17, 0, 0) != 0) { return false }
+  true
+}
+unsafe partial fun drainEvents(ms: U64) {
+  var ns = ms
+  val timers = wordAt(team(728), 0)
+  if (wordAt(team(744), 0) == 1) {
+    if (timers != 0) { armFirst(wordAt(getPtr(team(712), 0), 0)) }
+    putWord(team(744), 0, 2)
+  }
+  if (timers != 0 && wordAt(team(744), 0) == 0) {
+    val deadline = wordAt(getPtr(team(712), 0), 0)
+    val now = sysabi_clock(false)
+    if (deadline <= now) { expireTimers(); ns = 0 }
+    else if (ms == sysFail) { ns = deadline -% now }
+    if (wordAt(team(136), 0) == wordAt(team(728), 0) && ns == 0) { return }
+  }
+  val n = pollNanos(wordAt(team(128), 0), 256, ns)
+  if (n == 0 && ns != 0 && ns != sysFail) { expireTimers() }
   if (n == interrupted) { return }
   if (n > 256) { die(126) }
   for (i in 0u64 until n) {
-    val id = wordAt(tls(196608), i *% 32)
-    putWord(tab, id *% 32 +% 24, 0)
+    val ev = tls(196608u64 +% i *% 32)
+    val kind = get16(ev, 8)
+    val id = wordAt(ev, 0)
+    if (kind == 0xfff9) { expireTimers() }
+    else { socketReady(id, if (kind == 65535) 1u64 else 4u64) }
   }
-  putWord(team(136), 0, wordAt(team(136), 0) -% n)
 }
+extern fun sysabi_darwin_poll(fds: RawPtr, n: U32, ms: U32): U32
+unsafe fun waitEither(fds: RawPtr, ms: U64): U64 =
+  result32(sysabi_darwin_poll(fds, 2u32, ms.truncU32()))
 unsafe fun watchFd(kq: U64, fd: U64, mask: U64): U64 {
   for (i in 0u64 until 2u64) {
     val on = mask & (1u64 << (i *% 2)) != 0

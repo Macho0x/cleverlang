@@ -271,14 +271,24 @@ unsafe fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
   netOp(net)
   if (kindOf(h -% 1) == 7 && on < 2 && sockOpt(h -% 1, 6, 1, on) == 0) 0u64 else sysFail
 }
-unsafe fun clever_net_close(net: RawPtr, h: U64): U64 {
+// Closing a descriptor removes its kernel registrations. Resume any
+// blocked operations so they observe the close rather than sleep forever.
+unsafe partial fun closeSocket(fd: U64, kind: U64): U64 {
+  if (wordAt(tls(40), 0) == 0 || wordAt(team(56), 0) != 0) { return dropFd(fd, kind) }
+  sysio_taskLock(getPtr(team(64), 0))
+  val result = dropFd(fd, kind)
+  if (result == 0) { socketReady(fd, 5) }
+  releaseTasks()
+  result
+}
+unsafe partial fun clever_net_close(net: RawPtr, h: U64): U64 {
   netOp(net)
   val k = kindOf(h -% 1)
-  if (k < 7 || k > 10) sysFail else dropFd(h -% 1, k)
+  if (k < 7 || k > 10) sysFail else closeSocket(h -% 1, k)
 }
-unsafe fun clever_net_udp_close(net: RawPtr, h: U64): U64 {
+unsafe partial fun clever_net_udp_close(net: RawPtr, h: U64): U64 {
   netOp(net)
-  dropFd(h -% 1, 10)
+  closeSocket(h -% 1, 10)
 }
 
 unsafe partial fun clever_net_udp_send_to(net: RawPtr, h: U64, host: RawPtr, len: U64, port: U64, src: RawPtr, n: U64): U64 {
