@@ -60,6 +60,41 @@ private def atomic (op : String) (bits : Nat) (order : String) (args : List Stri
     bindVal s!"atomicrmw {instr} ptr {p}, {t} {v} {order}{align}"
   | _ => throw s!"unknown atomic operation {op}"
 
+/-- An ordinary ABI call as far as LLVM is concerned. The saved SP and
+continuation PC in the worker's jump buffer let sigreturn rejoin the same
+epilogue even if the interrupted code switched stacks or clobbered every
+callee-save register. Keep this boundary opaque to the optimizer. -/
+private def jitGate (c : Context) (args : List String) : M String := do
+  let sym := if c.darwin then "_sysabi_jit_gate" else "sysabi_jit_gate"
+  let pre := [".text", ".p2align 4", ".globl " ++ sym,
+    (if c.darwin then ".private_extern " else ".hidden ") ++ sym, sym ++ ":"]
+  let body := if c.arm then [
+    "sub sp, sp, #176", "stp x19, x20, [sp]", "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]", "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]", "stp x29, x30, [sp, #80]",
+    "stp d8, d9, [sp, #96]", "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]", "stp d14, d15, [sp, #144]",
+    "mrs x9, fpcr", "mrs x10, fpsr", "stp x9, x10, [sp, #160]",
+    "mov x9, sp", "adr x10, 1f", "stp x9, x10, [x4]",
+    "mov x16, x0", "mov x0, x1", "mov x1, x2", "mov x2, x3", "blr x16",
+    "1:", "ldp x9, x10, [sp, #160]", "msr fpcr, x9", "msr fpsr, x10",
+    "ldp d14, d15, [sp, #144]", "ldp d12, d13, [sp, #128]",
+    "ldp d10, d11, [sp, #112]", "ldp d8, d9, [sp, #96]",
+    "ldp x29, x30, [sp, #80]", "ldp x27, x28, [sp, #64]",
+    "ldp x25, x26, [sp, #48]", "ldp x23, x24, [sp, #32]",
+    "ldp x21, x22, [sp, #16]", "ldp x19, x20, [sp]", "add sp, sp, #176", "ret"]
+  else [
+    "pushq %rbp", "pushq %rbx", "pushq %r12", "pushq %r13", "pushq %r14", "pushq %r15",
+    "subq $8, %rsp", "stmxcsr (%rsp)", "fnstcw 4(%rsp)",
+    "movq %rsp, (%r8)", "leaq 1f(%rip), %rax", "movq %rax, 8(%r8)",
+    "movq %rdi, %rax", "movq %rsi, %rdi", "movq %rdx, %rsi", "movq %rcx, %rdx", "callq *%rax",
+    "1:", "cld", "ldmxcsr (%rsp)", "fldcw 4(%rsp)", "addq $8, %rsp",
+    "popq %r15", "popq %r14", "popq %r13", "popq %r12", "popq %rbx", "popq %rbp", "retq"]
+  declare ("module asm \"" ++ "\\0A".intercalate (pre ++ body) ++ "\\0A\"")
+  declare "declare hidden i64 @sysabi_jit_gate(i64, i64, i64, i64, ptr)"
+  let actual := ", ".intercalate ((args.take 4).map ("i64 " ++ ·) ++ ["ptr " ++ args[4]!])
+  bindVal s!"call i64 @sysabi_jit_gate({actual})"
+
 /-- Only reachable when printing the embedded Linux unit. -/
 def privileged (c : Context) (name : String) (args : List String) : M String := do
   if !c.system then throw s!"LLVM: private operation {name}"
@@ -97,6 +132,14 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   | "sysabi_dispatch" =>
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, ptr {args[2]!}, ptr {args[3]!})"
+  | "sysabi_jit_handler" => cast "ptrtoint" "ptr" "i64" "@sysio_jit_signal"
+  | "sysabi_jit_frame" =>
+    cast "ptrtoint" "ptr" "i64" (← intrinsic "frameaddress.p0" "ptr" [("i32","0")])
+  | "sysabi_jit_restorer" =>
+    if c.arm then throw "LLVM: unexpected x86 signal restorer"
+    declare "define internal void @clv.sigreturn() naked noreturn nounwind {\n  call void asm sideeffect \"movq $$15, %rax\\0Asyscall\\0Aud2\", \"~{memory}\"()\n  unreachable\n}"
+    cast "ptrtoint" "ptr" "i64" "@clv.sigreturn"
+  | "sysabi_jit_gate" => jitGate c args
   | "sysabi_jit_call4" =>
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, i64 {args[2]!}, i64 {args[3]!}, i64 {args[4]!})"
@@ -187,14 +230,14 @@ def stackCheck (c : Context) : M Unit := do
 
 /-- Precomputed byte images for the initial Io and capability records. -/
 def entry (arm darwin : Bool) (args : List (Array UInt8)) (results : List VTy)
-    (sandbox : Option (Bool × Bool × Bool)) : M Unit := do
+    (sandbox : Option (Bool × Bool)) : M Unit := do
   line (if darwin then Darwin.entry else start arm)
   for (bs, i) in args.zipIdx do
     line s!"@cap{i} = internal global [{bs.size} x i8] {byteString bs}, align 16"
   line "define internal i64 @sysabi_main() {"
-  if let some (fs, net, jit) := sandbox then
+  if let some (fs, net) := sandbox then
     if darwin then throw "cleverlibc --sandbox requires Linux Landlock"
-    emit s!"call void @sysio_sandbox(i64 {if fs then 1 else 0}, i64 {if net then 1 else 0}, i64 {if jit then 1 else 0})"
+    emit s!"call void @sysio_sandbox(i64 {if fs then 1 else 0}, i64 {if net then 1 else 0})"
 
   let actual := ", ".intercalate (args.zipIdx.map fun (_, i) => s!"ptr @cap{i}")
   let call := s!"call {resultTy results} @clever_main({actual})"

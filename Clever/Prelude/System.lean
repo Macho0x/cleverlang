@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 23). -/
+Keep in sync with the embedded files (include_str revision 26). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -109,11 +109,13 @@ def linuxSources : List (String × String) := [
   ("clock.clvr", include_str "../../lib/std/src/sys/clock.clvr"),
   ("args.clvr", include_str "../../lib/std/src/sys/args.clvr")]
 
-def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false) : Except String LinuxUnit := do
+def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false) (guarded := false) : Except String LinuxUnit := do
   let mut ds := []
   let mut globals := []
   let mut entry := ""
   let files := if darwin then darwinSources ++ linuxSources.filter (·.1 != "linux.clvr") else linuxSources
+  let files := if guarded then files ++
+    [("guard.clvr", include_str "../../lib/std/src/sys/cleverlibc/guard.clvr")] else files
   for (file, src) in files do
     let mut lines := #[]
     for line in src.splitOn "\n" do
@@ -145,7 +147,7 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
       -- Shared world routines declare the host adapters as externs. On Linux
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
-        if f.isExtern && file != "abi.clvr" && !file.startsWith "darwin_arm64/" then continue
+        if f.isExtern && file != "abi.clvr" && file != "guard.clvr" && !file.startsWith "darwin_arm64/" then continue
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"

@@ -191,6 +191,17 @@ def capHolders (datas : List DataDef) (caps : List (String × String)) : List St
           changed := true
   holders
 
+/-- Check the original authority of a lowered entry, including parameters
+which are unused or hold the authority inside a record. World substitution
+preserves the capability/model association in `Program.caps`. -/
+def receivesWorld (p : Program) (entry : Func) (name : String) : Bool := Id.run do
+  if !p.worldCaps.contains name then return false
+  let some model := p.caps.lookup name | return false
+  let caps := [(model, name)]
+  if entry.params.any (fun q => (capIn caps q.ty).isSome) then return true
+  let holders := (capHolders p.datas caps).map (·, name)
+  return entry.params.any fun q => (capIn holders q.ty).isSome
+
 /-- The root variable of a place. -/
 def placeRoot : Place → String
   | .var _ n _ | .const _ n => n

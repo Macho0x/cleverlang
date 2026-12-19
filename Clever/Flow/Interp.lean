@@ -1796,22 +1796,24 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   -- the interpreter's output and input are not terminals (the model's `OutLog.term`, `InPos.raw`)
   | "clever_io_term", [.ptr _] => some (pure (.returned [.bv .w64 0], M))
   | "clever_io_raw", [.ptr _, .bv _ _] => some (pure (.returned [.bv .w64 fsFail], M))
-  | "clever_jit_alloc", [.ptr j, .ptr _, .bv _ _] => some do
-    let ops := le64 (← rd j 16) 8
-    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
-    pure (.returned [.bv .w64 0], M)
-  | "clever_jit_call4", [.ptr j, .bv _ _, .bv _ _, .bv _ _, .bv _ _, .bv _ _] => some do
-    let ops := le64 (← rd j 16) 8
-    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
-    pure (.returned [.bv .w64 0], M)
-  | "clever_jit_call_mem", [.ptr j, .bv _ _, .ptr _, .bv _ _, .bv _ _, .bv _ _] => some do
-    let ops := le64 (← rd j 16) 8
-    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
-    pure (.returned [.bv .w64 0], M)
-  | "clever_jit_free", [.ptr j, .bv _ _] => some do
-    let ops := le64 (← rd j 16) 8
-    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
-    pure (.returned [.bv .w64 fsFail], M)
+  -- The interpreter never executes host machine code. All handles are invalid.
+  | "clever_jit_free", .ptr j :: _ | "clever_jit_free_guarded", .ptr j :: _
+  | "clever_jit_call_guarded", .ptr j :: _ | "clever_jit_call_guarded_vm", .ptr j :: _
+  | "clever_jit_write_exec", .ptr j :: _ | "clever_jit_grow_guarded", .ptr j :: _
+  | "clever_jit_read_guarded", .ptr j :: _ | "clever_jit_write_guarded", .ptr j :: _
+  | "clever_jit_alloc", .ptr j :: _ | "clever_jit_alloc_guarded", .ptr j :: _
+  | "clever_jit_call4", .ptr j :: _ | "clever_jit_call_mem", .ptr j :: _
+  | "clever_jit_exec_addr", .ptr j :: _ => some do
+      let ops := le64 (← rd j 16) 8
+      let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+      let result : List Val := match name with
+        | "clever_jit_free" => [.bv .w64 fsFail]
+        | "clever_jit_free_guarded" => []
+        | "clever_jit_call_guarded" | "clever_jit_call_guarded_vm" => [.bv .w64 22]
+        | "clever_jit_write_exec" | "clever_jit_grow_guarded"
+        | "clever_jit_read_guarded" | "clever_jit_write_guarded" => [.bv .w1 0]
+        | _ => [.bv .w64 0]
+      pure (.returned result, M)
 
   | "ioCpuCount", [] => some (pure (.returned [.bv .w64 (max 1 w.cpus)], M))
   | "ioArgCount", [] => some (pure (.returned [.bv .w64 w.args.size], M))

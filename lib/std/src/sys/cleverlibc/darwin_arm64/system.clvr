@@ -63,6 +63,7 @@ extern fun sysabi_darwin___error(): RawPtr
 extern fun sysabi_darwin__exit(code: U64)
 extern fun sysabi_darwin_mmap(p: U64, n: U64, prot: U64, flags: U64, fd: U64, off: U64): U64
 extern fun sysabi_darwin_munmap(p: U64, n: U64): U32
+extern fun sysabi_darwin_mprotect(p: U64, n: U64, prot: U64): U32
 extern fun sysabi_darwin_pthread_jit_write_protect_np(enabled: U32)
 extern fun sysabi_darwin_sys_icache_invalidate(start: RawPtr, len: U64)
 extern fun sysabi_darwin_clock_gettime(which: U64, ts: U64): U32
@@ -166,6 +167,7 @@ unsafe fun directoryBatch(fd: U64, dst: RawPtr, cap: U64): U64 {
 unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 {
   if (id == 222) { return result64(sysabi_darwin_mmap(a, b, c, if (d == 34) 0x1002u64 else d, e, f)) }
   if (id == 215) { return result32(sysabi_darwin_munmap(a, b)) }
+  if (id == 226) { return result32(sysabi_darwin_mprotect(a, b, c)) }
   if (id == 94) { sysabi_darwin__exit(a); return sysFail }
   if (id == 113) { return result32(sysabi_darwin_clock_gettime(if (a == 1) 6u64 else 0u64, b)) }
   if (id == 278) { sysabi_darwin_arc4random_buf(a, b); return b }
@@ -207,11 +209,15 @@ unsafe fun jitPageSize(): U64 = 16384u64
 unsafe fun jitAllocCopy(src: RawPtr, len: U64, mapped: U64): U64 {
   val p = sysabi_darwin_mmap(0, mapped, 7, 0x1802, sysFail, 0)
   if (p == sysFail) { return 0 }
+  jitWrite(p, src, len, mapped)
+  p
+}
+unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool {
   sysabi_darwin_pthread_jit_write_protect_np(0u32)
   sysio_memcpy(ptr(p), src, len)
   sysabi_darwin_pthread_jit_write_protect_np(1u32)
   sysabi_darwin_sys_icache_invalidate(ptr(p), len)
-  p
+  true
 }
 
 // Clang can lower zero initializers to bzero even in a freestanding TU.

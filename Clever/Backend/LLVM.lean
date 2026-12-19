@@ -422,7 +422,7 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
     catch e => throw s!"in {f.name}: {e}"
 
 structure Runtime where
-  sandbox : Option (Bool × Bool × Bool) := none
+  sandbox : Option (Bool × Bool) := none
 
   single : Bool := false
   flow : Flow.Module

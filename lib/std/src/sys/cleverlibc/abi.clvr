@@ -7,6 +7,7 @@
 @sys_global Atomic<U32> 8 sysabi_once
 @sys_global Atomic<U64> 65536 sysabi_handles
 @sys_global Atomic<U64> 65536 sysabi_jit
+@sys_global Atomic<U64> 65536 sysabi_guarded
 @sys_tls 262144 sysabi_tls
 @entry("_start") sysio_boot
 

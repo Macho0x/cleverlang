@@ -67,7 +67,7 @@ unsafe fun denyCall(i: U64, id: U64) {
   filterOp(i, 0x01000015, id)
   filterOp(i +% 1, 6, 0x50001)
 }
-unsafe fun installFilter(net: Bool, jit: Bool) {
+unsafe fun installFilter(net: Bool) {
   // Verify audit arch. Reject process creation, permit CLONE_THREAD.
   filterOp(0, 32, 4)
   filterOp(1, 0x10015, nr(0xc00000b7, 0xc000003e))
@@ -91,12 +91,12 @@ unsafe fun installFilter(net: Bool, jit: Bool) {
   filterOp(23, 0x10015, 1)
   filterOp(24, 6, 0x50001)
   filterOp(25, 6, 0x7fff0000)
-  filterOp(26, 0x04000015, if (jit) 0xffffffffu64 else nr(222, 9))
+  filterOp(26, 0x04000015, nr(222, 9))
   filterOp(27, 32, 32)
   filterOp(28, 0x01000045, 4)
   filterOp(29, 6, 0x50001)
   filterOp(30, 6, 0x7fff0000)
-  filterOp(31, 0x04000015, if (jit) 0xffffffffu64 else nr(226, 10))
+  filterOp(31, 0x04000015, nr(226, 10))
   filterOp(32, 32, 32)
   filterOp(33, 0x01000045, 4)
   filterOp(34, 6, 0x50001)
@@ -108,7 +108,7 @@ unsafe fun installFilter(net: Bool, jit: Bool) {
   if (k3(nr(167, 157), 22, 2, addr(prog)) != 0) { die(70) }
 }
 
-unsafe partial fun sysio_sandbox(fs: U64, net: U64, jit: U64) {
+unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
   val abi = k3(444, 0, 0, 1)
   if (failed(abi) || abi == 0) { die(70) }
   val mask = if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
@@ -141,7 +141,7 @@ unsafe partial fun sysio_sandbox(fs: U64, net: U64, jit: U64) {
   putWord(path, 0, 47)
   val denied = openAt(cwd, path, 0x80000)
   if (denied != 0xfffffffffffffff3 && denied != sysFail) { die(70) }
-  installFilter(net != 0, jit != 0)
+  installFilter(net != 0)
 }
 
 unsafe fun launch(id: U64, epoch: U64) {
@@ -291,11 +291,15 @@ unsafe fun jitPageSize(): U64 = 65536u64
 unsafe fun jitAllocCopy(src: RawPtr, len: U64, mapped: U64): U64 {
   val p = kernel(nr(222, 9), 0, mapped, 3, 34, sysFail, 0)
   if (failed(p)) { return 0 }
-  sysio_memcpy(ptr(p), src, len)
-  if (k3(nr(226, 10), p, mapped, 5) != 0) {
-    unmap(ptr(p), mapped)
-    return 0
-  }
-  sysabi_clear_cache(ptr(p), len)
-  p
+  if (jitPublish(p, src, len, mapped)) { return p }
+  unmap(ptr(p), mapped)
+  0
 }
+unsafe fun jitPublish(p: U64, src: RawPtr, len: U64, mapped: U64): Bool {
+  sysio_memcpy(ptr(p), src, len)
+  if (k3(nr(226, 10), p, mapped, 5) != 0) { return false }
+  sysabi_clear_cache(ptr(p), len)
+  true
+}
+unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool =
+  k3(nr(226, 10), p, mapped, 3) == 0 && jitPublish(p, src, len, mapped)
