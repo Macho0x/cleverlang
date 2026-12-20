@@ -1,0 +1,3 @@
+@preserve_none
+inline fun f(x: U64): U64 = x
+export fun h(x: U64): U64 = f(x)

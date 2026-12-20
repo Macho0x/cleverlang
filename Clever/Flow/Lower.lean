@@ -291,6 +291,7 @@ structure St where
   gpuLoops : Array GpuLoop := #[]
   /-- Extents of the pointer parameters (`GpuLoop.extents`). -/
   ptrExtents : Array (LocalId × Operand × Nat) := #[]
+  loadBounds : Array (LocalId × Nat) := #[]
   /-- The cells (8-byte stack slots holding a handle) of the heap values bound in each open
   scope, innermost scope first, each in declaration order (SPEC-v3 §2.3: dropped at the
   end of the scope in reverse order). A heap enum's entry names the function that drops
@@ -861,6 +862,8 @@ def allocH (cap len : Operand) (t : Ty) : M Operand := do
 def lenOf (h : Operand) : M Operand := do
   let d ← fresh (.bv .w64) "blen"
   emit (.load d .w64 { base := h, offset := Heap.offLen })
+  -- A live Buf has len ≤ cap < maxCap (Heap.alloc and reserve).
+  modify fun s => { s with loadBounds := s.loadBounds.push (d, Heap.maxCap) }
   pure (.local d)
 
 /-- After a load `len` of the length of `Buf` place `p`: inside a loop that keeps the
@@ -2024,6 +2027,10 @@ partial def casesChain (scrut : Core.Expr) (arms : List Core.CaseArm)
   let a ← aggPtr scrut
   let tag ← fresh (.bv tw) "tag"
   emit (.load tag tw a)
+  -- Use the maximum discriminant, since explicit values may have holes.
+  let hi := d.variants.foldl (fun n v => max n (v.discr + 1)) 0
+  if hi > 0 && hi < tw.modulus then
+    modify fun s => { s with loadBounds := s.loadBounds.push (tag, hi) }
   casesArms d tw tag arms dflt body
 
 partial def casesArms (d : Core.DataDef) (tw : W) (tag : LocalId) (arms : List Core.CaseArm)
@@ -3935,10 +3942,13 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     readOnly
     aliased
     secretParams
+    extents := st.ptrExtents.toList
+    loadBounds := st.loadBounds.toList
     -- `@cold` and `@inline(always)` are about the body, not the checks in front of it
     cold := f.cold && part matches .body _
     alwaysInline := f.inlineAlways && part matches .body _
     musttail := f.musttail
+    preserveNone := f.preserveNone
     params := ps
     results := if sret then [] else resultVTys f.ret
     locals := locals.toList
@@ -4206,7 +4216,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
             pidx := pidx + vtys.length
         if !recs.isEmpty then
           ownRecs := ownRecs.insert f.name recs
-  let m ← Coro.run m susp tasks p.concSeed actors ownRecs
+  let m ← Coro.run m susp tasks p.concSeed actors ownRecs (unroll && !debugLines)
   pure (m,
         { assumed := fs.toList.flatMap (·.2.assumed)
           notUsed := (fs.toList.flatMap (·.2.notUsed)).eraseDups

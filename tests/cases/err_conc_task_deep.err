@@ -1,0 +1,1 @@
+a task cannot leave its `scope { }`: await it inside the scope

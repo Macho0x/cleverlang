@@ -890,3 +890,7 @@ fun atan2Quadrant(y: F64, x: F64): Bool {
     if (x > 0.0f64) { a.abs() <= half } else if (x < 0.0f64) { a.abs() >= half } else { true }
   inRange && signOk && sideOk
 }
+
+// Conventional libm spellings, using the same portable binary64 kernels.
+fun F64.log(this): F64 = this.ln()
+fun F64.fabs(this): F64 = F64.fromBits(this.toBits() & 0x7fffffffffffffffu64)

@@ -393,7 +393,7 @@ def build (rq : Request) : IO Result := do
     match ← phase timing "  seal" (IO.wait sealT) with
     | .ok c =>
       if rq.kind == .exe then
-        match Driver.exeMainCheck c with
+        match Driver.exeMainCheck c host.sandbox with
         | .ok _ => pure ()
         | .error e => fail e
       pure c

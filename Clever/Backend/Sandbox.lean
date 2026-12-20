@@ -1,4 +1,5 @@
 import Clever.Backend.C
+import Clever.Core.Caps
 
 /-!
 # Clever.Backend.Sandbox — the kernel enforces `main`'s capabilities (`--sandbox`)
@@ -63,12 +64,13 @@ structure Caps where
   rng : Bool := false
   inp : Bool := false
   clock : Bool := false
+  jit : Bool := false
   deriving Repr, BEq, Inhabited
 
 def Caps.names (c : Caps) : List String :=
   (if c.fs then ["Fs"] else []) ++ (if c.net then ["Net"] else []) ++
   (if c.rng then ["Rng"] else []) ++ (if c.inp then ["In"] else []) ++
-  (if c.clock then ["Clock"] else []) ++ ["Out"]
+  (if c.clock then ["Clock"] else []) ++ (if c.jit then ["Jit"] else []) ++ ["Out"]
 
 /-- The host symbols a call reaches in the build (the extern calls of every function that
 remains after `dropUnreachable`), grouped into capability classes. -/
@@ -84,7 +86,14 @@ def capsOf (m : Module) : Caps := Id.run do
     else if n.startsWith "clever_io_random" then c := { c with rng := true }
     else if n.startsWith "clever_io_read" then c := { c with inp := true }
     else if n.startsWith "clever_io_clock" || n.startsWith "clever_io_wall" then c := { c with clock := true }
+    else if n.startsWith "clever_jit_" then c := { c with jit := true }
   return c
+
+/-- Check authority before dead code elimination. World substitution has already
+replaced the Jit parameter by its model, even if the program never uses it. -/
+def checkEntry (core : Core.Program) (main : Core.Func) : Except String Unit := do
+  if Core.Caps.receivesWorld core main "Jit" then
+    throw "--sandbox: main cannot receive Jit, even when unused (native code bypasses the sandbox)"
 
 /-- The paths of `@sandbox(read = [..])`. -/
 def readPaths (net : Option Core.NetPolicy) : List String := (net.map (·.read)).getD []
@@ -94,6 +103,7 @@ path of the `Fs` root (`--print-sandbox`, the trust report). -/
 def seatbeltProfile (c : Caps) (net : Option Core.NetPolicy := none) : String :=
   "(version 1)\n(deny default)\n" ++
   "(allow sysctl-read (sysctl-name \"hw.optional.arm.FEAT_DIT\"))\n" ++
+  "(deny dynamic-code-generation)\n" ++
   String.join ((readPaths net).map fun p => readRule p ++ "\n") ++
   (if c.fs then "(allow file-read* file-write* (subpath \"ROOT\"))\n" else "") ++
   (if c.net then (netRulesFor net).replace ")(" ")\n(" ++ "\n" else "")
@@ -205,6 +215,7 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "#endif",
   "static void clv_install_sandbox(void) {",
   "  clv_sb_add(\"(version 1)(deny default)(allow sysctl-read (sysctl-name \\\"hw.optional.arm.FEAT_DIT\\\"))\");",
+  "  clv_sb_add(\"(deny dynamic-code-generation)\");",
   "#if CLV_SB_READ",
   "  /* @sandbox(read = [..]): read-only beneath each path, as written and by its real path",
   "     (Seatbelt matches the resolved path: /etc is /private/etc); a path that does not exist",
@@ -361,6 +372,20 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
   "#endif",
+  "#if defined(SYS_mmap)",
+  "    { CLV_JEQ_K, 0, 4, SYS_mmap },",
+  "    { CLV_LD_W_ABS, 0, 0, 32 },                                  /* args[2] (prot), low word */",
+  "    { CLV_JSET_K, 0, 1, 4 /* PROT_EXEC */ },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
+  "#endif",
+  "#if defined(SYS_mprotect)",
+  "    { CLV_JEQ_K, 0, 4, SYS_mprotect },",
+  "    { CLV_LD_W_ABS, 0, 0, 32 },                                  /* args[2] (prot), low word */",
+  "    { CLV_JSET_K, 0, 1, 4 /* PROT_EXEC */ },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
+  "#endif",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
   "  };",
   "  struct clv_bpf_prog prog = { (unsigned short)(sizeof f / sizeof f[0]), f };",
@@ -392,6 +417,8 @@ def describe (c : Caps) (net : Option Core.NetPolicy := none) : String :=
       | none => "; resolver files readable; TCP not restricted")
    else "; TCP bind/connect denied (ABI >= 4)") ++
   "; no_new_privs; seccomp: execve, execveat, fork, vfork, clone without CLONE_THREAD -> EPERM, clone3 -> ENOSYS" ++
-  (if c.net then "" else ", socket(non-AF_UNIX) -> EPERM") ++ "\n"
+  (if c.net then "" else ", socket(non-AF_UNIX) -> EPERM") ++
+  ", mmap/mprotect(PROT_EXEC) -> EPERM\n"
+
 
 end Clever.Backend.Sandbox

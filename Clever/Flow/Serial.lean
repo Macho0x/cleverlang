@@ -141,11 +141,15 @@ def encodeFuncInto (site : Nat → Nat) (prim : Prim → String) (b : ByteArray)
   let b := pushOpt b f.hw pushStr
   let b := pushIds b f.readOnly
   let b := pushIds b f.aliased
+  let b := pushList b f.extents fun b (id, len, stride) =>
+    pushNat (pushOp (pushNat b id) len) stride
+  let b := pushList b f.loadBounds fun b (id, hi) => pushNat (pushNat b id) hi
   let b := pushBool b f.inline_
   let b := pushBool b f.noinline
   let b := pushBool b f.cold
   let b := pushBool b f.alwaysInline
-  pushBool b f.musttail
+  let b := pushBool b f.musttail
+  pushBool b f.preserveNone
 
 def primText (p : Prim) : String := reprStr p
 
@@ -309,13 +313,21 @@ def func (site : Nat → Option Nat) (prims : Std.HashMap String Prim) : D Func 
   let hw ← opt bytes (str bytes)
   let readOnly ← ids bytes
   let aliased ← ids bytes
+  let extents ← list bytes do
+    let id ← nat bytes
+    let len ← op bytes
+    return (id, len, ← nat bytes)
+  let loadBounds ← list bytes do
+    let id ← nat bytes
+    return (id, ← nat bytes)
   let inline_ ← bool bytes
   let noinline ← bool bytes
   let cold ← bool bytes
   let alwaysInline ← bool bytes
   let musttail ← bool bytes
-  return { name, params, results, locals, body, export_, sret, hw, readOnly, aliased,
-           inline_, noinline, cold, alwaysInline, musttail }
+  let preserveNone ← bool bytes
+  return { name, params, results, locals, body, export_, sret, hw, readOnly, aliased, extents, loadBounds,
+           inline_, noinline, cold, alwaysInline, musttail, preserveNone }
 
 end
 

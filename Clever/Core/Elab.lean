@@ -3147,6 +3147,10 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
     throwAt d.pos s!"function `{d.name}`: `@inline(always)` cannot be combined with `export` (an export is called through its symbol)"
   if d.musttail && d.isInline then
     throwAt d.pos s!"function `{d.name}`: `@musttail` cannot be combined with `inline`"
+  -- a calling convention is for calls the compiler prints itself: nothing outside the program
+  -- calls the function, and it is not expanded away
+  if d.preserveNone && (host || d.isInline || d.hw.isSome || d.isSuspend || d.isComptime || d.isMacro || d.isKernel) then
+    throwAt d.pos s!"`@preserve_none fun {d.name}`: `@preserve_none` is for a plain `fun` (no `export`, `extern`, `inline`, `@hw`, `suspend`, `kernel`, `comptime` or `macro`)"
   if d.hw.isSome && (host || d.isInline || !d.requires.isEmpty || !d.ensures.isEmpty) then
     throwAt d.pos s!"`@hw fun {d.name}`: an intrinsic is a plain `fun` (no `export`, `extern`, `inline`, `requires` or `ensures`)"
   -- SPEC-v1 §8.5: the reference of a native alternative is a plain function; what the pair
@@ -3314,6 +3318,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
                      isPartial := d.isPartial, isKernel := d.isKernel, isSuspend := d.isSuspend,
                      noabort := d.noabort, noabortStrict := d.noabortStrict,
                      cold := d.cold, inlineAlways := d.inlineAlways, musttail := d.musttail,
+                     preserveNone := d.preserveNone,
                      isPure := d.isPure, models := d.models.map (·.2), comptime := d.isComptime,
                      existsProof := d.existsProof.map (·.2), hostSymbol := d.hostSymbol, varArgs,
                      eff := { «partial» := d.isPartial },
@@ -4374,16 +4379,29 @@ partial def taskData (p : Pos) (t : Ty) : ElabM String := do
 
 /-- Does a type contain a `Task$T` record (also inside records, enums and generic types,
 SPEC-v3 §10.1: a `Task<T>` may now be written in a field type)? -/
-partial def hasTaskTyIn (env : RecordEnv) (tys : List (String × Ty)) : Nat → Ty → Bool
-  | 0, _ => false
-  | d + 1, .record n => (tys.lookup n).isSome ||
-      ((env.find? n).map fun dd => dd.fields.any (hasTaskTyIn env tys d ·.ty)).getD false
-  | d + 1, .array e _ | d + 1, .buf e | d + 1, .slice e => hasTaskTyIn env tys d e
-  | d + 1, .tuple ts => ts.any (hasTaskTyIn env tys d)
-  | d + 1, t@(.adt _ as) => as.any (hasTaskTyIn env tys d) ||
-      ((RecordEnv.enumDef? env t).map fun dd =>
-        dd.variants.any (·.fields.any (hasTaskTyIn env tys d ·.ty))).getD false
-  | _, _ => false
+partial def hasTaskTyIn (env : RecordEnv) (tys : List (String × Ty)) (t : Ty) : Bool := Id.run do
+  -- Visit each instantiated type once. A recursive enum can revisit itself,
+  -- but no depth cutoff may hide a Task in another branch.
+  let mut seen : Std.HashSet Ty := {}
+  let mut work := [t]
+  while let x :: xs := work do
+    work := xs
+    if seen.contains x then continue
+    seen := seen.insert x
+    match x with
+    | .record n =>
+      if (tys.lookup n).isSome then return true
+      if let some d := env.find? n then
+        for f in d.fields do work := f.ty :: work
+    | .array e _ | .buf e | .slice e => work := e :: work
+    | .tuple ts => work := ts ++ work
+    | .adt _ ts =>
+      work := ts ++ work
+      if let some d := env.enumDef? x then
+        for v in d.variants do
+          for f in v.fields do work := f.ty :: work
+    | _ => pure ()
+  return false
 
 partial def hasTaskTy (tys : List (String × Ty)) : Ty → Bool
   | .record n => (tys.lookup n).isSome
@@ -4409,7 +4427,7 @@ partial def taskEscapes (env : RecordEnv) (tys : List (String × Ty)) (e : Expr)
     | .forRange _ v .. => [v]
     | .forChunks _ _ idx srcs _ => idx :: srcs.map (·.name)
     | _ => []
-  let hasT (t : Ty) : Bool := hasTaskTyIn env tys 16 t
+  let hasT (t : Ty) : Bool := hasTaskTyIn env tys t
   let checkStmt : Stmt → Option (Pos × String)
     | .assign q pl v =>
       if (hasT v.ty || hasT pl.ty) && !declared.contains pl.root then some (q, pl.root) else none
@@ -4454,7 +4472,7 @@ partial def elabScope (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
   if (ParOutline.evE body).any (· matches .ret) then
     throwAt p "`return` inside `scope { }`: a scope ends only after its tasks; return after it"
   let t := body.ty
-  if hasTaskTyIn (← get).datas (← get).taskTys 16 t then
+  if hasTaskTyIn (← get).datas (← get).taskTys t then
     throwAt p "a task cannot leave its `scope { }`: await it inside the scope"
   if let some (q, x) := taskEscapes (← get).datas (← get).taskTys body then
     throwAt q s!"a task cannot leave its `scope \{ }`: `{Tasks.display x}` is declared outside the scope, so the task stored in it would outlive the scope (SPEC-v3 §10.2)"
@@ -4977,6 +4995,21 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
       else "clv$timer$wait"
     addConcExtern ext [{ name := "arg", ty := .u64 }] .unit
     return .call .unit p ext [.val e]
+  -- `clvWaitReadUntil(fd, deadline, poll)`: one suspension until `fd` is readable or the
+  -- monotonic `deadline` (ns) passes; a runtime without combined waits sleeps until `poll`
+  if f == "clvWaitReadUntil" && (← findDecl? f).isNone then
+    unless (← get).f.inSuspend do
+      throwAt p s!"`{f}` is only available in a `suspend fun` (SPEC-v3 §10.2)"
+    let [a, b, c] := args | throwAt p s!"`{f}` takes three `U64` arguments"
+    if args.any (·.name.isSome) then throwAt p s!"`{f}` takes positional arguments"
+    let ea ← elabExpr a.value (some .u64)
+    let eb ← elabExpr b.value (some .u64)
+    let ec ← elabExpr c.value (some .u64)
+    expectTy p exp .unit
+    let ext := "clv$io$waitReadUntil"
+    addConcExtern ext [{ name := "fd", ty := .u64 }, { name := "deadline", ty := .u64 },
+      { name := "poll", ty := .u64 }] .unit
+    return .call .unit p ext [.val ea, .val eb, .val ec]
   if let some op := Intrinsic.ofName? f then return ← elabIntrinsic p op args exp
   if Prim.names.contains f then
     if args.any (·.name.isSome) then throwAt p s!"`{f}` takes positional arguments"
@@ -6153,6 +6186,13 @@ partial def elabTraitMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args :
   match trs with
   | [tr] =>
     let some (.func d) ← findDecl? s!"{tr}.{m}" | throwAt p s!"internal error: trait method `{tr}.{m}`"
+    -- A trait method with a different arity must not hide a capability
+    -- member (e.g. Read.readSome(stream, handle, buf) vs In.readSome(buf)).
+    if static?.isNone && (callArgs.length < (d.params.filter (·.default.isNone)).length ||
+        callArgs.length > d.params.length) then
+      if let .record rn := t then
+        if let some (.func member) ← findDecl? (rn ++ "$" ++ m) then
+          if member.capOf.isSome && member.params.length == callArgs.length then return none
     let sg ← getSig p d
     modifyF fun f => { f with calls := (d.name, p) :: f.calls }
     if static?.isNone && !(sg.params.head?.any (·.name == "this")) then

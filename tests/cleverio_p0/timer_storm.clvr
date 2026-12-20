@@ -1,0 +1,33 @@
+// P0-2 proof: 100,000 concurrent sleeps on one reactor. With one timerfd per
+// sleep this ran out of descriptors (exit 126); the heap needs none.
+import std.async.*
+
+fun parseDec(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) { v = v *% 10u64 +% (b[i].toU64() -% 48u64) }
+  v
+}
+
+suspend fun storm(n: U64, base: U64): U64 {
+  var count = 0u64
+  scope {
+    for (i in 0u64 until n) {
+      spawn { sleepUntil(base +% (i % 97u64) *% 1000000u64) }
+      count = count +% 1u64
+    }
+  }
+  count
+}
+
+suspend fun main(io: Io): U8 {
+  val n = if (io.args.len() >= 1u64) { parseDec(io.args.bytes(0u64)) } else { 100000u64 }
+  val start = io.clock.now()
+  // optional second argument: the delay before the first expiry (ms, default 20)
+  val delay = if (io.args.len() >= 2u64) { parseDec(io.args.bytes(1u64)) } else { 20u64 }
+  val base = io.clock.deadlineMs(delay)
+  val c = storm(n, base)
+  val elapsed = io.clock.now() -% start
+  if (c != n || elapsed < delay *% 1000000u64) { return 1u8 }
+  io.out.println(b"TIMER_STORM_OK")
+  0u8
+}

@@ -1,0 +1,3 @@
+@repr(C)
+data Fake(val word: U64)
+fun main(io: Io) {}

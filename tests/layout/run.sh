@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Branch hints, `@cold`, `@inline(always)` and `@musttail` in the generated C (SPEC-v3 §6.13),
+# Branch hints, `@cold`, `@inline(always)`, `@musttail` and `@preserve_none` in the generated C
+# (SPEC-v3 §6.13),
 # and the pointer parameters that are not `restrict` (SPEC-v1 §3.4).
 #
 #   1. the C of layout.clvr has the attributes and `__builtin_expect`s the source asks for, and
@@ -47,6 +48,20 @@ want "$C" '^static uint64_t clv_f[0-9]+_sumLens\(uint8_t \*v[0-9]+_a, uint8_t \*
 want "$OUT/locked.c" '^static uint64_t clv_f[0-9]+_twice\(uint8_t \*v[0-9]+_a, uint8_t \*v[0-9]+_b, uint64_t' 'locked borrows'
 # a `&mut` aggregate is still `restrict`
 want "$C" '^static void clv_f[0-9]+_push\(uint64_t v[0-9]+_n, uint8_t \*restrict v' '&mut'
+
+# `@preserve_none`: the macro on every prototype and definition, no stack check in the cycle, no
+# warning (also with -pedantic, and with the attribute turned off); nothing on wasm
+"$CLEVER" c tests/cases/preserve_none_vm.clvr -o "$OUT/pn.c"
+want "$OUT/pn.c" '^#define CLV_PRESERVE_NONE __attribute__\(\(preserve_none\)\)' '@preserve_none prelude'
+want "$OUT/pn.c" '^static CLV_PRESERVE_NONE uint64_t clv_f[0-9]+_op1\(.*\) __attribute__\(\(unused\)\);' '@preserve_none prototype'
+want "$OUT/pn.c" '^CLV_PRESERVE_NONE uint64_t clv_f[0-9]+_op1\(.*\) \{' '@preserve_none definition'
+if grep -q 'clv_g_\|CLV_STACK_LOW' "$OUT/pn.c"; then fail "a cycle of @musttail functions has a stack check"; fi
+for o in -O0 -O3; do
+  $CC $W $o -c "$OUT/pn.c" -o "$OUT/pn$o.o" || fail "@preserve_none C $o"
+done
+$CC $W -O2 -DCLV_PRESERVE_NONE= -c "$OUT/pn.c" -o "$OUT/pn-off.o" || fail "@preserve_none turned off"
+"$CLEVER" wasm-c tests/cases/preserve_none_vm.clvr -o "$OUT/pn-wasm.c"
+if grep -q 'PRESERVE_NONE' "$OUT/pn-wasm.c"; then fail "@preserve_none in the wasm32 C"; fi
 
 # the wasm optimizer's scalar inliner leaves the call of a cold function
 "$CLEVER" flow "$src" --target wasm > "$OUT/wasm.flow"

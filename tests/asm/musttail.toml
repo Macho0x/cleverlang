@@ -1,9 +1,8 @@
 # SPEC-v3 §6.13: the calls of a `@musttail` cycle are jumps at -O0, where clang makes no tail
-# call on its own. The cycle is recursive, so it has stack checks (SPEC-v3 §2.5): `evenExport` is
-# the wrapper that reads the thread's stack limit and calls the body `clv_g_evenExport` once; the
-# body is where the cycle runs.
+# call on its own. A cycle made only of `@musttail` functions runs in one frame, so it has no
+# stack check (SPEC-v3 §2.5): `evenExport` is the function itself, not a wrapper.
 source = "tests/layout/layout.clvr"
-function = "clv_g_evenExport"
+function = "evenExport"
 arch = "arm64"
 flags = ["-O0"]
 forbid = ["bl"]

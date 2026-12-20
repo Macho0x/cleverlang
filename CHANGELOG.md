@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.0] — 2026-12-20
+
+CleverLang 0.4 brings a direct LLVM native backend (hardened Linux static PIE and macOS Apple silicon Mach-O with zero C runtime), the NatIR native backend and in-process ARM64 JIT, `@preserve_none` and total `@musttail` recursion, a `Jit` capability class, and pure-CleverLang `cleverio` concurrency/socket hardening — while retaining every `0.3.2` and `0.3.3` soundness and boundary-validation fix.
+
+### Direct LLVM & NatIR Backends
+
+- **Direct LLVM pipeline (`clever c --llvm`):** emits hardened Linux static PIE executables (RELRO, seccomp enforcement, noreturn fatal exits) and native macOS Apple silicon Mach-O binaries with zero C runtime dependency. Dispatches AES and carry-less multiplication to CPU intrinsics with portable fallback, uses NEON multi-register lookup and pairwise mask packing for byte vectors, and supports `clever c --llvm` cross-target builds (`linux-x86_64`, `linux-arm64`, `darwin-arm64`).
+- **NatIR backend & in-process ARM64 JIT:** lowers monomorphized Flow IR directly to NatIR (`clever c`), hoists guarded buffer uniqueness and range checks while preserving carry types, recognizes staggered 256-bit carry/borrow tests, proves exact division from SSA multiples, bounds bit-count results, and links/runs NatIR code in process.
+- **Native LLVM `switch` & `@preserve_none` / total `@musttail`:** lowers `switch` dispatchers natively in LLVM and NatIR; ports `@preserve_none` calling convention (`preserve_nonecc`) and total `@musttail` recursive cycle exemption in `@noabort` checks on native C.
+- **Embedded runtime & memory hygiene:** resolves Darwin bulk zeroing without importing unchecked `libSystem` pattern fills; clears recycled heap blocks in complete lanes while retaining demand-zero anonymous pages; specializes slab locking and budget updates for closed single-thread Linux executables; caches the installed thread pointer in serial builds and exposes heap alignment; adds file-backed writable segments for tiny AMD64 executables under Rosetta.
+
+### Capabilities, Concurrency & I/O
+
+- **`@world` `Jit` capability class:** gates native executable JIT memory and guarded JIT calls / linear memory on direct LLVM `cleverlibc`.
+- **Per-worker deques & concurrency hardening:** closes concurrency escapes and schedules `cleverlibc` work on per-worker work-stealing deques; grows CPU-sized teams with range and scheduler demand while honoring explicit worker counts.
+- **CleverIO production hardening (zero C):** task-slot recycling, timer heap, generational socket handles, combined timed reads, and socket hygiene.
+- **Streaming stdin & buffered line I/O:** streams short stdin reads across hosts and adds buffered line I/O; validates every example in the CleverLang 0.4 agent guide.
+
+### Included from `0.3.2`–`0.3.3`
+
+- Merges all `0.3.2` and `0.3.3` fixes (#66 LSP buffer/URI loading, #67 `&mut`/borrowed capture moves, #68 `Bool` export boundary validation, #73 `&Buf`/`&Slice`/generic/`extern` boundaries and `while`-condition moves, #78 per-parameter secrecy on Wasm, #79 `String` UTF-8 validation, parallel optimizer, `switch` folding, linear `return` search, prefix-minimal COW kill sets).
+
 ## [0.3.3] — 2026-12-19
 
 ### Compiler & Soundness

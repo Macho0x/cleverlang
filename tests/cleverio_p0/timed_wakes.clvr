@@ -1,0 +1,77 @@
+// P0-4 proof. Exact wake accounting for timed reads: the same loop as recvWithTimeoutAsync
+// with a counter per resumption. An idle reader must resume exactly once (its
+// deadline), a reader whose peer sends at 50 ms exactly once (its data).
+suspend fun timedRead(net: Net, clk: Clock, c: U64, ms: U64, wakes: &Atomic<U64>, timeouts: &Atomic<U64>, got: &Atomic<U64>) {
+  var n = net
+  var k = clk
+  var buf = Bytes.zeros(16u64)
+  if (n.setNonBlock(c) == fsFail) { return }
+  val dl = k.deadlineMs(ms)
+  while (true) {
+    val r = n.recv(c, buf)
+    if (r != netAgain) { val _ = got.fetchAdd(1u64); return }
+    val now = k.now()
+    if (now >= dl) { val _ = timeouts.fetchAdd(1u64); return }
+    clvWaitReadUntil(c -% 1u64, dl, dl)
+    val _ = wakes.fetchAdd(1u64)
+  }
+}
+suspend fun sender(net: Net, clk: Clock, c: U64, ms: U64) {
+  var n = net
+  var k = clk
+  val dl = k.deadlineMs(ms)
+  while (k.now() < dl) { clvWaitTimer(dl) }
+  val _ = n.send(c, b"data")
+}
+fun parseDec(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) { v = v *% 10u64 +% (b[i].toU64() -% 48u64) }
+  v
+}
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock0, rng, net0, args) = io
+  var net = net0
+  var clock = clock0
+  val n = if (args.len() >= 1u64) { parseDec(args.bytes(0u64)) } else { 10000u64 }
+  val ms = if (args.len() >= 2u64) { parseDec(args.bytes(1u64)) } else { 2000u64 }
+  val hot = if (args.len() >= 3u64) { parseDec(args.bytes(2u64)) } else { 0u64 }
+  val wakes = Atomic<U64>(0u64)
+  val timeouts = Atomic<U64>(0u64)
+  val got = Atomic<U64>(0u64)
+  val t0 = clock.now()
+  scope {
+    var i = 0u64
+    while (i < n + hot) {
+      val pr = net.pair()
+      val a = pr >> 32u64
+      val b = pr & 0xffffffffu64
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      if (i < n) {
+        spawn { timedRead(n1, c1, a, ms, wakes, timeouts, got) }
+      } else {
+        spawn { timedRead(n1, c1, a, 60000u64, wakes, timeouts, got) }
+        val (n2, r2) = net.split()
+        val (c2, q2) = clock.split()
+        net = r2
+        clock = q2
+        spawn { sender(n2, c2, b, 50u64) }
+      }
+      i = i + 1u64
+    }
+  }
+  val secs10 = (clock.now() - t0) / 100000000u64
+  out.print("idle="); out.printU64(n)
+  out.print("hot="); out.printU64(hot)
+  out.print("timeouts="); out.printU64(timeouts.load())
+  out.print("got="); out.printU64(got.load())
+  out.print("wakes="); out.printU64(wakes.load())
+  val spurious = wakes.load() - (n + hot)
+  out.print("spurious="); out.printU64(spurious)
+  out.print("elapsed_ds="); out.printU64(secs10)
+  if (timeouts.load() != n || got.load() != hot || spurious != 0u64) { out.print("WAKES_FAIL\n"); return 1u8 }
+  out.print("WAKES_OK\n")
+  0u8
+}

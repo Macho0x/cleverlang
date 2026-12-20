@@ -1,0 +1,329 @@
+// No interpreter or CRT. Locate the PIE via AT_PHDR, apply only
+// architecture-relative RELA records, then seal the GNU_RELRO pages.
+unsafe fun relocate(env: RawPtr) {
+  var aux = env
+  for (i in 0u64 until sysMax) {
+    val item = wordAt(aux, 0)
+    aux = offset(aux, 8)
+    if (item == 0) { break }
+  }
+  var ph = 0u64
+  var count = 0u64
+  var page = 0u64
+  for (i in 0u64 until 256u64) {
+    val tag = wordAt(aux, 0)
+    val v = wordAt(aux, 8)
+    if (tag == 0) { break }
+    if (tag == 3) { ph = v }
+    if (tag == 5) { count = v }
+    if (tag == 6) { page = v }
+    aux = offset(aux, 16)
+  }
+  var bias = 0u64
+  var dynamic = 0u64
+  var ro = 0u64
+  var len = 0u64
+  for (i in 0u64 until count) {
+    val h = offset(ptr(ph), i *% 56)
+    val t = get32(h, 0)
+    val v = wordAt(h, 16)
+    if (t == 6) { bias = ph -% v }
+    if (t == 2) { dynamic = v }
+    if (t == 0x6474e552) { ro = v; len = wordAt(h, 40) }
+  }
+  if (bias == 0 || page == 0 || dynamic == 0 || len == 0) { die(127) }
+  var rela = 0u64
+  var size = 0u64
+  for (i in 0u64 until 256u64) {
+    val d = ptr(bias +% dynamic +% i *% 16)
+    val t = wordAt(d, 0)
+    if (t == 0) { break }
+    if (t == 7) { rela = wordAt(d, 8) }
+    if (t == 8) { size = wordAt(d, 8) }
+  }
+  for (i in 0u64 until size / 24) {
+    val r = ptr(bias +% rela +% i *% 24)
+    if (wordAt(r, 8) != nr(1027, 8)) { die(127) }
+    putWord(ptr(bias +% wordAt(r, 0)), 0, bias +% wordAt(r, 16))
+  }
+  val start = (bias +% ro) & (0u64 -% page)
+  val end = (bias +% ro +% len +% page -% 1) & (0u64 -% page)
+  if (end <= start || k3(nr(226, 10), start, end -% start, 1) != 0) { die(127) }
+}
+
+unsafe fun allowPath(rs: U64, fd: U64, rights: U64) {
+  val rule = tls(384)
+  putWord(rule, 0, rights)
+  put32(rule, 8, fd)
+  if (kernel(445, rs, 1, addr(rule), 0, 0, 0) != 0) { die(70) }
+}
+
+unsafe fun filterOp(i: U64, insn: U64, arg: U64) {
+  val p = tls(4096u64 +% i *% 8)
+  put32(p, 0, insn)
+  put32(p, 4, arg)
+}
+unsafe fun denyCall(i: U64, id: U64) {
+  filterOp(i, 0x01000015, id)
+  filterOp(i +% 1, 6, 0x50001)
+}
+unsafe fun installFilter(net: Bool) {
+  // Verify audit arch. Reject process creation, permit CLONE_THREAD.
+  filterOp(0, 32, 4)
+  filterOp(1, 0x10015, nr(0xc00000b7, 0xc000003e))
+  filterOp(2, 6, 0x80000000)
+  filterOp(3, 32, 0)
+  filterOp(4, 0x01000035, 0x40000000)
+  filterOp(5, 6, 0x50001)
+  denyCall(6, nr(221, 59))
+  denyCall(8, nr(281, 322))
+  denyCall(10, nr(0xffffffff, 57))
+  denyCall(12, nr(0xffffffff, 58))
+  filterOp(14, 0x01000015, 435)
+  filterOp(15, 6, 0x50026)
+  filterOp(16, 0x04000015, nr(220, 56))
+  filterOp(17, 32, 16)
+  filterOp(18, 0x10045, 65536)
+  filterOp(19, 6, 0x50001)
+  filterOp(20, 6, 0x7fff0000)
+  filterOp(21, 0x04000015, if (net) 0xffffffffu64 else nr(198, 41))
+  filterOp(22, 32, 16)
+  filterOp(23, 0x10015, 1)
+  filterOp(24, 6, 0x50001)
+  filterOp(25, 6, 0x7fff0000)
+  filterOp(26, 0x04000015, nr(222, 9))
+  filterOp(27, 32, 32)
+  filterOp(28, 0x01000045, 4)
+  filterOp(29, 6, 0x50001)
+  filterOp(30, 6, 0x7fff0000)
+  filterOp(31, 0x04000015, nr(226, 10))
+  filterOp(32, 32, 32)
+  filterOp(33, 0x01000045, 4)
+  filterOp(34, 6, 0x50001)
+  filterOp(35, 6, 0x7fff0000)
+  filterOp(36, 6, 0x7fff0000)
+  val prog = tls(384)
+  putWord(prog, 0, 37)
+  putWord(prog, 8, addr(tls(4096)))
+  if (k3(nr(167, 157), 22, 2, addr(prog)) != 0) { die(70) }
+}
+
+unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
+  val abi = k3(444, 0, 0, 1)
+  if (failed(abi) || abi == 0) { die(70) }
+  val mask = if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
+  val attr = tls(352)
+  putWord(attr, 0, mask)
+  putWord(attr, 8, if (net == 0) 3u64 else 0u64)
+  val rs = k3(444, addr(attr), if (abi >= 4) 16u64 else 8u64, 0)
+  if (failed(rs)) { die(70) }
+  val path = tls(1536)
+  if (fs != 0) {
+    val root = rootFd()
+    putWord(path, 0, 47)
+    if (failed(root) || statAt(cwd, path, 0) != 0) { die(70) }
+    val ino = wordAt(tls(1024), 32)
+    val dev = wordAt(tls(1024), 136)
+    if (!statFd(root) || (ino == wordAt(tls(1024), 32) && dev == wordAt(tls(1024), 136))) { die(70) }
+    allowPath(rs, root, mask -% 1)
+  }
+  if (net != 0) {
+    for (i in 0u64 until 2u64) {
+      resolverPath(path, i == 0)
+      val fd = openAt(cwd, path, 0x280000)
+      if (!failed(fd)) { allowPath(rs, fd, 4); closeFd(fd) }
+    }
+  }
+  if (k3(nr(167, 157), 38, 1, 0) != 0 || k3(446, rs, 0, 0) != 0) { die(70) }
+  closeFd(rs)
+  // The root directory itself must be unreadable even when Fs has a
+  // grant beneath it. Check the kernel decision before entering user code.
+  putWord(path, 0, 47)
+  val denied = openAt(cwd, path, 0x80000)
+  if (denied != 0xfffffffffffffff3 && denied != sysFail) { die(70) }
+  installFilter(net != 0)
+}
+
+unsafe fun launch(id: U64, epoch: U64) {
+  val base = mapPages(8454144u64 +% tlsSize)
+  val t = offset(base, 8454144)
+  // 64 KiB inaccessible guard below the 8 MiB child stack.
+  if (k3(nr(226, 10), addr(base), 65536, 0) != 0) { die(126) }
+  putWord(t, 0, addr(t))
+  putWord(t, 8, id)
+  putWord(t, 56, epoch)
+  // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
+  val tid = sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t))
+  if (tid < 0i64) { die(126) }
+  putWord(team(192), id *% 8, tid.truncU64())
+}
+
+
+// Timers live in the shared heap (threads.clvr); no descriptor per sleep.
+// team(752) holds one lazily created timerfd (fd + 1) per reactor, armed to
+// the earliest deadline only while a nested synchronous socket wait may
+// sleep in ppoll on the reactor. Its epoll payload has the top bit set.
+const timerPayload: U64 = 0x8000000000000000
+unsafe fun armFirst(deadline: U64) {
+  var h = wordAt(team(752), 0)
+  if (h == 0) {
+    val fd = k3(nr(85, 283), 1, 0x80800, 0)
+    if (failed(fd)) { die(126) }
+    val ev = tls(1440)
+    put32(ev, 0, 1)
+    putWord(ev, epoll_event_data, timerPayload)
+    if (kernel(nr(21, 233), wordAt(team(128), 0), 1, fd, addr(ev), 0, 0) != 0) { closeFd(fd); die(126) }
+    h = fd +% 1
+    putWord(team(752), 0, h)
+  }
+  // TFD_TIMER_ABSTIME on CLOCK_MONOTONIC; re-arming also clears readiness.
+  val spec = sysio_memset(tls(1472), 0, 32)
+  putWord(spec, 16, deadline / 1000000000)
+  // An all-zero it_value would disarm: a yield's deadline 0 fires at 1 ns.
+  putWord(spec, 24, if (deadline == 0) 1u64 else deadline % 1000000000)
+  if (k3(nr(86, 286), h -% 1, 1, addr(spec)) != 0) { die(126) }
+}
+unsafe fun releaseTimer() {
+  val h = wordAt(team(752), 0)
+  if (h != 0) { closeFd(h -% 1); putWord(team(752), 0, 0) }
+}
+unsafe fun armSocket(fd: U64, mask: U64): Bool {
+  val ep = wordAt(team(128), 0)
+  val events = mask | 0x40002000
+  return epollCtl(ep, fd, events, 3) == 0 || epollCtl(ep, fd, events, 1) == 0
+}
+unsafe partial fun drainEvents(ms: U64) {
+  var wait = ms
+  val timers = wordAt(team(728), 0)
+  if (wordAt(team(744), 0) == 1) {
+    if (timers != 0) { armFirst(wordAt(getPtr(team(712), 0), 0)) }
+    putWord(team(744), 0, 2)
+  }
+  if (timers != 0 && wordAt(team(744), 0) == 0) {
+    val deadline = wordAt(getPtr(team(712), 0), 0)
+    val now = sysabi_clock(false)
+    if (deadline <= now) { expireTimers(); wait = 0 }
+    // epoll_wait counts milliseconds: round up, never spin before a deadline.
+    else if (ms == sysFail) { wait = (deadline -% now +% 999999) / 1000000 }
+    if (wordAt(team(136), 0) == wordAt(team(728), 0) && wait == 0) { return }
+  }
+  val n = epollWait(wordAt(team(128), 0), 256, wait)
+  if (n == 0 && wait != 0 && wait != sysFail) { expireTimers() }
+  if (n > 256) { die(126) }
+  for (i in 0u64 until n) {
+    val ev = tls(32768u64 +% i *% epoll_event_size)
+    val payload = wordAt(ev, epoll_event_data)
+    if (payload == timerPayload) {
+      // Consume the expiration count so a level-triggered fd goes quiet.
+      k3(nr(63, 0), wordAt(team(752), 0) -% 1, addr(tls(1472)), 8)
+      expireTimers()
+    } else {
+      val bits = get32(ev, 0)
+      socketReady(payload -% 1, if (bits & 0x2018 != 0) 5u64 else bits)
+    }
+  }
+}
+// Every send passes MSG_NOSIGNAL. sendfile cannot: ignore SIGPIPE once a
+// program first uses it (team(760)), so a peer's reset is an error result.
+unsafe fun noSigPipe(fd: U64) {}
+unsafe fun sendFileSignals() {
+  if (wordAt(team(760), 0) == 0) {
+    val act = sysio_memset(tls(1472), 0, 32)
+    putWord(act, 0, 1)
+    kernel(nr(134, 13), 13, addr(act), 0, 8, 0, 0)
+    putWord(team(760), 0, 1)
+  }
+}
+// ppoll: a synchronous socket wait and the team's epoll are both pollable.
+unsafe fun waitEither(fds: RawPtr, ms: U64): U64 {
+  val ts = tls(1480)
+  putWord(ts, 0, ms / 1000)
+  putWord(ts, 8, ms % 1000 *% 1000000)
+  kernel(nr(73, 271), addr(fds), 2, if (ms == sysFail) 0u64 else addr(ts), 0, 8, 0)
+}
+
+unsafe fun sysio_boot(stack: RawPtr) {
+  val argc = wordAt(stack, 0)
+  val proc = sysabi_process()
+  putWord(proc, 0, if (argc == 0) 0u64 else argc -% 1)
+  putWord(proc, 8, addr(stack) +% 16)
+  putWord(proc, 16, addr(stack) +% 16 +% argc *% 8)
+  relocate(getPtr(proc, 16))
+  val t = mapPages(tlsSize)
+  putWord(t, 0, addr(t))
+  putWord(t, 32, addr(stack) -% 7340032)
+  sysabi_install(t)
+  initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
+  initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
+  val code = sysabi_main()
+  if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
+  die(code)
+}
+
+unsafe fun sysabi_cpus(): U64 {
+  val buf = tls(512)
+  val n = k3(nr(123, 204), 0, 512, addr(buf))
+  if (n > 512) { return 1 }
+  var count = 0u64
+  for (i in 0u64 until n) {
+    val b = byteAt(buf, i)
+    for (j in 0u64 until 8u64) { count = count +% ((b >> j) & 1) }
+  }
+  if (count == 0) 1u64 else count
+}
+
+
+// Linux termios. Save once for the process and restore on normal exit.
+unsafe fun ttySet(raw: Bool): U64 {
+  val saved = sysabi_terminal()
+  if (wordAt(saved, 0) == 0) {
+    if (k3(nr(29, 16), 0, 0x5401, addr(saved) +% 8) != 0) { return sysFail }
+    putWord(saved, 0, 1)
+  }
+  val t = sysio_memcpy(tls(160), offset(saved, 8), 36)
+  if (raw) {
+    put32(t, 0, get32(t, 0) & ~0x532u64)
+    put32(t, 4, get32(t, 4) & ~1u64)
+    put32(t, 8, get32(t, 8) | 48)
+    put32(t, 12, get32(t, 12) & ~0x800bu64)
+    putByte(t, 22, 0)
+    putByte(t, 23, 1)
+  }
+  if (k3(nr(29, 16), 0, 0x5404, addr(t)) == 0) 0u64 else sysFail
+}
+
+unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 =
+  @syscall(id, a, b, c, d, e, f).truncU64()
+
+// A mutex occupies one aligned atomic word. Futex compares its low 32 bits.
+// 0 free, 1 held, 2 held with potential waiters. Retry on EINTR/EAGAIN.
+unsafe fun park(p: RawPtr, expected: U64) { k3(nr(98, 202), addr(p), 128, expected) }
+unsafe fun wake(p: RawPtr, n: U64) { k3(nr(98, 202), addr(p), 129, n) }
+
+unsafe partial fun sysio_lock(p: RawPtr) {
+  if (sysabi_cas(p, 0, 1, acquire)) { return }
+  while (sysabi_xchg(p, 2, acquire) != 0) { park(p, 2) }
+}
+
+unsafe fun sysio_unlock(p: RawPtr) {
+  if (sysabi_xchg(p, 0, release) == 2) { wake(p, 1) }
+}
+
+unsafe fun initStack() { putWord(tls(32), 0, addr(sysabi_tls()) -% 8323072) }
+
+unsafe fun jitPageSize(): U64 = 65536u64
+unsafe fun jitAllocCopy(src: RawPtr, len: U64, mapped: U64): U64 {
+  val p = kernel(nr(222, 9), 0, mapped, 3, 34, sysFail, 0)
+  if (failed(p)) { return 0 }
+  if (jitPublish(p, src, len, mapped)) { return p }
+  unmap(ptr(p), mapped)
+  0
+}
+unsafe fun jitPublish(p: U64, src: RawPtr, len: U64, mapped: U64): Bool {
+  sysio_memcpy(ptr(p), src, len)
+  if (k3(nr(226, 10), p, mapped, 5) != 0) { return false }
+  sysabi_clear_cache(ptr(p), len)
+  true
+}
+unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool =
+  k3(nr(226, 10), p, mapped, 3) == 0 && jitPublish(p, src, len, mapped)

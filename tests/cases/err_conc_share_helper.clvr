@@ -1,0 +1,13 @@
+fun retain(b: &Buf<U8>): Buf<U8> = b.share()
+fun forward(b: &Buf<U8>): U64 {
+  val copy = retain(b)
+  copy.len
+}
+
+export suspend fun f(): U64 {
+  val b = Bytes.zeros(8)
+  scope {
+    val t = spawn { forward(b) }
+    t.await()
+  }
+}

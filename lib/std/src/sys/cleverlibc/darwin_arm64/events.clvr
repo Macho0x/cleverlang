@@ -1,0 +1,171 @@
+extern fun sysabi_darwin_kqueue(): U32
+extern fun sysabi_darwin_kevent(kq: U64, changes: U64, n: U64, events: U64, cap: U64, ts: U64): U32
+
+// Darwin struct kevent is packed to four-byte alignment.
+unsafe fun change(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64): U64 =
+  changeData(kq, id, filter, flags, notes, payload, id)
+// udata comes back with the event: a user poller's watched handle.
+unsafe fun changeData(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64, udata: U64): U64 {
+  val ev = tls(1512)
+  putWord(ev, 0, id)
+  put32(ev, 8, filter | (flags << 16))
+  put32(ev, 12, notes)
+  putWord(ev, 16, payload)
+  putWord(ev, 24, udata)
+  result32(sysabi_darwin_kevent(kq, addr(ev), 1, 0, 0, 0))
+}
+// Stream sockets never raise SIGPIPE, sendfile included; accepted ones
+// inherit the option from their listener.
+unsafe fun noSigPipe(fd: U64) {
+  put32(tls(1408), 0, 1)
+  sysabi_darwin_setsockopt(fd, 65535, 0x1022, addr(tls(1408)), 4)
+}
+unsafe fun sendFileSignals() {}
+// When all workers are idle, kevent sleeps until the first deadline.
+// A nested blocking socket call can also be asleep in poll on this kqueue:
+// in that case maintain one one-shot filter to wake it on an earlier timer.
+unsafe fun armFirst(deadline: U64) {
+  val now = sysabi_clock(false)
+  val ns = if (deadline > now) deadline -% now else 1u64
+  if (change(wordAt(team(128), 0), 0, 0xfff9, 17, 4, ns) != 0) { die(126) }
+}
+// The kqueue vanishes with its one-shot timer filter.
+unsafe fun releaseTimer() {}
+
+unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
+  val ts = tls(1480)
+  putWord(ts, 0, ns / 1000000000)
+  putWord(ts, 8, ns % 1000000000)
+  result32(sysabi_darwin_kevent(kq, 0, 0, addr(tls(196608)), count, if (ns == sysFail) 0u64 else addr(ts)))
+}
+unsafe fun pollEvents(kq: U64, count: U64, ms: U64): U64 =
+  pollNanos(kq, count, if (ms == sysFail) sysFail else ms *% 1000000)
+unsafe fun armSocket(fd: U64, mask: U64): Bool {
+  val ep = wordAt(team(128), 0)
+  if (mask & 1 != 0 && change(ep, fd, 65535, 17, 0, 0) != 0) { return false }
+  if (mask & 4 != 0 && change(ep, fd, 65534, 17, 0, 0) != 0) { return false }
+  true
+}
+unsafe partial fun drainEvents(ms: U64) {
+  var ns = ms
+  val timers = wordAt(team(728), 0)
+  if (wordAt(team(744), 0) == 1) {
+    if (timers != 0) { armFirst(wordAt(getPtr(team(712), 0), 0)) }
+    putWord(team(744), 0, 2)
+  }
+  if (timers != 0 && wordAt(team(744), 0) == 0) {
+    val deadline = wordAt(getPtr(team(712), 0), 0)
+    val now = sysabi_clock(false)
+    if (deadline <= now) { expireTimers(); ns = 0 }
+    else if (ms == sysFail) { ns = deadline -% now }
+    if (wordAt(team(136), 0) == wordAt(team(728), 0) && ns == 0) { return }
+  }
+  val n = pollNanos(wordAt(team(128), 0), 256, ns)
+  if (n == 0 && ns != 0 && ns != sysFail) { expireTimers() }
+  if (n == interrupted) { return }
+  if (n > 256) { die(126) }
+  for (i in 0u64 until n) {
+    val ev = tls(196608u64 +% i *% 32)
+    val kind = get16(ev, 8)
+    val id = wordAt(ev, 0)
+    if (kind == 0xfff9) { expireTimers() }
+    else { socketReady(id, if (kind == 65535) 1u64 else 4u64) }
+  }
+}
+extern fun sysabi_darwin_poll(fds: RawPtr, n: U32, ms: U32): U32
+unsafe fun waitEither(fds: RawPtr, ms: U64): U64 =
+  result32(sysabi_darwin_poll(fds, 2u32, ms.truncU32()))
+unsafe fun watchFd(kq: U64, fd: U64, mask: U64, udata: U64): U64 {
+  for (i in 0u64 until 2u64) {
+    val on = mask & (1u64 << (i *% 2)) != 0
+    val flags = if (!on) 2u64 else if (mask & 0x80000000 != 0) 33u64 else 1u64
+    val r = changeData(kq, fd, 65535u64 -% i, flags, 0, 0, udata)
+    if (r != 0 && (on || r != missing)) { return r }
+  }
+  0
+}
+
+extern fun sysabi_darwin_socket(family: U64, kind: U64, proto: U64): U32
+extern fun sysabi_darwin_socketpair(family: U64, kind: U64, proto: U64, pair: U64): U32
+extern fun sysabi_darwin_bind(fd: U64, peer: U64, len: U64): U32
+extern fun sysabi_darwin_listen(fd: U64, backlog: U64): U32
+extern fun sysabi_darwin_accept(fd: U64, peer: U64, len: U64): U32
+extern fun sysabi_darwin_connect(fd: U64, peer: U64, len: U64): U32
+extern fun sysabi_darwin_getsockname(fd: U64, peer: U64, len: U64): U32
+extern fun sysabi_darwin_getpeername(fd: U64, peer: U64, len: U64): U32
+extern fun sysabi_darwin_setsockopt(fd: U64, level: U64, opt: U64, v: U64, len: U64): U32
+extern fun sysabi_darwin_getsockopt(fd: U64, level: U64, opt: U64, v: U64, len: U64): U32
+extern fun sysabi_darwin_sendto(fd: U64, buf: U64, n: U64, flags: U64, peer: U64, len: U64): U64
+extern fun sysabi_darwin_recvfrom(fd: U64, buf: U64, n: U64, flags: U64, peer: U64, len: U64): U64
+extern fun sysabi_darwin_shutdown(fd: U64, how: U64): U32
+extern fun sysabi_darwin_sendmsg(fd: U64, msg: U64, flags: U64): U64
+extern fun sysabi_darwin_sendfile(file: U64, socket: U64, off: U64, len: RawPtr, headers: U64, flags: U64): U32
+
+unsafe fun sockaddrOut(p: U64, n: U64) {
+  if (p != 0) {
+    putByte(ptr(p), 0, n)
+    putByte(ptr(p), 1, if (n == 28) 30u64 else 2u64)
+  }
+}
+unsafe fun sockaddrIn(p: U64) {
+  if (p != 0) {
+    putByte(ptr(p), 0, if (byteAt(ptr(p), 1) == 30) 10u64 else 2u64)
+    putByte(ptr(p), 1, 0)
+  }
+}
+unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 {
+  if (id == 20) { return result32(sysabi_darwin_kqueue()) }
+  if (id == 21) { return watchFd(a, c, get32(ptr(d), 0), wordAt(ptr(d), epoll_event_data)) }
+  if (id == 22) {
+    val n = pollEvents(a, c, d)
+    if (failed(n)) { return n }
+    for (i in 0u64 until n) {
+      val ev = tls(196608u64 +% i *% 32)
+      val mask = if (get16(ev, 8) == 65535) 1u64 else 4u64
+      val flags = get16(ev, 10)
+      val out = offset(ptr(b), i *% 16)
+      put32(out, 0, mask | ((flags & 0x8000) >> 11) | ((flags & 0x4000) >> 11))
+      // epoll's data word: what the watch registered (fd + 1, or a handle)
+      putWord(out, 8, wordAt(ev, 24))
+    }
+    return n
+  }
+  if (id == 198) { return result32(sysabi_darwin_socket(if (a == 10) 30u64 else a, b & 255, c)) }
+  if (id == 199) { return result32(sysabi_darwin_socketpair(a, b & 255, c, d)) }
+  if (id == 200 || id == 203) {
+    sockaddrOut(b, c)
+    return result32(if (id == 200) sysabi_darwin_bind(a, b, c) else sysabi_darwin_connect(a, b, c))
+  }
+  if (id == 201) { return result32(sysabi_darwin_listen(a, b)) }
+  if (id == 242) { return result32(sysabi_darwin_accept(a, 0, 0)) }
+  if (id == 204 || id == 205) {
+    val r = result32(if (id == 204) sysabi_darwin_getsockname(a, b, c) else sysabi_darwin_getpeername(a, b, c))
+    if (r == 0) { sockaddrIn(b) }
+    return r
+  }
+  if (id == 206) {
+    sockaddrOut(e, f)
+    return result64(sysabi_darwin_sendto(a, b, c, 0x80000, e, f))
+  }
+  if (id == 207) {
+    val r = result64(sysabi_darwin_recvfrom(a, b, c, 0, e, f))
+    if (!failed(r)) { sockaddrIn(e) }
+    return r
+  }
+  if (id == 208) {
+    val opt = if (b == 1) (if (c == 2) 4u64 else 512u64) else if (b == 41) 27u64 else c
+    return result32(sysabi_darwin_setsockopt(a, if (b == 1) 65535u64 else b, opt, d, e))
+  }
+  if (id == 209) { return result32(sysabi_darwin_getsockopt(a, 65535, 0x1007, d, e)) }
+  if (id == 210) { return result32(sysabi_darwin_shutdown(a, b)) }
+  if (id == 211) { return result64(sysabi_darwin_sendmsg(a, b, 0x80000)) }
+  if (id == 71) {
+    if (d == 0) { return 0 }
+    val len = tls(1416)
+    putWord(len, 0, d)
+    val r = result32(sysabi_darwin_sendfile(b, a, wordAt(ptr(c), 0), len, 0, 0))
+    return if (wordAt(len, 0) != 0 || r == 0) wordAt(len, 0) else r
+  }
+  sysFail
+}
+

@@ -157,6 +157,7 @@ def protoProblem (f g : Func) : Option String :=
   else if f.results != g.results then
     some s!"its result ({", ".intercalate (g.results.map toString)}) is not the caller's ({", ".intercalate (f.results.map toString)})"
   else if (f.paramTys ++ f.results).any isVec then some "`Vec` parameters and results are passed inline"
+  else if f.preserveNone != g.preserveNone then some "one of the two is `@preserve_none` and the other is not"
   else none
 
 /-- `f` with every call into its group followed by its `ret`, or the calls that are not tail

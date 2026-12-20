@@ -20,7 +20,8 @@ externs and capability members: those are counted separately (`allocates`, `chec
 `check points` counts the `boundary` traps and the reachable functions of recursive
 strongly connected components of the call graph (SPEC-v3 §2.5: each is a stack check point;
 `decreases` bounds termination, not depth, so a recursive function's stack is not bounded
-at compile time). The C printer puts its stack check at the entry of exactly these functions
+at compile time). The exception is a total cycle of `@musttail` functions on the C target
+(`tailExempt`): its calls are jumps, so it runs in one frame and has no stack check. The C printer puts its stack check at the entry of exactly these functions
 (`Backend.C`, "Stack checks"); they are no Flow instructions, so they are counted here from
 the call graph.
 
@@ -90,6 +91,10 @@ partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
         let (r, seen, n) := scan m fn (r, seen) (as.flatMap (·.2) ++ d)
         (r, seen, n)
       | _ => (r, seen, [])
+    -- what follows a `ret` or a `br` in the same list never runs: a branch goes to the end of
+    -- its block or the start of its loop, never into a list (Lower leaves a `trap unreachable`
+    -- after the `ret` of a `return` statement)
+    if i matches .ret _ | .br _ then (r, seen, next) else
     let (r, seen, more) := scan m fn (r, seen) rest
     (r, seen, next ++ more)
 end
@@ -127,6 +132,25 @@ where
 /-- Everything reachable from the Flow functions `roots`. -/
 def reach (m : Module) (roots : List String) : Reach := reachIn (scans m) roots
 
+/-- The recursive Flow functions of `m` that are no stack check point (SPEC-v3 §2.5, §6.13):
+on the native C target, a cycle made only of `@musttail` functions runs in one frame
+(`CallGraph.tailBounded`; the C printer gives it no stack check), and when none of them is a
+`partial fun` the group is also total (a `decreases` measure or structural recursion,
+`Core.Recursion`), so the cycle neither grows the stack nor runs without end. A `partial`
+`@musttail` cycle, and every cycle on wasm, JS and the interpreter (no tail calls there),
+stays a check point. -/
+def tailExempt (core : Core.Program) (m : Module) : Std.HashSet String :=
+  if m.target != some .c then {} else
+  let base (n : String) : String := if n.endsWith "$impl" then (n.dropEnd 5).toString else n
+  let tb := CallGraph.tailBounded m
+  let total (n : String) : Bool :=
+    match core.funcs.find? (·.name == base n) with
+    | some f => f.musttail && !f.isPartial && !f.recGroup.isEmpty
+    | none => false
+  -- a Core recursive group is all `partial` or none (`Core.Recursion`), so a component is
+  -- exempt as a whole
+  tb.filter total
+
 /-- The Flow entry points of Core function `f`. A `suspend` function is its frame's
 constructor and its step function (`Flow.Coro`; `f$body` for an exported one, whose own name
 is the wrapper that runs the scheduler). -/
@@ -151,11 +175,11 @@ def verdicts (core : Core.Program) (m : Module) : List Verdict :=
   let fs := core.funcs.filter (·.noabort)
   if fs.isEmpty then [] else
   let table := scans m
-  -- the functions on a cycle of the call graph
   let cyclic := CallGraph.recursive m
+  let exempt := tailExempt core m
   fs.map fun f =>
     let r := reachIn table (roots f)
-    let recs := r.funcs.filter cyclic.contains
+    let recs := r.funcs.filter fun n => cyclic.contains n && !exempt.contains n
     let r := { r with checkPoints := r.checkPoints + recs.length }
     let recNote := if recs.isEmpty then "" else s!"; recursive: {", ".intercalate recs}"
     let counts := s!"allocates: {if r.allocates then "yes" else "no"}, check points: {r.checkPoints}, host calls: {r.hostCalls}"

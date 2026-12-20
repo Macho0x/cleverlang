@@ -1,0 +1,12 @@
+fun main(io: Io): U8 {
+  val zero = Vec<U8, 16>.splat(0u8)
+  val aes = aesEncRound(zero, zero)
+  if (aes.lane(0) != 99 || aes.lane(15) != 99) { return 1u8 }
+  if (aesSubWord(0x03020100u32) != 0x7b777c63u32) { return 2u8 }
+  val a = Vec<U64, 2>(3u64, 5u64)
+  val b = Vec<U64, 2>(5u64, 7u64)
+  if (clmulLo(a, b).lane(0) != 15 || clmulHi(a, b).lane(0) != 27) { return 3u8 }
+  if (aesHardware()) { io.out.println(b"AES and polynomial multiply") }
+  else { io.out.println(b"portable") }
+  0u8
+}

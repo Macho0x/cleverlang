@@ -42,7 +42,7 @@ impl Write for Net {
   fun writeSome(&mut this, h: U64, src: &Bytes): U64 = this.send(h, src)
 }
 impl Read for In {
-  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.read(buf)
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.readSome(buf)
 }
 impl Write for Out {
   fun writeSome(&mut this, h: U64, src: &Bytes): U64 {
@@ -193,6 +193,20 @@ fun <R: Read> BufReader.readUntil(&mut this, src: &mut R, delim: U8, out: &mut B
 // the end of the stream; as `readUntil`.
 fun <R: Read> BufReader.readLine(&mut this, src: &mut R, out: &mut Buf<U8>): U64 =
   this.readUntil(src, 10u8, out)
+
+// Reuse a single line buffer. next replaces its contents, keeps the LF
+// (if present), and returns false only after the last line.
+data LineReader(val reader: BufReader)
+
+fun lineReader(): LineReader = LineReader(bufReaderWith(0u64, 65536u64))
+
+fun LineReader.next(&mut this, src: &mut In, line: &mut Buf<U8>): Bool {
+  line.clear()
+  this.reader.readLine(src, line) != 0u64
+}
+
+// Flush explicitly before waiting for an interactive reply and at EOF.
+fun stdoutWriter(): BufWriter = bufWriterWith(0u64, 65536u64)
 
 // Exactly `n` bytes appended to `out`: `n`, or fewer when the stream ended first; `fsFail` /
 // `netAgain` as `readUntil`.
@@ -392,4 +406,24 @@ fun ioWriterConcat(bs: &Bytes, piece: U64, chunk: U64, cap: U64): Bool {
 fun ioWriteAll(bs: &Bytes, chunk: U64): Bool {
   var s = memStream(b"", chunk)
   writeAll(s, 0u64, bs) == bs.len && s.bytes == bs
+}
+
+// Read to EOF through one open handle, including files that grow while read.
+// Close on every path. A failed open/read/close is distinct from an empty file.
+fun Fs.readFile(&mut this, path: &Bytes): Bytes? {
+  val h = this.open(path, 0)
+  if (h == 0) { return null }
+  var result = Bytes()
+  var chunk = Bytes.zeros(4096)
+  for (i in 0u64 until fsFail) {
+    val n = this.read(h, chunk)
+    if (n == 0 || n > chunk.len) {
+      val status = this.close(h)
+      if (n != 0 || status != 0) { return null }
+      return result
+    }
+    result.append(chunk.sub(0, n))
+  }
+  this.close(h)
+  null
 }

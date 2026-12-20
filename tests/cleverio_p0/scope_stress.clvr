@@ -1,0 +1,74 @@
+// P0-1 proof: 1,500,000 sequential scope { spawn { .. } } iterations (and batched
+// scopes of 64 detached / awaited tasks) inside the default 64 MiB heap.
+import std.async.*
+
+fun work(x: U64): U64 = x *% 2654435761u64 +% 1u64
+
+suspend fun seqScopes(n: U64): U64 {
+  var acc = 0u64
+  for (i in 0u64 until n) {
+    scope {
+      spawn { work(i) }
+    }
+    acc = acc +% 1u64
+  }
+  acc
+}
+
+suspend fun awaitedScopes(n: U64): U64 {
+  var acc = 0u64
+  for (i in 0u64 until n) {
+    val v = scope {
+      val t = spawn { work(i) }
+      t.await()
+    }
+    acc = acc +% v
+  }
+  acc
+}
+
+// one long-lived scope (an accept loop): detached tasks must be recycled by the sweep
+suspend fun longScope(n: U64): U64 {
+  var count = 0u64
+  scope {
+    for (i in 0u64 until n) {
+      spawn { work(i) }
+      count = count +% 1u64
+      // an accept loop suspends on I/O; let the spawned tasks run
+      if (i % 16u64 == 15u64) { yieldNow() }
+    }
+  }
+  count
+}
+
+suspend fun batched(batches: U64, width: U64): U64 {
+  var acc = 0u64
+  for (b in 0u64 until batches) {
+    scope {
+      for (j in 0u64 until width) {
+        spawn { work(b *% width +% j) }
+      }
+    }
+    acc = acc +% width
+  }
+  acc
+}
+
+fun parseDec(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) { v = v *% 10u64 +% (b[i].toU64() -% 48u64) }
+  v
+}
+
+suspend fun main(io: Io): U8 {
+  val n = if (io.args.len() >= 2u64) { parseDec(io.args.bytes(1u64)) } else { 1500000u64 }
+  val mode = if (io.args.len() >= 1u64) { parseDec(io.args.bytes(0u64)) } else { 0u64 }
+  var ok = true
+  if (mode == 0u64 || mode == 1u64) { ok = ok && seqScopes(n) == n }
+  if (mode == 0u64 || mode == 2u64) { ok = ok && awaitedScopes(n) != 0u64 }
+  if (mode == 0u64 || mode == 3u64) { ok = ok && longScope(n) == n }
+  if (mode == 0u64 || mode == 4u64) { ok = ok && batched(n / 64u64, 64u64) == (n / 64u64) * 64u64 }
+  if (!ok) { return 1u8 }
+  io.out.println(b"SCOPE_STRESS_OK")
+  0u8
+}

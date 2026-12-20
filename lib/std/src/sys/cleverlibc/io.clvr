@@ -1,0 +1,84 @@
+// Process words: argc, argv, envp, clock flag/value, seed flag/value, root.
+unsafe fun sysabi_argc(): U64 = wordAt(sysabi_process(), 0)
+unsafe fun sysabi_arg(i: U64): RawPtr = getPtr(getPtr(sysabi_process(), 8), i *% 8)
+unsafe fun sysabi_length(p: RawPtr): U64 {
+  for (i in 0u64 until sysMax) { if (byteAt(p, i) == 0) { return i } }
+  sysMax
+}
+
+unsafe fun sysabi_getenv(name: RawPtr, n: U64): RawPtr {
+  val env = getPtr(sysabi_process(), 16)
+  for (i in 0u64 until sysMax) {
+    val p = getPtr(env, i *% 8)
+    if (!sysabi_present(p)) { break }
+    var j = 0u64
+    for (k in 0u64 until n) {
+      if (byteAt(p, k) == 0 || byteAt(p, k) != byteAt(name, k)) { break }
+      j = j +% 1
+    }
+    if (j == n && byteAt(p, n) == 61) { return offset(p, n +% 1) }
+  }
+  ptr(0)
+}
+
+unsafe fun setting(a: U64, b: U64, len: U64): RawPtr {
+  val name = tls(64)
+  putWord(name, 0, a)
+  putWord(name, 8, b)
+  sysabi_getenv(name, len)
+}
+
+unsafe fun initOracle(p: RawPtr, base: U64) {
+  if (!sysabi_present(p) || byteAt(p, 0) == 0) { return }
+  var x = 0u64
+  for (i in 0u64 until sysabi_length(p)) {
+    val digit = byteAt(p, i) -% 48
+    if (digit > 9) { return }
+    x = x *% 10 +% digit
+  }
+  putWord(sysabi_process(), base, 1)
+  putWord(sysabi_process(), base +% 8, x)
+}
+unsafe fun sysabi_fixed(seed: Bool): Bool = wordAt(sysabi_process(), if (seed) 40u64 else 24u64) != 0
+unsafe fun sysabi_value(seed: Bool): U64 = wordAt(sysabi_process(), if (seed) 48u64 else 32u64)
+
+unsafe fun sysabi_clock(wall: Bool): U64 {
+  val ts = tls(80)
+  if (k3(nr(113, 228), if (wall) 0u64 else 1u64, addr(ts), 0) != 0) { return 0 }
+  wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
+}
+unsafe fun sysabi_entropy(dst: RawPtr, n: U64) {
+  var done = 0u64
+  for (i in 0u64 until sysMax) {
+    if (done == n) { return }
+    val k = k3(nr(278, 318), addr(dst) +% done, n -% done, 0)
+    if (k != 0xfffffffffffffffc) {
+      if (k == 0 || failed(k)) { die(124) }
+      done = done +% k
+    }
+  }
+}
+unsafe fun clever_io_random(log: RawPtr): U64 = sysio_random(log, tls(112))
+
+fun stdioResult(k: U64): U64 =
+  if (k == 0xfffffffffffffffc) sysIntr else if (k > sysMax) 0u64 else k
+unsafe fun sysabi_output(stream: U64, p: RawPtr, n: U64): U64 {
+  if (n == 0) {
+    putByte(tls(120), 0, 10)
+    return stdioResult(k3(nr(64, 1), stream, addr(tls(120)), 1))
+  }
+  stdioResult(k3(nr(64, 1), stream, addr(p), n))
+}
+unsafe fun sysabi_input(p: RawPtr, n: U64): U64 = stdioResult(k3(nr(63, 0), 0, addr(p), n))
+unsafe partial fun clever_io_print_u64(log: RawPtr, x: U64) { sysio_decimal(log, x, tls(128)) }
+unsafe partial fun clever_io_read_byte(log: RawPtr): U64 = sysio_readByte(log, tls(152))
+unsafe fun clever_io_term(log: RawPtr): U64 =
+  if (k3(nr(29, 16), wordAt(log, 0), 0x5401, addr(tls(160))) == 0) 1u64 else 0u64
+
+unsafe partial fun clever_io_raw(log: RawPtr, on: U64): U64 {
+  val lk = offset(sysabi_terminal(), 112)
+  sysio_lock(lk)
+  val r = ttySet(on != 0)
+  sysio_unlock(lk)
+  r
+}

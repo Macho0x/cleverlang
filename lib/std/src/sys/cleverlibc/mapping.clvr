@@ -1,0 +1,93 @@
+// Under the publication lock, compare the actual opened inode, not a
+// path that a concurrent rename might already have changed.
+unsafe fun conflicts(mapping: Bool): Bool {
+  val ino = wordAt(tls(1024), 32)
+  val dev = wordAt(tls(1024), 136)
+  for (i in 0u64 until fdLimit / 256) {
+    val base = sysabi_load(chunkCell(i *% 256), acquire)
+    if (base != 0) {
+      for (j in 0u64 until 256u64) {
+        val fd = i *% 256 +% j
+        val k = kindOf(fd)
+        if ((mapping && k >= 2 && k <= 4) || (!mapping && k == 11)) {
+          if (!statFd(fd) || (wordAt(tls(1024), 32) == ino && wordAt(tls(1024), 136) == dev)) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+unsafe partial fun publishFile(fd: U64, mode: U64, view: U64): U64 {
+  if (mode == 0) { return track(fd, 1, view) }
+  sysio_lock(team(160))
+  var h = 0u64
+  if (conflicts(false) || (mode == 1 && k3(nr(46, 77), fd, 0, 0) != 0)) { closeFd(fd) }
+  else { h = track(fd, mode +% 1, view) }
+  sysio_unlock(team(160))
+  h
+}
+
+// Reserve the header and data in one anonymous mapping, then replace
+// only its data pages with a private read-only file mapping. A 64 KiB
+// prefix works on Linux with 4, 16 or 64 KiB pages. Filesystems without
+// mmap support retain the descriptor for the readAt fallback.
+unsafe partial fun clever_fs_map_open(fs: RawPtr, p: RawPtr, n: U64): U64 {
+  advance(fs, 16, 1)
+  val fd = confined(viewFd(fs), p, n, noFollow() | 2048)
+  if (failed(fd)) { return if (fd == missing) sysAgain else sysFail }
+  sysio_lock(team(160))
+  if (!statFd(fd) || statKind() != 1) { sysio_unlock(team(160)); closeFd(fd); return sysFail }
+  val len = wordAt(tls(1024), statx_bytes)
+  if (len > sysMax || conflicts(true)) { sysio_unlock(team(160)); closeFd(fd); return sysFail }
+  val id = track(fd, 11, len)
+  sysio_unlock(team(160))
+  if (id == 0) { return sysFail }
+  val base = kernel(nr(222, 9), 0, len +% 65536, 3, 34, sysFail, 0)
+  var block = 0u64
+  if (!failed(base)) {
+    if (len == 0 || kernel(nr(222, 9), base +% 65536, len, 1, 18, fd, 0) == base +% 65536) {
+      block = base +% 65504
+      putWord(ptr(block), 0, 0x4000000000000000)
+      putWord(ptr(block), 8, len)
+      putWord(ptr(block), 16, len)
+      putWord(ptr(block), 24, 0)
+    } else { unmap(ptr(base), len +% 65536) }
+  }
+  putWord(slot(fd), 24, block)
+  id
+}
+unsafe fun clever_fs_map_len(fs: RawPtr, id: U64): U64 {
+  advance(fs, 16, 1)
+  if (kindOf(id -% 1) == 11) wordAt(slot(id -% 1), 8) else sysFail
+}
+unsafe fun clever_fs_map_direct(fs: RawPtr, id: U64): U64 {
+  advance(fs, 16, 1)
+  if (kindOf(id -% 1) == 11 && wordAt(slot(id -% 1), 24) != 0) 1u64 else 0u64
+}
+unsafe fun clever_fs_map_view(fs: RawPtr, id: U64, len: U64): RawPtr {
+  if (clever_fs_map_len(fs, id) != len || len > sysMax) { die(125) }
+  getPtr(slot(id -% 1), 24)
+}
+unsafe partial fun clever_fs_map_read(fs: RawPtr, id: U64, buf: RawPtr, len: U64): U64 {
+  if (clever_fs_map_len(fs, id) != len || len > sysMax) { return sysFail }
+  var done = 0u64
+  while (done < len) {
+    val r = kernel(nr(67, 17), id -% 1, addr(buf) +% done, len -% done, done, 0, 0)
+    if (r != interrupted) {
+      if (r == 0 || failed(r)) { return done }
+      done = done +% r
+    }
+  }
+  done
+}
+unsafe partial fun clever_fs_map_close(fs: RawPtr, id: U64): U64 {
+  val len = clever_fs_map_len(fs, id)
+  if (len > sysMax) { return sysFail }
+  val block = wordAt(slot(id -% 1), 24)
+  if (block != 0) { unmap(ptr(block -% 65504), len +% 65536) }
+  sysio_lock(team(160))
+  val r = dropFd(id -% 1, 11)
+  sysio_unlock(team(160))
+  r
+}

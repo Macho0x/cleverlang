@@ -1,0 +1,10 @@
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val a = args.bytes(0)
+  val env = args.env(b"RACE_VALUE") ?: return 2u8
+  val t = clock.now()
+  if (args.len() != 1 || t == 0 || clock.now() < t || clock.wallNow() == 0) { return 3u8 }
+  out.println(a)
+  out.println(env)
+  17u8
+}

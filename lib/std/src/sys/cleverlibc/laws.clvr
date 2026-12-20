@@ -1,0 +1,12 @@
+// One 16-byte prefix and a payload rounded to the next 16-byte boundary.
+// The allocator rejects sizes above 2^63 - 1 before computing a cost.
+fun blockCost(n: U64): U64 = ((n +% 15u64) & ~15u64) +% 16u64
+
+law blockAligned(n: U64): (blockCost(n) & 15u64) == 0u64
+  proof by bv
+
+law payloadFits(n: U64): n >> 63 != 0u64 || blockCost(n) >= n +% 16u64
+  proof by bv
+
+law arenaReset(used: U64, n: U64): (used +% blockCost(n)) -% blockCost(n) == used
+  proof by bv

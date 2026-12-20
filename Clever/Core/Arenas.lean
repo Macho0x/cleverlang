@@ -131,7 +131,13 @@ partial def expr (p : Pos) : Expr → M Unit
 
 partial def arg (p : Pos) : CallArg → M Unit
   | .val e | .refTemp e => expr p e
-  | .ref pl => place p pl
+  | .ref pl => do
+    place p pl
+    -- A Locked receiver is shared, not exclusive, but its methods can
+    -- replace or grow the state. This also covers forwarding it to a helper.
+    if (← read).mark.isSome then
+      if let .record n := pl.ty then
+        if n.startsWith "Locked$" && (← outerHeap pl) then mutErr p pl
   | .refMut pl => do
     place p pl
     if (← read).mark.isSome then

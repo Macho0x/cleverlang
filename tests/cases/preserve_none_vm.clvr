@@ -1,0 +1,517 @@
+// SPEC-v3 §6.13: `@preserve_none` with `@musttail`: 16 opcode handlers of 8 arguments
+// (`code, pc, sp, gas, t0..t3`), each dispatching the next opcode by `when` (threaded code),
+// `gas` the measure. In C the handlers keep their arguments in registers and jump (tests/asm/
+// preserve_none.toml); `@noabort(strict)` holds on the C build: the cycle runs in one frame.
+
+// halt: a leaf, outside the cycle; the handlers call it in tail position
+@preserve_none
+fun op0(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 {
+  return t0 ^ t1 ^ t2 ^ t3 ^ sp ^ pc ^ code[pc % 256u64].toU64()
+}
+
+@musttail
+@preserve_none
+fun op1(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0 +% t1
+  val b = t1
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op2(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0
+  val b = t1 ^ t2
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op3(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0
+  val b = t1
+  val c = t2 *% 3u64
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op4(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp +% 1u64
+  val a = t0
+  val b = t1
+  val c = t2
+  val d = t3 +% t0
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op5(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp -% 1u64
+  val a = t3
+  val b = t1
+  val c = t2
+  val d = t0
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op6(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = rotl(t0, 7u64)
+  val b = t1
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op7(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0
+  val b = t1 +% 0x9e3779b97f4a7c15u64
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op8(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0 & t3
+  val b = t1 | t2
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op9(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t1
+  val b = t0
+  val c = t3
+  val d = t2
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op10(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp +% t0
+  val a = t0
+  val b = t1
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op11(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0 -% t2
+  val b = t1
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op12(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0
+  val b = t1
+  val c = t2 ^ sp
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op13(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0
+  val b = t1 *% t3
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op14(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0 +% 1u64
+  val b = t1 +% 2u64
+  val c = t2 +% 3u64
+  val d = t3 +% 4u64
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@musttail
+@preserve_none
+fun op15(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+  if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
+  val g = gas - 1u64
+  val npc = (pc +% 1u64) % 256u64
+  val nsp = sp
+  val a = t0 ^ t1 ^ t2
+  val b = t1
+  val c = t2
+  val d = t3
+  return when (code[npc]) {
+    0u8 -> op0(code, npc, nsp, g, a, b, c, d)
+    1u8 -> op1(code, npc, nsp, g, a, b, c, d)
+    2u8 -> op2(code, npc, nsp, g, a, b, c, d)
+    3u8 -> op3(code, npc, nsp, g, a, b, c, d)
+    4u8 -> op4(code, npc, nsp, g, a, b, c, d)
+    5u8 -> op5(code, npc, nsp, g, a, b, c, d)
+    6u8 -> op6(code, npc, nsp, g, a, b, c, d)
+    7u8 -> op7(code, npc, nsp, g, a, b, c, d)
+    8u8 -> op8(code, npc, nsp, g, a, b, c, d)
+    9u8 -> op9(code, npc, nsp, g, a, b, c, d)
+    10u8 -> op10(code, npc, nsp, g, a, b, c, d)
+    11u8 -> op11(code, npc, nsp, g, a, b, c, d)
+    12u8 -> op12(code, npc, nsp, g, a, b, c, d)
+    13u8 -> op13(code, npc, nsp, g, a, b, c, d)
+    14u8 -> op14(code, npc, nsp, g, a, b, c, d)
+    15u8 -> op15(code, npc, nsp, g, a, b, c, d)
+    else -> op0(code, npc, nsp, g, a, b, c, d)
+  }
+}
+
+@noabort(strict)
+export fun run(seed: U64, gas: U64): U64 {
+  var code: Array<U8, 256> = [0u8; 256]
+  for (i in 0u64 until 255u64) {
+    code[i] = (1u64 + (i *% seed) % 15u64).truncU8()
+  }
+  return when (code[0u64]) {
+    0u8 -> op0(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    1u8 -> op1(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    2u8 -> op2(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    3u8 -> op3(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    4u8 -> op4(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    5u8 -> op5(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    6u8 -> op6(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    7u8 -> op7(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    8u8 -> op8(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    9u8 -> op9(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    10u8 -> op10(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    11u8 -> op11(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    12u8 -> op12(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    13u8 -> op13(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    14u8 -> op14(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    15u8 -> op15(code, 0u64, 0u64, gas, seed, 1u64, 2u64, 3u64)
+    else -> 0u64
+  }
+}

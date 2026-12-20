@@ -1,0 +1,146 @@
+// Embedded only for direct LLVM programs entering guarded machine code.
+// Process header: installation lock/status, sigaction and three old actions.
+// Then one cache line per persistent worker (including the main thread):
+// alt stack base, active image, capacity, saved SP, recovery PC, stack_t.
+@sys_global Atomic<U64> 4352 sysabi_traps
+extern fun sysabi_jit_handler(): U64
+extern fun sysabi_jit_frame(): U64
+extern fun sysabi_jit_restorer(): U64
+extern fun sysabi_jit_gate(fn: U64, ctx: U64, a: U64, b: U64, jump: RawPtr): U64
+extern fun sysabi_darwin_sigaction(sig: U32, act: RawPtr, prev: RawPtr): U32
+extern fun sysabi_darwin_sigaltstack(stack: RawPtr, prev: RawPtr): U32
+extern fun sysabi_darwin_raise(sig: U32): U32
+
+const jitStackBytes: U64 = 65536u64
+unsafe fun jitThread(i: U64): RawPtr = offset(sysabi_traps(), 256u64 +% i *% 64)
+unsafe fun jitPrevious(sig: U64): RawPtr = offset(sysabi_traps(), if (sig == 11) 64u64 else if (sig == 8) 96u64 else 128u64)
+unsafe fun jitAction(sig: U64, act: RawPtr, prev: RawPtr): Bool {
+  if (targetOs() == "darwin") { return sysabi_darwin_sigaction(sig.truncU32(), act, prev) == 0 }
+  kernel(nr(134, 13), sig, addr(act), addr(prev), 8, 0, 0) == 0
+}
+unsafe fun jitInstall(): Bool {
+  val act = offset(sysabi_traps(), 16)
+  putWord(act, 0, sysabi_jit_handler())
+  // SA_SIGINFO | SA_ONSTACK. x86 Linux also needs SA_RESTORER.
+  if (targetOs() == "darwin") { put32(act, 12, 0x41) }
+  else {
+    putWord(act, 8, nr(0x08000004, 0x0c000004))
+    if (targetArch() == "x86_64") { putWord(act, 16, sysabi_jit_restorer()) }
+  }
+  val bus = if (targetOs() == "darwin") 10u64 else 7u64
+  if (!jitAction(11, act, jitPrevious(11))) { return false }
+  if (!jitAction(bus, act, jitPrevious(bus))) {
+    jitAction(11, jitPrevious(11), ptr(0))
+    return false
+  }
+  if (targetArch() == "x86_64" && !jitAction(8, act, jitPrevious(8))) {
+    jitAction(bus, jitPrevious(bus), ptr(0))
+    jitAction(11, jitPrevious(11), ptr(0))
+    return false
+  }
+  true
+}
+unsafe partial fun jitPrepare(t: RawPtr): Bool {
+  val hdr = sysabi_traps()
+  sysio_lock(hdr)
+  if (wordAt(hdr, 8) == 0) {
+    if (!jitInstall()) { sysio_unlock(hdr); return false }
+    putWord(hdr, 8, 1)
+  }
+  sysio_unlock(hdr)
+  val p = kernel(nr(222, 9), 0, jitStackBytes, 3, 34, sysFail, 0)
+  if (failed(p)) { return false }
+  val stack = offset(t, 40)
+  putWord(stack, 0, p)
+  val ok = if (targetOs() == "darwin") {
+    putWord(stack, 8, jitStackBytes)
+    sysabi_darwin_sigaltstack(stack, ptr(0)) == 0
+  } else {
+    putWord(stack, 16, jitStackBytes)
+    k3(nr(132, 131), addr(stack), 0, 0) == 0
+  }
+  if (!ok) { unmap(ptr(p), jitStackBytes); return false }
+  sysabi_store(t, p, release)
+  true
+}
+
+// Signal frames are on the faulting worker's alternate stack. Identify it
+// without any TLS resolver, allocation, or lock. Only redirect synchronous
+// faults whose PC belongs to the pinned image. sigreturn restores the signal
+// mask and alt-stack state before the gate restores the caller's registers.
+unsafe fun sysio_jit_signal(signo: U32, info: RawPtr, uc: RawPtr) {
+  val sig = signo.toU64()
+  val frame = sysabi_jit_frame()
+  val darwin = targetOs() == "darwin"
+  val code = get32(info, 8)
+  if (code > 0 && code < 0x10000) {
+    for (i in 0u64 until 64u64) {
+      val t = jitThread(i)
+      val alt = sysabi_load(t, acquire)
+      if (alt != 0 && frame -% alt < jitStackBytes) {
+        val image = sysabi_load(offset(t, 8), acquire)
+        if (image == 0) { break }
+        // Darwin mcontext->__ss; Linux sigcontext.regs (arm64) or gregs (x86).
+        val regs = if (darwin) offset(getPtr(uc, 48), 16) else offset(uc, nr(184, 40))
+        val pc = nr(256, 128)
+        if (wordAt(regs, pc) -% image >= wordAt(t, 16)) { break }
+        putWord(regs, nr(0, 104), if (sig == 8) 2u64 else 4u64)
+        putWord(regs, nr(248, 120), wordAt(t, 24))
+        putWord(regs, pc, wordAt(t, 32))
+        return
+      }
+    }
+  }
+  // Never turn a host fault into a guest trap. Preserve an earlier handler;
+  // for SIG_DFL restore and re-raise on this same thread.
+  val prev = jitPrevious(sig)
+  val handler = wordAt(prev, 0)
+  if (handler == 1) { return }
+  if (handler != 0) { sysabi_jit_call4(handler, sig, addr(info), addr(uc), 0); return }
+  jitAction(sig, prev, ptr(0))
+  if (darwin) { sysabi_darwin_raise(signo) }
+  else { k3(nr(131, 234), k3(nr(172, 39), 0, 0, 0), k3(nr(178, 186), 0, 0, 0), sig) }
+}
+
+unsafe partial fun jitEnter(h: U64, fn: U64, ctx: U64, a: U64, b: U64): U64 {
+  val s = jitSlot(h & 0xffffffffu64)
+  val t = jitThread(wordAt(tls(8), 0))
+  if (sysabi_load(t, acquire) == 0 && !jitPrepare(t)) { jitRelease(h); return 22 }
+  val active = offset(t, 8)
+  if (sysabi_load(active, acquire) != 0) { jitRelease(h); return 22 }
+  putWord(t, 16, wordAt(s, 24))
+  sysabi_store(active, wordAt(s, 8), release)
+  val r = sysabi_jit_gate(fn, ctx, a, b, offset(t, 24))
+  sysabi_store(active, 0, release)
+  jitRelease(h)
+  r
+}
+
+// Raw addresses support entry points inside a single compiled image. Pin
+// the matching handle before dropping the table lock or entering guest code.
+unsafe partial fun clever_jit_call_guarded(jit: RawPtr, fn: U64, ctx: U64, a: U64, b: U64): U64 {
+  advance(jit, 8, 1)
+  if (fn == 0 || (fn & nr(3, 0)) != 0) { return 22 }
+  val hdr = sysabi_jit()
+  sysio_lock(hdr)
+  for (i in 1u64 until jitSlots) {
+    val s = jitSlot(i)
+    val st = sysabi_load(s, acquire)
+    if ((st & jitAlive) != 0 && fn -% wordAt(s, 8) < wordAt(s, 24)) {
+      val h = ((st >> 32) << 32) | i
+      val p = jitAcquire(h)
+      sysio_unlock(hdr)
+      if (p == 0) { return 22 }
+      return jitEnter(h, fn, ctx, a, b)
+    }
+  }
+  sysio_unlock(hdr)
+  22
+}
+
+unsafe partial fun clever_jit_call_guarded_vm(jit: RawPtr, h: U64, ctx: RawPtr, words: U64, stack: RawPtr, len: U64): U64 {
+  advance(jit, 8, 1)
+  val fn = jitAcquire(h)
+  if (fn == 0) { return 22 }
+  jitEnter(h, fn, addr(ctx), addr(stack), len)
+}
