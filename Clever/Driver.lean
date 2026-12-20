@@ -465,7 +465,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 28). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 31). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -661,7 +661,8 @@ def checkLemmaGraph (core : Core.Program) : Except String Unit := do
 
 /-- `@inline(always)` and `@musttail` (SPEC-v3 §6.13) against the call graph. An always-inlined
 function is not recursive. A `musttail` function is recursive, every function of its group is
-`musttail` too (one that is not would grow the stack each time round), and every call it makes
+`musttail` too (one that is not would grow the stack each time round) and agrees with it on
+`@preserve_none` (clang's `musttail` needs one calling convention), and every call it makes
 into the group is a tail call, decided on its unoptimized Flow code (`Flow.TailCall.check`),
 so that the verdict depends neither on the target nor on the build's options. -/
 def checkLayoutAttrs (core : Core.Program) : Except String Unit := do
@@ -678,6 +679,11 @@ def checkLayoutAttrs (core : Core.Program) : Except String Unit := do
       unless g.musttail do
         let p := ((f.body.map Core.Recursion.callsOf).getD []).find? (·.1 == n) |>.map (·.2)
         throw ((p.getD f.pos).errorAt s!"`@musttail fun {f.name}`: `{n}` is in the same recursive group and is not `@musttail`, so the stack would still grow; mark it too")
+      -- a tail call needs the caller's and the callee's calling conventions to be the same
+      unless g.preserveNone == f.preserveNone do
+        let p := ((f.body.map Core.Recursion.callsOf).getD []).find? (·.1 == n) |>.map (·.2)
+        let (pn, other) := if f.preserveNone then (f.name, n) else (n, f.name)
+        throw ((p.getD f.pos).errorAt s!"`@musttail fun {f.name}`: `{pn}` is `@preserve_none` and `{other}`, in the same recursive group, is not; a tail call needs the same calling convention on both sides, so mark every function of the group or none")
   let (m, _) ← Flow.Lower.lowerProgramWith core false false false []
   for (fn, b) in Flow.TailCall.check m do
     let base (n : String) : String := if n.endsWith "$impl" then (n.dropEnd 5).toString else n
@@ -1806,15 +1812,25 @@ partial def readStdinAll : IO ByteArray := do
     if b.isEmpty then pure acc else go (acc ++ b)
   go .empty
 
+@[extern "clever_driver_read"]
+private opaque readChunk (capacity : UInt32) : BaseIO ByteArray
+
 /-- Run `main(io: Io)` of `core` in the interpreter with this process's standard input, the
 tree below `root` (written back after the run; without it the file system starts empty and
 stays in memory), the network oracle of `net` and the arguments `progArgs`; print what it
 wrote, then its result when that is not `Unit`. The exit code: 0, or 3 after a trap (the
 trap line on standard error). -/
-def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.Engine)
+partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.Engine)
     (root net : Option String) (progArgs : List String) (env : List (String × String) := []) :
     IO (Except String UInt32) := do
-  let input ← readStdinAll
+  let params ← match mainArgs core with
+    | .error e => return .error e
+    | .ok a => pure a
+  let m ← match toFlow core .interp with
+    | .error e => return .error e
+    | .ok m => pure m
+  let live := m.imports.any (·.name == "clever_io_read_some")
+  let input ← if live then pure ByteArray.empty else readStdinAll
   let tree ← match root with
     | some r => loadTree r
     | none => pure {}
@@ -1824,14 +1840,29 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     | some f => pure (parseNetOracle (← IO.FS.readFile f))
     | none => pure #[]
   let args := progArgs.toArray.map (·.toUTF8)
-  match runMainCore core { tree with input, clock, seed, args, cpus, peers, env } engine with
-  | .error e => return .error e
-  | .ok r =>
+  -- The interpreter remains pure. Replay the same world up to each new
+  -- input boundary, publishing only new output and committing files once.
+  let mut w : Flow.Interp.World := { tree with input, inputOpen := live, clock, seed, args, cpus, peers, env }
+  let mut sent := 0
+  let mut sentErr := 0
+  repeat
+    let r ← match Flow.InterpFast.runFunctionWith engine
+        { fuel := Flow.Interp.runFuel, world := some w } core m "clever_main" params with
+      | .error e => return .error e
+      | .ok r => pure r
     let out ← IO.getStdout
-    out.write r.out
+    out.write (r.out.extract sent r.out.size)
     out.flush
     let err ← IO.getStderr
-    err.write r.err
+    err.write (r.err.extract sentErr r.err.size)
+    err.flush
+    if r.world.inputRequest > 0 then
+      sent := r.out.size
+      sentErr := r.err.size
+      let b ← readChunk (min 65536 r.world.inputRequest).toUInt32
+      let input := w.input ++ b
+      w := { w with input, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
+      continue
     if let some d := root then syncTree d tree.files tree.dirs r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status
@@ -1863,7 +1894,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 27). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 28). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
@@ -1871,9 +1902,10 @@ def ioRuntimeC (platform : Core.Platform) : Except String String := do
   return host.replace "#include \"clever_sys.inc\"" (← systemC platform)
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
-def exeMainCheck (core : Core.Program) : Except String Unit := do
+def exeMainCheck (core : Core.Program) (sandbox := false) : Except String Unit := do
   let some f := core.findFunc? "clever_main"
     | throw "--exe: the program has no `main(io: Io)` (SPEC-v3 §4.5)"
+  if sandbox || core.netPolicy.isSome then Backend.Sandbox.checkEntry core f
   let status := f.ret == .uint .w8
   if !f.ret.isUnit && !status then throw "--exe: `main` returns Unit, or its exit status as U8"
 
@@ -1883,7 +1915,7 @@ value of every other capability parameter, calls `clever_main`, and exits. With 
 (`Backend.Sandbox`), before any Clever code runs. -/
 def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps := none) :
     Except String (List String) := do
-  exeMainCheck core
+  exeMainCheck core sandbox.isSome
   let some f := core.findFunc? "clever_main" | throw "--exe: no main"
   let status := f.ret == .uint .w8
   let env := core.recordEnv
@@ -1912,17 +1944,118 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
+/-- Both native backends share the checked platform module and foreign-call boundary. -/
+def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
+  let darwin := platform.os == "darwin" && platform.arch == "aarch64"
+  if darwin && host.sandbox then throw "cleverlibc --sandbox requires Linux Landlock"
+  if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
+    throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
+  let arm := platform.arch == "aarch64"
+  -- Only specialize the allocator and TLS when both Core and the complete
+  -- lowered module exclude workers. Indirect callbacks need not be reachable
+  -- through the ordinary direct-call graph used for dead-code elimination.
+  let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
+    f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
+  let app := Backend.C.dropUnreachable m
+  -- Use actual foreign calls after lowering, not declarations from the prelude.
+  let mut imports : Std.HashSet String := {}
+  for f in app.funcs do
+    for i in Backend.C.flatInsts f.body do
+      if let .call .extern _ name _ := i then imports := imports.insert name
+  let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
+  let pre ← Syntax.Parser.parseProgram unsafePrelude
+  let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
+  let funcs := sys.funcs.map fun f =>
+    if f.origin.isSystem && !f.isExtern &&
+       (["sysio_", "clever_", "ioArg", "ioEnv", "ioCpu"].any (f.name.startsWith ·)) &&
+       (!f.name.startsWith "clever_jit_" || imports.contains f.name)
+    then { f with isExport := true } else f
+  let sm ← toFlow { sys with funcs } .c
+  -- Check actual foreign call sites after coroutine lowering. Compiler
+  -- generated spawn/await declarations have been resolved by this point.
+  let roots := sm.funcs.filterMap (·.export_)
+  for name in imports do
+    unless roots.contains name && !name.startsWith "sysio_" do
+      throw s!"cleverlibc: unavailable foreign import {name}"
+  return (u, sm)
+
+/-- Serialize initial capability records using the same byte layout as Flow. -/
+def initialCapabilities (core : Core.Program) : Except String (List (Array UInt8)) := do
+  let some main := core.findFunc? "clever_main" | throw "missing main"
+  let args ← mainArgs core
+  return main.params.zipIdx.map fun (q, k) =>
+    let size := Ty.sizeOf core.recordEnv q.ty
+    Flow.Lower.writeValue core.recordEnv (Array.replicate size 0) 0 ((args[k]?).getD .unit)
+
+def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) : Except String String := do
+  let (u, sm) ← linuxModules core m host platform
+  let arm := platform.arch == "aarch64"
+  let darwin := platform.os == "darwin"
+  let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true) (darwinBare := darwin)
+  let code ← Backend.C.emitCWith .native m false host (linuxBare := true)
+  let some main := core.findFunc? "clever_main" | throw "missing main"
+  let mut init := ["static uint64_t sysabi_main(void) {"]
+  if host.sandbox then
+    let caps := Backend.Sandbox.capsOf m
+    init := init ++ [s!"  sysio_sandbox({if caps.fs then 1 else 0}, {if caps.net then 1 else 0});"]
+
+  let mut names := []
+  for (bytes, k) in (← initialCapabilities core).zipIdx do
+    let name := s!"clv_arg{k}"
+    let size := bytes.size
+    init := init ++ [s!"  static _Alignas(16) uint8_t {name}[{max size 1}] = \{" ++
+      ", ".intercalate (bytes.toList.map (toString ·.toNat)) ++ "};"]
+    names := names ++ [name]
+  let call := "clever_main(" ++ ", ".intercalate names ++ ");"
+  init := init ++ [if main.ret.isUnit then call ++ " return 0;" else "return " ++ call, "}"]
+  let defs := r#"
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INT8_TYPE__ int8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+#define bool _Bool
+#define true 1
+#define false 0
+#define NULL ((void *)0)
+#define UINT8_C(x) x##U
+#define UINT16_C(x) x##U
+#define UINT32_C(x) x##U
+#define UINT64_C(x) x##ULL
+#define UINT32_MAX __UINT32_MAX__
+#define UINT64_MAX __UINT64_MAX__
+#define SIZE_MAX __SIZE_MAX__
+"#
+  if darwin then
+    init := init ++ ["int main(int argc, char **argv, char **env) { return (int)sysio_boot(argc, (uintptr_t)argv, (uintptr_t)env); }"]
+  let lines := [defs] ++ Backend.C.runtimePrelude.drop 3 ++
+    [SystemIO.linuxInstructions u arm darwin, rt, code] ++ init
+  let c := "\n".intercalate lines
+  if (c.splitOn "\n").any (fun line => line.trimAsciiStart.startsWith "#include") then throw "cleverlibc: unsupported instruction requiring headers"
+  return c
+
 /-- A native executable's C (`clever c F --exe`): the program's C, the standard
 capabilities' C host, and `main`, which builds the run's `Io` and the zero model value of
 every other capability parameter, calls `clever_main`, and exits 0. -/
 def compileExeCore (core : Core.Program) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
-    (platform := Core.Platform.host) : Except String String := do
+    (platform := Core.Platform.host) (cleverlibc := false) : Except String String := do
   -- the checks of `main` come before the build, as they always did
-  exeMainCheck core
+  exeMainCheck core host.sandbox
   let m ← toFlow core .c optimize proven opts
   if noabort then checkNoAbortBuild core m
+  if cleverlibc then return ← linuxExe core m host platform
   let c ← Backend.C.emitCWith .native m false host
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
   pure (ioPreamble platform ++ c ++ "
@@ -1934,8 +2067,8 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
 def compileExe (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
-    (platform : Core.Platform := Core.Platform.host) : Except String String := do
-  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort platform
+    (platform : Core.Platform := Core.Platform.host) (cleverlibc := false) : Except String String := do
+  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort platform cleverlibc
 
 /-- `clever lean F --calls CALLS`: the Lean model followed by one `#eval` pair per call line
 `fn arg...` of `calls` (blank lines skipped): the first prints `>>> fn arg...`, the second

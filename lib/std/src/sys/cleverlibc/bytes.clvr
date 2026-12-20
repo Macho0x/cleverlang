@@ -1,0 +1,66 @@
+// Load a whole lane before storing. Paired unaligned word loads/stores lower to
+// NEON/SSE2 on the two LP64 targets, including overlapping moves.
+unsafe fun sysio_memcpy(dst: RawPtr, src: RawPtr, n: U64): RawPtr {
+  for (k in 0u64 until n / 16) {
+    val a = wordAt(src, k *% 16)
+    val b = wordAt(src, k *% 16 +% 8)
+    putWord(dst, k *% 16, a)
+    putWord(dst, k *% 16 +% 8, b)
+  }
+  for (i in (n & ~15u64) until n) { putByte(dst, i, byteAt(src, i)) }
+  dst
+}
+
+unsafe fun sysio_memmove(dst: RawPtr, src: RawPtr, n: U64): RawPtr {
+  if (addr(dst) -% addr(src) >= n) { return sysio_memcpy(dst, src, n) }
+  for (k in 0u64 until n / 16) {
+    val i = n -% (k +% 1) *% 16
+    val a = wordAt(src, i)
+    val b = wordAt(src, i +% 8)
+    putWord(dst, i, a)
+    putWord(dst, i +% 8, b)
+  }
+  for (k in 0u64 until (n & 15)) {
+    val i = (n & 15) -% k -% 1
+    putByte(dst, i, byteAt(src, i))
+  }
+  dst
+}
+
+unsafe fun sysio_memset(dst: RawPtr, c: U32, n: U64): RawPtr {
+  val w = ((c.toU64() & 255) *% 0x0101010101010101u64)
+  for (i in 0u64 until n / 16) { putWord(dst, i *% 16, w); putWord(dst, i *% 16 +% 8, w) }
+  for (i in (n & ~15u64) until n) { putByte(dst, i, c.toU64()) }
+  dst
+}
+
+unsafe fun sysio_memcmp(a: RawPtr, b: RawPtr, n: U64): I32 {
+  var start = 0u64
+  for (i in 0u64 until n / 8) {
+    if (wordAt(a, start) != wordAt(b, start)) { break }
+    start = start +% 8
+  }
+  for (i in start until n) {
+    val x = byteAt(a, i)
+    val y = byteAt(b, i)
+    if (x != y) { return (x -% y).truncI32() }
+  }
+  0i32
+}
+
+// Enter the word loop only at an aligned address, so a terminator on
+// the final byte of a mapped page cannot cause a cross-page load.
+unsafe partial fun sysio_strlen(p: RawPtr): U64 {
+  var n = 0u64
+  while ((addr(p) +% n) & 7 != 0) {
+    if (byteAt(p, n) == 0) { return n }
+    n = n +% 1
+  }
+  while (true) {
+    val w = wordAt(p, n)
+    val hit = (w -% 0x0101010101010101u64) & ~w & 0x8080808080808080u64
+    if (hit != 0) { return n +% ctz(hit).toU64() / 8 }
+    n = n +% 8
+  }
+  n
+}

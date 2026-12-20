@@ -824,6 +824,8 @@ structure Func where
   inlineAlways : Bool := false
   /-- `@musttail` (SPEC-v3 §6.13): no meaning; a stack bound (`Flow.TailCall`). -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): no meaning; the C calling convention. -/
+  preserveNone : Bool := false
   /-- `pure extern fun` (SPEC-v3 §4.5): deterministic, no side effects. -/
   isPure   : Bool := false
   /-- `pure extern fun f(..) models g` (SPEC-v3 §4.7): in model mode (the default) every

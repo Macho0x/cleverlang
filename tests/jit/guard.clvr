@@ -1,0 +1,42 @@
+fun main(io: Io, jit: &mut Jit): U8 {
+  val reserve = 8589934592u64
+  val page = 65536u64
+  val base = jit.allocGuarded(reserve, page)
+  if (base == 0 || jit.growGuarded(base, 0, page) || jit.growGuarded(base, page, reserve + page)) { return 1 }
+  // ldr x0,[x0,x1]; ret / mov (%rdi,%rsi),%rax; ret
+  val load = if (targetArch() == "aarch64") b"\x00\x68\x61\xf8\xc0\x03\x5f\xd6" else b"\x48\x8b\x04\x37\xc3"
+  val h = jit.allocExec(load)
+  val fn = jit.execAddr(h)
+  if (fn == 0) { return 2 }
+  if (jit.callGuarded(fn, base, 4294967296, 0) != 4 || jit.callGuarded(fn, base, page, 0) != 4) { return 3 }
+  val payload = b"abcdefgh"
+  if (jit.writeGuarded(base, page, payload) || !jit.growGuarded(base, page, 2 * page)) { return 4 }
+  if (jit.callGuarded(fn, base, page, 0) != 0 || !jit.writeGuarded(base, page, payload)) { return 5 }
+  if (jit.callGuarded(fn, base, page, 0) != 0x6867666564636261u64) { return 6 }
+  var out = [0u8; 8]
+  if (!jit.readGuarded(base, page, out) || out[7] != 104u8 || jit.readGuarded(base, 0xffffffffffffffffu64, out)) { return 7 }
+  // Replace the load with add x0,x1,x2; ret / lea (%rsi,%rdx),%rax; ret.
+  val add = if (targetArch() == "aarch64") b"\x20\x00\x02\x8b\xc0\x03\x5f\xd6" else b"\x48\x8d\x04\x16\xc3"
+  if (!jit.writeExec(h, add) || jit.callGuarded(fn, 0, 17, 25) != 42) { return 8 }
+  if (jit.call4(h, 0, 17, 25, 0) != 42 || jit.callMem(h, out, 34, 0) != 42) { return 13 }
+  if (jit.freeExec(h) != 0 || jit.execAddr(h) != 0 || jit.callGuarded(fn, 0, 0, 0) != 22) { return 9 }
+  // A VM trap must also unwind a guest stack frame and restore x19/r12.
+  val fault = if (targetArch() == "aarch64") b"\x13\x00\x40\xf9\xff\x03\x02\xd1\x60\x02\x40\xf9"
+    else b"\x4c\x8b\x27\x48\x81\xec\x80\x00\x00\x00\x49\x8b\x04\x24"
+  val g = jit.allocExec(fault)
+  var ctx = [base + 4294967296u64]
+  if (jit.callGuardedVm(g, ctx, out) != 4 || jit.freeExec(g) != 0) { return 14 }
+  jit.freeGuarded(base, reserve)
+  if (jit.readGuarded(base, 0, out)) { return 10 }
+  // Store stack.len to ctx[0] and stack[0], then return it.
+  val vm = if (targetArch() == "aarch64") b"\x02\x00\x00\xf9\x22\x00\x00\x39\xe0\x03\x02\xaa\xc0\x03\x5f\xd6"
+    else b"\x48\x89\x17\x88\x16\x48\x89\xd0\xc3"
+  val v = jit.allocExec(vm)
+  if (jit.callGuardedVm(v, ctx, out) != 8 || ctx[0] != 8 || out[0] != 8u8 || jit.freeExec(v) != 0) { return 11 }
+  if (targetArch() == "x86_64") {
+    val div = jit.allocExec(b"\x31\xd2\x48\xf7\xf2\xc3")
+    val entry = jit.execAddr(div)
+    if (jit.callGuarded(entry, 0, 0, 0) != 2 || jit.freeExec(div) != 0) { return 12 }
+  }
+  0
+}

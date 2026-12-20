@@ -1,0 +1,25 @@
+fun ready(net: &mut Net, p: U64, h: U64): Bool {
+  var ev = Bytes.zeros(64)
+  if (net.watch(p, h, 1) != 0 || net.wait(p, ev, 2000) != 1) { return false }
+  ev.loadLe64(0) == h && ev.loadLe64(8) & 1 != 0 && net.watch(p, h, 0) == 0
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val host = b"127.0.0.1"
+  val l = net.listenOn(host, 0)
+  val p = net.poller()
+  if (l == 0 || p == 0 || net.port(l) == 0) { return 21u8 }
+  val port = net.port(l)
+  val c = net.connect(host, port)
+  if (c == 0 || !ready(net, p, l)) { return 22u8 }
+  val s = net.accept(l)
+  if (s == 0 || net.send(c, b"ping") != 4 || !ready(net, p, s)) { return 23u8 }
+  var b = Bytes.zeros(4)
+  if (net.recv(s, b) != 4 || b != b"ping") { return 24u8 }
+  if (net.send(s, b"pong") != 4 || !ready(net, p, c)) { return 25u8 }
+  if (net.recv(c, b) != 4 || b != b"pong") { return 26u8 }
+  out.println(b)
+  if (net.close(s) != 0 || net.close(c) != 0 || net.close(l) != 0 || net.close(p) != 0) { return 27u8 }
+  0u8
+}

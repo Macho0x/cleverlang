@@ -1,0 +1,14 @@
+import json.*
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val source = args.bytes(0)
+  var idx = Buf<U32>.zeros(clever_json_idx_size(source.len))
+  var stack = Buf<U64>.zeros(clever_json_stack_size())
+  if (clever_json_validate(source, idx, stack) != 0) { return 9u8 }
+  var buf = Bytes.zeros(clever_json_minify_size(source.len))
+  val n = clever_json_minify(source, buf)
+  if (clever_json_is_error(n)) { return 10u8 }
+  out.println(buf.sub(0, n))
+  0u8
+}

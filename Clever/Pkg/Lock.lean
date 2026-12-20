@@ -63,7 +63,7 @@ def codeHashOf {α} [Repr α] (x : α) : String := sha (stripPositions (reprStr 
 code) and the parts that do not (laws about it). -/
 def funcCode (f : Func) : Func :=
   { f with pos := {}, ensures := [], noabort := false, noabortStrict := false,
-           cold := false, inlineAlways := false, musttail := false,
+           cold := false, inlineAlways := false, musttail := false, preserveNone := false,
            requires := f.requires.map fun r => { r with text := "" }, eff := {} }
 
 def funcSpec (f : Func) : List Ensures × Bool × Bool :=

@@ -1,0 +1,13 @@
+# SPEC-v3 §6.13: a `@musttail @preserve_none` opcode handler of 8 arguments. It saves no
+# register (no `stp`/`str`: the arguments stay in x20..x27 across the jumps), makes no call,
+# and dispatches the next opcode by a jump table of its own (`br`, the `when` tail-duplicated
+# into every handler) whose entries jump on to the next handler (`b`). `clv_f0_op1` is the
+# handler `op1` (the static functions are numbered in order and `op0` is inlined away).
+source = "tests/cases/preserve_none_vm.clvr"
+function = "clv_f0_op1"
+arch = "arm64"
+forbid = ["bl", "blr", "stp", "str"]
+[count]
+br = 1
+[min]
+b = 14

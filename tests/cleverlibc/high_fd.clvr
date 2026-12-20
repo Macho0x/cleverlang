@@ -1,0 +1,40 @@
+// Keep all low slots occupied while workers race to publish new chunks.
+partial fun checkFiles(fs: Fs, ok: &Atomic<U64>) {
+  var handles = Buf<U64>.zeros(512)
+  for (i in 0u64 until 512u64) {
+    val h = fs.open(b"input", 0)
+    if (h == 0) { return }
+    handles[i] = h
+  }
+  var buf = Bytes.zeros(4)
+  for (h in handles) {
+    if (fs.read(h, buf) != 4 || buf != b"test" || fs.close(h) != 0) { return }
+  }
+  ok.fetchAdd(1u64)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val count = if (targetOs() == "darwin") 4096u64 else 65540u64
+  var handles = Buf<U64>.zeros(count)
+  for (i in 0u64 until count) {
+    val h = fs.open(b"input", 0)
+    if (h == 0) { return 41u8 }
+    handles[i] = h
+  }
+  val dir = fs.scanOpen(0, b".")
+  if (dir >> 63 != 0 || (dir & 0xffffffff) <= count || fs.scanClose(dir) != 0) { return 42u8 }
+  val ok = Atomic<U64>(0u64)
+  var cur = fs
+  scope {
+    for (i in 0u64 until 16u64) {
+      val (worker, rest) = cur.split()
+      cur = rest
+      spawn { checkFiles(worker, ok) }
+    }
+  }
+  if (ok.load() != 16) { return 43u8 }
+  for (h in handles) { if (cur.close(h) != 0) { return 44u8 } }
+  out.printU64(count)
+  0u8
+}

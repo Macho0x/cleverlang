@@ -120,6 +120,8 @@ clever prove examples/goldilocks_laws.clvr   # prove every law
 clever c tests/io/hello.clvr --exe -o hello && ./hello
 ```
 
+With [the NatIR backend](docs/NATIR.md), `clever c tests/io/hello.clvr --exe --natir -o hello` writes a native executable for macOS ARM64 or Linux ARM64 and x86-64.
+
 Then read [the book](docs/book/README.md): a [quickstart](docs/book/01-quickstart.md), a [language tour](docs/book/02-language-tour.md), and a guide [for Rust, Kotlin and Lean programmers](docs/book/07-coming-from-rust-kotlin-lean.md).
 
 ## Learn more

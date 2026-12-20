@@ -428,6 +428,12 @@ structure Func where
   `Secret<Bool>` parameters skip boundary branches on Wasm, not public `Bool` parameters
   of functions that also take another `Secret` parameter; issue #78). -/
   secretParams : List LocalId := []
+  /-- Parameter storage as (pointer, element count, stride). A dynamic
+  count may be zero. Even a typed slice can be unaligned at the ABI. -/
+  extents : List (LocalId × Operand × Nat) := []
+  /-- Exclusive unsigned upper bounds for specific typed loads. Never
+  attach to the unchecked load that validates a foreign input. -/
+  loadBounds : List (LocalId × Nat) := []
   /-- `inline fun` (v1 §4.7): the optimized pipeline replaces every call by the body. -/
   inline_ : Bool := false
   /-- Never inlined: a backend calls this function by name (the lane body of a GPU warp
@@ -440,6 +446,9 @@ structure Func where
   /-- `@musttail` (SPEC-v3 §6.13): every call into the function's own recursive group is a
   tail call (`Flow.TailCall`). -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): `__attribute__((preserve_none))` in native C, where
+  the compiler has it; nothing on any other target. -/
+  preserveNone : Bool := false
   deriving Repr, BEq, Inhabited
 
 namespace Func

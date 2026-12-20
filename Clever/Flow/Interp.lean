@@ -124,6 +124,9 @@ of the deterministic clock and randomness (`clever run --clock T --seed S`). The
 the standard capabilities are the interpreter's host functions over it (`ioCall`). -/
 structure World where
   input : ByteArray := .empty
+  /-- For live stdin only. Preserve the boundaries of completed reads on replay. -/
+  inputOpen : Bool := false
+  inputEnds : Array Nat := #[]
   clock : Nat := 0
   seed  : Nat := 0
   /-- The program's arguments (`Io.args`). -/
@@ -172,6 +175,8 @@ structure ScanHandle where
 /-- What the standard capabilities changed in the world during a run: the file system (from
 the world's, on the first file operation), the open files and directories, the network. -/
 structure WState where
+  /-- Nonzero when execution suspended at an unsatisfied stdin request. -/
+  inputRequest : Nat := 0
   fsInit : Bool := false
   files  : Array (String × ByteArray) := #[]
   dirs   : Array String := #[]
@@ -1733,6 +1738,8 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   | "clever_io_read_byte", [.ptr o] => some do
     let st ← rd o 16
     let pos := le64 st 8
+    if le64 st 0 == 0 && pos ≥ w.input.size && w.inputOpen then
+      return (.trapped .unreachable, { M with ws := { M.ws with inputRequest := 1 } })
     if le64 st 0 != 0 || pos ≥ w.input.size then return (.returned [.bv .w64 256], M)
     let M ← wr M (o + 8) (le64Bytes (pos + 1))
     pure (.returned [.bv .w64 (w.input.get! pos).toNat], M)
@@ -1742,11 +1749,17 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   | "clever_io_clock_deadline", [.ptr o, .bv _ ms] => some do
     let (n, M) ← next o
     pure (.returned [.bv .w64 ((w.clock + n + ms * 1000000) % 2 ^ 64)], M)
-  | "clever_io_read", [.ptr o, .ptr x, .bv _ n] => some do
+  | "clever_io_read", [.ptr o, .ptr x, .bv _ n]
+  | "clever_io_read_some", [.ptr o, .ptr x, .bv _ n] => some do
     let st ← rd o 16
     let pos := le64 st 8
     if le64 st 0 != 0 then return (.returned [.bv .w64 0], M)
-    let bs := w.input.extract (min pos w.input.size) (min w.input.size (pos + n))
+    if n == 0 then return (.returned [.bv .w64 0], M)
+    let short := name == "clever_io_read_some"
+    let stop := if short then (w.inputEnds.find? (· > pos)).getD w.input.size else w.input.size
+    if w.inputOpen && n > 0 && (if short then pos ≥ stop else pos + n > stop) then
+      return (.trapped .unreachable, { M with ws := { M.ws with inputRequest := pos + n - stop } })
+    let bs := w.input.extract (min pos stop) (min stop (pos + n))
     let M ← wr M x bs
     let M ← wr M (o + 8) (le64Bytes (pos + bs.size))
     pure (.returned [.bv .w64 bs.size], M)
@@ -1783,6 +1796,25 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   -- the interpreter's output and input are not terminals (the model's `OutLog.term`, `InPos.raw`)
   | "clever_io_term", [.ptr _] => some (pure (.returned [.bv .w64 0], M))
   | "clever_io_raw", [.ptr _, .bv _ _] => some (pure (.returned [.bv .w64 fsFail], M))
+  -- The interpreter never executes host machine code. All handles are invalid.
+  | "clever_jit_free", .ptr j :: _ | "clever_jit_free_guarded", .ptr j :: _
+  | "clever_jit_call_guarded", .ptr j :: _ | "clever_jit_call_guarded_vm", .ptr j :: _
+  | "clever_jit_write_exec", .ptr j :: _ | "clever_jit_grow_guarded", .ptr j :: _
+  | "clever_jit_read_guarded", .ptr j :: _ | "clever_jit_write_guarded", .ptr j :: _
+  | "clever_jit_alloc", .ptr j :: _ | "clever_jit_alloc_guarded", .ptr j :: _
+  | "clever_jit_call4", .ptr j :: _ | "clever_jit_call_mem", .ptr j :: _
+  | "clever_jit_exec_addr", .ptr j :: _ => some do
+      let ops := le64 (← rd j 16) 8
+      let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+      let result : List Val := match name with
+        | "clever_jit_free" => [.bv .w64 fsFail]
+        | "clever_jit_free_guarded" => []
+        | "clever_jit_call_guarded" | "clever_jit_call_guarded_vm" => [.bv .w64 22]
+        | "clever_jit_write_exec" | "clever_jit_grow_guarded"
+        | "clever_jit_read_guarded" | "clever_jit_write_guarded" => [.bv .w1 0]
+        | _ => [.bv .w64 0]
+      pure (.returned result, M)
+
   | "ioCpuCount", [] => some (pure (.returned [.bv .w64 (max 1 w.cpus)], M))
   | "ioArgCount", [] => some (pure (.returned [.bv .w64 w.args.size], M))
   | "ioArgLen", [.bv _ i] => some (pure (.returned [.bv .w64 ((w.args[i]?).map (·.size) |>.getD 0)], M))

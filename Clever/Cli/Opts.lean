@@ -56,6 +56,8 @@ structure Opts where
   that is removed once `$CC` has run. `-g` keeps them too: its debug information names the C
   file. -/
   keepC : Bool := false
+  natir : Bool := false
+  keepNatir : Bool := false
   /-- `--link F` (with `--exe`): more C sources or objects for `$CC`, such as the host of a
   `--caps=host` capability. -/
   links : List String := []
@@ -94,6 +96,9 @@ structure Opts where
   profile : Option String := none
   /-- `--platform P` (with `--exe`): build the executable for another machine (`Cross`). -/
   platform : Option String := none
+  cleverlibc : Bool := false
+  llvm : Bool := false
+  keepLL : Bool := false
   /-- `--print-sandbox` (with `--exe`): print the capabilities the build can exercise and the
   kernel sandbox `--sandbox` derives from them, instead of building. -/
   printSandbox : Bool := false
@@ -131,6 +136,10 @@ where
     | "--clock" :: s :: rest, pos, o =>
       go rest pos { o with clock := (Driver.parseNat? s).getD o.clock }
     | "--exe" :: rest, pos, o => go rest pos { o with exe := true }
+    | "--backend" :: "natir" :: rest, pos, o
+    | "--backend=natir" :: rest, pos, o
+    | "--natir" :: rest, pos, o => go rest pos { o with natir := true }
+    | "--keep-natir" :: rest, pos, o => go rest pos { o with keepNatir := true }
     | "--keep-c" :: rest, pos, o => go rest pos { o with keepC := true }
     | "--split-units" :: rest, pos, o => go rest pos { o with splitUnits := true }
     | "--cache" :: rest, pos, o => go rest pos { o with cache := true }
@@ -139,6 +148,9 @@ where
     | "--dev" :: rest, pos, o => go rest pos { o with profile := some "dev" }
     | "--release" :: rest, pos, o => go rest pos { o with profile := some "release" }
     | "--asan" :: rest, pos, o => go rest pos { o with profile := some "asan" }
+    | "--llvm" :: rest, pos, o | "--backend" :: "llvm" :: rest, pos, o => go rest pos { o with llvm := true }
+    | "--keep-ll" :: rest, pos, o => go rest pos { o with keepLL := true }
+    | "--cleverlibc" :: rest, pos, o => go rest pos { o with cleverlibc := true }
     | "--platform" :: p :: rest, pos, o => go rest pos { o with platform := some p }
     | "--root" :: d :: rest, pos, o => go rest pos { o with root := some d }
     | "--net" :: f :: rest, pos, o => go rest pos { o with net := some f }

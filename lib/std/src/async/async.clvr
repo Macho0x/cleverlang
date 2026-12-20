@@ -61,6 +61,10 @@ suspend fun recvExactAsync(net: &mut Net, c: U64, buf: &mut Bytes): U64 {
 
 // Receive up to `buf.len` bytes from connection `c` with a deadline timeout in milliseconds.
 // Returns bytes received (0 on EOF), `netAgain` on timeout, or `fsFail` on error.
+// Between attempts the task makes one combined wait: readiness of `c` or the deadline,
+// whichever comes first (cleverlibc's kqueue/epoll reactor and timer heap), so an idle
+// timed reader is not woken until its deadline. A runtime that cannot combine the two
+// waits (the legacy C executor) sleeps until `poll`, at most 5 ms, instead.
 suspend fun recvWithTimeoutAsync(
   net: &mut Net,
   clock: &mut Clock,
@@ -76,9 +80,8 @@ suspend fun recvWithTimeoutAsync(
     if (dl == 0u64) { return netAgain }
     val now = clock.now()
     if (now >= dl) { return netAgain }
-    val remMs = (dl - now) / 1000000u64
-    val step = if (remMs > 5u64) { 5u64 } else if (remMs == 0u64) { 1u64 } else { remMs }
-    clock.sleepMs(step)
+    val poll = if (dl - now > 5000000u64) { now + 5000000u64 } else { dl }
+    clvWaitReadUntil(c -% 1u64, dl, poll)
   }
   netAgain
 }

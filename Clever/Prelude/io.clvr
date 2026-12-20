@@ -98,6 +98,9 @@ fun InPos.read(&mut this, buf: &mut Bytes): U64 {
   n
 }
 
+// A closed snapshot has its entire remaining prefix available immediately.
+fun InPos.readSome(&mut this, buf: &mut Bytes): U64 = this.read(buf)
+
 @world
 cap class In models InPos {
   // the next byte, or 256 at the end of the input
@@ -106,6 +109,8 @@ cap class In models InPos {
   // standard input as a stream: `buf` filled from it, as far as the input goes; how many
   // bytes (0 at the end)
   extern fun read(&mut this, buf: &mut Bytes): U64 = "clever_io_read"
+  // One available chunk. May return short before EOF. An empty buffer consumes nothing.
+  extern fun readSome(&mut this, buf: &mut Bytes): U64 = "clever_io_read_some"
   // `on` != 0: keys arrive one at a time, unechoed (a terminal's raw mode); 0: as before.
   // Restored at exit. fsFail when the input is not a terminal.
   extern fun raw(&mut this, on: U64): U64 = "clever_io_raw"
@@ -841,11 +846,98 @@ fun Args.env(&this, name: &Bytes): Bytes? {
 }
 // (as a String: `io.env("NAME")` of lib/std/io.clvr)
 
+// ---- JIT executable memory --------------------------------------------------------------
+
+// The world's JIT oracle: the `n`-th answer of stream `stream`, and byte `k` written to
+// borrowed memory by a call or read. VM context words have a separate answer stream.
+pure extern fun ioJitAnswer(stream: U64, n: U64): U64
+pure extern fun ioJitByte(stream: U64, n: U64, k: U64): U64
+pure extern fun ioJitWord(stream: U64, n: U64, k: U64): U64
+
+data JitAt(val stream: U64, val ops: U64)
+
+fun JitAt.answer(&mut this): U64 {
+  val r = ioJitAnswer(this.stream, this.ops)
+  this = JitAt(this.stream, this.ops +% 1)
+  r
+}
+fun JitAt.allocExec(&mut this, code: &Bytes): U64 = this.answer()
+fun JitAt.call4(&mut this, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 = this.answer()
+fun JitAt.callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 {
+  val r = ioJitAnswer(this.stream, this.ops)
+  for (k in 0u64 until mem.len) {
+    mem[k] = ioJitByte(this.stream, this.ops, k).truncU8()
+  }
+  this = JitAt(this.stream, this.ops +% 1)
+  r
+}
+fun JitAt.freeExec(&mut this, h: U64): U64 = this.answer()
+fun JitAt.execAddr(&mut this, h: U64): U64 = this.answer()
+fun JitAt.writeExec(&mut this, h: U64, bytes: &Bytes): Bool = this.answer() != 0
+fun JitAt.allocGuarded(&mut this, reserveBytes: U64, initialCommitBytes: U64): U64 = this.answer()
+fun JitAt.growGuarded(&mut this, base: U64, oldBytes: U64, newBytes: U64): Bool = this.answer() != 0
+fun JitAt.freeGuarded(&mut this, base: U64, reserveBytes: U64) { this.answer() }
+fun JitAt.writeGuarded(&mut this, base: U64, offset: U64, bytes: &Bytes): Bool = this.answer() != 0
+fun JitAt.readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Bool {
+  val n = this.ops
+  val ok = this.answer() != 0
+  if (ok) {
+    for (k in 0u64 until bytes.len) { bytes[k] = ioJitByte(this.stream, n, k).truncU8() }
+  }
+  ok
+}
+fun JitAt.callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 = this.answer()
+fun JitAt.callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 {
+  for (k in 0u64 until ctx.len) { ctx[k] = ioJitWord(this.stream, this.ops, k) }
+  this.callMem(h, stack, 0, 0)
+}
+
+// Executable JIT memory backed by an internal generational handle table (prevents UAF).
+@world
+cap class Jit models JitAt {
+  // Allocate page-aligned executable JIT memory (MAP_JIT RWX on macOS ARM64, RW->RX on Linux),
+  // copy `code`, flush icache, and return opaque handle `h > 0` (or 0 on failure).
+  extern fun allocExec(&mut this, code: &Bytes): U64 = "clever_jit_alloc"
+  // Validate handle `h` and invoke `((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t))ptr)(a0, a1, a2, a3)`.
+  // Returns 0 if `h` is invalid or freed.
+  extern fun call4(&mut this, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 = "clever_jit_call4"
+  // Validate handle `h` and invoke `((uint64_t(*)(uint8_t*,uint64_t,uint64_t,uint64_t))ptr)(mem.data, mem.len, a0, a1)`
+  // directly on `mem` with zero copies. Returns 0 if `h` is invalid or freed.
+  extern fun callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 = "clever_jit_call_mem"
+  // Unmap and invalidate handle `h` (0 on success, `fsFail` on invalid/already-freed handle).
+  extern fun freeExec(&mut this, h: U64): U64 = "clever_jit_free"
+
+  // Addresses are valid only while their owner keeps the mapping alive. Replacement
+  // is exclusive with calls and cannot exceed the original allocation's byte length.
+  extern fun execAddr(&mut this, h: U64): U64 = "clever_jit_exec_addr"
+  extern fun writeExec(&mut this, h: U64, bytes: &Bytes): Bool = "clever_jit_write_exec"
+  // Page-aligned sizes (64 KiB works on every target). The committed prefix is
+  // zero-initialized RW; the rest cannot be accessed. Allocation failure returns 0.
+  extern fun allocGuarded(&mut this, reserveBytes: U64, initialCommitBytes: U64): U64 = "clever_jit_alloc_guarded"
+  extern fun growGuarded(&mut this, base: U64, oldBytes: U64, newBytes: U64): Bool = "clever_jit_grow_guarded"
+  extern fun freeGuarded(&mut this, base: U64, reserveBytes: U64) = "clever_jit_free_guarded"
+  // Copy bytes.len bytes. Outside the committed prefix, fail without copying.
+  extern fun writeGuarded(&mut this, base: U64, offset: U64, bytes: &Bytes): Bool = "clever_jit_write_guarded"
+  extern fun readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Bool = "clever_jit_read_guarded"
+  // Direct LLVM + cleverlibc. Enter at execAddr(h) + byte offset, passing
+  // (ctxPtr, arg0, arg1). Normal return is unchanged; reserve results 4 for a
+  // memory fault, 2 for x86 integer division faults, 22 for invalid entry/setup.
+  extern fun callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 = "clever_jit_call_guarded"
+  // Zero-copy entry at handle h, passing (ctx.data, stack.data, stack.len).
+  extern fun callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 = "clever_jit_call_guarded_vm"
+
+  // Two independent JIT capabilities for concurrent users (attenuation: consumes this one).
+  fun split(this): (Jit, Jit) =
+    (Jit(2u64 *% this.stream +% 1u64, 0), Jit(2u64 *% this.stream +% 2u64, 0))
+}
+
 // ---- the root ---------------------------------------------------------------------------
 
-// what `main` receives
+// what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` via `main(io: Io, jit: Jit)`)
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
+
+
 
 // Decode a borrowed entry from Fs.scanReadNames. Only offsets escape the borrow.
 // Pass the byte count without flags as end. Darwin stores an aligned record length

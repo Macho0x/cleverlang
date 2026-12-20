@@ -1,4 +1,6 @@
+import Clever.Backend.NatIR
 import Clever
+import Clever.Cli.LLVM
 
 /-!
 # `clever` CLI
@@ -76,10 +78,14 @@ def usage : String :=
     c, wasm, wasm-c: [--no-zeroize-secrets]  keep the stack of secret computations (erased by default, SPEC-v1 §9.7)
     c: [--dit]  exports that handle Secret<..> data run with the ARMv8.4 DIT bit set
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
+  clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
+  clever c F --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--llvm [--keep-ll]] [--release] -o prog
+  clever c F --backend llvm [-o module.ll]          emit LLVM IR directly (--llvm is equivalent)
       [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
+  clever run --jit|--natir|--clang F [--calls FILE] [--jit-bench N] [-- ARGS]
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
       [--root DIR] [--net FILE] [-- ARGS...]       its file system, network oracle, arguments
       [--env NAME=VALUE ...]                       its environment (nothing else is visible)
@@ -381,7 +387,7 @@ the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `
 source is an intermediate file, removed after `$CC` runs, unless `keepC` (`--keep-c`) or `-g`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) (platform : Option String := none) (keepC : Bool := false) :
+    (noabort verify : Bool := false) (platform : Option String := none) (keepC cleverlibc release : Bool := false) :
     IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
@@ -391,14 +397,14 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
       | some pl =>
         if let some why := Cross.unsupported links then
           IO.eprintln s!"clever c --exe --platform {pl}: {why}"; return 2
-        try pure (some (← Cross.load pl (← Pkg.Build.cacheRoot)))
+        try pure (some (← (if cleverlibc then Cross.linuxBare else Cross.load) pl (← Pkg.Build.cacheRoot)))
         catch e => IO.eprintln s!"clever c --exe: {e}"; return 2
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
     -- `targetOs()` / `targetArch()` answer for the `--platform` machine (`Core.Platform`)
     let pf := (platform.bind Core.Platform.ofCross?).getD Core.Platform.host
-    match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort pf with
+    match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort pf cleverlibc with
     | .error e => reportError file e
     | .ok csrc =>
       let envCC := ((← IO.getEnv "CC").filter (· != "")).getD "cc"
@@ -410,7 +416,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
         IO.FS.writeFile cfile csrc
         -- `par for` and the task executor need the parallel runtime, beside the compiler's
         -- build tree
-        let rt ← if (csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1 then do
+        let rt ← if !cleverlibc && ((csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1) then do
             -- the runtime embedded in this compiler (`clever runtime`), written beside the C
             IO.FS.createDirAll rtDir
             for (n, t) in Cli.Runtime.files do
@@ -421,7 +427,8 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
           else pure []
         -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
         let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O3"]
-        let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
+        let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
+          (if cleverlibc then (if release && pf.os == "linux" then #["-Wl,-s"] else #[]) else #["-lpthread"])
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
           | none => ccArgs
@@ -483,9 +490,83 @@ def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
     let some text ← readSource cf | return 2
     emitWith file out (Driver.compileLeanWithCalls · name (text.splitOn "\n"))
 
+@[extern "clever_nat_run"]
+opaque runNatJit (ir : @& String) (args : @& Array String) (repeatCount rows : UInt32) : BaseIO UInt32
+
+/-- Direct native compilation. The only subprocess is the NatIR image writer. -/
+def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
+    (jit : Option (Array String × UInt32 × Bool) := none) : IO UInt32 :=
+  withSource file fun src => do
+    let host := Core.Platform.host
+    let arch := if host.arch == "aarch64" then "arm64" else host.arch
+    let target := o.platform.orElse (fun _ => o.target) |>.getD (host.os ++ "-" ++ arch)
+    unless ["darwin-arm64", "linux-arm64", "linux-x86_64"].contains target do
+      IO.eprintln s!"clever: unsupported NatIR target {target}"
+      return 2
+    let proven ← match ← provenOf file src o.useProofs o.verify with
+      | .ok p => pure p
+      | .error e => IO.eprintln e; return 1
+    let calls ← match o.calls with
+      | none => pure none
+      | some f => do
+        let some text ← readSource f | return 2
+        pure (some (text.splitOn "\n"))
+    let build := do
+      let core ← Driver.frontend src (platform := (Core.Platform.ofCross? target).getD host)
+      let m ← Driver.toFlow core .c o.optimizes proven opts
+      if o.requireNoabort then Driver.checkNoAbortBuild core m
+      Backend.NatIR.emit core m calls o.exe
+    match build with
+    | .error e => reportError file e
+    | .ok ir =>
+      if let some (args, count, allRows) := jit then
+        let rows := if allRows then ((calls.getD []).filter (!·.trimAscii.isEmpty)).length else 0
+        if allRows && (rows == 0 || rows >= 2^32) then
+          IO.eprintln "expected a nonempty call file with fewer than 2^32 rows"
+          return 2
+        let rc ← runNatJit ir args count rows.toUInt32
+        if rc == 256 then
+          IO.eprintln "clever: build the ARM64 JIT with sh tools/build-natir-jit.sh"
+          return 2
+        return rc
+      unless o.exe do return ← writeText o.out ir
+      let some out := o.out | IO.eprintln "clever c --exe: -o prog is required"; return 2
+      let compile (path : String) : IO UInt32 := do
+        IO.FS.writeFile path ir
+        -- A local paired checkout can run without modifying the user's PATH.
+        let bin ← IO.appDir
+        let sibling := bin / "../../../.." / "clever-nat-04/bin/clever-nat"
+        let cmd ← match ← IO.getEnv "CLEVER_NAT" with
+          | some path => pure path
+          | none => do
+            if ← sibling.pathExists then pure sibling.toString else pure "clever-nat"
+        let args := #["compile-ir", path, "-o", out, "--target", target, if o.optimizes then "-O2" else "-O0"]
+        try
+          let r ← IO.Process.output { cmd, args }
+          IO.eprint r.stderr
+          IO.print r.stdout
+          return r.exitCode
+        catch e =>
+          IO.eprintln s!"clever: cannot run {cmd} (set CLEVER_NAT): {e}"
+          return 2
+      if o.keepNatir then compile (out ++ ".natir")
+      else IO.FS.withTempDir fun d => compile (d / "program.natir").toString
+
 def mainCompiler (argv : List String) : IO UInt32 := do
   let (pos, o) := parseOpts argv
   let { out, target, calls, useProofs, .. } := o
+  if o.natir && o.llvm then
+    IO.eprintln "clever: choose one backend (--llvm or --natir)"
+    return 2
+  if o.keepNatir && !(o.natir && o.exe) then
+    IO.eprintln "clever: --keep-natir requires --natir --exe"
+    return 2
+  if o.natir && (pos.head? != some "c" || o.keepC || o.debug || o.splitUnits || o.cache ||
+      o.profile.any (· != "release") || o.cleverlibc || !o.links.isEmpty || o.host.caps ||
+      o.host.trapReturn || o.host.heapHost || o.host.freestanding || o.host.sandbox || o.host.dit ||
+      o.printSandbox || o.countChecks || o.checkStack || (o.target.isSome && o.platform.isSome)) then
+    IO.eprintln "use clever c FILE --natir [--exe -o OUT] with one target and no C runtime, linking, debug or cache options"
+    return 2
   let countChecks := o.countChecks
   let optOff := o.optOff
   if let some p := optOff.find? (!Flow.Optimize.phases.contains ·) then
@@ -525,16 +606,31 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.host.freestanding && o.exe then
     IO.eprintln "clever c: --freestanding cannot be combined with --exe"
     return 2
+  if o.keepLL && !(o.llvm && o.exe) then
+    IO.eprintln "clever: --keep-ll requires --llvm --exe"
+    return 2
+  if o.llvm && (pos.head? != some "c" || o.keepC || o.checkStack || countChecks ||
+      o.checkElisions || o.host.freestanding || o.host.trapReturn || o.host.heapHost ||
+      o.host.dit || o.printSandbox || o.debug || !o.links.isEmpty ||
+      o.splitUnits || o.cache || o.profile.any (· != "release") || (o.exe && !o.cleverlibc) ||
+      o.platform.any (fun pl => pl != "darwin-arm64" && !Cross.platforms.contains pl)) then
+    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-ll] -o prog"
+    return 2
   if o.keepC && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
     return 2
-  if o.keepC && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+  if o.cleverlibc && (pos.head? != some "c" || !o.exe || o.platform.isNone ||
+      !o.links.isEmpty || o.splitUnits || o.cache || o.host.trapReturn || o.host.heapHost ||
+      o.host.dit || o.profile.any (· != "release")) then
+    IO.eprintln "use clever c FILE --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-c] without host runtime options or links"
+    return 2
+  if o.keepC && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
     IO.eprintln "clever c --exe: --keep-c is not an option of the incremental build (--split-units, --cache, --dev, --release, --asan), whose C units stay in its cache; CLEVER_BUILD_DUMP=DIR writes them to DIR"
     return 2
   if o.host.freestanding && countChecks then
     IO.eprintln "clever c: --freestanding cannot be combined with --count-checks"
     return 2
-  if o.platform.isSome && !(pos.head? == some "c" && o.exe) then
+  if o.platform.isSome && !(pos.head? == some "c" && (o.exe || o.llvm || o.natir)) then
     IO.eprintln "clever: --platform is an option of `clever c F --exe` (and `clever build`): it builds an executable for another machine"
     return 2
   if o.platform.isSome && o.debug then
@@ -546,7 +642,10 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.printSandbox then
     let some file := (pos.drop 1).head? | IO.eprintln usage; return 2
     let src ← Driver.loadSource file
-    match (do let core ← Driver.frontend src o.host.caps; pure (core, ← Driver.toFlow core .c o.optimizes)) with
+    match (do
+      let core ← Driver.frontend src o.host.caps
+      Driver.exeMainCheck core true
+      pure (core, ← Driver.toFlow core .c o.optimizes)) with
     | .error e => IO.eprintln (Driver.formatError file e); return 1
     | .ok (core, m) => IO.print (Backend.Sandbox.describe (Backend.Sandbox.capsOf m) core.netPolicy); return 0
   let debugCFile := match out with
@@ -581,12 +680,24 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | "run" :: file :: fnName :: args =>
     cmdRun file fnName args target optimize useProofs opts engine o.stats
   | ["c", file] =>
-    if o.checkStack then cmdCheckStack file
-    else if o.exe && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+    if o.natir then cmdNatIR file o opts
+    else if o.llvm then withSource file fun src => do
+      let platform := (o.platform.bind Core.Platform.ofCross?).getD { Core.Platform.host with os := "linux" }
+      let proven ← match ← provenOf file src useProofs o.verify with
+        | .ok p => pure p
+        | .error e => IO.eprintln e; return 1
+      match Cli.LLVM.compile src o opts platform proven with
+      | .error e => reportError file e
+      | .ok ir =>
+        if !o.exe then return ← writeText out ir
+        let some path := out | IO.eprintln "clever LLVM: -o prog is required"; return 2
+        Cli.LLVM.build ir path platform o.keepLL (o.profile == some "release")
+    else if o.checkStack then cmdCheckStack file
+    else if o.exe && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
         o.platform
-    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC
+    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC o.cleverlibc (o.profile == some "release")
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1
@@ -669,7 +780,54 @@ def mainCompiler (argv : List String) : IO UInt32 := do
               IO.eprintln ("  " ++ l)
             return 2
 
+/-- Explicit native execution modes leave the interpreter's run syntax intact. -/
+def runNative (mode file : String) (rest : List String) : IO UInt32 := do
+  let flags := rest.takeWhile (· != "--")
+  let args := (rest.drop (flags.length + 1)).toArray
+  let mut calls := none
+  let mut count := 0
+  let mut allRows := false
+  let mut fs := flags
+  while !fs.isEmpty do
+    match fs with
+    | "--calls" :: path :: tail =>
+      if mode == "--clang" then
+        IO.eprintln "use --calls with --jit or --natir"
+        return 2
+      calls := some path
+      fs := tail
+    | "--jit-all" :: tail =>
+      allRows := true
+      fs := tail
+    | "--jit-bench" :: n :: tail =>
+      count := n.toNat?.getD 0
+      unless mode == "--jit" && count > 0 && count < 2^32 do
+        IO.eprintln "--jit-bench needs --jit and a positive UInt32 count"
+        return 2
+      fs := tail
+    | _ =>
+      IO.eprintln "expected [--calls FILE] [--jit-bench N] [-- ARGS]"
+      return 2
+  Driver.loadMemoOn.set true
+  if allRows && (mode != "--jit" || calls.isNone || !args.isEmpty || count != 0) then
+    IO.eprintln "use --jit-all with --jit --calls FILE and no program arguments or repeats"
+    return 2
+  let o : Opts := { exe := true, natir := true, calls }
+  let opts := o.flow (← o.tvMode)
+  if mode == "--jit" then
+    return ← cmdNatIR file o opts (some (#[file] ++ (if allRows then #["0"] else args), count.toUInt32, allRows))
+  IO.FS.withTempDir fun d => do
+    let cmd := (d / "program").toString
+    let rc ← if mode == "--natir" then cmdNatIR file { o with out := some cmd } opts
+             else cmdExe file (some cmd) true none opts {} []
+    if rc != 0 then return rc
+    let child ← IO.Process.spawn { cmd, args }
+    child.wait
+
 def main (argv0 : List String) : IO UInt32 := do
+  if let "run" :: mode :: file :: rest := argv0 then
+    if ["--jit", "--natir", "--clang"].contains mode then
+      return ← runNative mode file rest
   if argv0 == ["--version"] || argv0 == ["version"] || argv0 == ["-V"] then
     IO.println (← Toolchain.versionLine)
     return 0

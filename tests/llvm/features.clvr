@@ -1,0 +1,60 @@
+@musttail
+fun even(n: U64): Bool decreases (n) =
+  if (n == 0) true else odd(n - 1)
+
+@musttail
+fun odd(n: U64): Bool decreases (n) =
+  if (n == 0) false else even(n - 1)
+
+export fun checked(x: I64, y: I64): I64 = x + y
+export fun pick(c: Secret<Bool>, a: Secret<U64>, b: U64): U64 =
+  declassify(select(c, a, b))
+export fun divrem(x: U128, y: U128): (U128, U128) = (x / y, x % y)
+export fun times(x: F32, y: F32): F32 = x * y
+
+export fun limbs(x: U64): Bool {
+  val (a,b,c,d,k) = add256c(x,x,x,x,1,0,0,0)
+  val (l,m,n,o,p,q,r,s) = mul256(x,x,x,x,x,x,x,x)
+  (a | b | c | d) == 0 && k == 1 && l == 1 && (m | n | o) == 0 &&
+    p == x - 1 && (q & r & s) == x
+}
+
+fun masks(): Bool {
+  var src: Array<U8, 16> = [0; 16]
+  var dst: Array<U8, 16> = [0; 16]
+  for (i in 0u64 until 16) { src[i] = (i + 1).truncU8() }
+  val v = Vec<U8, 16>.loadLe(src, 0)
+  for (m in 0u64 until 65536) {
+    val (packed, count) = compressLanes(v, m)
+    packed.storeLe(dst, 0)
+    var j = 0u64
+    for (i in 0u64 until 16) {
+      if ((m & (1u64 << i)) != 0) {
+        if (src[i] != dst[j]) { return false }
+        j = j + 1
+      }
+    }
+    if (count != j) { return false }
+    for (i in j until 16) {
+      if (dst[i] != 0) { return false }
+    }
+  }
+  true
+}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val n = args.bytes(0).len
+  if (n != 3 || !even(1000003 - n) || odd(1000003 - n)) { return 1u8 }
+  if (pick(n == 3, 7, 9) != 7 || pick(n != 3, 7, 9) != 9) { return 2u8 }
+  if (!limbs(0u64 -% (n - 2))) { return 3u8 }
+  val (q, r) = divrem(0xffffffffffffffffffffffffffffffffu128, n.toU128())
+  if (q != 0x55555555555555555555555555555555u128 || r != 0) { return 4u8 }
+  var state: Array<U64, 25> = [0; 25]
+  keccakP1600(state)
+  if (state[0] != 0xf1258f7940e1dde7u64) { return 5u8 }
+  if (!masks()) { return 6u8 }
+  if (times(1.5f32, 2.0f32) != 3.0f32 || checked(-30, 42) != 12) { return 7u8 }
+  out.println(b"PASS tails, select, limbs, divrem, Keccak, 65536 masks, F32, I64")
+  0u8
+}

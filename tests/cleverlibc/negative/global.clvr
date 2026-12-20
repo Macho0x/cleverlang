@@ -1,0 +1,2 @@
+@sys_global Atomic<U64> 64 sysabi_user
+fun main(io: Io) {}

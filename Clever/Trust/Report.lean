@@ -923,7 +923,8 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
       let assumptions := ["POSIX ABI and syscall results", "valid model and buffer borrows for the duration of each call"] ++
         (if ops.any (·.startsWith "clever_fs_") then ["pinned directory descriptors and kernel no-follow semantics"] else []) ++
         (if ops.any (·.startsWith "clever_net_") then ["socket descriptor ownership and readiness notifications"] else []) ++
-        (if ops.any (·.startsWith "clever_io_random") then ["OS entropy unless CLEVER_SEED is set"] else [])
+        (if ops.any (·.startsWith "clever_io_random") then ["OS entropy unless CLEVER_SEED is set"] else []) ++
+        (if ops.any (·.startsWith "clever_jit_") then ["dynamic executable code generation (JIT) and handle-table isolation"] else [])
       rs := add { sec := "assumed", label := "platform I/O",
                   text := ", ".intercalate assumptions, items := assumptions.map .str } rs
   -- assumed

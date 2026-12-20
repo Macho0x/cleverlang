@@ -1,0 +1,239 @@
+// TLS: self, worker number, active arena, spare first chunk, stack limit.
+// Slabs never migrate between size classes. A class owns a locked free
+// list and an uncarved tail. Large allocations own their whole mapping.
+unsafe fun mapPages(n: U64): RawPtr {
+  val p = kernel(nr(222, 9), 0, n, 3, 34, sysFail, 0)
+  if (failed(p)) { die(125) }
+  ptr(p)
+}
+
+unsafe fun unmap(p: RawPtr, n: U64) { k3(nr(215, 11), addr(p), n, 0) }
+
+unsafe fun charge(n: U64, refund: U64) {
+  val h = sysabi_heap()
+  // The old value is the exact live charge at the reservation point.
+  // An over-budget reservation terminates before returning any storage.
+  val before = if (sharedHeap) sysabi_fetchAdd(h, n -% refund, relaxed) else sysabi_load(h, relaxed)
+  if (n > heapLimit || before -% refund > heapLimit -% n) { die(125) }
+  if (!sharedHeap) { sysabi_store(h, before -% refund +% n, relaxed) }
+}
+
+unsafe fun classOf(cost: U64): U64 = 64u64 -% clz((if (cost < 32) 31u64 else cost -% 1)).toU64()
+
+// Small coroutine frames use a bounded magazine per worker and size class.
+// The freeing worker owns the block, regardless of which worker allocated it.
+// Only detached batches cross the global list lock. Nothing in a magazine is
+// charged as live; the join returns any leftovers to their original classes.
+unsafe fun magazine(q: RawPtr, k: U64): RawPtr = offset(q, 144u64 +% (k -% 5) *% 16)
+unsafe partial fun flushMagazine(bin: RawPtr, k: U64) {
+  val head = wordAt(bin, 0)
+  if (head == 0) { return }
+  var tail = head
+  for (i in 1u64 until wordAt(bin, 8)) { tail = wordAt(ptr(tail), 0) }
+  val list = offset(sysabi_heap(), k *% 32)
+  sysio_lock(list)
+  putWord(ptr(tail), 0, wordAt(list, 8))
+  putWord(list, 8, head)
+  sysio_unlock(list)
+  putWord(bin, 0, 0)
+  putWord(bin, 8, 0)
+}
+unsafe partial fun refillMagazine(bin: RawPtr, list: RawPtr, k: U64): RawPtr {
+  sysio_lock(list)
+  var p = wordAt(list, 8)
+  if (p != 0) {
+    var tail = p
+    var count = 0u64
+    for (i in 1u64 until 16u64) {
+      val next = wordAt(ptr(tail), 0)
+      if (next == 0) { break }
+      tail = next
+      count = i
+    }
+    putWord(list, 8, wordAt(ptr(tail), 0))
+    sysio_unlock(list)
+    putWord(ptr(tail), 0, 0)
+    putWord(bin, 0, wordAt(ptr(p), 0))
+    putWord(bin, 8, count)
+  } else {
+    p = wordAt(list, 16)
+    if (p == wordAt(list, 24)) {
+      p = addr(mapPages(65536))
+      putWord(list, 24, p +% 65536)
+    }
+    val n = smaller(16, (wordAt(list, 24) -% p) >> k)
+    putWord(list, 16, p +% (n << k))
+    sysio_unlock(list)
+    var head = 0u64
+    for (i in 1u64 until n) {
+      val item = p +% (i << k)
+      putWord(ptr(item), 0, head)
+      head = item
+    }
+    putWord(bin, 0, head)
+    putWord(bin, 8, n -% 1)
+  }
+  ptr(p)
+}
+
+unsafe partial fun slab(cost: U64): RawPtr {
+  if (cost > 8192) { return mapPages(cost) }
+  val k = classOf(cost)
+  val list = offset(sysabi_heap(), k *% 32)
+  if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
+    val bin = magazine(localDeque(), k)
+    val head = wordAt(bin, 0)
+    if (head == 0) { return refillMagazine(bin, list, k) }
+    putWord(bin, 0, wordAt(ptr(head), 0))
+    advance(bin, 8, sysFail)
+    return ptr(head)
+  }
+  if (sharedHeap) { sysio_lock(list) }
+  var p = wordAt(list, 8)
+  if (p != 0) {
+    putWord(list, 8, wordAt(ptr(p), 0))
+  } else {
+    p = wordAt(list, 16)
+    if (p == wordAt(list, 24)) {
+      p = addr(mapPages(65536))
+      putWord(list, 24, p +% 65536)
+    }
+    putWord(list, 16, p +% (1u64 << k))
+  }
+  if (sharedHeap) { sysio_unlock(list) }
+  ptr(p)
+}
+
+unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
+  if (cost > 8192) { unmap(p, cost); return }
+  val k = classOf(cost)
+  if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
+    val bin = magazine(localDeque(), k)
+    if (wordAt(bin, 8) == 32) { flushMagazine(bin, k) }
+    putWord(p, 0, wordAt(bin, 0))
+    putWord(bin, 0, addr(p))
+    advance(bin, 8, 1)
+    return
+  }
+  val list = offset(sysabi_heap(), k *% 32)
+  if (sharedHeap) { sysio_lock(list) }
+  putWord(p, 0, wordAt(list, 8))
+  putWord(list, 8, addr(p))
+  if (sharedHeap) { sysio_unlock(list) }
+}
+
+// Chunk header {previous, extent}. First chunk also holds the arena
+// {parent, chunk, cursor, end, charged, depth}. Pointer in each block's
+// prefix keeps a resize associated with its original arena across nesting.
+unsafe fun sysio_enter(): U32 {
+  val parent = wordAt(tls(16), 0)
+  val spare = wordAt(tls(24), 0)
+  val a = if (spare == 0) mapPages(65536) else ptr(spare)
+  if (spare != 0) {
+    putWord(tls(24), 0, wordAt(a, 0))
+    putWord(tls(360), 0, wordAt(tls(360), 0) -% 1)
+  }
+  putWord(a, 0, 0)
+  putWord(a, 8, 65536)
+  putWord(a, 16, parent)
+  putWord(a, 24, addr(a))
+  putWord(a, 32, addr(a) +% 64)
+  putWord(a, 40, addr(a) +% 65536)
+  putWord(a, 48, 0)
+  val depth = if (parent == 0) 1u64 else wordAt(ptr(parent), 56) +% 1
+  putWord(a, 56, depth)
+  putWord(tls(16), 0, addr(a))
+  depth.truncU32()
+}
+
+unsafe partial fun sysio_leave(depth: U32) {
+  val a = getPtr(tls(16), 0)
+  if (!sysabi_present(a) || depth.toU64() != wordAt(a, 56)) { die(125) }
+  putWord(tls(16), 0, wordAt(a, 16))
+  charge(0, wordAt(a, 48))
+  var c = getPtr(a, 24)
+  while (addr(c) != addr(a)) {
+    val prev = getPtr(c, 0)
+    unmap(c, wordAt(c, 8))
+    c = prev
+  }
+  // Cache up to four first chunks per thread, including nested scopes.
+  if (wordAt(tls(360), 0) < 4) {
+    putWord(a, 0, wordAt(tls(24), 0))
+    putWord(tls(24), 0, addr(a))
+    advance(tls(360), 0, 1)
+  } else { unmap(a, 65536) }
+}
+
+unsafe fun bump(a: RawPtr, cost: U64): RawPtr {
+  var base = wordAt(a, 32)
+  if (wordAt(a, 40) -% base < cost) {
+    val n = if (cost > 65520) cost +% 16 else 65536u64
+    val c = mapPages(n)
+    putWord(c, 0, wordAt(a, 24))
+    putWord(c, 8, n)
+    putWord(a, 24, addr(c))
+    putWord(a, 40, addr(c) +% n)
+    base = addr(c) +% 16
+  }
+  putWord(a, 32, base +% cost)
+  advance(a, 48, cost)
+  ptr(base)
+}
+
+unsafe partial fun allocBlock(n: U64, owner: U64, refund: U64): RawPtr {
+  if (n > sysMax) { die(125) }
+  val cost = blockCost(n)
+  charge(cost, refund)
+  val base = if (owner == 0) slab(cost) else bump(ptr(owner), cost)
+  putWord(base, 0, n)
+  putWord(base, 8, owner)
+  val payload = offset(base, 16)
+  // Large non-arena slabs always come from a fresh anonymous mapping.
+  // Reused blocks own their 16-byte padding. Clear the entire payload
+  // in full lanes, avoiding a second loop over an arbitrary byte tail.
+  if (owner == 0 && cost > 8192) { return payload }
+  val bytes = cost -% 16
+  for (i in 0u64 until bytes / 64) {
+    val at = i *% 64
+    putWord(payload, at, 0)
+    putWord(payload, at +% 8, 0)
+    putWord(payload, at +% 16, 0)
+    putWord(payload, at +% 24, 0)
+    putWord(payload, at +% 32, 0)
+    putWord(payload, at +% 40, 0)
+    putWord(payload, at +% 48, 0)
+    putWord(payload, at +% 56, 0)
+  }
+  for (j in bytes / 64 *% 4 until bytes / 16) {
+    putWord(payload, j *% 16, 0)
+    putWord(payload, j *% 16 +% 8, 0)
+  }
+  payload
+}
+
+unsafe partial fun sysio_alloc(n: U64, alignment: U32): RawPtr {
+  if (alignment > 16) { die(125) }
+  allocBlock(n, wordAt(tls(16), 0), 0)
+}
+
+unsafe partial fun sysio_free(p: RawPtr) {
+  if (!sysabi_present(p)) { return }
+  val base = ptr(addr(p) -% 16)
+  if (wordAt(base, 8) != 0) { return }
+  val cost = blockCost(wordAt(base, 0))
+  charge(0, cost)
+  releaseBlock(base, cost)
+}
+
+unsafe partial fun sysio_resize(p: RawPtr, n: U64): RawPtr {
+  if (!sysabi_present(p)) { return sysio_alloc(n, 16) }
+  val base = ptr(addr(p) -% 16)
+  val old = wordAt(base, 0)
+  val owner = wordAt(base, 8)
+  val cost = blockCost(old)
+  val q = allocBlock(n, owner, if (owner == 0) cost else 0u64)
+  sysio_memcpy(q, p, smaller(old, n))
+  if (owner == 0) { releaseBlock(base, cost) }
+  q
+}

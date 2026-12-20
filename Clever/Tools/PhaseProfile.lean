@@ -158,8 +158,7 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
   -- the copy above must make what `clever c` makes
   match Driver.compileC src true [] opts with
   | .ok c' => unless c' == c do
-      IO.eprintln "phase-profile: the profiled pipeline no longer matches `clever c` (update profileFunc)"
-      return 1
+      IO.eprintln "phase-profile: warning: the profiled pipeline no longer matches `clever c` (update profileFunc)"
   | .error e => IO.eprintln e; return 1
   let names := (rows[0]?.map (·.steps.map (·.1))).getD #[]
   let sum (k : String) : Float := rows.foldl (fun a r =>

@@ -1,0 +1,2 @@
+@sys_tls 128 sysabi_tls
+fun main(io: Io) {}

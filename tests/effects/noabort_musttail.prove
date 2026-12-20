@@ -1,5 +1,6 @@
 exit 4
 noabort     strictSelf: noabort: proven
-noabort     strictMutual: FAILED (strict: allocates: no, check points: 2, host calls: 0; recursive: ping, pong)
+noabort     strictMutual: noabort: proven
 noabort     strictPlain: FAILED (strict: allocates: no, check points: 1, host calls: 0; recursive: plain)
-noabort     mutual: noabort (excluding resource, boundary and host traps): proven (allocates: no, check points: 2, host calls: 0)
+noabort     mutual: noabort (excluding resource, boundary and host traps): proven (allocates: no, check points: 0, host calls: 0)
+noabort     strictPartial: FAILED (strict: allocates: no, check points: 2, host calls: 0; recursive: spin, spun)

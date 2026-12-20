@@ -1,0 +1,27 @@
+// Cumulative allocations exceed the heap budget many times. Check the
+// zeroed contents after each reuse, and the outer value after each pop.
+fun nested(i: U64): U64 = arena {
+  var a = Bytes.zeros(192)
+  a[17] = i.truncU8()
+  val x = arena {
+    var b = Bytes.zeros(320)
+    b[32] = (i >> 8).truncU8()
+    b[32].toU64() + b[33].toU64()
+  }
+  a[17].toU64() + x
+}
+
+fun main(io: Io): U8 {
+  var sum = 0u64
+  var want = 0u64
+  for (i in 0u64 until 200000u64) {
+    var b = Bytes.zeros(1024u64 + (i & 63u64))
+    if (b[33] != 0u8 || b[1023] != 0u8) { return 11u8 }
+    b[33] = i.truncU8()
+    b[1023] = 7u8
+    sum = sum + nested(i) + b[33].toU64() + b[1023].toU64()
+    want = want + (i & 255u64) * 2u64 + ((i >> 8) & 255u64) + 7u64
+  }
+  io.out.printU64(sum)
+  if (sum == want) 0u8 else 12u8
+}

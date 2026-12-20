@@ -1,0 +1,86 @@
+// P0-3 proof, FD-ABA regression: a socket handle closed, its descriptor reused
+// by a new socket, must fail cleanly everywhere and never reach the new socket.
+// Before generational handles the stale send landed on the new socket and the
+// stale async waiter parked on its readiness forever.
+suspend fun staleWaiter(net: Net, stale: U64, done: &Atomic<U64>) {
+  var n = net
+  // Without generations this parks on the reused descriptor's read
+  // readiness (the live socket, which never gets data): a hang.
+  clvWaitRead(stale -% 1u64)
+  var buf = Bytes.zeros(8u64)
+  if (n.recv(stale, buf) == fsFail) { val _ = done.fetchAdd(1u64) }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net0, args) = io
+  var net = net0
+  var fails = 0u64
+  val l = net.listen(0u64)
+  val port = net.port(l)
+  if (l == 0u64 || port == 0u64) { out.print("listen failed\n"); return 1u8 }
+  val a = net.connect(b"127.0.0.1", port)
+  val sa = net.accept(l)
+  if (a == 0u64 || sa == 0u64) { out.print("connect failed\n"); return 1u8 }
+  if (net.close(a) != 0u64) { out.print("close a failed\n"); fails = fails + 1u64 }
+  val b = net.connect(b"127.0.0.1", port)
+  val sb = net.accept(l)
+  val fdA = (a & 0x3fffffu64) -% 1u64
+  val fdB = (b & 0x3fffffu64) -% 1u64
+  if (fdA != fdB) { out.print("FAIL descriptor was not reused: no ABA to test\n"); return 1u8 }
+  if (a == b) { out.print("FAIL the new socket got the closed one's handle\n"); fails = fails + 1u64 }
+  var buf = Bytes.zeros(16u64)
+  // every operation on the stale handle fails, none touches b
+  if (net.send(a, b"poison") != fsFail) { out.print("FAIL stale send\n"); fails = fails + 1u64 }
+  if (net.recv(a, buf) != fsFail) { out.print("FAIL stale recv\n"); fails = fails + 1u64 }
+  if (net.recvTimeout(a, buf, 1u64) != fsFail) { out.print("FAIL stale recvTimeout\n"); fails = fails + 1u64 }
+  if (net.setNonBlock(a) != fsFail) { out.print("FAIL stale setNonBlock\n"); fails = fails + 1u64 }
+  if (net.setNoDelay(a, 1u64) != fsFail) { out.print("FAIL stale setNoDelay\n"); fails = fails + 1u64 }
+  if (net.send2(a, b"x", b"y") != fsFail) { out.print("FAIL stale send2\n"); fails = fails + 1u64 }
+  if (net.peerAddr(a, buf) != fsFail) { out.print("FAIL stale peerAddr\n"); fails = fails + 1u64 }
+  val p = net.poller()
+  if (net.watch(p, a, 1u64) != fsFail) { out.print("FAIL stale watch\n"); fails = fails + 1u64 }
+  if (net.shutdown(a) != fsFail) { out.print("FAIL stale shutdown\n"); fails = fails + 1u64 }
+  if (net.close(a) != fsFail) { out.print("FAIL stale close\n"); fails = fails + 1u64 }
+  // a stale async waiter wakes at once (and its retry fails) instead of
+  // waiting on b's readiness
+  val done = Atomic<U64>(0u64)
+  scope {
+    val (n1, rest) = net.split()
+    net = rest
+    spawn { staleWaiter(n1, a, done) }
+  }
+  if (done.load() != 1u64) { out.print("FAIL stale async waiter\n"); fails = fails + 1u64 }
+  // b is untouched: nothing arrived from the stale sends, it is open and works
+  if (net.recvTimeout(sb, buf, 20u64) != netAgain) { out.print("FAIL b got stale bytes\n"); fails = fails + 1u64 }
+  if (net.send(b, b"hello") != 5u64) { out.print("FAIL b send\n"); fails = fails + 1u64 }
+  val got = net.recvTimeout(sb, buf, 1000u64)
+  if (got != 5u64 || buf[0u64] != 0x68u8) { out.print("FAIL b recv\n"); fails = fails + 1u64 }
+  // the user poller reports the full (generational) handle it watched
+  if (net.watch(p, b, 1u64) != 0u64) { out.print("FAIL watch b\n"); fails = fails + 1u64 }
+  if (net.send(sb, b"ping") != 4u64) { out.print("FAIL sb send\n"); fails = fails + 1u64 }
+  var evs = Bytes.zeros(64u64)
+  val k = net.wait(p, evs, 1000u64)
+  var h = 0u64
+  var j = 0u64
+  while (j < 8u64) { h = h | (evs[j].toU64() << (8u64 * j)); j = j + 1u64 }
+  if (k != 1u64 || h != b) { out.print("FAIL poller handle\n"); fails = fails + 1u64 }
+  // socket pairs: compact handles work, and go stale the same way
+  val pr = net.pair()
+  val x = pr >> 32u64
+  val y = pr & 0xffffffffu64
+  if (net.send(x, b"pp") != 2u64 || net.recvTimeout(y, buf, 1000u64) != 2u64) { out.print("FAIL pair\n"); fails = fails + 1u64 }
+  if (net.close(x) != 0u64) { out.print("FAIL pair close\n"); fails = fails + 1u64 }
+  val c = net.connect(b"127.0.0.1", port)
+  val sc = net.accept(l)
+  if (((c & 0x3fffffu64) -% 1u64) == ((x & 0x3fffffu64) -% 1u64)) {
+    if (net.send(x, b"z") != fsFail || net.close(x) != fsFail) { out.print("FAIL stale pair handle\n"); fails = fails + 1u64 }
+  }
+  if (net.send(c, b"ok") != 2u64) { out.print("FAIL c send\n"); fails = fails + 1u64 }
+  if (net.close(b) != 0u64 || net.close(c) != 0u64 || net.close(sa) != 0u64 || net.close(sb) != 0u64 ||
+      net.close(sc) != 0u64 || net.close(y) != 0u64 || net.close(p) != 0u64 || net.close(l) != 0u64) {
+    out.print("FAIL close\n"); fails = fails + 1u64
+  }
+  if (fails != 0u64) { out.print("FD_ABA_FAIL\n"); return 1u8 }
+  out.print("FD_ABA_OK\n")
+  0u8
+}

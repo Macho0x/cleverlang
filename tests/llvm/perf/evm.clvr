@@ -1,0 +1,11 @@
+import std.io.*
+import evm.*
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val src = fs.readFile(b"book") ?: return 2u8
+  var words = Buf<U64>.zeros(4)
+  clever_evm_keccak256(src, words)
+  for (i in 0u64 until 4) { out.printU64(words[i]) }
+  0u8
+}

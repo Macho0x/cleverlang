@@ -1,0 +1,181 @@
+const eofBit: U64 = 0x4000000000000000
+unsafe fun scanFd(fs: RawPtr, h: U64): U64 {
+  val fd = (h & 0xffffffff) -% 1
+  if (kindOf(fd) != 6 || wordAt(slot(fd), 16) != h >> 32 || wordAt(slot(fd), 8) != wordAt(fs, 0)) { return sysFail }
+  fd
+}
+
+unsafe partial fun scanChild(fs: RawPtr, h: U64, p: RawPtr, n: U64, file: Bool, fused: Bool): U64 {
+  advance(fs, 16, 1)
+  val name = tls(4096)
+  if (!file && n == 1 && byteAt(p, 0) == 46) { putWord(name, 0, 46) }
+  else if (!pathCopy(p, n, true, name)) { return sysFail }
+  val base = if (h == 0) viewFd(fs) else scanFd(fs, h)
+  if (failed(base)) { return sysFail }
+  val fd = openAt(base, name, if (file) noFollow() | 2048 else dirFlags())
+  if (failed(fd)) {
+    if (fd == 0xffffffffffffffe8 || fd == 0xffffffffffffffe9) { return sysAgain }
+    if (file && fd == missing) { return sysFail -% 2 }
+    if (file && fd == 0xffffffffffffffd8) { return sysFail -% 3 }
+    return sysFail
+  }
+  if (file) {
+    if (!statFd(fd)) { closeFd(fd); return sysFail }
+    val kind = statKind()
+    if (kind != 1) {
+      closeFd(fd)
+      // Only a fused read reports directories like unfollowable links.
+      return if (fused && kind == 2) sysFail -% 3 else sysFail
+    }
+  }
+  val code = track(fd, if (file) 1u64 else 6u64, wordAt(fs, 0))
+  if (code == 0) { return sysAgain }
+  if (file) code else code | (wordAt(slot(fd), 16) << 32)
+}
+unsafe partial fun clever_fs_scan_open(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = scanChild(fs, h, p, n, false, false)
+unsafe partial fun clever_fs_scan_open_file(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = scanChild(fs, h, p, n, true, false)
+unsafe partial fun clever_fs_scan_read_file(fs: RawPtr, h: U64, p: RawPtr, n: U64, buf: RawPtr, room: U64): U64 {
+  val file = scanChild(fs, h, p, n, true, true)
+  if (file > sysMax) { return file }
+  val r = clever_fs_read(fs, file, buf, room)
+  clever_fs_close(fs, file)
+  r
+}
+unsafe fun clever_fs_scan_close(fs: RawPtr, h: U64): U64 {
+  advance(fs, 16, 1)
+  dropFd(scanFd(fs, h), 6)
+}
+
+// getdents64 entries have a 19-byte prefix and at least one NUL. A full
+// record grows by at most 23 bytes, so a half-sized refill always fits.
+unsafe partial fun scanBatch(fs: RawPtr, h: U64, buf: RawPtr, room: U64, full: Bool, detail: Bool, eof: Bool): U64 {
+  advance(fs, 16, 1)
+  val fd = scanFd(fs, h)
+  if (room < 4096 || failed(fd)) { return sysFail }
+  val scratch = tls(65536)
+  val cap = smaller(65536, if (full) room / 2 else room)
+  while (true) {
+    var got = interrupted
+    while (got == interrupted) { got = k3(nr(61, 217), fd, addr(scratch), cap) }
+    if (got > cap) { return sysFail }
+    if (got == 0) { return if (eof) eofBit else 0u64 }
+    var at = 0u64
+    var used = 0u64
+    while (at < got) {
+      val entry = offset(scratch, at)
+      if (got -% at < 24) { return sysFail }
+      val stride = get16(entry, linux_dirent64_reclen)
+      if (stride < 24 || stride > got -% at) { return sysFail }
+      at = at +% stride
+      val name = offset(entry, linux_dirent64_name)
+      val maxLen = stride -% linux_dirent64_name
+      var n = 0u64
+      while (n < maxLen && byteAt(name, n) != 0) { n = n +% 1 }
+      if (n == 0 || n == maxLen) { return sysFail }
+      if (!(byteAt(name, 0) == 46 && (n == 1 || (n == 2 && byteAt(name, 1) == 46)))) {
+        val t = byteAt(entry, linux_dirent64_type)
+        var kind = fileKind(t)
+        val st = tls(1024)
+        var size = 0u64
+        if (full || detail || t == 0) {
+          if (statAt(fd, name, 256) != 0) { return sysFail }
+          kind = statKind()
+          if ((full && kind != 2) || (kind == 1 && detail)) { size = wordAt(st, statx_bytes) }
+        }
+        val dst = offset(buf, used)
+        val header = if (full) 43u64 else 11u64
+        if (n +% header > room -% used) { return sysFail }
+        putByte(dst, 0, kind)
+        putByte(dst, 1, n)
+        putByte(dst, 2, n >> 8)
+        if (full) {
+          put32(dst, 3, get32(st, 16))
+          put32(dst, 7, (get32(st, 136) << 20) | get32(st, 140))
+          putWord(dst, 11, wordAt(st, 48) *% 512)
+          putWord(dst, 19, size)
+          putWord(dst, 27, wordAt(st, 32))
+          putWord(dst, 35, if (detail) statTime() else 0u64)
+        } else { putWord(dst, 3, size) }
+        sysio_memcpy(offset(dst, header), name, n)
+        used = used +% header +% n
+      }
+    }
+    if (used != 0) { return used }
+  }
+  sysFail
+}
+unsafe partial fun clever_fs_scan_read(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = scanBatch(fs, h, p, n, true, true, false)
+unsafe partial fun clever_fs_scan_read_full(fs: RawPtr, h: U64, p: RawPtr, n: U64, detail: U64): U64 = scanBatch(fs, h, p, n, true, detail != 0, true)
+unsafe partial fun clever_fs_scan_read_slim(fs: RawPtr, h: U64, p: RawPtr, n: U64, detail: U64): U64 = scanBatch(fs, h, p, n, false, detail != 0, true)
+unsafe partial fun clever_fs_scan_read_names(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = scanBatch(fs, h, p, n, false, false, true)
+
+// The indexed API is sorted, unlike streaming scans. Keep the last key in
+// TLS for sequential callers. The directory inode and nanosecond change
+// time invalidate the cursor after mutation, even by a different process.
+unsafe fun nextName(fd: U64, last: RawPtr, len: U64, best: RawPtr): U64 {
+  val raw = tls(65536)
+  var found = 0u64
+  for (batch in 0u64 until sysMax) {
+    val n = k3(nr(61, 217), fd, addr(raw), 65536)
+    if (n == 0 || n > 65536) { return if (n == 0) found else 0u64 }
+    var at = 0u64
+    for (j in 0u64 until n / 24) {
+      if (at == n) { break }
+      if (n -% at < 24) { return 0 }
+      val p = offset(raw, at)
+      val stride = get16(p, linux_dirent64_reclen)
+      if (stride < 24 || stride > n -% at) { return 0 }
+      val name = offset(p, linux_dirent64_name)
+      var l = 0u64
+      for (k in 0u64 until stride -% linux_dirent64_name) {
+        if (byteAt(name, k) == 0) { break }
+        l = l +% 1
+      }
+      if (l == 0 || l > 255 || l == stride -% linux_dirent64_name) { return 0 }
+      val dot = byteAt(name, 0) == 46 && (l == 1 || (l == 2 && byteAt(name, 1) == 46))
+      if (!dot && (len == 0 || sysio_memcmp(name, last, smaller(l, len) +% 1) > 0i32) &&
+          (found == 0 || sysio_memcmp(name, best, smaller(l, found) +% 1) < 0i32)) {
+        sysio_memcpy(best, name, l +% 1)
+        found = l
+      }
+      at = at +% stride
+    }
+  }
+  0
+}
+
+unsafe partial fun clever_fs_entry(fs: RawPtr, p: RawPtr, n: U64, k: U64, dst: RawPtr, room: U64): U64 {
+  advance(fs, 16, 1)
+  val fd = openDir(fs, p, n)
+  if (failed(fd)) { return sysFail }
+  if (!statFd(fd)) { closeFd(fd); return sysFail }
+  val cache = tls(25344)
+  val prev = tls(25600)
+  val best = tls(25856)
+  val st = tls(1024)
+  var l = 0u64
+  var start = 0u64
+  if (k != 0 && k == wordAt(cache, 0) && wordAt(cache, 8) == wordAt(st, 32) &&
+      wordAt(cache, 16) == wordAt(st, 136) && wordAt(cache, 24) == wordAt(st, 96) &&
+      wordAt(cache, 32) == get32(st, 104)) {
+    start = k
+    l = wordAt(cache, 40)
+  }
+  putWord(cache, 0, 0)
+  for (i in start until k +% 1) {
+    if (i != start && k3(nr(62, 8), fd, 0, 0) != 0) { closeFd(fd); return sysFail }
+    l = nextName(fd, prev, l, best)
+    if (l == 0) { closeFd(fd); return sysFail }
+    sysio_memcpy(prev, best, l +% 1)
+  }
+  closeFd(fd)
+  if (l == 0) { return sysFail }
+  putWord(cache, 0, k +% 1)
+  putWord(cache, 8, wordAt(st, 32))
+  putWord(cache, 16, wordAt(st, 136))
+  putWord(cache, 24, wordAt(st, 96))
+  putWord(cache, 32, get32(st, 104))
+  putWord(cache, 40, l)
+  sysio_memcpy(dst, prev, smaller(l, room))
+  l
+}

@@ -239,7 +239,7 @@ def oneArmTemp (both : Bool) : Case :=
 and copies with a wrong argument or a wrong return value. -/
 def inlined (arg : Operand) (k : Nat) (acc : Bool) : Case :=
   let callee : Func := Func.mk "h" [0] [b64] [loc 0 b64, loc 1 b64]
-    [.bin 1 .add .w64 (lv 0) (i64 1), .ret [lv 1]] none false none [] [] true false false false false
+    [.bin 1 .add .w64 (lv 0) (i64 1), .ret [lv 1]] none false none [] [] true false false false false false
   let m : Module := { funcs := [callee] }
   let fls := [loc 0 b64, loc 1 b64 true]
   let ls := [loc 0 b64, loc 1 b64 true, loc 100 b64, loc 101 b64]
@@ -452,7 +452,7 @@ def oobRegionLoad : Case :=
 that `base + l.id` is disjoint from caller locals, letting the callee clobber caller local `0`. -/
 def inlinedBaseCollision : Case :=
   let callee : Func := Func.mk "h" [0] [b64] [loc 0 b64 true]
-    [.mov 0 (i64 99), .ret [lv 0]] none false none [] [] true false false false false
+    [.mov 0 (i64 99), .ret [lv 0]] none false none [] [] true false false false false false
   let m : Module := { funcs := [callee] }
   let ls := [loc 0 b64 true, loc 1 b64 true]
   { name := "inlining replay local base collision", accept := false
@@ -466,7 +466,7 @@ to `f'.locals` and overwrite caller param `0 : bv8` in `tyMap`, making `0 < 2` f
 def inlinedUnusedLocalCollision : Case :=
   let b8 : VTy := .bv .w8
   let callee : Func := Func.mk "h_dead" [2] [b64] [loc 0 b1, loc 2 b64]
-    [.ret [lv 2]] none false none [] [] true false false false false
+    [.ret [lv 2]] none false none [] [] true false false false false false
   let m : Module := { funcs := [callee] }
   let ls := [loc 0 b8, loc 1 b64, loc 3 b1]
   { name := "inlining replay unused local type shadow", accept := false
@@ -558,7 +558,7 @@ def main : IO Unit := do
     check (ow.get? name == some bits) s!"written (optimizer): {name}: {ow.get? name}, expected {bits}"
   -- verdict must check `e.locals == f.locals` for inlining validation
   let callee : Func := Func.mk "h" [0] [b64] [loc 0 b64, loc 1 b64]
-    [.bin 1 .add .w64 (lv 0) (i64 1), .ret [lv 1]] none false none [] [] true false false false false
+    [.bin 1 .add .w64 (lv 0) (i64 1), .ret [lv 1]] none false none [] [] true false false false false false
   let mInl : Module := { funcs := [callee] }
   let f0 := fn [0] [b64] [loc 0 b64, loc 1 b64] [.call .direct [1] "h" [lv 0], .ret [lv 1]]
   let fInlBody : List Inst := [.mov 100 (lv 0),

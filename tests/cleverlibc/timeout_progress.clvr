@@ -1,0 +1,26 @@
+// With one participant a blocking recvTimeout would prevent the sender
+// from being polled until after the receive timed out.
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val pair = net.pair()
+  if (pair == 0) { return 61u8 }
+  val a = pair >> 32
+  val b = pair & 0xffffffff
+  val (reader, writer) = net.split()
+  val ok = Atomic<U64>(0u64)
+  scope {
+    spawn {
+      var buf = Bytes.zeros(4)
+      if (reader.recvTimeout(a, buf, 500) == 4 && buf == b"wake") { ok.fetchAdd(1u64) }
+      reader.close(a)
+    }
+    spawn {
+      clock.sleepMs(10)
+      if (writer.send(b, b"wake") == 4) { ok.fetchAdd(1u64) }
+      writer.close(b)
+    }
+  }
+  if (ok.load() != 2) { return 62u8 }
+  out.println(b"timeout progress ok")
+  0u8
+}

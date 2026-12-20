@@ -1,0 +1,11 @@
+// The winner initializes, then publishes with onceDone. Every loser waits
+// for the release before using the initialized data.
+unsafe partial fun onceBegin(p: RawPtr): Bool {
+  if (sysabi_cas32(p, 0, 1, acquire)) { return true }
+  while (sysabi_load32(p, acquire) != 2) { park(p, 1) }
+  false
+}
+unsafe fun onceDone(p: RawPtr) {
+  sysabi_store32(p, 2, release)
+  wake(p, 2147483647)
+}

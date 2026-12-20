@@ -1,0 +1,89 @@
+// Only the compiler's embedded Linux unit can declare storage or enter the kernel.
+// Atomic<T> slots use the Linux LP64 word ABI. Offsets are bytes.
+@sys_global Atomic<U64> 64 sysabi_process
+@sys_global Atomic<U64> 128 sysabi_terminal
+@sys_global Atomic<U64> 512 sysabi_heap
+@sys_global Atomic<U64> 768 sysabi_pool
+@sys_global Atomic<U32> 8 sysabi_once
+@sys_global Atomic<U64> 65536 sysabi_handles
+@sys_global Atomic<U64> 65536 sysabi_jit
+@sys_global Atomic<U64> 65536 sysabi_guarded
+@sys_tls 262144 sysabi_tls
+@entry("_start") sysio_boot
+
+extern fun sysabi_addr(p: RawPtr): U64
+extern fun sysabi_ptr(x: U64): RawPtr
+extern fun sysabi_install(p: RawPtr)
+extern fun sysabi_main(): U64
+extern fun sysabi_invoke(fn: U64, ctx: U64, lo: U64, hi: U64)
+extern fun sysabi_raw(nr: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): I64
+extern fun sysabi_clone(nr: U64, flags: U64, sp: U64, tls: U64): I64
+extern fun sysabi_load(p: RawPtr, order: U64): U64
+extern fun sysabi_load32(p: RawPtr, order: U64): U32
+extern fun sysabi_store(p: RawPtr, v: U64, order: U64)
+extern fun sysabi_store32(p: RawPtr, v: U32, order: U64)
+extern fun sysabi_xchg(p: RawPtr, v: U64, order: U64): U64
+extern fun sysabi_xchg32(p: RawPtr, v: U32, order: U64): U32
+extern fun sysabi_cas(p: RawPtr, old: U64, v: U64, order: U64): Bool
+extern fun sysabi_cas32(p: RawPtr, old: U32, v: U32, order: U64): Bool
+extern fun sysabi_fetchAdd(p: RawPtr, v: U64, order: U64): U64
+extern fun sysabi_fetchAdd32(p: RawPtr, v: U32, order: U64): U32
+const relaxed: U64 = 0
+const acquire: U64 = 2
+const release: U64 = 3
+const acqRel: U64 = 4
+const seqCst: U64 = 5
+
+// @repr(C) layout.field linux_arm64 linux_x86_64
+@repr(C) epoll_event size 16 12
+@repr(C) epoll_event data 8 4
+@repr(C) statx size 256 256
+@repr(C) statx mode 28 28
+@repr(C) statx bytes 40 40
+@repr(C) statx mtime 112 112
+@repr(C) linux_dirent64 reclen 16 16
+@repr(C) linux_dirent64 type 18 18
+@repr(C) linux_dirent64 name 19 19
+@repr(C) timespec size 16 16
+@repr(C) timespec nsec 8 8
+@repr(C) sockaddr_in size 16 16
+@repr(C) sockaddr_in port 2 2
+@repr(C) sockaddr_in addr 4 4
+@repr(C) clone_args size 88 88
+@repr(C) clone_args flags 0 0
+@repr(C) clone_args stack 40 40
+@repr(C) clone_args stackSize 48 48
+@repr(C) clone_args tls 56 56
+@repr(C) open_how size 24 24
+@repr(C) open_how resolve 16 16
+
+fun nr(arm: U64, x86: U64): U64 = if (targetArch() == "aarch64") arm else x86
+unsafe fun k3(id: U64, a: U64, b: U64, c: U64): U64 = kernel(id, a, b, c, 0, 0, 0)
+unsafe fun addr(p: RawPtr): U64 = sysabi_addr(p)
+unsafe fun ptr(x: U64): RawPtr = sysabi_ptr(x)
+unsafe fun tls(i: U64): RawPtr = offset(sysabi_tls(), i)
+unsafe fun getPtr(p: RawPtr, i: U64): RawPtr = ptr(wordAt(p, i))
+unsafe fun putByte(p: RawPtr, i: U64, x: U64) {
+  val perm = Perm()
+  store<U8>(p, i, x.truncU8(), perm)
+}
+unsafe fun put32(p: RawPtr, i: U64, x: U64) {
+  val perm = Perm()
+  store<U32>(p, i, x.truncU32(), perm)
+}
+unsafe fun get32(p: RawPtr, i: U64): U64 {
+  val perm = Perm()
+  load<U32>(p, i, perm).toU64()
+}
+unsafe fun get16(p: RawPtr, i: U64): U64 {
+  val perm = Perm()
+  load<U16>(p, i, perm).toU64()
+}
+unsafe fun die(code: U64) { k3(nr(94, 231), code, 0, 0) }
+unsafe fun sysabi_present(p: RawPtr): Bool = addr(p) != 0
+unsafe fun failed(x: U64): Bool = x >= 0xfffffffffffff001u64
+extern fun sysabi_dispatch(cb: U64, fn: U64, frame: RawPtr, state: RawPtr): U64
+extern fun sysabi_jit_call4(fn: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64
+extern fun sysabi_jit_call_mem(fn: U64, mem: RawPtr, len: U64, a0: U64, a1: U64): U64
+extern fun sysabi_clear_cache(p: RawPtr, n: U64)
+

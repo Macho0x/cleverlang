@@ -1,0 +1,7 @@
+// a tail call needs one calling convention on both sides
+@musttail
+@preserve_none
+fun f(n: U64): U64 decreases (n) = if (n == 0u64) { 0u64 } else { g(n - 1u64) }
+@musttail
+fun g(n: U64): U64 decreases (n) = if (n == 0u64) { 1u64 } else { f(n - 1u64) }
+export fun h(n: U64): U64 = f(n)

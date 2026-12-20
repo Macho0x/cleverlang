@@ -1,0 +1,15 @@
+import std.io.*
+import json.*
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val src = fs.readFile(b"gsoc") ?: return 2u8
+  var idx = Buf<U32>.zeros(clever_json_idx_size(src.len))
+  var stack = Buf<U64>.zeros(clever_json_stack_size())
+  if (clever_json_validate(src, idx, stack) != 0) { return 3u8 }
+  var dst = Bytes.zeros(clever_json_minify_size(src.len))
+  val n = clever_json_minify(src, dst)
+  if (clever_json_is_error(n)) { return 4u8 }
+  out.write(dst.sub(0,n))
+  0u8
+}
