@@ -11,6 +11,12 @@ extern int *__error(void);
 #define errno (*__error())
 #define EINTR 4
 #define STDIN_FILENO 0
+#elif defined(__linux__)
+extern long read(int, void *, size_t);
+extern int *__errno_location(void);
+#define errno (*__errno_location())
+#define EINTR 4
+#define STDIN_FILENO 0
 #endif
 
 lean_obj_res clever_driver_read(uint32_t capacity) {
