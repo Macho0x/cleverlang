@@ -1039,38 +1039,52 @@ theorem unT_spec {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {k : Nat} {fw tw
     rw [hs2] at h
     have hun : UnOk E st.store.nodes (Node.un k fw tw a) := hav
     split at h
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 1 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav h4
+    · next hpin =>
+      have hlo : val E st.store.nodes a = ra.lo := by
+        have hEq : ra.lo = ra.hi := by
+          simp only [Bool.and_eq_true, beq_iff_eq] at hpin; exact hpin.1
+        have := hra; unfold Rng.Mem at this; omega
+      ok_step h as i st3 h3
       rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
       simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
       rw [hst]
-      exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat] using hra⟩
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      have htm := trunc_mem tw hsr
-      have htr := trunc_mem tw hra
-      obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 2 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
-        hav h4
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]
-      exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat, FlowSem.truncNat] using htr⟩
-    · next hk1 hk2 =>
-      ok_step h as t' st3 h3
-      have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
-      obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un k fw tw a) hinv
-        (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun h3
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]
-      exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, full_mem hlt⟩
+      obtain ⟨i1, i2, i3, i4, i5, i6, -⟩ := mkImm_spec hinv h3
+      rw [hlo]
+      rcases k with _ | _ | _ | k <;> simp only at i4 ⊢ <;>
+        exact ⟨⟨i1, i2, i3, i4, i5, i6⟩, Rng.mem_exact_iff.mpr rfl⟩
+    · split at h
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 1 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]
+        exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat] using hra⟩
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        have htm := trunc_mem tw hsr
+        have htr := trunc_mem tw hra
+        obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 2 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
+          hav h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]
+        exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat, FlowSem.truncNat] using htr⟩
+      · next hk1 hk2 =>
+        ok_step h as t' st3 h3
+        have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
+        obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un k fw tw a) hinv
+          (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun h3
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]
+        exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, full_mem hlt⟩
 
 /-! ## Types of the run's values -/
 
@@ -2469,9 +2483,9 @@ theorem binT_ip {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {op : BinOp} {w :
 theorem unT_ip {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {k : Nat} {fw tw : W}
     {a t : Nat} {r : Rng} (hinv : Inv E st.store)
     (ha : a < st.store.nodes.size) (hav : val E st.store.nodes a < fw.modulus)
+    (hz : k = 1 → fw.bits ≤ tw.bits)
     (h : Ok (unT s k fw tw a) cfg st (t, r) st') :
-    Grown E st st' ∧ t < st'.store.nodes.size ∧
-      val E st'.store.nodes t = FlowSem.unNat k fw tw (val E st.store.nodes a) := by
+    Grown E st st' ∧ t < st'.store.nodes.size ∧ val E st'.store.nodes t < tw.modulus := by
   unfold unT at h
   ok_step h as oa st1 h1
   obtain ⟨hs1, hoa⟩ := immOf_spec hinv ha h1
@@ -2484,40 +2498,60 @@ theorem unT_ip {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {k : Nat} {fw tw :
     simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
     rw [hst]
     obtain ⟨g, l, e⟩ := mkImm_grown hinv h2
-    rw [hn]
-    rcases k with _ | _ | _ | k <;> simp only at e ⊢ <;> exact ⟨g, l, e⟩
+    refine ⟨g, l, ?_⟩
+    rw [e]
+    by_cases hk : k = 1
+    · subst hk; simp only; rw [← hn]; exact Nat.lt_of_lt_of_le hav (modulus_le (hz rfl))
+    · have := unNat_lt k fw tw n hk
+      rcases k with _ | _ | _ | k <;> simpa [FlowSem.unNat, FlowSem.truncNat, truncNat] using this
   · ok_step h as ra st2 h2
     rw [RO.rangeOf s a cfg st ra st2 h2] at h
     have hun : UnOk E st.store.nodes (Node.un k fw tw a) := hav
     split at h
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 1 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav (by simp) h4
+    · next hpin =>
+      ok_step h as i st3 h3
       rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
       simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]; exact ⟨g, g.inv.lt m3, m4⟩
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      have htm := trunc_mem tw hsr
-      obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 2 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
-        hav (by simp) h4
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]; exact ⟨g, g.inv.lt m3, m4⟩
-    · next hk1 hk2 =>
-      ok_step h as t' st3 h3
-      have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
-      obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un k fw tw a) hinv
-        (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun (by simp) h3
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]; exact ⟨g, g.inv.lt m3, m4⟩
+      rw [hst]
+      obtain ⟨g, l, e⟩ := mkImm_grown hinv h3
+      refine ⟨g, l, ?_⟩
+      rw [e]
+      by_cases hk : k = 1
+      · subst hk
+        simp only [Bool.and_eq_true, bne_self_eq_false, Bool.false_or, decide_eq_true_eq] at hpin
+        exact hpin.2
+      · have := unNat_lt k fw tw ra.lo hk
+        rcases k with _ | _ | _ | k <;> simpa [FlowSem.unNat, FlowSem.truncNat, truncNat] using this
+    · split at h
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 1 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav (by simp) h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]; exact ⟨g, g.inv.lt m3, by
+          rw [m4]; exact Nat.lt_of_lt_of_le hav (modulus_le (hz rfl))⟩
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        have htm := trunc_mem tw hsr
+        obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 2 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
+          hav (by simp) h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]; exact ⟨g, g.inv.lt m3, by rw [m4]; exact unNat_lt 2 fw tw _ (by decide)⟩
+      · next hk1 hk2 =>
+        ok_step h as t' st3 h3
+        have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
+        obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un k fw tw a) hinv
+          (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun (by simp) h3
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]; exact ⟨g, g.inv.lt m3, by rw [m4]; exact hlt⟩
 
 /-- The types of a side without a run: each local it binds holds a term whose value is of the
 local's type. (On a path the run takes this follows from `SideRel` and `TyEnv`.) -/
@@ -2652,12 +2686,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t, r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (by simp) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact unNat_lt 0 w w _ (by decide)
+    rw [htd]; exact v2
   | zext d f t a =>
     obtain ⟨hta, htd, hle⟩ := hit
     simp only at h
@@ -2665,12 +2699,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t', r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (fun _ => hle) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact Nat.lt_of_lt_of_le v1 (modulus_le hle)
+    rw [htd]; exact v2
   | trunc d f t a =>
     obtain ⟨hta, htd⟩ := hit
     simp only at h
@@ -2678,12 +2712,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t', r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (by simp) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact unNat_lt 2 f t _ (by decide)
+    rw [htd]; exact v2
   | sext d f t a =>
     obtain ⟨hta, htd⟩ := hit
     simp only at h
@@ -2691,12 +2725,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t', r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (by simp) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact unNat_lt 3 f t _ (by decide)
+    rw [htd]; exact v2
   | mov d a =>
     obtain ⟨ty, hta, htd⟩ := hit
     simp only at h

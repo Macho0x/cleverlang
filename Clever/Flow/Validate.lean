@@ -415,6 +415,13 @@ def unT (s : Side) (k : Nat) (fw tw : W) (a : Nat) : M (Nat × Rng) := do
       | _ => Interp.sextNat fw tw n
     return (← mkImm v, Rng.exact v)
   let ra ← rangeOf s a
+  if ra.lo == ra.hi && (k != 1 || ra.lo < tw.modulus) then
+    let v := match k with
+      | 0 => Interp.notNat tw ra.lo
+      | 1 => ra.lo
+      | 2 => truncNat tw ra.lo
+      | _ => Interp.sextNat fw tw ra.lo
+    return (← mkImm v, Rng.exact v)
   match k with
   | 1 => return (← mk (.un 1 fw tw a) (← srngOf a), ra)
   | 2 =>
