@@ -1,24 +1,105 @@
 // TLS: self, worker number, active arena, spare first chunk, stack limit.
 // Slabs never migrate between size classes. A class owns a locked free
-// list and an uncarved tail. Large allocations own their whole mapping.
+// list and an uncarved tail. Large allocations in 16 KiB..16 MiB are mapped
+// at their power-of-2 class size and cached under a bounded global pool;
+// larger allocations own their exact mapping and are unmapped on free.
+const largeMinK: U64 = 14u64
+const largeMaxK: U64 = 24u64
+const largeMaxBytes: U64 = 16777216u64
+const largeCacheCap: U64 = 67108864u64
+
+unsafe fun largeLock(): RawPtr = offset(sysabi_heap(), 512)
+unsafe fun largeBytes(): RawPtr = offset(sysabi_heap(), 520)
+unsafe fun largeSlot(k: U64): RawPtr = offset(sysabi_heap(), 544u64 +% (k -% largeMinK) *% 16)
+fun largeClassCap(k: U64): U64 =
+  if (k <= 18) 32u64 else if (k <= 20) 12u64 else if (k <= 22) 4u64 else 1u64
+
+unsafe partial fun flushLargeCache() {
+  if (sysabi_load(largeBytes(), relaxed) == 0) { return }
+  val lock = largeLock()
+  for (k in largeMinK until largeMaxK +% 1) {
+    val slot = largeSlot(k)
+    if (sharedHeap) { sysio_lock(lock) }
+    var p = wordAt(slot, 0)
+    val count = wordAt(slot, 8)
+    putWord(slot, 0, 0)
+    putWord(slot, 8, 0)
+    if (count != 0) {
+      val bytes = count << k
+      val cur = wordAt(largeBytes(), 0)
+      putWord(largeBytes(), 0, if (bytes >= cur) 0u64 else cur -% bytes)
+    }
+    if (sharedHeap) { sysio_unlock(lock) }
+    val size = 1u64 << k
+    while (p != 0) {
+      val next = wordAt(ptr(p), 0)
+      unmap(ptr(p), size)
+      p = next
+    }
+  }
+}
+
 unsafe fun mapPages(n: U64): RawPtr {
   val p = kernel(nr(222, 9), 0, n, 3, 34, sysFail, 0)
   if (failed(p)) { die(125) }
   ptr(p)
 }
 
+unsafe partial fun mapLarge(n: U64): RawPtr {
+  var p = kernel(nr(222, 9), 0, n, 3, 34, sysFail, 0)
+  if (failed(p)) {
+    flushLargeCache()
+    p = kernel(nr(222, 9), 0, n, 3, 34, sysFail, 0)
+    if (failed(p)) { die(125) }
+  }
+  ptr(p)
+}
+
 unsafe fun unmap(p: RawPtr, n: U64) { k3(nr(215, 11), addr(p), n, 0) }
 
-unsafe fun charge(n: U64, refund: U64) {
+unsafe partial fun charge(n: U64, refund: U64) {
   val h = sysabi_heap()
   // The old value is the exact live charge at the reservation point.
-  // An over-budget reservation terminates before returning any storage.
+  // Cached freed blocks are never charged here, so flush before OOM exit.
   val before = if (sharedHeap) sysabi_fetchAdd(h, n -% refund, relaxed) else sysabi_load(h, relaxed)
-  if (n > heapLimit || before -% refund > heapLimit -% n) { die(125) }
+  if (n > heapLimit || before -% refund > heapLimit -% n) { flushLargeCache(); die(125) }
   if (!sharedHeap) { sysabi_store(h, before -% refund +% n, relaxed) }
 }
 
 unsafe fun classOf(cost: U64): U64 = 64u64 -% clz((if (cost < 32) 31u64 else cost -% 1)).toU64()
+
+unsafe partial fun takeLarge(k: U64): RawPtr {
+  val slot = largeSlot(k)
+  val lock = largeLock()
+  if (sharedHeap) { sysio_lock(lock) }
+  val p = wordAt(slot, 0)
+  if (p != 0) {
+    putWord(slot, 0, wordAt(ptr(p), 0))
+    putWord(slot, 8, wordAt(slot, 8) -% 1)
+    putWord(largeBytes(), 0, wordAt(largeBytes(), 0) -% (1u64 << k))
+  }
+  if (sharedHeap) { sysio_unlock(lock) }
+  ptr(p)
+}
+
+unsafe partial fun putLarge(p: RawPtr, k: U64) {
+  val size = 1u64 << k
+  val slot = largeSlot(k)
+  val lock = largeLock()
+  var cached = false
+  if (sharedHeap) { sysio_lock(lock) }
+  val count = wordAt(slot, 8)
+  val total = wordAt(largeBytes(), 0)
+  if (count < largeClassCap(k) && total <= largeCacheCap && size <= largeCacheCap -% total) {
+    putWord(p, 0, wordAt(slot, 0))
+    putWord(slot, 0, addr(p))
+    putWord(slot, 8, count +% 1)
+    putWord(largeBytes(), 0, total +% size)
+    cached = true
+  }
+  if (sharedHeap) { sysio_unlock(lock) }
+  if (!cached) { unmap(p, size) }
+}
 
 // Small coroutine frames use a bounded magazine per worker and size class.
 // The freeing worker owns the block, regardless of which worker allocated it.
@@ -77,7 +158,7 @@ unsafe partial fun refillMagazine(bin: RawPtr, list: RawPtr, k: U64): RawPtr {
 }
 
 unsafe partial fun slab(cost: U64): RawPtr {
-  if (cost > 8192) { return mapPages(cost) }
+  if (cost > 8192) { return mapLarge(cost) }
   val k = classOf(cost)
   val list = offset(sysabi_heap(), k *% 32)
   if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
@@ -105,7 +186,11 @@ unsafe partial fun slab(cost: U64): RawPtr {
 }
 
 unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
-  if (cost > 8192) { unmap(p, cost); return }
+  if (cost > 8192) {
+    if (cost <= largeMaxBytes) { putLarge(p, classOf(cost)) }
+    else { unmap(p, cost) }
+    return
+  }
   val k = classOf(cost)
   if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
     val bin = magazine(localDeque(), k)
@@ -181,19 +266,7 @@ unsafe fun bump(a: RawPtr, cost: U64): RawPtr {
   ptr(base)
 }
 
-unsafe partial fun allocBlock(n: U64, owner: U64, refund: U64): RawPtr {
-  if (n > sysMax) { die(125) }
-  val cost = blockCost(n)
-  charge(cost, refund)
-  val base = if (owner == 0) slab(cost) else bump(ptr(owner), cost)
-  putWord(base, 0, n)
-  putWord(base, 8, owner)
-  val payload = offset(base, 16)
-  // Large non-arena slabs always come from a fresh anonymous mapping.
-  // Reused blocks own their 16-byte padding. Clear the entire payload
-  // in full lanes, avoiding a second loop over an arbitrary byte tail.
-  if (owner == 0 && cost > 8192) { return payload }
-  val bytes = cost -% 16
+unsafe fun zeroAligned(payload: RawPtr, bytes: U64) {
   for (i in 0u64 until bytes / 64) {
     val at = i *% 64
     putWord(payload, at, 0)
@@ -209,12 +282,75 @@ unsafe partial fun allocBlock(n: U64, owner: U64, refund: U64): RawPtr {
     putWord(payload, j *% 16, 0)
     putWord(payload, j *% 16 +% 8, 0)
   }
+}
+
+unsafe partial fun zeroRange(p: RawPtr, n: U64) {
+  var at = 0u64
+  while (at < n && ((addr(p) +% at) & 7u64) != 0u64) {
+    putByte(p, at, 0)
+    at = at +% 1
+  }
+  while (at +% 64u64 <= n) {
+    putWord(p, at, 0)
+    putWord(p, at +% 8, 0)
+    putWord(p, at +% 16, 0)
+    putWord(p, at +% 24, 0)
+    putWord(p, at +% 32, 0)
+    putWord(p, at +% 40, 0)
+    putWord(p, at +% 48, 0)
+    putWord(p, at +% 56, 0)
+    at = at +% 64
+  }
+  while (at +% 8u64 <= n) {
+    putWord(p, at, 0)
+    at = at +% 8
+  }
+  while (at < n) {
+    putByte(p, at, 0)
+    at = at +% 1
+  }
+}
+
+unsafe partial fun allocBlock(n: U64, owner: U64, refund: U64, copyLen: U64, zeroAll: Bool): RawPtr {
+  if (n > sysMax) { die(125) }
+  val cost = blockCost(n)
+  charge(cost, refund)
+  var base = ptr(0)
+  var fresh = false
+  if (owner != 0) {
+    base = bump(ptr(owner), cost)
+  } else if (cost <= 8192) {
+    base = slab(cost)
+  } else if (cost <= largeMaxBytes) {
+    val k = classOf(cost)
+    base = takeLarge(k)
+    if (!sysabi_present(base)) {
+      base = mapLarge(1u64 << k)
+      fresh = true
+    }
+  } else {
+    base = mapLarge(cost)
+    fresh = true
+  }
+  putWord(base, 0, n)
+  putWord(base, 8, owner)
+  val payload = offset(base, 16)
+  // Fresh anonymous mappings are already zeroed by the kernel.
+  // Reused blocks own their 16-byte padding; on resize skip [0..copyLen)
+  // because sysio_memcpy overwrites it immediately after return.
+  if (!fresh) {
+    if (zeroAll) {
+      zeroAligned(payload, cost -% 16)
+    } else if (n > copyLen) {
+      zeroRange(offset(payload, copyLen), n -% copyLen)
+    }
+  }
   payload
 }
 
 unsafe partial fun sysio_alloc(n: U64, alignment: U32): RawPtr {
   if (alignment > 16) { die(125) }
-  allocBlock(n, wordAt(tls(16), 0), 0)
+  allocBlock(n, wordAt(tls(16), 0), 0, 0, true)
 }
 
 unsafe partial fun sysio_free(p: RawPtr) {
@@ -228,12 +364,25 @@ unsafe partial fun sysio_free(p: RawPtr) {
 
 unsafe partial fun sysio_resize(p: RawPtr, n: U64): RawPtr {
   if (!sysabi_present(p)) { return sysio_alloc(n, 16) }
+  if (n > sysMax) { die(125) }
   val base = ptr(addr(p) -% 16)
   val old = wordAt(base, 0)
   val owner = wordAt(base, 8)
   val cost = blockCost(old)
-  val q = allocBlock(n, owner, if (owner == 0) cost else 0u64)
-  sysio_memcpy(q, p, smaller(old, n))
+  val newCost = blockCost(n)
+  if (owner == 0) {
+    val sameBucket = newCost == cost
+    val sameClass = cost <= largeMaxBytes && newCost <= largeMaxBytes && classOf(newCost) == classOf(cost)
+    if (sameBucket || sameClass) {
+      if (!sameBucket) { charge(newCost, cost) }
+      putWord(base, 0, n)
+      if (n > old) { zeroRange(offset(p, old), n -% old) }
+      return p
+    }
+  }
+  val copyLen = smaller(old, n)
+  val q = allocBlock(n, owner, if (owner == 0) cost else 0u64, copyLen, false)
+  sysio_memcpy(q, p, copyLen)
   if (owner == 0) { releaseBlock(base, cost) }
   q
 }
