@@ -1,0 +1,57 @@
+// Locals a task may borrow: declared before the scope, or awaited before their block ends;
+// an array of the scope's own block stays in the frame until the tasks have ended.
+fun sum(b: &Bytes): U64 {
+  var s = 0u64
+  for (x in b) { s = s + x.toU64() }
+  s
+}
+fun fives(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(5u8) }
+  b
+}
+export suspend fun before(n: U64): U64 {
+  var r = [0u64]
+  val b = fives(n)
+  scope { spawn { r[0] = sum(b) } }
+  r[0]
+}
+export suspend fun awaited(n: U64): U64 {
+  scope {
+    val b = fives(n)
+    val t = spawn { sum(b) }
+    val c = Bytes.zeros(n)
+    t.await() + c.len
+  }
+}
+export suspend fun innerAwaited(n: U64): U64 {
+  var r = 0u64
+  scope {
+    if (n > 0u64) {
+      val b = fives(n)
+      val t = spawn { sum(b) }
+      val u = spawn { b.len }
+      if (t.await() > 0u64) { r = r + 1u64 }
+      r = r + u.await()
+    }
+  }
+  r
+}
+export suspend fun innerScope(n: U64): U64 {
+  var r = [0u64]
+  scope {
+    if (n > 0u64) {
+      val b = fives(n)
+      scope { spawn { r[0] = sum(b) } }
+    }
+  }
+  r[0]
+}
+export suspend fun frameArray(n: U64): U64 {
+  var r = [0u64]
+  scope {
+    val a = [n, n + 1u64]
+    spawn { r[0] = a[0] + a[1] }
+  }
+  r[0]
+}

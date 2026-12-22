@@ -1,0 +1,37 @@
+// Every expression of a module member names the module's parameters, not the constant `N`.
+const N: U64 = 5u64
+trait Lim { fun lim(&this): U64 }
+module F(N: U64) {
+  fun body(): U64 = N
+  fun dflt(x: U64 = N): U64 = x
+  fun chain(x: U64, y: U64 = x + N): U64 = y
+  data R(val x: U64 = N, val y: U64 = x + N)
+  fun viaR(): U64 = R().y
+  enum E { A(val x: U64 = N), B }
+  fun viaE(): U64 {
+    val e = E.A()
+    when (e) { is E.A -> e.x
+      E.B -> 0u64 }
+  }
+  value class V(val v: U64) requires v < N
+  fun viaV(x: U64): U64 = V(x).v
+}
+// no constant `M` at top level: the measure needs the parameter
+module G(M: U64) {
+  fun cnt(i: U64): U64 decreases (M -% i) {
+    if (i >= M) { return 0u64 }
+    1u64 + cnt(i + 1u64)
+  }
+}
+instance A = F(100u64)
+instance B = G(100u64)
+data D(val z: U64)
+impl Lim for D { fun lim(&this): U64 = A.body() + this.z }
+export fun body(): U64 = A.body()
+export fun dflt(): U64 = A.dflt()
+export fun chain(x: U64): U64 = A.chain(x)
+export fun viaR(): U64 = A.viaR()
+export fun viaE(): U64 = A.viaE()
+export fun viaV(x: U64): U64 = A.viaV(x)
+export fun cnt(i: U64): U64 = B.cnt(i)
+export fun viaImpl(z: U64): U64 = D(z).lim()

@@ -48,6 +48,9 @@ structure Env where
   its type, already renamed in `X`'s copy. A use of `X.E` (or `E` in `X`, or `F.E` with
   `F` bound to `X`) is replaced by the type. -/
   tyAliases : List (String × TypeExpr) := []
+  /-- Used by `renameClause` (a contract copied to a function with other parameter names, after
+  every instance is resolved): the new names of the variables. -/
+  vars : List (String × String) := []
 
 abbrev M := Except String
 
@@ -76,8 +79,17 @@ def Env.member? (env : Env) (p : Pos) (y d : String) : M (Option String) := do
   unless ms.contains d do errAt p s!"instance `{y}` (of module `{mod}`) has no member `{d}`"
   return some s!"{y}.{d}"
 
+/-- A variable. A local of the clause that has the new name of a parameter would capture it. -/
+def Env.variable (env : Env) (p : Pos) (n : String) : M String := do
+  if env.locals.contains n then return n
+  let some m := env.vars.lookup n | return env.qualify n
+  if env.locals.contains m then
+    errAt p s!"the trait's parameter `{n}` is called `{m}` in this impl, but `{m}` is a local of the trait method's contract; rename the parameter of the impl"
+  return m
+
 /-- A dotted name `Y.d` written in a type or an array length. -/
 def Env.dotted (env : Env) (p : Pos) (n : String) : M String := do
+  unless env.vars.isEmpty do return n
   match n.splitOn "." with
   | [y, d] =>
     match ← env.member? p y d with
@@ -111,7 +123,7 @@ def renameQual (env : Env) (q : String) : String :=
 
 mutual
 partial def renameE (env : Env) : Expr → M Expr
-  | .ident p n => pure (.ident p (env.qualify n))
+  | .ident p n => return .ident p (← env.variable p n)
   | .unary p op a => return .unary p op (← renameE env a)
   | .binary p op a b => return .binary p op (← renameE env a) (← renameE env b)
   | .call p f as => return .call p (env.qualify f) (← as.mapM (renameA env))
@@ -169,7 +181,7 @@ partial def renameA (env : Env) : Arg → M Arg
   | .mk p n v tr => return .mk p n (← renameE env v) tr
 
 partial def renameLV (env : Env) : LValue → M LValue
-  | .var p n => pure (.var p (env.qualify n))
+  | .var p n => return .var p (← env.variable p n)
   | .index p b i => return .index p (← renameLV env b) (← renameE env i)
   | .field p b n => return .field p (← renameLV env b) n
 
@@ -206,15 +218,80 @@ partial def renameS (env : Env) : Stmt → M (Stmt × List String)
     return (.forChunks p par idx srcs' (← renameSs inner body), [])
 end
 
-def renameParam (env : Env) (q : Param) : M Param := do
-  return { q with ty := (← renameTy env q.ty) }
+/-- `e` with its free variables renamed by `vars` (old name, new name). -/
+def renameClause (vars : List (String × String)) (e : Expr) : M Expr :=
+  let vars := vars.filter fun (a, b) => a != b
+  if vars.isEmpty then pure e else renameE { vars } e
 
 def renameBody (env : Env) : FunBody → M FunBody
   | .expr e => return .expr (← renameE env e)
   | .block p ss => return .block p (← renameSs env ss)
   | .none => pure .none
 
-/-- One declaration renamed in `env`; its own name becomes `env.pfx ++ name`. -/
+/-- Parameters in order: types in `tenv`; a default value sees the parameters before it
+(SPEC-v3 §1.2). -/
+def renameParams (tenv : Env) (ps : List Param) : M (List Param) := do
+  let mut env := tenv
+  let mut out : List Param := []
+  for q in ps do
+    out := out ++ [{ q with ty := ← renameTy tenv q.ty, default := ← q.default.mapM (renameE env) }]
+    env := env.bind [q.name]
+  return out
+
+/-- Record or variant fields in order: a default value sees the fields before it. -/
+def renameFields (tenv : Env) (fs : List FieldDecl) : M (List FieldDecl) := do
+  let mut env := tenv
+  let mut out : List FieldDecl := []
+  for f in fs do
+    out := out ++ [{ f with ty := ← renameTy tenv f.ty, default := ← f.default.mapM (renameE env) }]
+    env := env.bind [f.name]
+  return out
+
+/-- A trait reference: `Tr`, or `Codec<Scale>` with its marker arguments. -/
+def renameTraitRef (env : Env) (r : String) : String :=
+  match r.splitOn "<" with
+  | [n, rest] =>
+    let as := ((rest.dropEnd 1).toString.splitOn ", ").map env.qualify
+    s!"{env.qualify n}<{", ".intercalate as}>"
+  | _ => env.qualify r
+
+def renameBounds (env : Env) (bs : List (String × List String)) : List (String × List String) :=
+  bs.map fun (v, trs) => (v, trs.map (renameTraitRef env))
+
+/-- A function under its own name (a declaration's copy is renamed by the caller): every type,
+expression and function or trait name in it. `scope`: names bound around it (`This`, the
+state of an actor). -/
+def renameFun (env : Env) (d : FunDecl) (scope : List String := []) : M FunDecl := do
+  let tenv := env.bind (scope ++ d.tparams.map (·.2))
+  let inner := tenv.bind (d.params.map (·.name) ++ d.sharedVars.map (·.name))
+  -- `result` and `old` are bound in `ensures` (v1 §6.1)
+  let ens := inner.bind ["result", "old"]
+  let params ← renameParams tenv d.params
+  let sharedVars ← renameParams tenv d.sharedVars
+  let ret ← d.ret.mapM (renameTy tenv)
+  let body ← renameBody inner d.body
+  let requires ← d.requires.mapM fun (p, e) => do return (p, ← renameE inner e)
+  let ensures ← d.ensures.mapM fun e => do
+    let claim ← renameE ens e.claim
+    return { e with claim }
+  let decreases ← d.decreases.mapM (renameE inner)
+  let invEnv := inner.bind (match d.body with | .block _ ss => Syntax.stmtNames ss | _ => [])
+  let loopInvs ← d.loopInvs.mapM fun (lp, li) => do
+    return (lp, { li with claim := ← renameE invEnv li.claim })
+  return { d with params, sharedVars, ret, body, requires, ensures, decreases, loopInvs,
+                  bounds := renameBounds env d.bounds,
+                  native := d.native.map fun (p, g) => (p, env.qualify g),
+                  models := d.models.map fun (p, g) => (p, env.qualify g) }
+
+def renameLaw (env : Env) (d : LawDecl) (scope : List String := []) : M LawDecl := do
+  let tenv := env.bind scope
+  let params ← renameParams tenv d.params
+  let claim ← renameE (tenv.bind (d.params.map (·.name))) d.claim
+  return { d with params, claim }
+
+/-- One declaration renamed in `env`; its own name becomes `env.pfx ++ name`. Every kind of
+declaration has its case, so that a new one is an error here and not a declaration copied
+with the names of another scope. -/
 def renameDecl (env : Env) : Decl → M Decl
   | .limits p h s => pure (.limits p h s)
   | .budget p c => pure (.budget p c)
@@ -226,37 +303,42 @@ def renameDecl (env : Env) : Decl → M Decl
     let value ← renameE env d.value
     return .const { d with name := env.pfx ++ d.name, ty, value }
   | .data d => do
-    let fields ← d.fields.mapM fun f => do
-      let ty ← renameTy env f.ty
-      return { f with ty }
-    return .data { d with name := env.pfx ++ d.name, fields }
+    let tenv := env.bind (d.tparams.map (·.2))
+    let fields ← renameFields tenv d.fields
+    let requires ← d.requires.mapM fun (p, e) => do
+      return (p, ← renameE (tenv.bind (d.fields.map (·.name))) e)
+    -- an actor's members see its state by name
+    let actorMembers ← d.actorMembers.mapM (renameFun env · (d.fields.map (·.name)))
+    let capMembers ← d.capMembers.mapM fun f => do
+      return { ← renameFun env f with capOf := f.capOf.map (env.pfx ++ ·) }
+    let members ← d.members.mapM (renameFun env ·)
+    return .data { d with name := env.pfx ++ d.name, fields, requires, actorMembers, capMembers, members,
+                          capModel := d.capModel.map fun (p, m) => (p, env.qualify m),
+                          delegates := d.delegates.map fun (p, tr, f) => (p, renameTraitRef env tr, f) }
   | .enum d => do
+    let tenv := env.bind (d.tparams.map (·.2))
     let variants ← d.variants.mapM fun v => do
-      let fields ← v.fields.mapM fun f => do return { f with ty := ← renameTy env f.ty }
-      return { v with fields }
-    return .enum { d with name := env.pfx ++ d.name, variants }
-  | .func d => do
-    let inner := env.bind (d.params.map (·.name))
-    -- `result` and `old` are bound in `ensures` (v1 §6.1)
-    let ens := inner.bind ["result", "old"]
-    let params ← d.params.mapM (renameParam env)
-    let ret ← d.ret.mapM (renameTy env)
-    let body ← renameBody inner d.body
-    let requires ← d.requires.mapM fun (p, e) => do return (p, ← renameE inner e)
-    let ensures ← d.ensures.mapM fun e => do
-      let claim ← renameE ens e.claim
-      return { e with claim }
-    let invEnv := inner.bind (match d.body with | .block _ ss => Syntax.stmtNames ss | _ => [])
-    let loopInvs ← d.loopInvs.mapM fun (lp, li) => do
-      return (lp, { li with claim := ← renameE invEnv li.claim })
-    return .func { d with name := env.pfx ++ d.name, params, ret, body, requires, ensures, loopInvs }
-  | .law d => do
-    let inner := env.bind (d.params.map (·.name))
-    let params ← d.params.mapM (renameParam env)
-    let claim ← renameE inner d.claim
-    return .law { d with name := env.pfx ++ d.name, params, claim }
+      return { v with fields := ← renameFields tenv v.fields }
+    let repr ← d.repr.mapM (renameTy env)
+    let members ← d.members.mapM (renameFun env ·)
+    return .enum { d with name := env.pfx ++ d.name, repr, variants, members }
+  | .func d => return .func { ← renameFun env d with name := env.pfx ++ d.name }
+  | .law d => return .law { ← renameLaw env d with name := env.pfx ++ d.name }
   | .typeAlias p n t => return .typeAlias p (env.pfx ++ n) (← renameTy env t)
-  | d => pure d
+  | .trait d => do
+    let scope := "This" :: d.tparams.map (·.2)
+    let methods ← d.methods.mapM (renameFun env · scope)
+    let laws ← d.laws.mapM (renameLaw env · scope)
+    return .trait { d with name := env.pfx ++ d.name, methods, laws,
+                           supers := d.supers.map (renameTraitRef (env.bind scope)) }
+  | .impl d => do
+    let scope := "This" :: d.tparams.map (·.2)
+    let head ← renameTy (env.bind scope) d.head
+    let methods ← d.methods.mapM (renameFun env · scope)
+    return .impl { d with trait := renameTraitRef env d.trait, head, methods,
+                          bounds := renameBounds env d.bounds }
+  | .module p .. => errAt p "internal error: a module inside a module"
+  | .inst d => errAt d.pos "internal error: an instance inside a module"
 
 def intTypes : List String :=
   ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128"]

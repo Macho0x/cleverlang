@@ -107,13 +107,16 @@ its values. The helpers (`clvMapW_<K>_<V>_…`) are Clever over the tree of `Map
 /-- A map value type stored out of line (a wide map). -/
 def wide (v : String) : Bool := (sizeOf? v).isNone
 
-/-- `v` as a part of an identifier: `Buf<U64>` ↦ `BufLU64G`. -/
+/-- `v` as a part of an identifier, one name for each type: an underscore is written twice and
+every other character that no identifier has as `_` and a capital, so a mangled name reads
+back in one way only: `Buf<U64>` ↦ `Buf_LU64_G`, `A_B` ↦ `A__B`. No code is `_R` or `_` and a
+small letter or digit: those end a mangled name in the names below. -/
 def mangle (v : String) : String :=
   String.join (v.toList.filterMap fun c =>
-    if c.isAlphanum || c == '_' then some c.toString
+    if c.isAlphanum then some c.toString
     else match c with
-      | '<' => some "L" | '>' => some "G" | ',' => some "C" | '?' => some "Q" | '[' => some "S"
-      | ']' => some "E" | ' ' => none | _ => some "X")
+      | '_' => some "__" | '<' => some "_L" | '>' => some "_G" | ',' => some "_C" | '?' => some "_Q"
+      | '[' => some "_S" | ']' => some "_E" | ' ' => none | c => some s!"_X{c.toNat}X")
 
 /-- The prefix of the helpers of a wide `Map<k, v>` and the name of its record. -/
 def widePrefix (k v : String) : String := s!"clvMapW_{k}_{mangle v}_"
@@ -131,7 +134,8 @@ def ordKey (k : String) : Bool := (keySizeOf? k).isNone && k != "Bytes" && k != 
 of its record. -/
 def ordPrefix (k : String) (v : Option String) : String :=
   match v with
-  | some v => s!"clvMapO_{mangle k}_{mangle v}_"
+  -- `_0` ends the key: `Map<A_B, C>` and `Map<A, B_C>` are two maps
+  | some v => s!"clvMapO_{mangle k}_0{mangle v}_"
   | none => s!"clvSetO_{mangle k}_"
 def ordRec (k : String) (v : Option String) : String := ordPrefix k v ++ "R"
 

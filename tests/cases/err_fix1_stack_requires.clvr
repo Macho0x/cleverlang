@@ -1,0 +1,7 @@
+@limits(stack = 128 B)
+fun big(x: U64): U64 {
+  val a = [x; 500]
+  a[3u64]
+}
+fun g(x: U64): U64 requires big(x) > 0u64 = x
+export fun f(x: U64): U64 = g(x)

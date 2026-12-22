@@ -408,6 +408,20 @@ private def jsonInt? : String → Option (Bool × Nat)
   | _ => none
 
 private def u64Lit (p : Pos) (n : Nat) : Expr := .intLit p n (some .u64)
+
+/-- How deep a derived decoder of a recursive enum follows its input. The stack a decoder
+uses grows with the nesting, which an input chooses, so without a limit 100 KB of nested tags
+overflow it: a trap, where decoding must give an `Err`. -/
+def maxDecodeDepth : Nat := 1024
+
+/-- The fuel such a decoder starts with at `off` (`off <= b.len`): the bytes left plus one,
+which valid input never uses up (every value takes at least a byte), and at most
+`maxDecodeDepth`. Running out therefore means input nested too deeply. -/
+private def startFuel (p : Pos) : Expr :=
+  let left : Expr := .binary p .sub (.field p (I p "b") "len") (I p "off")
+  .ifE p (.binary p .lt left (u64Lit p maxDecodeDepth))
+    (.block p [.expr p (.binary p .addWrap left (u64Lit p 1))])
+    (some (.block p [.expr p (u64Lit p maxDecodeDepth)]))
 private def callS (p : Pos) (f : String) (as : List Expr) : Stmt := .expr p (.call p f (as.map (arg p)))
 private def outE (p : Pos) : Expr := I p "out"
 /-- `o = f(b, o, extra..)?` -/
@@ -679,13 +693,12 @@ def deriveJsonEnum (p : Pos) (d : EnumDecl) : Except String (List Decl) := do
                  { pos := p, name := "fuel", mode := .own, ty := .named p "U64" }],
       ret := some resTy, decreases := [I p "fuel"], decreasesPos := p,
       body := .block p ([.expr p (.ifE p (.binary p .eq (I p "fuel") (u64Lit p 0))
-          (.block p [.ret p (some (.call p "Err" [arg p (.field p (I p "DecodeError") "Eof")]))]) none),
+          (.block p [.ret p (some (.call p "Err" [arg p (.field p (I p "DecodeError") "Invalid")]))]) none),
         .varDecl p "o" none (I p "off")] ++ dec) }
   let start : List Stmt :=
     [.expr p (.ifE p (.binary p .gt (I p "off") (.field p (I p "b") "len"))
        (.block p [.ret p (some (.call p "Err" [arg p (.field p (I p "DecodeError") "Eof")]))]) none),
-     let as := [arg p (I p "b"), arg p (I p "off"),
-       arg p (.binary p .addWrap (.binary p .sub (.field p (I p "b") "len") (I p "off")) (u64Lit p 1))]
+     let as := [arg p (I p "b"), arg p (I p "off"), arg p (startFuel p)]
      .expr p (if tyArgs.isEmpty then .call p recFn as else .tyCall p recFn tyArgs as)]
   let impl := match codecImpl p tr en d.tparams enc [] with
     | .impl i => Decl.impl { i with methods := i.methods.map fun m =>
@@ -854,7 +867,7 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
         let mut decArms : List WhenSArm := []
         -- a recursive enum (SPEC-v3 §1.7 D4) decodes through `E$codecDec(b, off, fuel)`, whose
         -- measure is the fuel: a field of the enum itself is decoded with one less, and the
-        -- fuel starts at the bytes left plus one (every value takes at least its tag byte)
+        -- fuel starts at `startFuel`; input nested deeper than that is `Invalid`
         let recursive := d.variants.any (·.fields.any (mentionsName en ·.ty))
         let tyArgs := d.tparams.map fun (q, t) => TypeExpr.named q t
         let recFn := s!"{en}$codecDec"
@@ -888,14 +901,12 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
                        { pos := p, name := "fuel", mode := .own, ty := .named p "U64" }],
             ret := some resTy, decreases := [I p "fuel"], decreasesPos := p,
             body := .block p ([.expr p (.ifE p (.binary p .eq (I p "fuel") (.intLit p 0 (some .u64)))
-                (.block p [.ret p (some (errE p "Eof"))]) none),
+                (.block p [.ret p (some (errE p "Invalid"))]) none),
               .varDecl p "o" none (I p "off")] ++ dec) }
         let start : List Stmt :=
           [.expr p (.ifE p (.binary p .gt (I p "off") (.field p (I p "b") "len"))
              (.block p [.ret p (some (errE p "Eof"))]) none),
-           let as := [arg p (I p "b"), arg p (I p "off"),
-             arg p (.binary p .addWrap (.binary p .sub (.field p (I p "b") "len") (I p "off"))
-               (.intLit p 1 (some .u64)))]
+           let as := [arg p (I p "b"), arg p (I p "off"), arg p (startFuel p)]
            .expr p (if tyArgs.isEmpty then .call p recFn as else .tyCall p recFn tyArgs as)]
         let impl := match codecImpl p tr en d.tparams enc [] with
           | .impl i => Decl.impl { i with methods := i.methods.map fun m =>

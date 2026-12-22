@@ -1,0 +1,2 @@
+fun g(x: U64): U64 requires g(x) > 0u64 = x
+export fun f(): U64 = g(3u64)

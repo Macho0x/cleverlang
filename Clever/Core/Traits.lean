@@ -1,4 +1,5 @@
 import Clever.Syntax.AST
+import Clever.Core.Instantiate
 
 /-!
 # Clever.Core.Traits — traits and impls as functions (SPEC-v3 §3.4)
@@ -115,7 +116,21 @@ partial def qualE (ms : List (String × Option Nat)) (this : String) (tq : Strin
       (el.map (qualE ms this tq))
   | .lambda p ps ss => .lambda p ps (ss.map (qualS ms this tq))
   | .arena p b => .arena p (qualE ms this tq b)
-  | e => e
+  | .vecCons p l n m as => .vecCons p l n m (as.map (qualA ms this tq))
+  | .bufCons p el m as => .bufCons p el m (as.map (qualA ms this tq))
+  | .strLit p ts es => .strLit p ts (es.map (qualE ms this tq))
+  | .parReduce p gpu gr idx srcs b =>
+    .parReduce p gpu (gr.map (qualE ms this tq)) idx (srcs.map (qualC ms this tq)) (qualE ms this tq b)
+  | e@(.intLit ..) | e@(.floatLit ..) | e@(.boolLit ..) | e@(.unitLit ..) | e@(.ident ..)
+  | e@(.bytesLit ..) | e@(.null ..) => e
+
+partial def qualC (ms : List (String × Option Nat)) (this : String) (tq : String) : ChunkSrc → ChunkSrc
+  | .mk q n s sz ex el => .mk q n (qualE ms this tq s) (qualE ms this tq sz) ex el
+
+partial def qualL (ms : List (String × Option Nat)) (this : String) (tq : String) : LValue → LValue
+  | .var p n => .var p n
+  | .index p b i => .index p (qualL ms this tq b) (qualE ms this tq i)
+  | .field p b n => .field p (qualL ms this tq b) n
 
 partial def qualA (ms : List (String × Option Nat)) (this : String) (tq : String) : Arg → Arg
   | .mk p n v tr => .mk p n (qualE ms this tq v) tr
@@ -123,7 +138,7 @@ partial def qualA (ms : List (String × Option Nat)) (this : String) (tq : Strin
 partial def qualS (ms : List (String × Option Nat)) (this : String) (tq : String) : Stmt → Stmt
   | .valDecl p n t e => .valDecl p n t (qualE ms this tq e)
   | .varDecl p n t e => .varDecl p n t (qualE ms this tq e)
-  | .assign p lv op v => .assign p lv op (qualE ms this tq v)
+  | .assign p lv op v => .assign p (qualL ms this tq lv) op (qualE ms this tq v)
   | .forRange p v t lo hi b => .forRange p v t (qualE ms this tq lo) (qualE ms this tq hi) (b.map (qualS ms this tq))
   | .lanesFor p fp v t lo hi b =>
     .lanesFor p fp v t (qualE ms this tq lo) (qualE ms this tq hi) (b.map (qualS ms this tq))
@@ -131,13 +146,32 @@ partial def qualS (ms : List (String × Option Nat)) (this : String) (tq : Strin
   | .ret p v => .ret p (v.map (qualE ms this tq))
   | .expr p e => .expr p (qualE ms this tq e)
   | .valTuple p ps e => .valTuple p ps (qualE ms this tq e)
-  | s => s
+  | .forChunks p par idx srcs b =>
+    .forChunks p par idx (srcs.map (qualC ms this tq)) (b.map (qualS ms this tq))
+  | .forIn p vs s b => .forIn p vs (qualE ms this tq s) (b.map (qualS ms this tq))
+  | .brk p => .brk p
 end
 
 def qualBody (ms : List (String × Option Nat)) (this : String) : FunBody → FunBody
   | .expr e => .expr (qualE ms this "" e)
   | .block p ss => .block p (ss.map (qualS ms this ""))
   | .none => .none
+
+/-- A trait method with the trait's methods in its contract qualified, like those of its body. -/
+def qualContract (ms : List (String × Option Nat)) (m : FunDecl) : FunDecl :=
+  { m with requires := m.requires.map fun (p, e) => (p, qualE ms "This" "" e)
+           ensures := m.ensures.map fun e => { e with claim := qualE ms "This" "" e.claim } }
+
+/-- The contract of a trait method holds of every impl (SPEC-v3 §3.4): the impl's method `m`
+with the clauses of the trait's `tm` after its own, over `m`'s parameter names. The proof of a
+trait clause is about the default body, so the impl's copy has none. -/
+def withContract (ms : List (String × Option Nat)) (tm m : FunDecl) : Except String FunDecl := do
+  let vars := (tm.params.zip m.params).map fun (a, b) => (a.name, b.name)
+  let tm := qualContract ms tm
+  let requires ← tm.requires.mapM fun (p, e) => return (p, ← Instantiate.renameClause vars e)
+  let ensures ← tm.ensures.mapM fun e =>
+    return { e with claim := ← Instantiate.renameClause vars e.claim, proof := none }
+  return { m with requires := m.requires ++ requires, ensures := m.ensures ++ ensures }
 
 mutual
 /-- The name `This` in an expression (`This.empty()`, `This.SIZE`, etc.) replaced by the head's name. -/
@@ -295,7 +329,9 @@ def delegateImpl (traits : List TraitDecl) (d : DataDecl) (p : Pos) (tr f : Stri
       | _ => call
     let body : Expr := if (m.ret.map isThis).getD false then .call p d.name [.mk p none call] else call
     ms := ms ++ [{ m with pos := p, params := m.params.map (fun q => { q with ty := substThis head q.ty }),
-                          ret := m.ret.map (substThis head), body := .expr body, traitReq := false }]
+                          ret := m.ret.map (substThis head), body := .expr body, traitReq := false,
+                          -- added from the trait to every impl (`withContract`)
+                          requires := [], ensures := [] }]
   return .impl { pos := p, trait := tr, head, methods := ms }
 
 /-! ## Marker type parameters (SPEC-v3 §3.4)
@@ -370,6 +406,41 @@ def instMarkers (prog : Program) : Except String Program := do
     | d => out := out.push d
   return { prog with decls := out.toList }
 
+/-- The type arguments at which the generic head `pat` (over `tps`) is the head `t`. -/
+partial def matchHead (tps : List String) (pat t : TypeExpr) : Option (List (String × TypeExpr)) := do
+  match pat, t with
+  | .named _ v, t =>
+    if tps.contains v then return [(v, t)]
+    let .named _ n := t | none
+    if n == v then some [] else none
+  | .app _ n as, .app _ m bs =>
+    if n != m || as.length != bs.length then none
+    let σ := (← (as.zip bs).mapM fun (a, b) => matchHead tps a b).flatten
+    -- a parameter written twice stands for one type
+    if σ.all fun (v, x) => (σ.lookup v).all (headText · == headText x) then some σ else none
+  | _, _ => none
+
+/-- Does `t`, a type over the parameters `tps` with the bounds `bounds`, implement trait `b`?
+As `Elab.implements`: a parameter by its bounds and their supertraits, another type by the
+impl for its head and that impl's own bounds (on strictly smaller types, so this ends). -/
+partial def holdsBound (supersOf : List (String × List String)) (impls : List ImplInfo)
+    (tps : List String) (bounds : List (String × List String)) (t : TypeExpr) (b : String) : Bool :=
+  let byImpl (h : String) : Bool := impls.any fun o => o.trait == b && o.head == h &&
+    match matchHead o.tparams o.headTy t with
+    | some σ => o.bounds.all fun (v, bs) => bs.all fun c =>
+      (σ.lookup v).all (holdsBound supersOf impls tps bounds · c)
+    | none => false
+  match t with
+  | .named _ n =>
+    if tps.contains n then
+      bounds.any fun (v, trs) => v == n && trs.any fun tr =>
+        tr == b || ((supersOf.lookup tr).getD []).contains b
+    -- the built-in marker; `Bytes` is `Buf<U8>`, so an impl for `Buf<T>` covers it
+    else b == "Share" || byImpl n || (n == "Bytes" && impls.any fun o => o.trait == b && o.head == "Buf")
+  | .app _ n as =>
+    if b == "Share" then as.all (holdsBound supersOf impls tps bounds · b) else byImpl n
+  | _ => true
+
 /-- Desugar every `trait` and `impl` of `prog` (see the module doc). -/
 def desugar (prog : Program) : Except String (Program × List TraitInfo × List ImplInfo) := do
   let prog ← instMarkers prog
@@ -418,7 +489,9 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
         let gname := t.name ++ "." ++ m.name
         let sups := (supersOf.lookup t.name).getD []
         let bs : List (String × List String) := [("This", sups ++ [t.name])]
-        let body := qualBody (ownMethods traits t sups) "This" m.body
+        let own := ownMethods traits t sups
+        let body := qualBody own "This" m.body
+        let m := qualContract own m
         fs := fs.push (.func { m with name := gname, tparams := (t.pos, "This") :: m.tparams,
                                       bounds := bs ++ m.bounds, body })
       infos := infos ++ [{ pos := t.pos, name := t.name,
@@ -472,6 +545,8 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
       for (lp, ln, _, _) in i.laws do
         unless t.laws.any (·.name == ln) do
           errAt lp s!"trait `{i.trait}` has no law `{ln}`"
+        unless tps.isEmpty do
+          errAt lp s!"not implemented yet: a proof of law `{ln}` in the generic `impl {i.trait} for {hname}`. A trait's laws are stated for impls without type parameters only, so nothing would check this proof; remove it, or prove the law for `impl {i.trait}` of a concrete type"
       impls := impls ++ [{ pos := i.pos, trait := i.trait, head := h, tparams := tps,
                            bounds := i.bounds, headTy := i.head, headName := hname }]
       let sups := (supersOf.lookup t.name).getD []
@@ -489,6 +564,10 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
         let ownImpl := own.filter fun (n, _) => !topFuns.contains n
         let body := if copied.any (·.name == m.name) && !i.methods.any (·.name == m.name)
           then qualBody own "This" m.body else qualBody ownImpl "This" m.body
+        let m ← match t.methods.find? (·.name == m.name) with
+          | some tm =>
+            if i.methods.any (·.name == m.name) then withContract own tm m else pure (qualContract own m)
+          | none => pure m
         out := out.push (.func { m with name := fname, params, ret, body,
                                         tparams := i.tparams ++ m.tparams,
                                         bounds := i.bounds ++ m.bounds })
@@ -513,8 +592,18 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
   -- an impl of a trait needs the impls of its supertraits for the same head (§3.4)
   for i in impls do
     for s in (supersOf.lookup i.trait).getD [] do
-      unless impls.any fun o => o.trait == s && o.head == i.head do
-        errAt i.pos s!"`impl {i.trait} for {i.headName}` needs `impl {s} for {i.head}`: `{s}` is a supertrait of `{i.trait}`"
+      let some o := impls.find? fun o => o.trait == s && o.head == i.head
+        | errAt i.pos s!"`impl {i.trait} for {i.headName}` needs `impl {s} for {i.head}`: `{s}` is a supertrait of `{i.trait}`"
+      -- ... at every type this impl is for: the bounds here imply that impl's
+      let some σ := matchHead o.tparams o.headTy i.headTy
+        | errAt i.pos s!"`impl {i.trait} for {i.headName}` needs an `impl {s}` for `{i.headName}` (`{s}` is a supertrait of `{i.trait}`), but the one at {o.pos} is for `{o.headName}` only"
+      for (v, bs) in o.bounds do
+        for b in bs do
+          let some arg := σ.lookup v | continue
+          unless holdsBound supersOf impls i.tparams i.bounds arg b do
+            let argText := (headText arg).getD v
+            let fix := if i.tparams.contains argText then s!"; write the bound `{argText}: {b}`" else ""
+            errAt i.pos s!"`impl {i.trait} for {i.headName}` needs `impl {s} for {i.headName}` (`{s}` is a supertrait of `{i.trait}`), which holds only when `{argText}` implements `{b}`{fix}"
   -- a trait law is checked for a declared law parameter type
   for t in traits do
     for l in t.laws do

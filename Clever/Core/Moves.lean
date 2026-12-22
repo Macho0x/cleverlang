@@ -335,7 +335,14 @@ partial def expr (p : Pos) : Expr → MM Unit
         return
     recv p a
   | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => expr p a
-  | .binary _ q _ a b => do expr (pick q p) a; expr (pick q p) b
+  | .binary _ q op a b => do
+    expr (pick q p) a
+    let decided := (← get).cur
+    expr (pick q p) b
+    -- `a && b`, `a || b`: when `a` decides, `b` does not run and control goes on from the
+    -- state after `a` (also when `b` never comes back: `c || { return x }`)
+    if op == .and || op == .or then
+      modify fun s => { s with cur := join decided s.cur }
   | .index ft q a i _ => do
     let q := pick q p
     if (← read).env ft then
@@ -463,19 +470,20 @@ partial def loop (p : Pos) (body : MM Unit) : MM Unit := do
 
 /-- A `while (cond) { body }` loop always evaluates `cond` at least once; when `cond` is false
 control exits with the post-condition state (including any moves performed by `cond`), without
-running `body` (issue #75). -/
+running `body` (issue #75). `cond` (with the measure) belongs to the enclosing loop, as in
+Elab: a `break` in it leaves that loop, so its state goes to the enclosing loop's exits. -/
 partial def whileLoop (p : Pos) (cond : MM Unit) (body : MM Unit) : MM Unit := do
-  let outer := (← get).brks
+  let mut outer := (← get).brks
   let mut inS := (← get).cur
   let mut exits : State := none
   let mut converged := false
   for _ in [0:64] do
-    modify fun s => { s with cur := inS, brks := none }
-    let afterC ← withReader ({ · with inLoop := true }) do
-      cond
-      let afterC := (← get).cur
-      body
-      pure afterC
+    modify fun s => { s with cur := inS, brks := outer }
+    cond
+    let afterC := (← get).cur
+    outer := (← get).brks
+    modify fun s => { s with brks := none }
+    withReader ({ · with inLoop := true }) body
     let st ← get
     exits := join exits (join afterC st.brks)
     let next := join inS st.cur

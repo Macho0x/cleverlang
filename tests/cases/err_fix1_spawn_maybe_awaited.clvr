@@ -1,0 +1,11 @@
+// The task is awaited on one path only.
+export suspend fun f(n: U64): U64 {
+  scope {
+    if (n > 0u64) {
+      val b = Bytes.zeros(n)
+      val t = spawn { b.len }
+      if (n > 5u64) { val x = t.await() }
+    }
+  }
+  n
+}

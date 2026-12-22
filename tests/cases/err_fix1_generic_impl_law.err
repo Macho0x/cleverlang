@@ -1,0 +1,1 @@
+a proof of law `small` in the generic `impl Tag for Box<T>`

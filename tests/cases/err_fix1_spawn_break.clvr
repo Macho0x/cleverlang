@@ -1,0 +1,14 @@
+// The `break` drops `b` before the task is awaited (reported as a loop that declares `b` again).
+export suspend fun f(n: U64): U64 {
+  scope {
+    for (i in 0u64 until 1u64) {
+      if (n > 0u64) {
+        val b = Bytes.zeros(n)
+        val t = spawn { b.len }
+        if (n > 5u64) { break }
+        val x = t.await()
+      }
+    }
+  }
+  n
+}

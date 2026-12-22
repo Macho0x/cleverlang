@@ -1,0 +1,14 @@
+// A block may end with a negation, and an operator at the end of a line continues it.
+export fun neg(a: I64): I64 {
+  val x = a
+  -x
+}
+export fun sub(a: I64, b: I64): I64 {
+  val x = a -
+    b
+  if (x < 0i64) {
+    -x
+  } else {
+    x
+  }
+}

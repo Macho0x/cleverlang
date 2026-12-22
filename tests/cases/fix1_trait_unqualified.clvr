@@ -1,0 +1,31 @@
+// Unqualified calls of a trait's methods in every kind of statement and expression.
+data Item(val n: U64)
+trait Priced {
+  fun cost(&this): U64
+  fun forIn(&this, b: &Bytes): U64 {
+    var s = 0u64
+    for (x in b) { s = s + cost(this) }
+    s
+  }
+  fun text(&this): String = "c=${cost(this)}"
+  fun chunks(&this, a: &Array<U64, 6>): U64 {
+    var s = 0u64
+    for (i, c in a.chunksExact(2)) { s = s + c[0] * cost(this) }
+    s
+  }
+  fun buf(&this): U64 {
+    val b = Buf<U64>.zeros(cost(this))
+    b.len
+  }
+  fun index(&this): U64 {
+    var a = [0u64; 8]
+    a[cost(this)] = 9u64
+    a[3]
+  }
+}
+impl Priced for Item { fun cost(&this): U64 = this.n }
+export fun forIn(n: U64): U64 = Item(n).forIn(Bytes.zeros(4u64))
+export fun text(n: U64): String = Item(n).text()
+export fun chunks(n: U64): U64 = Item(n).chunks([1u64, 0u64, 2u64, 0u64, 3u64, 0u64])
+export fun buf(n: U64): U64 = Item(n).buf()
+export fun index(n: U64): U64 = Item(n).index()

@@ -1,0 +1,14 @@
+data Quota(val used: U64, val limit: U64)
+fun Quota.take(&mut this, n: U64): Bool {
+  if (n > this.limit - this.used) { return false }
+  this = Quota(this.used + n, this.limit)
+  true
+}
+cap class Budget models Quota {
+  extern fun take(&mut this, n: U64): Bool
+}
+fun spend(b: Budget, n: U64): U64 { if (b.take(n)) 1u64 else 0u64 }
+export fun run(b: Budget, c: Bool): U64 {
+  val t = c || { return 0u64 }
+  spend(b, 1u64) + spend(b, 1u64)
+}

@@ -1,0 +1,2 @@
+fun clever_main(): U64 = 1u64
+fun main(io: Io) { io.out.println("hi") }

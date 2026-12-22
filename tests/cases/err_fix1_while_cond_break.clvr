@@ -1,0 +1,24 @@
+fun size(b: Bytes): U64 = b.len
+fun mk(): Bytes {
+  var b = Bytes()
+  b.push(7u8)
+  b
+}
+export fun f(): U64 {
+  var b = mk()
+  var n = 0u64
+  for (i in 0u64 until 2u64) {
+    var k = 5u64
+    while ({ if (k == 5u64) {
+          n = n + size(b)
+          break
+        }
+        true }) decreases (k) {
+      k = k - 1u64
+    }
+    b = mk()
+  }
+  n + size(b)
+}
+law two(): f() == 2u64
+  proof by decide

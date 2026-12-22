@@ -1,0 +1,1 @@
+`b` is lent to a task until the end of its scope, but it is dropped at the end of its block

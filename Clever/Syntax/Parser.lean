@@ -1,6 +1,7 @@
 import Clever.Syntax.Token
 import Clever.Syntax.AST
 import Clever.Syntax.Lexer
+import Clever.Syntax.Tests
 import Clever.Syntax.Parse.Script
 
 /-!
@@ -16,7 +17,9 @@ a call argument is newline-sensitive again. Where newlines are significant they 
 statement / declaration, except:
 * after a binary operator, `=`, compound assignment, `->`, `,` and an opening bracket;
 * before a binary operator that cannot start an expression (every binary operator except
-  `-`, so `a\n- b` is two statements, as in Kotlin, while `a\n+% b` and `a\n&& b` continue);
+  `-`, so `a\n- b` is two statements, as in Kotlin, while `a\n+% b` and `a\n&& b` continue;
+  a statement that starts with `-` and is not the value of its block is an error, since it is
+  nearly always a subtraction split before its operator);
 * before `.` (method / field chains), before `else` (unless it is a `when` arm `else ->`) and
   before `proof by` of a law;
 * between `)` and the body of `if`/`for`/`while`/`fun`, around `decreases`, and between `when`
@@ -324,6 +327,10 @@ def peekBinOp : P (Option (BinOp × Nat)) := do
       | some op => return (if op == .sub then none else some (op, j))
       | none => return none
     else return none
+
+/-- The error for a statement that starts with `-` and whose value is not used. -/
+def unusedMinus (p : Pos) : String :=
+  p.errorAt "this line starts with `-`, so it is a statement of its own and its value is not used; to subtract from the line above, end that line with `-`"
 
 /-- Convert a parsed expression to an assignment target. -/
 def toLValue : Expr → Option LValue
@@ -1092,17 +1099,26 @@ partial def parseBlock : P (Pos × List Stmt) := do
 partial def parseStmtsUntilClose (obPos : Pos) : P (List Stmt) := do
   withNl false do
     let mut ss : Array Stmt := #[]
+    -- an expression statement that starts with `-`, until it is known to be the block's value
+    let mut minus : Option Pos := none
     repeat
       skipSeps
       let t ← peek
       if t.tok == .rbrace then
         bump_
         break
+      if let some p := minus then
+        recordErrs (unusedMinus p)
+        minus := none
+      if t.tok == .minus && (ss.back?).any (· matches .ret ..) then
+        recordErrs (unusedMinus t.pos)
       if t.tok == .eof then
         failAt t.pos s!"expected `}` to close the block opened at {obPos}, got end of file"
       let start := (← get).i
       try
-        ss := ss.push (← parseStmt)
+        let st ← parseStmt
+        ss := ss.push st
+        if t.tok == .minus && st matches .expr .. then minus := some t.pos
         let n ← peek
         match n.tok with
         | .newline | .semi | .rbrace | .eof => pure ()
@@ -2665,9 +2681,19 @@ def parseScriptP : P (Program × List Stmt) := do
   let hints := st.loopHints
   return ({ decls := ds.toList ++ (if hints.isEmpty then [] else [.loopHints hints.toList]) }, ss.toList)
 
+/-- The names of the functions that `test ".."` blocks become (`Syntax.Tests.fnPrefix`) are the
+compiler's: the secrecy checker treats such a function like a law's claim (`Core.Secrecy`), so
+no name in a source may start like one. -/
+def checkReserved (toks : Array Token) : Except String Unit := do
+  for t in toks do
+    if let .ident n := t.tok then
+      if Tests.isTestFn n then
+        throw (t.pos.errorAt s!"`{n}`: names that start with `{Tests.fnPrefix}` are reserved for the functions of `test \"..\"` blocks; choose another name")
+
 /-- Lex and parse a script (`.clvs`). -/
 def parseScript (src : String) : Except String (Program × List Stmt) := do
   let toks ← Lexer.tokenize src
+  checkReserved toks
   parseScriptP.run' { toks }
 
 /-- Parse a token stream (as produced by `Lexer.tokenize`, ending in `eof`) into a program.
@@ -2678,8 +2704,9 @@ def parseScript (src : String) : Except String (Program × List Stmt) := do
   parser skips to the end of the statement (`recoverStmt`) or to the next declaration
   (`recoverDecl`) and goes on; all the errors are reported, joined (`Diag.join`, SPEC-v3
   §7.10). -/
-def parseTokens (toks : Array Token) : Except String Program :=
-  (parseProgramP.run' { toks })
+def parseTokens (toks : Array Token) : Except String Program := do
+  checkReserved toks
+  parseProgramP.run' { toks }
 
 /-- Lex and parse a source file: `Lexer.tokenize src >>= parseTokens`. This is what the
 driver calls. -/

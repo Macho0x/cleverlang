@@ -1,0 +1,18 @@
+>>> body
+100
+>>> dflt
+100
+>>> chain 1
+101
+>>> viaR
+200
+>>> viaE
+100
+>>> viaV 99
+99
+>>> viaV 100
+trap: precondition failed
+>>> cnt 90
+10
+>>> viaImpl 7
+107

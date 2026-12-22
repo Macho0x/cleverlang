@@ -23,6 +23,9 @@ and checks the structured-concurrency rules of §10.2 on a whole function body:
   a shared (`&`) capture may be captured `&` by other tasks and read by the parent, but not
   written, captured exclusively, or declared again. So tasks of one scope never share
   mutable state and a scope's result does not depend on the schedule.
+* **Lifetimes.** A lent variable outlives the task: a local of a block inside the scope, or a
+  heap value of the scope's own block, is not lent unless the task is awaited before the block
+  ends (`lifeE`).
 
 The check walks the function's statements in order, with every loop body taken **twice**:
 the second copy stands for the next iteration, so a task spawned in a loop that captures
@@ -154,6 +157,145 @@ partial def actS (tbl : SpawnTable) (isHeap : Ty → Bool) (ss : List Stmt) : Li
   | .brk _ => []
 end
 
+/-! ### Lifetimes of lent variables
+
+A local is dropped at the end of its block, but a task borrows its `&` / `&mut` captures until
+it ends: at the latest when its `scope { }` ends, or sooner when the scope awaits it. The walk
+below follows every block and reports a local that ends while an unfinished task still holds
+it. The scope's own block ends just before the scope waits for its tasks, so a heap value of
+that block is freed too early as well; its other locals (arrays, records, scalars) stay in the
+function's frame until the scope has ended. (`return` cannot leave a scope, and what a `break`
+leaves is the body of a loop, whose locals no task may borrow: the next iteration declares
+them again, an error of `checkLending`.) -/
+
+/-- A variable a task has borrowed, and may still be reading. -/
+structure Held where
+  name  : String
+  pos   : Pos
+  /-- The `val` that names the task, when awaiting it ends the loan. -/
+  task  : Option String := none
+
+/-- What running a piece of code does to the loans of the innermost open scope. -/
+structure Life where
+  held    : List Held := []
+  /-- The tasks awaited on every path. -/
+  awaited : List String := []
+
+/-- `a`, then `b`. -/
+def Life.then (a b : Life) : Life :=
+  { held    := (a.held.filter fun h => !h.task.any b.awaited.contains) ++ b.held
+    awaited := a.awaited ++ b.awaited }
+
+/-- One of `xs`. -/
+def Life.oneOf : List Life → Life
+  | [] => {}
+  | x :: xs => xs.foldl (fun a b =>
+    { held := a.held ++ b.held, awaited := a.awaited.filter b.awaited.contains }) x
+
+/-- `x`, any number of times (zero included). -/
+def Life.loop (x : Life) : Life := { x with awaited := [] }
+
+/-- The spawn a `val t = spawn { .. }` binds, if `e` is one: `Task$T(f$taskK$spawn(..))`. -/
+def isSpawn (tbl : SpawnTable) : Expr → Bool
+  | .record _ _ [.call _ _ f _] => (tbl.lookup f).isSome
+  | _ => false
+
+mutual
+partial def lifeE (tbl : SpawnTable) (isHeap : Ty → Bool) (e : Expr) : Except String Life :=
+  let all := lifeAll tbl isHeap
+  match e with
+  | .lit .. | .boolLit .. | .unit _ | .const .. | .unreachable _ | .unwrapFail .. | .var .. => pure {}
+  | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ | .field _ a .. | .variantField _ a .. =>
+    lifeE tbl isHeap a
+  | .binary _ _ op a b => do
+    let l ← lifeE tbl isHeap a
+    let r ← lifeE tbl isHeap b
+    -- the right operand of `&&` / `||` may not run
+    pure (l.then (if op == .and || op == .or then .oneOf [{}, r] else r))
+  | .index _ _ a b _ => all [a, b]
+  | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as
+  | .construct _ _ as => all as
+  | .call _ p f args =>
+    match tbl.lookup f with
+    | some caps => pure { held := caps.map fun (n, _) => { name := n, pos := p } }
+    | none => do
+      let l ← args.foldlM (fun (l : Life) a => return l.then (← lifeA tbl isHeap a)) {}
+      match args with
+      | [.val (.field _ (.var _ t _) ..)] =>
+        pure (if f.startsWith "clv$await$" then l.then { awaited := [t] } else l)
+      | _ => pure l
+  | .ite _ c a b => do
+    pure ((← lifeE tbl isHeap c).then (.oneOf [← lifeE tbl isHeap a, ← lifeE tbl isHeap b]))
+  | .cases _ sc arms d => do
+    let bodies ← (arms.map (·.body) ++ d.toList).mapM (lifeE tbl isHeap)
+    pure ((← lifeE tbl isHeap sc).then (.oneOf bodies))
+  | .block _ ss r =>
+    match ss with
+    -- `scope { body }` as Elab writes it: nothing is lent after it
+    | .let _ _ _ _ (.call _ _ "clv$scopeBegin" _) :: s :: _ => do
+      let l ← match s with
+        | .let _ _ _ _ (.block _ ss r) | .expr _ (.block _ ss r) => lifeBlock tbl isHeap true ss (some r)
+        | s => lifeS tbl isHeap s
+      pure { l with held := [] }
+    | _ => lifeBlock tbl isHeap false ss (some r)
+  | .ofPlace _ p => lifeP tbl isHeap p
+  | .sliceOp _ _ _ ps as _ => do
+    let l ← ps.foldlM (fun (l : Life) p => return l.then (← lifeP tbl isHeap p)) {}
+    pure (l.then (← all as))
+
+partial def lifeAll (tbl : SpawnTable) (isHeap : Ty → Bool) (es : List Expr) : Except String Life :=
+  es.foldlM (fun (l : Life) e => return l.then (← lifeE tbl isHeap e)) {}
+
+partial def lifeA (tbl : SpawnTable) (isHeap : Ty → Bool) : CallArg → Except String Life
+  | .val e | .refTemp e => lifeE tbl isHeap e
+  | .ref p | .refMut p => lifeP tbl isHeap p
+
+partial def lifeP (tbl : SpawnTable) (isHeap : Ty → Bool) : Place → Except String Life
+  | .var .. | .const .. => pure {}
+  | .index _ _ b i _ => return (← lifeP tbl isHeap b).then (← lifeE tbl isHeap i)
+  | .field _ b .. | .variantField _ b _ _ => lifeP tbl isHeap b
+  | .sub _ _ b o n _ | .records _ _ b o n _ =>
+    return (← lifeP tbl isHeap b).then (← lifeAll tbl isHeap [o, n])
+
+/-- A block: its statements, its value, and the end of the locals it declares. `ofScope`: the
+block of a `scope { }` itself. -/
+partial def lifeBlock (tbl : SpawnTable) (isHeap : Ty → Bool) (ofScope : Bool) (ss : List Stmt)
+    (r : Option Expr) : Except String Life := do
+  let mut l : Life := {}
+  for s in ss do l := l.then (← lifeS tbl isHeap s)
+  if let some r := r then l := l.then (← lifeE tbl isHeap r)
+  let mine : List (String × Ty) := ss.flatMap fun
+    | .let _ n t _ _ => [(n, t)]
+    | .letTuple _ ns _ => ns.filterMap fun (n?, t) => n?.map (·, t)
+    | _ => []
+  for h in l.held do
+    if let some t := mine.lookup h.name then
+      if !ofScope || isHeap t then
+        throw (h.pos.errorAt s!"`{ParOutline.displayName h.name}` is lent to a task until the end of its scope, but it is dropped at the end of its block, while the task may still use it; declare it before the `scope`, or name the task and `await()` it in this block (SPEC-v3 §10.2)")
+  pure { l with held := l.held.filter fun h => (mine.lookup h.name).isNone }
+
+partial def lifeS (tbl : SpawnTable) (isHeap : Ty → Bool) : Stmt → Except String Life
+  | .let _ n _ mut_ e => do
+    let l ← lifeE tbl isHeap e
+    -- a `var` may name another task by the time it is awaited
+    pure (if !mut_ && isSpawn tbl e then { l with held := l.held.map ({ · with task := some n }) } else l)
+  | .letTuple _ _ e | .ret _ e | .expr _ e => lifeE tbl isHeap e
+  | .assign _ p v => return (← lifeP tbl isHeap p).then (← lifeE tbl isHeap v)
+  | .forRange _ _ _ lo hi body => do
+    let b ← lifeBlock tbl isHeap false body none
+    pure ((← lifeAll tbl isHeap [lo, hi]).then b.loop)
+  | .forChunks _ _ _ srcs body => do
+    let l ← srcs.foldlM (fun (l : Life) c => return l.then (← lifeP tbl isHeap c.src)) {}
+    let b ← lifeBlock tbl isHeap false body none
+    pure (l.then b.loop)
+  | .while _ c m body => do
+    -- the condition runs at least once
+    let b ← lifeBlock tbl isHeap false body none
+    let m ← lifeAll tbl isHeap m.toList
+    pure ((← lifeE tbl isHeap c).then (m.then b).loop)
+  | .brk _ => pure {}
+end
+
 /-- The display form of a unique binder name (`x'2` is `x`). -/
 def display (n : String) : String := ParOutline.displayName n
 
@@ -187,5 +329,6 @@ def checkLending (tbl : SpawnTable) (body : Expr) (isHeap : Ty → Bool := Ty.is
       if let some (_, _, p) := lent.find? (·.1 == n) then
         throw (p.errorAt s!"`{display n}` is lent to a task until the end of its scope, but the next iteration of a loop declares it again; declare it outside the loop (SPEC-v3 §10.2)")
     | _ => pure ()
+  discard <| lifeE tbl isHeap body
 
 end Clever.Core.Tasks

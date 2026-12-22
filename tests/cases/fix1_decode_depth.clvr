@@ -1,0 +1,40 @@
+// Derived decoders of recursive enums follow at most 1024 levels: deeper input is `Invalid`,
+// where it used to overflow the stack.
+@derive(Codec<Scale>, Codec<Json>)
+enum L { Nil, Cons(val t: L) }
+fun code(e: DecodeError): U64 = when (e) {
+  DecodeError.Eof -> 1u64
+  DecodeError.Invalid -> 2u64
+  else -> 3u64
+}
+fun <T: Codec<Scale>> decScale(b: &Bytes): U64 {
+  val r = T.decode(b, 0u64)
+  when (r) { is Ok -> 0u64
+    is Err -> code(r.error) }
+}
+fun <T: Codec<Json>> decJson(b: &Bytes): U64 {
+  val r = T.decode(b, 0u64)
+  when (r) { is Ok -> 0u64
+    is Err -> code(r.error) }
+}
+fun nested(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(1u8) }
+  b
+}
+export fun scale(n: U64): U64 {
+  var b = nested(n)
+  b.push(0u8)
+  decScale<L>(b)
+}
+export fun cut(n: U64): U64 {
+  val b = nested(n)
+  decScale<L>(b)
+}
+export fun json(n: U64): U64 {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.append(b"{\"Cons\":{\"t\":") }
+  b.append(b"\"Nil\"")
+  for (i in 0u64 until n) { b.append(b"}}") }
+  decJson<L>(b)
+}

@@ -1,0 +1,16 @@
+>>> plain 10 9
+10
+>>> plain 10 10
+trap: precondition failed
+>>> plain 10 7
+trap: precondition failed
+>>> direct 5 5
+trap: precondition failed
+>>> boxed 2
+20
+>>> boxed 3
+trap: precondition failed
+>>> by 4 3
+4
+>>> by 4 4
+trap: precondition failed
