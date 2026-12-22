@@ -1,9 +1,10 @@
 // Only the compiler's embedded Linux unit can declare storage or enter the kernel.
 // Atomic<T> slots use the Linux LP64 word ABI. Offsets are bytes.
-@sys_global Atomic<U64> 64 sysabi_process
+@sys_global Atomic<U64> 128 sysabi_process
 @sys_global Atomic<U64> 128 sysabi_terminal
-@sys_global Atomic<U64> 1024 sysabi_heap
-@sys_global Atomic<U64> 768 sysabi_pool
+@sys_global Atomic<U64> 2560 sysabi_heap
+@sys_global Atomic<U64> 65536 sysabi_cache
+@sys_global Atomic<U64> 1216 sysabi_pool
 @sys_global Atomic<U32> 8 sysabi_once
 @sys_global Atomic<U64> 65536 sysabi_handles
 @sys_global Atomic<U64> 65536 sysabi_jit
@@ -28,6 +29,11 @@ extern fun sysabi_cas(p: RawPtr, old: U64, v: U64, order: U64): Bool
 extern fun sysabi_cas32(p: RawPtr, old: U32, v: U32, order: U64): Bool
 extern fun sysabi_fetchAdd(p: RawPtr, v: U64, order: U64): U64
 extern fun sysabi_fetchAdd32(p: RawPtr, v: U32, order: U64): U32
+// The process's signal entry point (signals.clvr or guard.clvr), and the x86
+// Linux trampoline its return needs. The Darwin symbols resolve only there.
+extern fun sysabi_jit_handler(): U64
+extern fun sysabi_jit_restorer(): U64
+extern fun sysabi_darwin_sigaction(sig: U32, act: RawPtr, prev: RawPtr): U32
 const relaxed: U64 = 0
 const acquire: U64 = 2
 const release: U64 = 3
@@ -80,6 +86,22 @@ unsafe fun get16(p: RawPtr, i: U64): U64 {
   load<U16>(p, i, perm).toU64()
 }
 unsafe fun die(code: U64) { k3(nr(94, 231), code, 0, 0) }
+// Name the trap on descriptor 2 before the process ends: `trap: <reason>`,
+// n bytes in at most four little-endian words. One raw write, no buffer.
+unsafe fun trapExit(code: U64, a: U64, b: U64, c: U64, d: U64, n: U64) {
+  val p = tls(3584)
+  putWord(p, 0, a)
+  putWord(p, 8, b)
+  putWord(p, 16, c)
+  putWord(p, 24, d)
+  k3(nr(64, 1), 2, addr(p), n)
+  die(code)
+}
+unsafe fun outOfMemory() { trapExit(125, 0x756f203a70617274, 0x6d656d20666f2074, 0xa79726f, 0, 20) }
+unsafe fun deadlock() { trapExit(126, 0x6564203a70617274, 0xa6b636f6c6461, 0, 0, 15) }
+unsafe fun schedulerFailure() { trapExit(126, 0x6373203a70617274, 0x2072656c75646568, 0xa6572756c696166, 0, 24) }
+unsafe fun invalidArena() { trapExit(125, 0x6e69203a70617274, 0x72612064696c6176, 0x7469786520616e65, 10, 25) }
+unsafe fun invalidAllocation() { trapExit(125, 0x6e69203a70617274, 0x6c612064696c6176, 0x6e6f697461636f6c, 10, 25) }
 unsafe fun sysabi_present(p: RawPtr): Bool = addr(p) != 0
 unsafe fun failed(x: U64): Bool = x >= 0xfffffffffffff001u64
 extern fun sysabi_dispatch(cb: U64, fn: U64, frame: RawPtr, state: RawPtr): U64

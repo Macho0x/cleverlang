@@ -1,4 +1,6 @@
-// Process words: argc, argv, envp, clock flag/value, seed flag/value, root.
+// Process words: argc, argv, envp, clock flag/value, seed flag/value, root 56,
+// stop flag 64, signals trapped 88; on Linux the vDSO clock 72, AT_EXECFN 80.
+unsafe fun stopFlag(): RawPtr = offset(sysabi_process(), 64)
 unsafe fun sysabi_argc(): U64 = wordAt(sysabi_process(), 0)
 unsafe fun sysabi_arg(i: U64): RawPtr = getPtr(getPtr(sysabi_process(), 8), i *% 8)
 unsafe fun sysabi_length(p: RawPtr): U64 {
@@ -44,6 +46,12 @@ unsafe fun sysabi_value(seed: Bool): U64 = wordAt(sysabi_process(), if (seed) 48
 
 unsafe fun sysabi_clock(wall: Bool): U64 {
   val ts = tls(80)
+  if (targetOs() == "linux") {
+    val fn = wordAt(sysabi_process(), 72)
+    if (fn != 0 && sysabi_jit_call4(fn, if (wall) 0u64 else 1u64, addr(ts), 0, 0) & 0xffffffff == 0) {
+      return wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
+    }
+  }
   if (k3(nr(113, 228), if (wall) 0u64 else 1u64, addr(ts), 0) != 0) { return 0 }
   wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
 }

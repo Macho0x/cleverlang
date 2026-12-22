@@ -2,12 +2,9 @@
 // Process header: installation lock/status, sigaction and three old actions.
 // Then one cache line per persistent worker (including the main thread):
 // alt stack base, active image, capacity, saved SP, recovery PC, stack_t.
-@sys_global Atomic<U64> 4352 sysabi_traps
-extern fun sysabi_jit_handler(): U64
+@sys_global Atomic<U64> 16640 sysabi_traps
 extern fun sysabi_jit_frame(): U64
-extern fun sysabi_jit_restorer(): U64
 extern fun sysabi_jit_gate(fn: U64, ctx: U64, a: U64, b: U64, jump: RawPtr): U64
-extern fun sysabi_darwin_sigaction(sig: U32, act: RawPtr, prev: RawPtr): U32
 extern fun sysabi_darwin_sigaltstack(stack: RawPtr, prev: RawPtr): U32
 extern fun sysabi_darwin_raise(sig: U32): U32
 
@@ -70,11 +67,13 @@ unsafe partial fun jitPrepare(t: RawPtr): Bool {
 // mask and alt-stack state before the gate restores the caller's registers.
 unsafe fun sysio_jit_signal(signo: U32, info: RawPtr, uc: RawPtr) {
   val sig = signo.toU64()
+  // SIGINT and SIGTERM reach this entry only through Net.trapSignals.
+  if (sig == 2 || sig == 15) { sysabi_store(stopFlag(), 1, relaxed); return }
   val frame = sysabi_jit_frame()
   val darwin = targetOs() == "darwin"
   val code = get32(info, 8)
   if (code > 0 && code < 0x10000) {
-    for (i in 0u64 until 64u64) {
+    for (i in 0u64 until maxWorkers) {
       val t = jitThread(i)
       val alt = sysabi_load(t, acquire)
       if (alt != 0 && frame -% alt < jitStackBytes) {

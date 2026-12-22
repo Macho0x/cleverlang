@@ -10,6 +10,7 @@ unsafe fun relocate(env: RawPtr) {
   var ph = 0u64
   var count = 0u64
   var page = 0u64
+  var vdso = 0u64
   for (i in 0u64 until 256u64) {
     val tag = wordAt(aux, 0)
     val v = wordAt(aux, 8)
@@ -17,6 +18,8 @@ unsafe fun relocate(env: RawPtr) {
     if (tag == 3) { ph = v }
     if (tag == 5) { count = v }
     if (tag == 6) { page = v }
+    if (tag == 33) { vdso = v }
+    if (tag == 31) { putWord(sysabi_process(), 80, v) }
     aux = offset(aux, 16)
   }
   var bias = 0u64
@@ -49,6 +52,92 @@ unsafe fun relocate(env: RawPtr) {
   val start = (bias +% ro) & (0u64 -% page)
   val end = (bias +% ro +% len +% page -% 1) & (0u64 -% page)
   if (end <= start || k3(nr(226, 10), start, end -% start, 1) != 0) { die(127) }
+  if (vdso != 0) { putWord(sysabi_process(), 72, vdsoClock(ptr(vdso))) }
+}
+
+// The vDSO's clock_gettime reads the kernel's time page without entering the
+// kernel. It is an ELF image like any other: find its load bias and dynamic
+// table, count the symbols, compare names. 0 when any part is missing, and
+// the clock then stays a system call.
+unsafe fun vdsoClock(image: RawPtr): U64 {
+  if (get32(image, 0) != 0x464c457f || byteAt(image, 4) != 2) { return 0 }
+  var bias = 0u64
+  var dynamic = 0u64
+  var loaded = false
+  for (i in 0u64 until get16(image, 56)) {
+    val h = offset(image, wordAt(image, 32) +% i *% get16(image, 54))
+    if (get32(h, 0) == 1 && !loaded) {
+      bias = addr(image) +% wordAt(h, 8) -% wordAt(h, 16)
+      loaded = true
+    }
+    if (get32(h, 0) == 2) { dynamic = addr(image) +% wordAt(h, 8) }
+  }
+  if (!loaded || dynamic == 0) { return 0 }
+  var strings = 0u64
+  var symbols = 0u64
+  var hash = 0u64
+  var gnu = 0u64
+  for (i in 0u64 until 256u64) {
+    val t = wordAt(ptr(dynamic), i *% 16)
+    val v = bias +% wordAt(ptr(dynamic), i *% 16 +% 8)
+    if (t == 0) { break }
+    if (t == 5) { strings = v }
+    if (t == 6) { symbols = v }
+    if (t == 4) { hash = v }
+    if (t == 0x6ffffef5) { gnu = v }
+  }
+  if (strings == 0 || symbols == 0) { return 0 }
+  val count = if (hash != 0) get32(ptr(hash), 4) else if (gnu != 0) gnuSymbols(ptr(gnu)) else 0u64
+  // "__kernel_clock_gettime" on arm64, "__vdso_clock_gettime" on x86-64.
+  val arm = targetArch() == "aarch64"
+  val a = if (arm) 0x6c656e72656b5f5fu64 else 0x635f6f7364765f5fu64
+  val b = if (arm) 0x675f6b636f6c635fu64 else 0x7465675f6b636f6cu64
+  val c = if (arm) 0x656d69747465u64 else 0x656d6974u64
+  val len = if (arm) 22u64 else 20u64
+  for (i in 0u64 until smaller(count, 4096)) {
+    val sym = offset(ptr(symbols), i *% 24)
+    val name = ptr(strings +% get32(sym, 0))
+    // A defined function whose name is exactly the one above.
+    if (byteAt(sym, 4) & 15 == 2 && get16(sym, 6) != 0) {
+      var same = true
+      for (j in 0u64 until len +% 1) {
+        val w = if (j < 8) a else if (j < 16) b else c
+        if (byteAt(name, j) != (w >> (j & 7) *% 8) & 255) { same = false; break }
+      }
+      if (same) { return bias +% wordAt(sym, 8) }
+    }
+  }
+  0
+}
+// DT_GNU_HASH has no symbol count: follow the chain of the highest bucket.
+unsafe fun gnuSymbols(t: RawPtr): U64 {
+  val buckets = get32(t, 0)
+  val first = get32(t, 4)
+  val table = offset(t, 16u64 +% get32(t, 8) *% 8)
+  var top = 0u64
+  for (i in 0u64 until buckets) {
+    val x = get32(table, i *% 4)
+    if (x > top) { top = x }
+  }
+  if (top < first) { return 0 }
+  val chain = offset(table, buckets *% 4)
+  for (i in top until top +% 4096) {
+    if (get32(chain, (i -% first) *% 4) & 1 != 0) { return i +% 1 }
+  }
+  0
+}
+// The lowest address the main thread may use. The kernel grows its stack to
+// the soft RLIMIT_STACK below the top, where the file name of AT_EXECFN lies.
+// Keep an eighth of it, at most 1 MiB, for signal frames and system code.
+unsafe fun stackFloor(stack: RawPtr): U64 {
+  val limit = tls(1472)
+  var size = 8388608u64
+  if (kernel(nr(261, 302), 0, 3, 0, addr(limit), 0, 0) == 0) { size = smaller(wordAt(limit, 0), 1073741824) }
+  val name = wordAt(sysabi_process(), 80)
+  val top = if (name > addr(stack)) name else addr(stack)
+  val floor = top -% size +% smaller(size / 8, 1048576)
+  // Arguments may have used up a tiny limit: leave the guard to the kernel.
+  if (floor < addr(stack)) floor else 0u64
 }
 
 unsafe fun allowPath(rs: U64, fd: U64, rights: U64) {
@@ -79,31 +168,37 @@ unsafe fun installFilter(net: Bool) {
   denyCall(8, nr(281, 322))
   denyCall(10, nr(0xffffffff, 57))
   denyCall(12, nr(0xffffffff, 58))
-  filterOp(14, 0x01000015, 435)
-  filterOp(15, 6, 0x50026)
-  filterOp(16, 0x04000015, nr(220, 56))
-  filterOp(17, 32, 16)
-  filterOp(18, 0x10045, 65536)
-  filterOp(19, 6, 0x50001)
-  filterOp(20, 6, 0x7fff0000)
-  filterOp(21, 0x04000015, if (net) 0xffffffffu64 else nr(198, 41))
-  filterOp(22, 32, 16)
-  filterOp(23, 0x10015, 1)
-  filterOp(24, 6, 0x50001)
-  filterOp(25, 6, 0x7fff0000)
-  filterOp(26, 0x04000015, nr(222, 9))
-  filterOp(27, 32, 32)
-  filterOp(28, 0x01000045, 4)
-  filterOp(29, 6, 0x50001)
-  filterOp(30, 6, 0x7fff0000)
-  filterOp(31, 0x04000015, nr(226, 10))
-  filterOp(32, 32, 32)
-  filterOp(33, 0x01000045, 4)
-  filterOp(34, 6, 0x50001)
-  filterOp(35, 6, 0x7fff0000)
+  // Executable pages by another name: a shared segment can be attached with
+  // SHM_EXEC, pkey_mprotect takes PROT_EXEC like mprotect, and an io_uring
+  // submits calls this filter never sees.
+  denyCall(14, nr(196, 30))
+  denyCall(16, nr(288, 329))
+  denyCall(18, 425)
+  filterOp(20, 0x01000015, 435)
+  filterOp(21, 6, 0x50026)
+  filterOp(22, 0x04000015, nr(220, 56))
+  filterOp(23, 32, 16)
+  filterOp(24, 0x10045, 65536)
+  filterOp(25, 6, 0x50001)
+  filterOp(26, 6, 0x7fff0000)
+  filterOp(27, 0x04000015, if (net) 0xffffffffu64 else nr(198, 41))
+  filterOp(28, 32, 16)
+  filterOp(29, 0x10015, 1)
+  filterOp(30, 6, 0x50001)
+  filterOp(31, 6, 0x7fff0000)
+  filterOp(32, 0x04000015, nr(222, 9))
+  filterOp(33, 32, 32)
+  filterOp(34, 0x01000045, 4)
+  filterOp(35, 6, 0x50001)
   filterOp(36, 6, 0x7fff0000)
+  filterOp(37, 0x04000015, nr(226, 10))
+  filterOp(38, 32, 32)
+  filterOp(39, 0x01000045, 4)
+  filterOp(40, 6, 0x50001)
+  filterOp(41, 6, 0x7fff0000)
+  filterOp(42, 6, 0x7fff0000)
   val prog = tls(384)
-  putWord(prog, 0, 37)
+  putWord(prog, 0, 43)
   putWord(prog, 8, addr(tls(4096)))
   if (k3(nr(167, 157), 22, 2, addr(prog)) != 0) { die(70) }
 }
@@ -144,102 +239,95 @@ unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
   installFilter(net != 0)
 }
 
-unsafe fun launch(id: U64, epoch: U64) {
-  val base = mapPages(8454144u64 +% tlsSize)
-  val t = offset(base, 8454144)
-  // 64 KiB inaccessible guard below the 8 MiB child stack.
-  if (k3(nr(226, 10), addr(base), 65536, 0) != 0) { die(126) }
+unsafe fun launch(id: U64, epoch: U64): Bool {
+  val size = 8454144u64 +% tlsSize
+  val base = mapTry(size)
+  if (failed(base)) { return false }
+  val t = ptr(base +% 8454144)
   putWord(t, 0, addr(t))
   putWord(t, 8, id)
   putWord(t, 56, epoch)
+  // 64 KiB inaccessible guard below the 8 MiB child stack.
   // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
-  val tid = sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t))
-  if (tid < 0i64) { die(126) }
-  putWord(team(192), id *% 8, tid.truncU64())
-}
-
-
-// Timers live in the shared heap (threads.clvr); no descriptor per sleep.
-// team(752) holds one lazily created timerfd (fd + 1) per reactor, armed to
-// the earliest deadline only while a nested synchronous socket wait may
-// sleep in ppoll on the reactor. Its epoll payload has the top bit set.
-const timerPayload: U64 = 0x8000000000000000
-unsafe fun armFirst(deadline: U64) {
-  var h = wordAt(team(752), 0)
-  if (h == 0) {
-    val fd = k3(nr(85, 283), 1, 0x80800, 0)
-    if (failed(fd)) { die(126) }
-    val ev = tls(1440)
-    put32(ev, 0, 1)
-    putWord(ev, epoll_event_data, timerPayload)
-    if (kernel(nr(21, 233), wordAt(team(128), 0), 1, fd, addr(ev), 0, 0) != 0) { closeFd(fd); die(126) }
-    h = fd +% 1
-    putWord(team(752), 0, h)
+  if (k3(nr(226, 10), base, 65536, 0) != 0 || sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t)) < 0i64) {
+    unmap(ptr(base), size)
+    return false
   }
-  // TFD_TIMER_ABSTIME on CLOCK_MONOTONIC; re-arming also clears readiness.
-  val spec = sysio_memset(tls(1472), 0, 32)
-  putWord(spec, 16, deadline / 1000000000)
-  // An all-zero it_value would disarm: a yield's deadline 0 fires at 1 ns.
-  putWord(spec, 24, if (deadline == 0) 1u64 else deadline % 1000000000)
-  if (k3(nr(86, 286), h -% 1, 1, addr(spec)) != 0) { die(126) }
+  true
 }
-unsafe fun releaseTimer() {
-  val h = wordAt(team(752), 0)
-  if (h != 0) { closeFd(h -% 1); putWord(team(752), 0, 0) }
+
+// The reactor is an epoll set. An edge-triggered eventfd interrupts it: each
+// write is a new edge, so nobody has to read the counter down. Its payload
+// has the top bit set, which no descriptor does.
+const wakerPayload: U64 = 0x8000000000000000
+unsafe fun eventFd(): U64 = k3(nr(19, 290), 0, 0x80800, 0)
+unsafe fun signalFd(fd: U64) {
+  putWord(tls(1472), 0, 1)
+  k3(nr(64, 1), fd, addr(tls(1472)), 8)
 }
+unsafe fun openReactor(): Bool {
+  val ep = epollNew()
+  if (failed(ep)) { return false }
+  val fd = eventFd()
+  // EPOLLIN | EPOLLET
+  if (failed(fd) || epollCtlData(ep, fd, 0x80000001, 1, wakerPayload) != 0) {
+    if (!failed(fd)) { closeFd(fd) }
+    closeFd(ep)
+    return false
+  }
+  setState(tReactor, ep)
+  setState(tWaker, fd)
+  true
+}
+unsafe fun closeReactor() {
+  closeFd(state(tWaker))
+  closeFd(state(tReactor))
+}
+unsafe fun pokeReactor() { signalFd(state(tWaker)) }
+// Written once and never read, so it stays readable.
+unsafe fun newHalt(): U64 = eventFd()
+unsafe fun tripHalt(fd: U64) { signalFd(fd) }
 unsafe fun armSocket(fd: U64, mask: U64): Bool {
-  val ep = wordAt(team(128), 0)
+  val ep = state(tReactor)
   val events = mask | 0x40002000
   return epollCtl(ep, fd, events, 3) == 0 || epollCtl(ep, fd, events, 1) == 0
 }
-unsafe partial fun drainEvents(ms: U64) {
-  var wait = ms
-  val timers = wordAt(team(728), 0)
-  if (wordAt(team(744), 0) == 1) {
-    if (timers != 0) { armFirst(wordAt(getPtr(team(712), 0), 0)) }
-    putWord(team(744), 0, 2)
-  }
-  if (timers != 0 && wordAt(team(744), 0) == 0) {
-    val deadline = wordAt(getPtr(team(712), 0), 0)
-    val now = sysabi_clock(false)
-    if (deadline <= now) { expireTimers(); wait = 0 }
-    // epoll_wait counts milliseconds: round up, never spin before a deadline.
-    else if (ms == sysFail) { wait = (deadline -% now +% 999999) / 1000000 }
-    if (wordAt(team(136), 0) == wordAt(team(728), 0) && wait == 0) { return }
-  }
-  val n = epollWait(wordAt(team(128), 0), 256, wait)
-  if (n == 0 && wait != 0 && wait != sysFail) { expireTimers() }
-  if (n > 256) { die(126) }
+// How many events arrived within ns (sysFail: no limit), none when
+// interrupted. epoll_wait counts milliseconds: round up, never spin before a
+// deadline.
+unsafe fun reactorWait(ns: U64): U64 {
+  val ms = if (ns == sysFail) sysFail else smaller((ns +% 999999) / 1000000, 2147483647)
+  val n = kernel(nr(22, 281), state(tReactor), addr(tls(32768)), 256, ms, 0, 8)
+  if (n == interrupted) { return 0 }
+  if (n > 256) { schedulerFailure() }
+  n
+}
+unsafe partial fun reactorEvents(n: U64) {
   for (i in 0u64 until n) {
     val ev = tls(32768u64 +% i *% epoll_event_size)
     val payload = wordAt(ev, epoll_event_data)
-    if (payload == timerPayload) {
-      // Consume the expiration count so a level-triggered fd goes quiet.
-      k3(nr(63, 0), wordAt(team(752), 0) -% 1, addr(tls(1472)), 8)
-      expireTimers()
-    } else {
+    if (payload != wakerPayload) {
       val bits = get32(ev, 0)
       socketReady(payload -% 1, if (bits & 0x2018 != 0) 5u64 else bits)
     }
   }
 }
 // Every send passes MSG_NOSIGNAL. sendfile cannot: ignore SIGPIPE once a
-// program first uses it (team(760)), so a peer's reset is an error result.
+// program first uses it (tSignals), so a peer's reset is an error result.
 unsafe fun noSigPipe(fd: U64) {}
 unsafe fun sendFileSignals() {
-  if (wordAt(team(760), 0) == 0) {
+  if (wordAt(team(tSignals), 0) == 0) {
     val act = sysio_memset(tls(1472), 0, 32)
     putWord(act, 0, 1)
     kernel(nr(134, 13), 13, addr(act), 0, 8, 0, 0)
-    putWord(team(760), 0, 1)
+    putWord(team(tSignals), 0, 1)
   }
 }
-// ppoll: a synchronous socket wait and the team's epoll are both pollable.
-unsafe fun waitEither(fds: RawPtr, ms: U64): U64 {
+unsafe fun pollFds(fds: RawPtr, n: U64, ms: U64): U64 {
   val ts = tls(1480)
   putWord(ts, 0, ms / 1000)
   putWord(ts, 8, ms % 1000 *% 1000000)
-  kernel(nr(73, 271), addr(fds), 2, if (ms == sysFail) 0u64 else addr(ts), 0, 8, 0)
+  kernel(nr(73, 271), addr(fds), n, if (ms == sysFail) 0u64 else addr(ts), 0, 8, 0)
 }
 
 unsafe fun sysio_boot(stack: RawPtr) {
@@ -251,8 +339,8 @@ unsafe fun sysio_boot(stack: RawPtr) {
   relocate(getPtr(proc, 16))
   val t = mapPages(tlsSize)
   putWord(t, 0, addr(t))
-  putWord(t, 32, addr(stack) -% 7340032)
   sysabi_install(t)
+  putWord(t, 32, stackFloor(stack))
   initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
   val code = sysabi_main()
@@ -298,6 +386,12 @@ unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 
 // A mutex occupies one aligned atomic word. Futex compares its low 32 bits.
 // 0 free, 1 held, 2 held with potential waiters. Retry on EINTR/EAGAIN.
 unsafe fun park(p: RawPtr, expected: U64) { k3(nr(98, 202), addr(p), 128, expected) }
+unsafe fun parkFor(p: RawPtr, expected: U64, ns: U64) {
+  val ts = tls(1480)
+  putWord(ts, 0, ns / 1000000000)
+  putWord(ts, 8, ns % 1000000000)
+  kernel(nr(98, 202), addr(p), 128, expected, addr(ts), 0, 0)
+}
 unsafe fun wake(p: RawPtr, n: U64) { k3(nr(98, 202), addr(p), 129, n) }
 
 unsafe partial fun sysio_lock(p: RawPtr) {
