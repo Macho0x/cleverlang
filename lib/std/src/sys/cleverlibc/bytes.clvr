@@ -1,18 +1,60 @@
 // Load a whole lane before storing. Paired unaligned word loads/stores lower to
-// NEON/SSE2 on the two LP64 targets, including overlapping moves.
+// NEON/SSE2 on the two LP64 targets, including overlapping moves. Tails use
+// overlapping 16/8/4/2-byte loads preloaded before stores so small and odd sizes
+// avoid byte loops while staying safe for overlapping forward/backward moves.
 unsafe fun sysio_memcpy(dst: RawPtr, src: RawPtr, n: U64): RawPtr {
-  for (k in 0u64 until n / 16) {
-    val a = wordAt(src, k *% 16)
-    val b = wordAt(src, k *% 16 +% 8)
-    putWord(dst, k *% 16, a)
-    putWord(dst, k *% 16 +% 8, b)
+  if (n < 16) {
+    if (n >= 8) {
+      val a = wordAt(src, 0)
+      val b = wordAt(src, n -% 8)
+      putWord(dst, 0, a)
+      putWord(dst, n -% 8, b)
+    } else if (n >= 4) {
+      val a = get32(src, 0)
+      val b = get32(src, n -% 4)
+      put32(dst, 0, a)
+      put32(dst, n -% 4, b)
+    } else if (n >= 2) {
+      val a = get16(src, 0)
+      val b = get16(src, n -% 2)
+      put16(dst, 0, a)
+      put16(dst, n -% 2, b)
+    } else if (n == 1) {
+      putByte(dst, 0, byteAt(src, 0))
+    }
+    return dst
   }
-  for (i in (n & ~15u64) until n) { putByte(dst, i, byteAt(src, i)) }
+  val rem = n & 15
+  val tail = n -% 16
+  var ta = 0u64
+  var tb = 0u64
+  if (rem != 0) {
+    ta = wordAt(src, tail)
+    tb = wordAt(src, tail +% 8)
+  }
+  for (k in 0u64 until n / 16) {
+    val off = k *% 16
+    val a = wordAt(src, off)
+    val b = wordAt(src, off +% 8)
+    putWord(dst, off, a)
+    putWord(dst, off +% 8, b)
+  }
+  if (rem != 0) {
+    putWord(dst, tail, ta)
+    putWord(dst, tail +% 8, tb)
+  }
   dst
 }
 
 unsafe fun sysio_memmove(dst: RawPtr, src: RawPtr, n: U64): RawPtr {
-  if (addr(dst) -% addr(src) >= n) { return sysio_memcpy(dst, src, n) }
+  if (addr(dst) -% addr(src) >= n || n < 16) { return sysio_memcpy(dst, src, n) }
+  val rem = n & 15
+  var ha = 0u64
+  var hb = 0u64
+  if (rem != 0) {
+    ha = wordAt(src, 0)
+    hb = wordAt(src, 8)
+  }
   for (k in 0u64 until n / 16) {
     val i = n -% (k +% 1) *% 16
     val a = wordAt(src, i)
@@ -20,17 +62,40 @@ unsafe fun sysio_memmove(dst: RawPtr, src: RawPtr, n: U64): RawPtr {
     putWord(dst, i, a)
     putWord(dst, i +% 8, b)
   }
-  for (k in 0u64 until (n & 15)) {
-    val i = (n & 15) -% k -% 1
-    putByte(dst, i, byteAt(src, i))
+  if (rem != 0) {
+    putWord(dst, 0, ha)
+    putWord(dst, 8, hb)
   }
   dst
 }
 
 unsafe fun sysio_memset(dst: RawPtr, c: U32, n: U64): RawPtr {
   val w = ((c.toU64() & 255) *% 0x0101010101010101u64)
-  for (i in 0u64 until n / 16) { putWord(dst, i *% 16, w); putWord(dst, i *% 16 +% 8, w) }
-  for (i in (n & ~15u64) until n) { putByte(dst, i, c.toU64()) }
+  if (n < 16) {
+    if (n >= 8) {
+      putWord(dst, 0, w)
+      putWord(dst, n -% 8, w)
+    } else if (n >= 4) {
+      put32(dst, 0, w)
+      put32(dst, n -% 4, w)
+    } else if (n >= 2) {
+      put16(dst, 0, w)
+      put16(dst, n -% 2, w)
+    } else if (n == 1) {
+      putByte(dst, 0, c.toU64())
+    }
+    return dst
+  }
+  for (i in 0u64 until n / 16) {
+    val off = i *% 16
+    putWord(dst, off, w)
+    putWord(dst, off +% 8, w)
+  }
+  if (n & 15 != 0) {
+    val tail = n -% 16
+    putWord(dst, tail, w)
+    putWord(dst, tail +% 8, w)
+  }
   dst
 }
 

@@ -17,13 +17,39 @@ A fact `LFact` is `lin ≤ 0`. Comparisons are unsigned: every atom of width `w`
 
 namespace Clever.Flow.Linear
 
-/-- `Σ c·x + const`, terms sorted by atom, no zero coefficient. -/
+/-- Hash of a canonical sorted term list. -/
+@[inline] def hashTerms (ts : List (Nat × Int)) : UInt64 :=
+  ts.foldl (fun h (x, c) => mixHash h (mixHash (hash x) (hash c))) 7
+
+/-- `Σ c·x + const`, terms sorted by atom, no zero coefficient.
+`termsHash` caches `hashTerms terms` so `HashSet`/`HashMap` lookups hash in O(1). -/
 structure Lin where
-  terms : List (Nat × Int) := []
-  const : Int := 0
-  deriving BEq, Hashable, Repr, Inhabited
+  terms     : List (Nat × Int) := []
+  const     : Int := 0
+  termsHash : UInt64 := hashTerms terms
+  deriving Repr, Inhabited
+
+instance : BEq Lin where
+  beq a b := a.termsHash == b.termsHash && a.const == b.const && a.terms == b.terms
+
+instance : Hashable Lin where
+  hash a := mixHash a.termsHash (hash a.const)
+
+/-- Linear part (`terms`) paired with its cached hash, for O(1)-hash dominance maps. -/
+structure LinTerms where
+  terms : List (Nat × Int)
+  thash : UInt64
+  deriving Inhabited
+
+instance : BEq LinTerms where
+  beq a b := a.thash == b.thash && a.terms == b.terms
+
+instance : Hashable LinTerms where
+  hash a := a.thash
 
 namespace Lin
+
+@[inline] def termsKey (a : Lin) : LinTerms := ⟨a.terms, a.termsHash⟩
 
 partial def merge : List (Nat × Int) → List (Nat × Int) → List (Nat × Int)
   | [], ys => ys
@@ -35,13 +61,35 @@ partial def merge : List (Nat × Int) → List (Nat × Int) → List (Nat × Int
       let s := c + d
       if s == 0 then merge xs ys else (a, s) :: merge xs ys
 
-def ofInt (k : Int) : Lin := { const := k }
-def atom (x : Nat) : Lin := { terms := [(x, 1)] }
-def add (a b : Lin) : Lin := { terms := merge a.terms b.terms, const := a.const + b.const }
+partial def mergeSub : List (Nat × Int) → List (Nat × Int) → List (Nat × Int)
+  | [], ys => ys.map fun (b, d) => (b, -d)
+  | xs, [] => xs
+  | (a, c) :: xs, (b, d) :: ys =>
+    if a < b then (a, c) :: mergeSub xs ((b, d) :: ys)
+    else if b < a then (b, -d) :: mergeSub ((a, c) :: xs) ys
+    else
+      let s := c - d
+      if s == 0 then mergeSub xs ys else (a, s) :: mergeSub xs ys
+
+@[inline] def ofInt (k : Int) : Lin := { terms := [], const := k, termsHash := 7 }
+@[inline] def atom (x : Nat) : Lin :=
+  { terms := [(x, 1)], const := 0, termsHash := mixHash 7 (mixHash (hash x) (hash (1 : Int))) }
+def add (a b : Lin) : Lin :=
+  let ts := merge a.terms b.terms
+  { terms := ts, const := a.const + b.const, termsHash := hashTerms ts }
 def scale (k : Int) (a : Lin) : Lin :=
-  if k == 0 then {} else { terms := a.terms.map fun (x, c) => (x, k * c), const := k * a.const }
-def sub (a b : Lin) : Lin := a.add (b.scale (-1))
-def addConst (a : Lin) (k : Int) : Lin := { a with const := a.const + k }
+  if k == 0 then ofInt 0
+  else if k == 1 then a
+  else if k == -1 then
+    let ts := a.terms.map fun (x, c) => (x, -c)
+    { terms := ts, const := -a.const, termsHash := hashTerms ts }
+  else
+    let ts := a.terms.map fun (x, c) => (x, k * c)
+    { terms := ts, const := k * a.const, termsHash := hashTerms ts }
+def sub (a b : Lin) : Lin :=
+  let ts := mergeSub a.terms b.terms
+  { terms := ts, const := a.const - b.const, termsHash := hashTerms ts }
+@[inline] def addConst (a : Lin) (k : Int) : Lin := { a with const := a.const + k }
 
 instance : HAdd Lin Lin Lin := ⟨add⟩
 instance : HSub Lin Lin Lin := ⟨sub⟩
@@ -51,17 +99,34 @@ def isAtom? (a : Lin) : Option Nat := match a.terms, a.const with
   | [(x, 1)], 0 => some x
   | _, _ => none
 def atoms (a : Lin) : List Nat := a.terms.map (·.1)
-def mentions (a : Lin) (x : Nat) : Bool := a.terms.any (·.1 == x)
-def coeff (a : Lin) (x : Nat) : Int := ((a.terms.find? (·.1 == x)).map (·.2)).getD 0
+def mentions (a : Lin) (x : Nat) : Bool :=
+  let rec go : List (Nat × Int) → Bool
+    | [] => false
+    | (y, _) :: ys => if y == x then true else if y > x then false else go ys
+  go a.terms
+def coeff (a : Lin) (x : Nat) : Int :=
+  let rec go : List (Nat × Int) → Int
+    | [] => 0
+    | (y, c) :: ys => if y == x then c else if y > x then 0 else go ys
+  go a.terms
 
 /-- Replace atoms by forms. -/
 def subst (σ : Nat → Option Lin) (a : Lin) : Lin :=
   a.terms.foldl (fun acc (x, c) => match σ x with
     | some e => acc + e.scale c
-    | none => acc + { terms := [(x, c)] }) (ofInt a.const)
+    | none => acc + { terms := [(x, c)], const := 0, termsHash := mixHash 7 (mixHash (hash x) (hash c)) }) (ofInt a.const)
 
 /-- Greatest common divisor of the coefficients (0 for a constant). -/
-def gcdCoeffs (a : Lin) : Nat := a.terms.foldl (fun g (_, c) => Nat.gcd g c.natAbs) 0
+def gcdCoeffs (a : Lin) : Nat :=
+  let rec go (g : Nat) : List (Nat × Int) → Nat
+    | [] => g
+    | (_, c) :: ys =>
+      if c == 1 || c == -1 then 1
+      else
+        let ca := c.natAbs
+        let g' := if g == 0 then ca else Nat.gcd g ca
+        if g' == 1 then 1 else go g' ys
+  go 0 a.terms
 
 def toString (name : Nat → String) (a : Lin) : String :=
   let ts := a.terms.map fun (x, c) =>
@@ -75,7 +140,13 @@ end Lin
 /-- `lin ≤ 0`. -/
 structure LFact where
   lin : Lin
-  deriving BEq, Hashable, Repr, Inhabited
+  deriving Repr, Inhabited
+
+instance : BEq LFact where
+  beq a b := a.lin == b.lin
+
+instance : Hashable LFact where
+  hash a := hash a.lin
 
 namespace LFact
 
@@ -113,13 +184,18 @@ def cmpFacts (op : BinOp) (a b : Lin) (truth : Bool) : Option (List LFact) :=
 /-- Dense facts over atoms renumbered `0 .. n-1` (the checker's input format), with the
 renumbering. -/
 def densify (fs : List LFact) : List Fact × List Nat := Id.run do
-  let ids := (fs.flatMap LFact.atoms).eraseDups
-  let idx : Std.HashMap Nat Nat := ids.zipIdx.foldl (fun m (x, i) => m.insert x i) {}
-  let n := ids.length
+  let mut idx : Std.HashMap Nat Nat := {}
+  let mut idsArr : Array Nat := #[]
+  for f in fs do
+    for (x, _) in f.lin.terms do
+      unless idx.contains x do
+        idx := idx.insert x idsArr.size
+        idsArr := idsArr.push x
+  let n := idsArr.size
   let row (f : LFact) : Fact :=
     let arr := f.lin.terms.foldl (fun (a : Array Int) (x, c) => a.set! (idx.getD x 0) c)
       (Array.replicate n 0)
     { coeffs := arr.toList, bound := -f.lin.const }
-  return (fs.map row, ids)
+  return (fs.map row, idsArr.toList)
 
 end Clever.Flow.Linear

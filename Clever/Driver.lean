@@ -104,10 +104,10 @@ def unknownNameIn? (m : String) : Option String :=
       | [] => none
     | _ => none
 
-/-- Does a source line declare the public name `n` (`fun n(`, `data n(`, `const n:`, ..)? -/
-def declaresPublic (line n : String) : Bool := Id.run do
+/-- The public name a source line declares (`fun n(`, `data n(`, `const n:`, ..), if any. -/
+def declaredPublic? (line : String) : Option String := Id.run do
   let mut ws := (line.splitOn " ").filter (· != "")
-  if ws.head? == some "private" || ws.head? == some "internal" then return false
+  if ws.head? == some "private" || ws.head? == some "internal" then return none
   let mods := ["export", "public", "transparent", "inline", "pure", "partial", "const", "value",
     "cap", "suspend", "comptime"]
   while (ws.head?.map mods.contains).getD false do
@@ -116,10 +116,17 @@ def declaresPublic (line n : String) : Bool := Id.run do
     ws := ws.tail
   match ws with
   | kw :: rest :: _ =>
-    if !["fun", "data", "enum", "const", "class", "trait"].contains kw then return false
+    if !["fun", "data", "enum", "const", "class", "trait"].contains kw then return none
     let name := (rest.splitOn "(").headD "" |>.splitOn ":" |>.headD "" |>.splitOn "<" |>.headD ""
-    return name == n
-  | _ => return false
+    return if name.isEmpty then none else some name
+  | _ => return none
+
+/-- May `declaredPublic?` answer for this line? A look at the bytes: the first word of a
+declaration is one of a few keywords, and most lines of a library do not start with one. -/
+def mayDeclare (line : String) : Bool :=
+  let t := line.trimAsciiStart
+  ["fun ", "data ", "enum ", "const ", "class ", "trait ", "export ", "public ", "transparent ",
+    "inline ", "pure ", "partial ", "value ", "cap ", "suspend ", "comptime "].any (t.startsWith ·)
 
 /-- The library packages: `(package name, directory)` of each `lib/*/clever.toml`. -/
 def libPackages : IO (List (String × System.FilePath)) := do
@@ -170,24 +177,28 @@ def importSuggestion (pn n : String) (rel : List String) : String :=
   let mods := if dirs.head? == some "src" then dirs.drop 1 else dirs
   if mods.isEmpty then s!"import {pn}.{n}" else s!"import {pn}.{".".intercalate mods}.\{{n}}"
 
+/-- Every public name the library packages declare, with the package and the file (relative to
+it) that declares it first: each line of the library is read once, however many names are
+unknown. -/
+def libIndex : IO (Std.HashMap String (String × List String)) := do
+  let mut ix : Std.HashMap String (String × List String) := {}
+  for (pn, dir) in ← (try libPackages catch _ => pure []) do
+    for (rel, path) in ← libFiles dir do
+      for l in (← IO.FS.readFile path).splitOn "\n" do
+        if mayDeclare l then
+          if let some n := declaredPublic? l then ix := ix.insertIfNew n (pn, rel)
+  return ix
+
 /-- `e` with a help line on each unknown name some library package declares. -/
 def withImportHelp (e : String) : IO String := do
   let ms := Diag.split e
   unless ms.any (unknownNameIn? · |>.isSome) do return e
-  let pkgs ← try libPackages catch _ => pure []
-  let mut files : List (String × List String × List String) := []
-  for (pn, dir) in pkgs do
-    for (rel, path) in ← libFiles dir do
-      let lines := (← IO.FS.readFile path).splitOn "\n"
-      files := files ++ [(pn, rel, lines)]
+  let ix ← libIndex
   let ms := ms.map fun m =>
-    match unknownNameIn? m with
+    match (unknownNameIn? m).bind fun n => (ix.get? n).map (n, ·) with
     | none => m
-    | some n =>
-      match files.find? (fun (_, _, ls) => ls.any (declaresPublic · n)) with
-      | some (pn, rel, _) =>
-        Diag.withHelp m s!"package `{pn}` declares `{n}` ({"/".intercalate rel}): `{importSuggestion pn n rel}`, with `{pn}` in the `[deps]` of clever.toml"
-      | none => m
+    | some (n, pn, rel) =>
+      Diag.withHelp m s!"package `{pn}` declares `{n}` ({"/".intercalate rel}): `{importSuggestion pn n rel}`, with `{pn}` in the `[deps]` of clever.toml"
   return Diag.join ms
 
 /-! ## Packages (SPEC-v3 §8.1)
@@ -563,18 +574,22 @@ def parse (src : String) : Except String Syntax.Program := do
 /-- The Metal build of a checked program (SPEC-v1 §10.5): the host module, in which every
 `par(gpu) for` is a call of its launch stub, and each kernel with its MSL text. The host
 module is lowered, optimized, scheduled and legalized like the C path; each kernel module is optimized
-the same way and legalized by `Legalize.legalizeWasmC` (64-bit values, `U128` split). -/
+the same way and legalized by `Legalize.legalizeWasmC` (64-bit values, `U128` split).
+`kernelsOnly`: the host module is returned as extracted, for a caller that only checks the
+kernels, which do not depend on what becomes of it. -/
 def buildMetal (core : Core.Program) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) (allowF64 : Bool := false) :
+    (proven : List (String × Nat × String) := []) (allowF64 : Bool := false)
+    (kernelsOnly : Bool := false) :
     Except String (Flow.Module × List (Flow.GpuKernel.Kernel × String)) := do
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
     (if optimize then proven else [])
   let r ← Flow.GpuKernel.extract m notes.gpuLoops
-  let host ← if optimize then Flow.Optimize.optimize r.host else pure r.host
-  -- scheduled like the C path (SPEC-v2 §6), so that a program without a kernel is `clever c`
-  let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
-  let host ← Flow.Legalize.legalize .c host optimize
+  let host ← if kernelsOnly then pure r.host else do
+    let host ← if optimize then Flow.Optimize.optimize r.host else pure r.host
+    -- scheduled like the C path (SPEC-v2 §6), so that a program without a kernel is `clever c`
+    let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
+    Flow.Legalize.legalize .c host optimize
   let ks ← r.kernels.mapM fun k => do
     let km ← if optimize then Flow.Optimize.optimize k.module else pure k.module
     let km := if optimize then Flow.CopySplit.run km true else km
@@ -601,70 +616,109 @@ private def stripLeanQualifiers (w : String) : String :=
       else s
   go 8 w
 
+/-- The spellings under which a Lean proof may name law `n`. -/
+private def leanSpellings (n : String) : List String :=
+  let leanEns := n.replace ".ensures." ".ensures_"
+  [n, leanEns, Backend.LeanModel.instLeanBase n, Backend.LeanModel.instLeanBase leanEns,
+    "u_" ++ n, n ++ "_"]
+
+/-- Every law name the words of a Lean proof text can stand for: each word, plain and without
+its `Model.` / `kernel.` qualifiers, each of its dotted suffixes, and what precedes a dot in the
+unqualified word (`L.trans` uses `L`; `L.stmt` and `L.check` do not). -/
+private def namedInLean (txt : String) : Std.HashSet String := Id.run do
+  let clean := (txt.replace "«" "").replace "»" ""
+  let words := ((clean.split (fun c => !(c.isAlphanum || c == '_' || c == '.' || c == '$'))).toList.map (·.toString)).filter (· != "")
+  let mut out : Std.HashSet String := {}
+  let mut seen : Std.HashSet String := {}
+  for w in words do
+    if seen.contains w then continue
+    seen := seen.insert w
+    let parts := w.splitOn "."
+    for i in [0:parts.length] do out := out.insert (".".intercalate (parts.drop i))
+    let r := stripLeanQualifiers w
+    out := out.insert r
+    if !r.endsWith ".stmt" && !r.endsWith ".check" then
+      let ps := r.splitOn "."
+      for i in [1:ps.length] do out := out.insert (".".intercalate (ps.take i))
+  return out
+
+/-- `lemmaDeps` with the laws' spellings (`leanSpellings`) worked out before. -/
+private def lemmaDepsWith (laws : List (String × List String)) (proof : Option String) : List String :=
+  match Kernel.route proof with
+  | .ok (.clever ts) => Kernel.scriptLaws ts
+  | .ok (.lean txt) =>
+    let named := namedInLean txt
+    laws.filterMap fun (n, spelled) => if spelled.any named.contains then some n else none
+  | _ => []
+
 /-- The laws (and `ensures` clauses) a proof uses as lemmas (SPEC-v3 §9.3): the laws a Clever
 script names, and the laws whose names (plain or qualified, e.g. `kernel.L`, `Model.L`,
 `Model.kernel.L`) occur as words in a Lean proof text. -/
 def lemmaDeps (lawNames : List String) (proof : Option String) : List String :=
-  match Kernel.route proof with
-  | .ok (.clever ts) => Kernel.scriptLaws ts
-  | .ok (.lean txt) =>
-    let clean := (txt.replace "«" "").replace "»" ""
-    let words := ((clean.split (fun c => !(c.isAlphanum || c == '_' || c == '.' || c == '$'))).toList.map (·.toString)).filter (· != "")
-    let suffixes := words.flatMap fun w =>
-      let parts := w.splitOn "."
-      (List.range parts.length).map fun i => ".".intercalate (parts.drop i)
-    let stripped := words.map stripLeanQualifiers
-    let matchesTarget (t : String) : Bool :=
-      suffixes.contains t ||
-      stripped.any fun r =>
-        r == t || (r.startsWith (t ++ ".") && !r.endsWith ".stmt" && !r.endsWith ".check")
-    lawNames.filter fun n =>
-      let leanEns := n.replace ".ensures." ".ensures_"
-      let mangled := Backend.LeanModel.instLeanBase n
-      let mangledEns := Backend.LeanModel.instLeanBase leanEns
-      matchesTarget n || matchesTarget leanEns ||
-        matchesTarget mangled || matchesTarget mangledEns ||
-        matchesTarget ("u_" ++ n) || matchesTarget (n ++ "_")
-  | _ => []
+  lemmaDepsWith (lawNames.map fun n => (n, leanSpellings n)) proof
+
+/-- Does the graph `next` have a cycle that `nodes` reach? One depth-first search: a node is
+open while its successors are visited, and an edge to an open node closes a cycle. -/
+private def hasCycle (nodes : List String) (next : Std.HashMap String (List String)) : Bool := Id.run do
+  -- `false`: open, `true`: done
+  let mut state : Std.HashMap String Bool := {}
+  for start in nodes do
+    if state.contains start then continue
+    state := state.insert start false
+    let mut stack : List (String × List String) := [(start, next.getD start [])]
+    while !stack.isEmpty do
+      match stack with
+      | [] => break
+      | (n, []) :: rest =>
+        state := state.insert n true
+        stack := rest
+      | (n, d :: ds) :: rest =>
+        match state.get? d with
+        | some false => return true
+        | some true => stack := (n, ds) :: rest
+        | none =>
+          state := state.insert d false
+          stack := (d, next.getD d []) :: (n, ds) :: rest
+  return false
 
 /-- Every law a Clever script names exists, and no law depends on itself through the laws
 its proof uses (Clever scripts and Lean proofs alike). -/
 def checkLemmaGraph (core : Core.Program) : Except String Unit := do
   let ensures := core.funcs.flatMap fun f =>
-    (List.range f.ensures.length).map fun k => (Core.ensuresName f.name k, f.ensures[k]!)
+    f.ensures.zipIdx.map fun (e, k) => (Core.ensuresName f.name k, e)
   let names := core.laws.map (·.name) ++ ensures.map (·.1)
   let nodes : List (String × Pos × Option String) :=
     core.laws.map (fun l => (l.name, l.proofPos, l.proof)) ++
     ensures.map fun (n, e) => (n, e.proofPos, e.proof)
+  if nodes.all (·.2.2.isNone) then return
+  let known : Std.HashSet String := names.foldl (·.insert ·) {}
   for (n, pos, pr) in nodes do
     if let .ok (.clever ts) := Kernel.route pr then
       for d in Kernel.scriptLaws ts do
-        unless names.contains d do
+        unless known.contains d do
           throw (pos.errorAt s!"the proof of `{n}` uses `{d}`, which is not a law of this program (a Lean proof starts with `lean:`)")
-  let deps (n : String) : List String :=
-    match nodes.find? (·.1 == n) with
-    | some (_, _, pr) =>
-      match Kernel.route pr with
-      | .ok (.clever _) => lemmaDeps names pr
-      | _ => (lemmaDeps names pr).filter (· != n)
-    | none => []
-  -- depth-first search for a cycle
-  let mut done : List String := []
+  -- each law's lemmas, once
+  let spelled := names.map fun n => (n, leanSpellings n)
+  let deps : Std.HashMap String (List String) := nodes.foldl (fun m (n, _, pr) =>
+    if m.contains n then m else
+    m.insert n (match Kernel.route pr with
+      | .ok (.clever _) => lemmaDepsWith spelled pr
+      | _ => (lemmaDepsWith spelled pr).filter (· != n))) {}
+  unless hasCycle (nodes.map (·.1)) deps do return
+  -- there is a cycle: the first law, in the program's order, that is on one, and its path
   for (start, pos, _) in nodes do
-    if done.contains start then continue
     let mut stack : List (String × List String) := [(start, [start])]
     let mut seen : List String := []
     while !stack.isEmpty do
       let (cur, path) := stack.head!
       stack := stack.tail
-      for d in deps cur do
+      for d in deps.getD cur [] do
         if d == start then
           throw (pos.errorAt s!"law cycle: {" -> ".intercalate (path ++ [d])} (a law cannot be used in its own proof)")
         unless seen.contains d do
           seen := d :: seen
           stack := (d, path ++ [d]) :: stack
-    done := start :: done
-  pure ()
+  throw "internal error: a law cycle was found and lost"
 
 /-- `@inline(always)` and `@musttail` (SPEC-v3 §6.13) against the call graph. An always-inlined
 function is not recursive. A `musttail` function is recursive, every function of its group is
@@ -710,13 +764,15 @@ inductive GpuBackend where
 /-- The checks of `frontend` after parsing, as named stages in any monad: `stage name act`
 runs one step (`CLEVER_BUILD_TIMING=1` times each, `Pkg.Build`); `checkAstWith` is this in
 `Except`. `index` turns on the position index (SPEC-v3 §7.6) and `script` script mode (§7.1).
-Comptime functions (§7.3) are removed at the end. -/
+Comptime functions (§7.3) are removed at the end. `kernelsLater`: the caller builds the Metal
+kernels itself and checks those (`metalFront`). -/
 def checkAstStaged {m : Type → Type} [Monad m]
     (stage : {α : Type} → String → (Unit → Except String α) → m α)
     (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false)
     (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
-    (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host) :
+    (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host)
+    (kernelsLater : Bool := false) :
     m (Core.Program × Array Core.Index.Entry) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
@@ -748,8 +804,8 @@ def checkAstStaged {m : Type → Type} [Monad m]
   check "moves" fun _ => Core.Moves.checkProgram core
   check "layout-attrs" fun _ => checkLayoutAttrs core
   check "gpu+kernel" fun _ => do
-    if Flow.GpuKernel.programHasGpu core then
-      let (_, ks) ← buildMetal core (allowF64 := gpu != .metal)
+    if !kernelsLater && Flow.GpuKernel.programHasGpu core then
+      let (_, ks) ← buildMetal core (allowF64 := gpu != .metal) (kernelsOnly := true)
       for (k, _) in ks do Flow.GpuWarp.check k
     -- SPEC-v3 §5.2: a `kernel fun` satisfies the profile at its declaration
     if core.funcs.any (·.isKernel) then
@@ -843,6 +899,51 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
   (do
     let (ast, r?) ← parseResolved src
     sealPackages src (← checkAst ast hostCaps gpu platform) r?).mapError (Pkg.relocate src)
+
+/-- The front end and the Metal build of `src`. The front end builds every kernel to check it
+(`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so
+they are built once and checked there. A program with an error goes the long way, for the
+errors to be the ones every command reports, in their order. -/
+def metalFront (src : String) (optimize : Bool) (proven : List (String × Nat × String)) :
+    Except String (Core.Program × Flow.Module × List (Flow.GpuKernel.Kernel × String)) := do
+  if optimize && proven.isEmpty then
+    let once : Except String _ := do
+      let (ast, r?) ← parseResolved src
+      let (core, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+        (kernelsLater := true)
+      let core ← sealPackages src core r?
+      let (host, ks) ← buildMetal core
+      for (k, _) in ks do Flow.GpuWarp.check k
+      pure (core, host, ks)
+    if let .ok r := once then return r
+  let core ← frontend src
+  pure (core, ← buildMetal core optimize proven)
+
+/-- The code-size budget of a program (`@budget(code = ..)`, SPEC-v3 §6.7), for a source that
+compiled: read from the entry file's own text, where alone it counts (`Pkg.resolve`), and only
+when that text holds an `@budget` attribute, which the lexer tells from the same letters in a
+string or a comment. The front end has checked the program; it does not run again. -/
+def codeBudgetOf (src : String) : Option Nat := do
+  let attr := "@budget".toUTF8
+  let texts : List String :=
+    if !Pkg.isCombined src then [src] else
+    let (segs, mode) := Pkg.segments src
+    let root := ((segs.find? (·.isEntry)).map (·.pkg)).getD ""
+    (segs.filter fun s => s.isEntry || (mode == "package" && s.pkg == root)).map (·.text)
+  let decl (text : String) : Except String (Option Nat) := do
+    unless Pkg.hasBytes text.toUTF8 attr do return none
+    let toks ← Syntax.Lexer.tokenize text
+    unless toks.any (fun t => match t.tok with | .attr "budget" _ => true | _ => false) do return none
+    let (_, rest) ← Syntax.Parse.Packages.splitHeader toks
+    let (rest, _) ← Syntax.Parse.Packages.stripModifiers rest
+    let prog ← Syntax.Parser.parseTokens rest
+    match prog.decls.findSome? fun | .budget _ c => some c | _ => none with
+    | some c => return some c
+    | none => throw "`@budget` is not at the top level"
+  match texts.mapM decl with
+  | .ok cs => cs.findSome? id
+  -- (an attribute this reading does not find: the front end's answer)
+  | .error _ => (frontend src).toOption.bind (·.codeBudget)
 
 /-- `clever c --check-stack` (SPEC-v3 §2.5): the stack check points of the program with their
 frame and chain costs, and whether every export's chain is within `@limits(stack = ..)`. The
@@ -1155,6 +1256,22 @@ def wasmCExtraFlags (csrc : String) : List String :=
     | _ => []
   simd ++ stack
 
+/-- The feature sets of `--wasm-features=`: `mvp`, what every engine runs (the default), and
+`modern`, what browsers, Node and the standalone runtimes have run since 2023: 128-bit SIMD, so
+that clang vectorizes byte and word loops, `memory.copy` / `memory.fill`, sign extension and
+saturating float conversions. The results are the same (no relaxed SIMD); a `modern` module does
+not load in an engine without them. -/
+def wasmFeatureSets : List (String × List String) :=
+  [("mvp", []),
+   ("modern", ["-msimd128", "-mbulk-memory", "-msign-ext", "-mnontrapping-fptoint"])]
+
+/-- The feature set of this run (`--wasm-features=`, set by `main` before any command). -/
+initialize wasmFeatures : IO.Ref String ← IO.mkRef "mvp"
+
+/-- The clang flags of this run's feature set; they come after `wasmCFlags`' `-mcpu=mvp`. -/
+def wasmFeatureFlags : IO (List String) := do
+  return (wasmFeatureSets.lookup (← wasmFeatures.get)).getD []
+
 /-- Default optimization flags of the LLVM wasm route (`CLEVER_WASM_CFLAGS` replaces them).
 The `__int128` C route was fastest with `-O3 -mllvm -inline-threshold=100`. On this route,
 plain `-O3` ties on noncanonical Poseidon2 and is 9-13% faster on canonical Poseidon2, at the
@@ -1165,8 +1282,7 @@ def wasmCOptFlags : List String := ["-O3"]
 `runtime/clever_metal.m` (`-fobjc-arc -framework Metal -framework Foundation`). -/
 def compileMetal (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) : Except String String := do
-  let core ← frontend src
-  let (host, ks) ← buildMetal core optimize proven
+  let (_, host, ks) ← metalFront src optimize proven
   let c ← Backend.C.emitC host
   pure (if ks.isEmpty then c else c ++ Backend.Metal.emitStubs ks ++ "\n")
 
@@ -1176,15 +1292,13 @@ kernel with its MSL text, for the CLI to compile the kernels ahead of time
 def compileMetalParts (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) :
     Except String (String × List (Flow.GpuKernel.Kernel × String)) := do
-  let core ← frontend src
-  let (host, ks) ← buildMetal core optimize proven
+  let (_, host, ks) ← metalFront src optimize proven
   pure (← Backend.C.emitC host, ks)
 
 /-- `clever metal --msl`: the MSL text of every kernel, in source order. -/
 def compileMSLParts (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
-  let core ← frontend src
-  let (_, ks) ← buildMetal core optimize proven
+  let (core, _, ks) ← metalFront src optimize proven
   let source := Gpu.emit .metal core.shaders
   let shaders := (if source.isEmpty then [] else [source]) ++ ks.map (·.2)
   let manifest := if reflect then Backend.GpuReflection.manifest .metal core.shaders
@@ -1675,16 +1789,22 @@ def parseCall (core : Core.Program) (fn : String) (args : List String) :
     | .ok v => .ok v
     | .error e => .error s!"parameter `{p.name}`: {e}"
 
+/-- `prepareRun` of a program already checked for `platformOf t`. -/
+def prepareRunCore (core : Core.Program) (fn : String) (args : List String) (t : Target := .interp)
+    (optimize : Bool := true) (proven : List (String × Nat × String) := [])
+    (opts : Flow.Optimize.Options := {}) :
+    Except String (Core.Program × Flow.Module × List Value) := do
+  let vals ← parseCall core fn args
+  let m ← toFlow core t optimize proven opts
+  pure (core, m, vals)
+
 /-- The compiled program, Flow module and arguments of a `clever run` call. -/
 def prepareRun (src : String) (fn : String) (args : List String) (t : Target := .interp)
     (optimize : Bool := true) (proven : List (String × Nat × String) := [])
     (opts : Flow.Optimize.Options := {}) :
     Except String (Core.Program × Flow.Module × List Value) := do
   -- the module of target `t` answers `targetOs()` as that target's build does
-  let core ← frontend src (platform := platformOf t)
-  let vals ← parseCall core fn args
-  let m ← toFlow core t optimize proven opts
-  pure (core, m, vals)
+  prepareRunCore (← frontend src (platform := platformOf t)) fn args t optimize proven opts
 
 /-- Run a prepared call on `engine` (SPEC-v3 §6.11: the fast interpreter by default, the
 reference with `--interp=spec`). -/
@@ -1758,12 +1878,6 @@ def mainArgs (core : Core.Program) : Except String (List Value) := do
         | "err", .record r (_ :: rest) => .record r (.uint .w64 2 :: rest)
         | _, x => x))
     | _, v => pure v
-
-/-- Does the program have the entry `main(io: Io)` (SPEC-v3 §4.5)? A program whose `main`
-takes no capability is run like any other function by `clever run F main`. -/
-def hasIoMain (src : String) : Except String Bool := do
-  let core ← frontend src
-  pure (core.findFunc? "clever_main").isSome
 
 /-- Run `main(io: Io)` of a checked program in the reference interpreter with the world `w`
 (standard input, clock, seed, arguments, files, network oracle). The result carries what it
@@ -1915,7 +2029,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
 Callbacks cannot be supplied by a user or resolved against a package. Only the
 existing world ABI and file-local C entry points root the native call graph. -/
 def systemCore (platform : Core.Platform) : Except String Core.Program := do
-  let ast ← SystemIO.program
+  let ast ← SystemIO.program ()
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let p ← checkAst { ast with decls := ast.decls ++ pre.decls } (platform := platform)
   let roots := (← Syntax.Parser.parseProgram ioPrelude).decls.flatMap fun
@@ -1988,7 +2102,6 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
     (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
-  if darwin && host.sandbox then throw "cleverlibc --sandbox requires Linux Landlock"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
   let arm := platform.arch == "aarch64"
@@ -2040,8 +2153,11 @@ def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let mut init := ["static uint64_t sysabi_main(void) {"]
   if host.sandbox then
     let caps := Backend.Sandbox.capsOf m
-    init := init ++ [s!"  sysio_sandbox({if caps.fs then 1 else 0}, {if caps.net then 1 else 0});"]
-
+    let fs := if caps.fs then 1 else 0
+    let (a, b) := Backend.Sandbox.seatbeltParts caps
+    init := init ++ [if darwin then
+        s!"  sysio_sandbox((uint8_t *){Backend.Sandbox.cStr a}, {a.utf8ByteSize}, (uint8_t *){Backend.Sandbox.cStr b}, {b.utf8ByteSize}, {fs});"
+      else s!"  sysio_sandbox({fs}, {if caps.net then 1 else 0});"]
   let mut names := []
   for (bytes, k) in (← initialCapabilities core).zipIdx do
     let name := s!"clv_arg{k}"

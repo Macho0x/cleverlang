@@ -1,0 +1,32 @@
+>>> nested 0
+0
+>>> nested 1
+2
+>>> nested 2
+3
+>>> nested 5000
+5001
+>>> optional 0
+0
+>>> optional 1
+0
+>>> optional 2
+1
+>>> optional 5000
+4999
+>>> mixed 0
+0
+>>> mixed 1
+1
+>>> mixed 2
+1
+>>> mixed 5000
+1
+>>> shared 0
+5
+>>> shared 1
+6
+>>> shared 2
+6
+>>> shared 5000
+6

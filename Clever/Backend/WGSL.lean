@@ -63,19 +63,29 @@ def wgslReserved : List String := [
   "debugger", "decltype", "delete", "demote", "demote_to_helper", "do", "dynamic_cast", "enum",
   "explicit", "export", "extends", "extern", "external", "fallthrough", "filter", "final",
   "finally", "friend", "from", "fxgroup", "get", "goto", "groupshared", "highp", "impl",
-  "implements", "import", "inline", "instanceof", "interface", "layout", "lowp", "macro",
+  "implements", "import", "inline", "instanceof", "interface", "layout", "lowp", "macro", "macro_rules",
   "match", "mediump", "meta", "mod", "module", "move", "mut", "mutable", "namespace", "new",
-  "nil", "noexcept", "noinline", "nointerpolation", "noperspective", "null", "nullptr", "of",
+  "nil", "noexcept", "noinline", "nointerpolation", "non_coherent", "noncoherent", "noperspective", "null", "nullptr", "of",
   "operator", "package", "packoffset", "partition", "pass", "patch", "pixelfragment", "precise",
   "precision", "premerge", "priv", "protected", "pub", "public", "readonly", "ref", "regardless",
   "register", "reinterpret_cast", "require", "resource", "restrict", "self", "set", "shared",
   "sizeof", "smooth", "snorm", "static", "static_assert", "static_cast", "std", "subroutine",
   "super", "target", "template", "this", "thread_local", "throw", "trait", "try", "type",
   "typedef", "typeid", "typename", "typeof", "union", "unless", "unorm", "unsafe", "unsized",
-  "use", "using", "vec", "virtual", "volatile", "wgsl", "where", "with", "writeonly", "yield",
+  "use", "using", "varying", "vec", "virtual", "volatile", "wgsl", "where", "with", "writeonly", "yield",
   "in", "out", "inout", "uniform", "storage", "workgroup", "private", "function", "read",
   "write", "read_write", "sqrt", "fma", "sin", "cos", "abs", "min", "max", "select", "bitcast",
-  "atomicLoad", "atomicStore", "atomicCompareExchangeWeak", "countLeadingZeros"
+  "atomicLoad", "atomicStore", "atomicCompareExchangeWeak", "countLeadingZeros", "inverseSqrt"
+]
+
+/-- Predeclared names that shader entry points (`Gpu.emit`) use besides those: a kernel of such a
+name would hide the function from them. -/
+def wgslShaderBuiltins : List String := [
+  "acos", "all", "any", "arrayLength", "asin", "atan", "atan2", "ceil", "clamp", "countOneBits",
+  "cross", "degrees", "distance", "dot", "dpdx", "dpdy", "exp", "exp2", "faceForward", "floor",
+  "fract", "fwidth", "length", "log", "log2", "mix", "normalize", "pow", "radians", "reflect",
+  "refract", "reverseBits", "round", "saturate", "sign", "smoothstep", "step", "tan", "transpose",
+  "trunc", "textureLoad", "textureSample", "textureSampleLevel", "subgroupShuffle"
 ]
 
 /-- Sanitize a Clever identifier into a guaranteed-valid WGSL identifier (no leading `__`,
@@ -435,32 +445,241 @@ fn clv_rotr_u32(x: u32, k: u32) -> u32 {
 }
 "
 
-/-- Pure WGSL 1.0 float & math helper library (`sqrt`, `fma`, `sin`, `cos`, `abs`, `min`, `max`,
+/-- Exact binary32 for the `F32` operations (SPEC-v3 §5.7), after `Metal.floatHelpers` with
+64-bit integers as `(lo, hi)` pairs: round to nearest even, subnormals kept, every NaN result the
+canonical quiet NaN. WGSL promises none of that: `/` and `sqrt` may be several ulps off, `fma` may
+round twice, subnormals may be flushed, and infinities and NaNs may be assumed away. `+` and `*`
+of finite values are correctly rounded, so those use the hardware wherever flushing cannot have
+changed the result. -/
+def exactFloatHelpers : String :=
+"// Exact binary32 (round to nearest even, subnormals kept) in 32-bit integers
+fn clv_sf_shl(v: vec2<u32>, n: u32) -> vec2<u32> {
+  if (n == 0u) { return v; }
+  if (n >= 32u) { return vec2<u32>(0u, v.x << (n - 32u)); }
+  return vec2<u32>(v.x << n, (v.y << n) | (v.x >> (32u - n)));
+}
+
+// v >> n for n < 64, with the bits shifted out or-ed into the lowest one
+fn clv_sf_shr(v: vec2<u32>, n: u32) -> vec2<u32> {
+  if (n == 0u) { return v; }
+  if (n >= 32u) {
+    let k: u32 = n - 32u;
+    let lost: bool = (v.x | (v.y & ((1u << k) - 1u))) != 0u;
+    return vec2<u32>((v.y >> k) | select(0u, 1u, lost), 0u);
+  }
+  let lost: bool = (v.x & ((1u << n) - 1u)) != 0u;
+  return vec2<u32>((v.x >> n) | (v.y << (32u - n)) | select(0u, 1u, lost), v.y >> n);
+}
+
+// the highest set bit of v, which is not zero
+fn clv_sf_top(v: vec2<u32>) -> u32 {
+  if (v.y != 0u) { return 63u - countLeadingZeros(v.y); }
+  return 31u - countLeadingZeros(v.x);
+}
+
+// (-1)^s * v * 2^e0, rounded once; the lowest bit of a v of 27 bits or more may be a sticky bit
+fn clv_sf_round(s: u32, e0: i32, v: vec2<u32>) -> u32 {
+  if ((v.x | v.y) == 0u) { return s << 31u; }
+  // m: 26 bits (the significand, a round bit and a sticky bit), or fewer for a subnormal
+  let top: i32 = i32(clv_sf_top(v));
+  let sh: i32 = max(top - 25, -151 - e0);
+  if (sh > 63) { return s << 31u; }
+  var m: u32;
+  if (sh >= 0) { m = clv_sf_shr(v, u32(sh)).x; } else { m = clv_sf_shl(v, u32(-sh)).x; }
+  let low: u32 = m & 3u;
+  m = m >> 2u;
+  if (low == 3u || (low == 2u && (m & 1u) != 0u)) { m = m + 1u; }
+  if (m < 0x800000u) { return (s << 31u) | m; }
+  // m carries its own hidden bit, and a round up to 2^24, into the exponent field
+  let be: i32 = e0 + sh + 2 + 149;
+  if (be >= 254) { return (s << 31u) | 0x7f800000u; }
+  return (s << 31u) | ((u32(be) << 23u) + m);
+}
+
+fn clv_sf_isnan(x: u32) -> bool { return (x & 0x7fffffffu) > 0x7f800000u; }
+fn clv_sf_isinf(x: u32) -> bool { return (x & 0x7fffffffu) == 0x7f800000u; }
+
+// a finite x is sig * 2^exp
+fn clv_sf_sig(x: u32) -> u32 {
+  return (x & 0x7fffffu) | select(0u, 0x800000u, (x & 0x7f800000u) != 0u);
+}
+fn clv_sf_exp(x: u32) -> i32 { return max(i32((x >> 23u) & 0xffu), 1) - 150; }
+
+// (-1)^sa * a * 2^ea + (-1)^sb * b * 2^eb, neither zero, rounded once
+fn clv_sf_addm(sa: u32, ea: i32, a: vec2<u32>, sb: u32, eb: i32, b: vec2<u32>) -> u32 {
+  // both with highest bit 61, the larger exponent first
+  let na: u32 = 61u - clv_sf_top(a);
+  let nb: u32 = 61u - clv_sf_top(b);
+  var x: vec2<u32> = clv_sf_shl(a, na);
+  var y: vec2<u32> = clv_sf_shl(b, nb);
+  var ex: i32 = ea - i32(na);
+  var ey: i32 = eb - i32(nb);
+  var sx: u32 = sa;
+  var sy: u32 = sb;
+  if (ex < ey || (ex == ey && (x.y < y.y || (x.y == y.y && x.x < y.x)))) {
+    let tv: vec2<u32> = x; x = y; y = tv;
+    let te: i32 = ex; ex = ey; ey = te;
+    let ts: u32 = sx; sx = sy; sy = ts;
+  }
+  y = clv_sf_shr(y, u32(min(ex - ey, 63)));
+  if (sx == sy) {
+    let lo: u32 = x.x + y.x;
+    return clv_sf_round(sx, ex, vec2<u32>(lo, x.y + y.y + select(0u, 1u, lo < x.x)));
+  }
+  let d: vec2<u32> = vec2<u32>(x.x - y.x, x.y - y.y - select(0u, 1u, x.x < y.x));
+  if ((d.x | d.y) == 0u) { return 0u; }
+  return clv_sf_round(sx, ex, d);
+}
+
+fn clv_sf_add(x: u32, y: u32) -> u32 {
+  if (clv_sf_isnan(x) || clv_sf_isnan(y)) { return 0x7fc00000u; }
+  if (clv_sf_isinf(x)) { return select(x, 0x7fc00000u, clv_sf_isinf(y) && x != y); }
+  if (clv_sf_isinf(y)) { return y; }
+  let mx: u32 = clv_sf_sig(x);
+  let my: u32 = clv_sf_sig(y);
+  if (mx == 0u && my == 0u) { return x & y; }
+  if (mx == 0u) { return y; }
+  if (my == 0u) { return x; }
+  return clv_sf_addm(x >> 31u, clv_sf_exp(x), vec2<u32>(mx, 0u),
+                     y >> 31u, clv_sf_exp(y), vec2<u32>(my, 0u));
+}
+
+fn clv_sf_mul(x: u32, y: u32) -> u32 {
+  let s: u32 = (x ^ y) >> 31u;
+  if (clv_sf_isnan(x) || clv_sf_isnan(y)) { return 0x7fc00000u; }
+  let mx: u32 = clv_sf_sig(x);
+  let my: u32 = clv_sf_sig(y);
+  if (clv_sf_isinf(x) || clv_sf_isinf(y)) {
+    return select((s << 31u) | 0x7f800000u, 0x7fc00000u, mx == 0u || my == 0u);
+  }
+  return clv_sf_round(s, clv_sf_exp(x) + clv_sf_exp(y), vec2<u32>(mx * my, clv_mulhi_u32(mx, my)));
+}
+
+fn clv_sf_finite(x: u32) -> bool { return (x & 0x7f800000u) != 0x7f800000u; }
+
+fn clv_f32_add(x: u32, y: u32) -> u32 {
+  let r: u32 = bitcast<u32>(bitcast<f32>(x) + bitcast<f32>(y));
+  // a result of at least 2^-101 is the same with subnormal operands flushed
+  if (clv_sf_finite(x) && clv_sf_finite(y) && clv_sf_finite(r) &&
+      (r & 0x7fffffffu) >= 0x0d000000u) { return r; }
+  return clv_sf_add(x, y);
+}
+
+fn clv_f32_sub(x: u32, y: u32) -> u32 {
+  // a NaN stays one with its sign flipped
+  return clv_f32_add(x, y ^ 0x80000000u);
+}
+
+fn clv_f32_mul(x: u32, y: u32) -> u32 {
+  let r: u32 = bitcast<u32>(bitcast<f32>(x) * bitcast<f32>(y));
+  // flushing makes a product zero, or a rounded one at the edge of the subnormals
+  if (clv_sf_finite(x) && clv_sf_finite(y) && clv_sf_finite(r) &&
+      (r & 0x7fffffffu) >= 0x01000000u) { return r; }
+  return clv_sf_mul(x, y);
+}
+
+fn clv_f32_fma(x: u32, y: u32, z: u32) -> u32 {
+  let s: u32 = (x ^ y) >> 31u;
+  if (clv_sf_isnan(x) || clv_sf_isnan(y) || clv_sf_isnan(z)) { return 0x7fc00000u; }
+  let mx: u32 = clv_sf_sig(x);
+  let my: u32 = clv_sf_sig(y);
+  if (clv_sf_isinf(x) || clv_sf_isinf(y)) {
+    if (mx == 0u || my == 0u || (clv_sf_isinf(z) && (z >> 31u) != s)) { return 0x7fc00000u; }
+    return (s << 31u) | 0x7f800000u;
+  }
+  if (clv_sf_isinf(z)) { return z; }
+  let mz: u32 = clv_sf_sig(z);
+  if (mx == 0u || my == 0u) {
+    if (mz == 0u) { return (s << 31u) & z; }
+    return z;
+  }
+  let e: i32 = clv_sf_exp(x) + clv_sf_exp(y);
+  let p: vec2<u32> = vec2<u32>(mx * my, clv_mulhi_u32(mx, my));
+  if (mz == 0u) { return clv_sf_round(s, e, p); }
+  return clv_sf_addm(s, e, p, z >> 31u, clv_sf_exp(z), vec2<u32>(mz, 0u));
+}
+
+fn clv_f32_div(x: u32, y: u32) -> u32 {
+  let s: u32 = (x ^ y) >> 31u;
+  if (clv_sf_isnan(x) || clv_sf_isnan(y)) { return 0x7fc00000u; }
+  if (clv_sf_isinf(x)) { return select((s << 31u) | 0x7f800000u, 0x7fc00000u, clv_sf_isinf(y)); }
+  if (clv_sf_isinf(y)) { return s << 31u; }
+  var mx: u32 = clv_sf_sig(x);
+  var my: u32 = clv_sf_sig(y);
+  if (my == 0u) { return select((s << 31u) | 0x7f800000u, 0x7fc00000u, mx == 0u); }
+  if (mx == 0u) { return s << 31u; }
+  let nx: u32 = countLeadingZeros(mx) - 8u;
+  let ny: u32 = countLeadingZeros(my) - 8u;
+  mx = mx << nx;
+  my = my << ny;
+  // long division, 26 bits after the first: mx * 2^26 = q * my + r
+  let q0: u32 = (mx << 8u) / my;
+  let r0: u32 = (mx << 8u) - q0 * my;
+  let q1: u32 = (r0 << 8u) / my;
+  let r1: u32 = (r0 << 8u) - q1 * my;
+  let q2: u32 = (r1 << 8u) / my;
+  let r2: u32 = (r1 << 8u) - q2 * my;
+  let q3: u32 = (r2 << 2u) / my;
+  let r3: u32 = (r2 << 2u) - q3 * my;
+  let q: u32 = (q0 << 18u) | (q1 << 10u) | (q2 << 2u) | q3;
+  let e: i32 = (clv_sf_exp(x) - i32(nx)) - (clv_sf_exp(y) - i32(ny)) - 26;
+  return clv_sf_round(s, e - 1, vec2<u32>((q << 1u) | select(0u, 1u, r3 != 0u), 0u));
+}
+
+fn clv_f32_sqrt(x: u32) -> u32 {
+  if ((x & 0x7fffffffu) == 0u) { return x; }
+  if (clv_sf_isnan(x) || (x >> 31u) != 0u) { return 0x7fc00000u; }
+  if (x == 0x7f800000u) { return x; }
+  // x = m * 2^(e - 23) with m in [2^23, 2^25) and e even
+  var m: u32 = clv_sf_sig(x);
+  let n: u32 = countLeadingZeros(m) - 8u;
+  m = m << n;
+  var e: i32 = clv_sf_exp(x) - i32(n) + 23;
+  if ((e & 1) != 0) { m = m << 1u; e = e - 1; }
+  // one bit of the root at a time (25 of them)
+  var rem: u32 = m << 1u;
+  var twice: u32 = 0u;
+  var root: u32 = 0u;
+  for (var bit: u32 = 0x1000000u; bit != 0u; bit = bit >> 1u) {
+    let t: u32 = twice + bit;
+    if (t <= rem) {
+      twice = t + bit;
+      rem = rem - t;
+      root = root + bit;
+    }
+    rem = rem << 1u;
+  }
+  let up: u32 = (root + (root & select(0u, 1u, rem != 0u))) >> 1u;
+  return u32(e / 2 + 126) * 0x800000u + up;
+}
+"
+
+/-- Pure WGSL 1.0 float & math helper library: the `_fast` operations of `FastF32` (`sqrt`, `fma`, `sin`, `cos`, `abs`, `min`, `max`,
 `bitcast<f32>`/`bitcast<u32>`, bit-level IEEE comparisons, and exact 32-bit-limb `u64`/`i64`
 conversions). Emitted when a shader uses `F32`/`FastF32` operations. -/
 def emitFloatMathHelpers : String :=
 "// Clever WGSL float & math helpers (pure 32-bit WebGPU WGSL 1.0)
-fn clv_f32_add(x: u32, y: u32) -> u32 {
+fn clv_f32_add_fast(x: u32, y: u32) -> u32 {
   return bitcast<u32>(bitcast<f32>(x) + bitcast<f32>(y));
 }
 
-fn clv_f32_sub(x: u32, y: u32) -> u32 {
+fn clv_f32_sub_fast(x: u32, y: u32) -> u32 {
   return bitcast<u32>(bitcast<f32>(x) - bitcast<f32>(y));
 }
 
-fn clv_f32_mul(x: u32, y: u32) -> u32 {
+fn clv_f32_mul_fast(x: u32, y: u32) -> u32 {
   return bitcast<u32>(bitcast<f32>(x) * bitcast<f32>(y));
 }
 
-fn clv_f32_div(x: u32, y: u32) -> u32 {
+fn clv_f32_div_fast(x: u32, y: u32) -> u32 {
   return bitcast<u32>(bitcast<f32>(x) / bitcast<f32>(y));
 }
 
-fn clv_f32_sqrt(x: u32) -> u32 {
+fn clv_f32_sqrt_fast(x: u32) -> u32 {
   return bitcast<u32>(sqrt(bitcast<f32>(x)));
 }
 
-fn clv_f32_fma(a: u32, b: u32, c: u32) -> u32 {
+fn clv_f32_fma_fast(a: u32, b: u32, c: u32) -> u32 {
   return bitcast<u32>(fma(bitcast<f32>(a), bitcast<f32>(b), bitcast<f32>(c)));
 }
 
@@ -586,6 +805,14 @@ fn clv_f32_to_i64(x: u32) -> vec2<u32> {
 }
 "
 
+/-- Its argument, as a value known only at run time. WGSL evaluates an expression of constants in
+the validator, where an overflow, a zero divisor or an infinity is an error. -/
+def runtimeHelper : String :=
+"fn clv_rt(x: u32) -> u32 {
+  return x;
+}
+"
+
 /-! ## Printing one kernel -/
 
 structure PSt where
@@ -596,6 +823,10 @@ structure PSt where
   useMulhi  : Bool := false
   useRot    : Bool := false
   useFloat  : Bool := false
+  /-- `F32` arithmetic, by `exactFloatHelpers`. -/
+  useExact  : Bool := false
+  /-- An immediate behind `runtimeHelper`. -/
+  useRt     : Bool := false
 
 abbrev M := StateT PSt (Except String)
 
@@ -663,6 +894,19 @@ def localTy (fc : FCtx) (id : LocalId) : M VTy :=
 def opnd (_fc : FCtx) : Operand → String
   | .local id => s!"l{id}"
   | .imm _ n => litU32 n
+
+/-- An operand of an operation WGSL would evaluate, and may reject, at compile time: an immediate
+goes through `clv_rt`. -/
+def rtOpnd (fc : FCtx) (o : Operand) : M String := do
+  if o matches .imm .. then
+    modify fun s => { s with useRt := true }
+    pure s!"clv_rt({opnd fc o})"
+  else pure (opnd fc o)
+
+/-- `bitcast<f32>` of an operand; not a constant expression if it is an infinity or a NaN. -/
+def floatOpnd (fc : FCtx) (o : Operand) : M String := do
+  let special := match o with | .imm _ n => (n / 2 ^ 23) % 256 == 255 | _ => false
+  pure s!"bitcast<f32>({← if special then rtOpnd fc o else pure (opnd fc o)})"
 
 def plocOf (fc : FCtx) (o : Operand) : M PtrLoc :=
   match o with
@@ -753,12 +997,13 @@ def emitLoad (fc : FCtx) (ind : String) (d : LocalId) (w : W) (a : Addr) : M Uni
   else
     fail s!"`{fc.fname}`: internal error: load of {w} from elements of {p.elem} bytes"
 
-def emitStore (fc : FCtx) (ind : String) (w : W) (a : Addr) (v : String) : M Unit := do
+def emitStore (fc : FCtx) (ind : String) (w : W) (a : Addr) (o : Operand) : M Unit := do
   let p ← plocOf fc a.base
+  let v := opnd fc o
   let v := if w == .w1 then s!"(({v}) & 1u)" else v
   if p.elem == 4 && w == .w32 then
     let idx ← fullOffExpr fc a 4
-    let rhs := if p.isFloat then s!"bitcast<f32>({v})" else v
+    let rhs ← if p.isFloat then floatOpnd fc o else pure v
     emit s!"{ind}{p.arrExpr}[{idx}] = {rhs};"
   else if p.elem == 1 then
     let pos ← fullOffExpr fc a 1
@@ -791,8 +1036,11 @@ def cmpOp : BinOp → String
 
 def binExpr (fc : FCtx) (op : BinOp) (w : W) (a b : Operand) : M String := do
   unless w == .w32 do fail s!"`{fc.fname}`: {op.mnemonic} at width {w} survived w32 legalization"
-  let x := opnd fc a
-  let y := opnd fc b
+  -- a constant operation, or a constant zero divisor, is left to the GPU
+  let isImm (o : Operand) : Bool := o matches .imm ..
+  let isDiv := op matches .udiv | .urem | .sdiv | .srem
+  let x ← if isImm a && isImm b then rtOpnd fc a else pure (opnd fc a)
+  let y ← if isDiv && b matches .imm _ 0 then rtOpnd fc b else pure (opnd fc b)
   let sh := match b with
     | .imm _ n => s!"{n % 32}u"
     | _ => s!"({y} & 31u)"
@@ -918,7 +1166,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
     let p ← plocOf fc a.base
     emit s!"{ind}l{d} = {← fullOffExpr fc a p.elem};"
   | .load d w a => emitLoad fc ind d w a
-  | .store w a v => emitStore fc ind w a (opnd fc v)
+  | .store w a v => emitStore fc ind w a v
   | .memcpy dst src size => do
     let pd ← plocOf fc dst.base
     let ps ← plocOf fc src.base
@@ -958,7 +1206,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       let n := size / 4
       let v := byte * 0x01010101
       if n > 0 then
-        let rhs := if pd.isFloat then s!"bitcast<f32>({v}u)" else s!"{v}u"
+        let rhs ← if pd.isFloat then floatOpnd fc (.imm .w32 v) else pure s!"{v}u"
         emit s!"{ind}\{"
         emit s!"{ind}  let clv_do: u32 = {dOff};"
         emit s!"{ind}  for (var clv_i: u32 = 0u; clv_i < {n}u; clv_i += 1u) \{ {pd.arrExpr}[clv_do + clv_i] = {rhs}; }"
@@ -1011,7 +1259,12 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       return ← err "F64 is not available in WGSL kernels (WebGPU WGSL has no `f64`)"
     modify fun s => { s with useFloat := true }
     let a := args.map (opnd fc)
-    let f (k : Nat) : String := s!"bitcast<f32>({a[k]!})"
+    -- operands of WGSL's own operators and conversions
+    let r (k : Nat) : M String := rtOpnd fc (args.getD k (.imm .w32 0))
+    let f (k : Nat) : M String := do pure s!"bitcast<f32>({← r k})"
+    let exact (call : String) : M String := do
+      modify fun s => { s with useExact := true, useMulhi := true }
+      pure call
     let bitsOf (e : String) : String := s!"bitcast<u32>({e})"
     match fp, ds with
     | .toInt sg .w32 .w64, [dLo, dHi] =>
@@ -1023,17 +1276,23 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       emit s!"{ind}}"
     | _, [d] =>
       let rhs : String ← match fp with
-        | .fast (.add _) | .add _ => pure s!"clv_f32_add({a[0]!}, {a[1]!})"
-        | .fast (.sub _) | .sub _ => pure s!"clv_f32_sub({a[0]!}, {a[1]!})"
-        | .fast (.mul _) | .mul _ => pure s!"clv_f32_mul({a[0]!}, {a[1]!})"
-        | .fast (.div _) | .div _ => pure s!"clv_f32_div({a[0]!}, {a[1]!})"
-        | .fast (.sqrt _) | .sqrt _ => pure s!"clv_f32_sqrt({a[0]!})"
-        | .fast (.rsqrt _) => pure (bitsOf s!"inverseSqrt({f 0})")
-        | .rsqrt _ => pure s!"clv_f32_div(0x3f800000u, clv_f32_sqrt({a[0]!}))"
-        | .fast (.fma _) | .fma _ => pure s!"clv_f32_fma({a[0]!}, {a[1]!}, {a[2]!})"
+        | .fast (.add _) => pure s!"clv_f32_add_fast({a[0]!}, {a[1]!})"
+        | .fast (.sub _) => pure s!"clv_f32_sub_fast({a[0]!}, {a[1]!})"
+        | .fast (.mul _) => pure s!"clv_f32_mul_fast({a[0]!}, {a[1]!})"
+        | .fast (.div _) => pure s!"clv_f32_div_fast({a[0]!}, {a[1]!})"
+        | .fast (.sqrt _) => pure s!"clv_f32_sqrt_fast({a[0]!})"
+        | .fast (.fma _) => pure s!"clv_f32_fma_fast({a[0]!}, {a[1]!}, {a[2]!})"
+        | .fast (.rsqrt _) => pure (bitsOf s!"inverseSqrt({← f 0})")
+        | .add _ => exact s!"clv_f32_add({a[0]!}, {a[1]!})"
+        | .sub _ => exact s!"clv_f32_sub({a[0]!}, {a[1]!})"
+        | .mul _ => exact s!"clv_f32_mul({a[0]!}, {a[1]!})"
+        | .div _ => exact s!"clv_f32_div({a[0]!}, {a[1]!})"
+        | .sqrt _ => exact s!"clv_f32_sqrt({a[0]!})"
+        | .rsqrt _ => exact s!"clv_f32_div(0x3f800000u, clv_f32_sqrt({a[0]!}))"
+        | .fma _ => exact s!"clv_f32_fma({a[0]!}, {a[1]!}, {a[2]!})"
         | .fast (.neg _) | .neg _ => pure s!"({a[0]!} ^ 0x80000000u)"
         | .fast (.abs _) | .abs _ => pure s!"({a[0]!} & 0x7fffffffu)"
-        | .fast (.cmp op _) => pure s!"select(0u, 1u, {f 0} {FCmp.cOp op} {f 1})"
+        | .fast (.cmp op _) => pure s!"select(0u, 1u, {← f 0} {FCmp.cOp op} {← f 1})"
         | .cmp op _ =>
           let nan := s!"(clv_f32_isnan({a[0]!}) || clv_f32_isnan({a[1]!}))"
           let c := s!"(clv_f32_cmp_key({a[0]!}) {FCmp.cOp op} clv_f32_cmp_key({a[1]!}))"
@@ -1046,25 +1305,25 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
         | .toBits _ => pure s!"select({a[0]!}, 0x7fc00000u, clv_f32_isnan({a[0]!}))"
         | .ofInt sg sw _ =>
           match sg, sw with
-          | false, .w8 => pure (bitsOf s!"f32({a[0]!} & 0xffu)")
-          | true, .w8 => pure (bitsOf s!"f32((bitcast<i32>({a[0]!}) << 24u) >> 24u)")
-          | false, .w16 => pure (bitsOf s!"f32({a[0]!} & 0xffffu)")
-          | true, .w16 => pure (bitsOf s!"f32((bitcast<i32>({a[0]!}) << 16u) >> 16u)")
-          | false, .w32 => pure (bitsOf s!"f32({a[0]!})")
-          | true, .w32 => pure (bitsOf s!"f32(bitcast<i32>({a[0]!}))")
+          | false, .w8 => pure (bitsOf s!"f32({← r 0} & 0xffu)")
+          | true, .w8 => pure (bitsOf s!"f32((bitcast<i32>({← r 0}) << 24u) >> 24u)")
+          | false, .w16 => pure (bitsOf s!"f32({← r 0} & 0xffffu)")
+          | true, .w16 => pure (bitsOf s!"f32((bitcast<i32>({← r 0}) << 16u) >> 16u)")
+          | false, .w32 => pure (bitsOf s!"f32({← r 0})")
+          | true, .w32 => pure (bitsOf s!"f32(bitcast<i32>({← r 0}))")
           | false, .w64 => pure s!"clv_f32_of_u64({a[0]!}, {a[1]!})"
           | true, .w64 => pure s!"clv_f32_of_i64({a[0]!}, {a[1]!})"
           | _, _ =>
             err s!"unsupported integer width {sw} in float conversion"
             pure "0u"
         | .toInt sg _ dw =>
-          let x := f 0
+          let x ← f 0
           let rng := rangeWGSL sg dw x
           let raw := if sg then s!"bitcast<u32>(i32({x}))" else s!"u32({x})"
           let masked := if dw == .w8 || dw == .w16 then s!"({raw} & {dw.mask}u)" else raw
           pure s!"select(0u, {masked}, {rng})"
         | .toIntOk sg _ dw =>
-          pure s!"select(0u, 1u, {rangeWGSL sg dw (f 0)})"
+          pure s!"select(0u, 1u, {rangeWGSL sg dw (← f 0)})"
         | .cvt .. => pure "0u"
       emit s!"{ind}l{d} = {rhs};"
     | _, _ => fail s!"`{fc.fname}`: float primitive `{fp.name}`: unexpected result count {ds.length}"
@@ -1283,6 +1542,8 @@ structure EmittedKernel where
   useMulhi   : Bool
   useRot     : Bool
   useFloat   : Bool
+  useExact   : Bool
+  useRt      : Bool
 
 /-- Emit one `WgslKernel` (with unique resource prefix `kPrefix` so multiple kernels can
 coexist cleanly in one WGSL module). -/
@@ -1420,7 +1681,16 @@ def emitOneKernel (kPrefix : String) (wk : WgslKernel) : Except String EmittedKe
   pure {
     bindings, funcs := st.out.toList, entry := body, datas,
     retArities := retArities.toList,
-    useMulhi := st.useMulhi, useRot := st.useRot, useFloat := st.useFloat }
+    useMulhi := st.useMulhi, useRot := st.useRot, useFloat := st.useFloat,
+    useExact := st.useExact, useRt := st.useRt }
+
+/-- Has `n` the form of a name this file declares: `clv_..`, `ClvParams_..`, `ClvRet_..`, or
+`k<digits>_..` for the bindings of a kernel? (`clv_` and a reserved word is `sanitizeWgsl`'s.) -/
+def isGeneratedName (n : String) : Bool :=
+  (n.startsWith "clv_" && !wgslReserved.contains (n.drop 4).toString) || n.startsWith "Clv" ||
+    (n.startsWith "k" && match (n.drop 1).toString.splitOn "_" with
+      | digits :: _ :: _ => !digits.isEmpty && digits.all Char.isDigit
+      | _ => false)
 
 /-- Allocate entry point names once for emission and reflection. -/
 def nameKernels (ks : List WgslKernel) (hasShaders := false) : List WgslKernel := Id.run do
@@ -1428,7 +1698,9 @@ def nameKernels (ks : List WgslKernel) (hasShaders := false) : List WgslKernel :
   let mut out := #[]
   for (wk, idx) in ks.zipIdx do
     let raw := sanitizeWgsl wk.name
-    let base := if hasShaders && raw.startsWith "cs_" then "legacy_" ++ raw else raw
+    let base := if hasShaders && raw.startsWith "cs_" then "legacy_" ++ raw
+      else if isGeneratedName (sanitize wk.name) || (hasShaders && wgslShaderBuiltins.contains raw)
+      then "kernel_" ++ raw else raw
     let mut n := base
     for i in [:used.length + 1] do
       if !used.contains n then break
@@ -1470,6 +1742,8 @@ def emitNamedKernels (ks : List WgslKernel) : Except String String := do
   if useMulhi then parts := parts ++ [mulhiU32Helper]
   if useRot then parts := parts ++ [rotHelpers]
   if useFloat then parts := parts ++ [emitFloatMathHelpers]
+  if emitted.any (·.useExact) then parts := parts ++ [exactFloatHelpers]
+  if emitted.any (·.useRt) then parts := parts ++ [runtimeHelper]
   unless structs.isEmpty do parts := parts ++ structs ++ [""]
   unless dataLines.isEmpty do parts := parts ++ dataLines ++ [""]
   for e in emitted do

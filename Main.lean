@@ -1,6 +1,32 @@
+-- What the program runs, module by module. `import Clever` would add the soundness proofs, which
+-- no command runs: a change to one of them, or to what they are about, would relink the compiler
+-- after minutes of proofs. They are checked by the library target, which `lake build` (without
+-- `clever`) builds too (`defaultTargets` in lakefile.toml).
 import Clever.Backend.NatIR
-import Clever
+import Clever.Driver
+import Clever.Build.Cache
+import Clever.Pkg.Build
+import Clever.Cross
+import Clever.Toolchain
+import Clever.Cli.Opts
 import Clever.Cli.LLVM
+import Clever.Cli.Trust
+import Clever.Cli.Gate
+import Clever.Cli.Core
+import Clever.Cli.Checks
+import Clever.Cli.Measure
+import Clever.Cli.Effects
+import Clever.Cli.Interop
+import Clever.Cli.Pkg
+import Clever.Cli.Script
+import Clever.Cli.Sim
+import Clever.Cli.Kernel
+import Clever.Cli.Tools
+import Clever.Cli.Vector
+import Clever.Cli.Safety
+import Clever.Cli.Metal
+import Clever.Cli.Cuda
+import Clever.Cli.Runtime
 
 /-!
 # `clever` CLI
@@ -20,10 +46,18 @@ clever run F fn args... --target c|wasm|js [--no-opt]
                                interpret the Flow that target's backend prints instead
                                (`js`: the module legalized for `w32`, SPEC-v3 §11.1)
 clever c F [-o out.c]          emit C (stdout if no -o)
-clever c F --exe -o prog [--keep-c]
-                               a native executable of main(io: Io): the C goes to a temporary
-                               directory removed after $CC runs; --keep-c (and -g) keep it as
-                               prog.c, with the parallel runtime in prog.rt/
+clever c F --exe -o prog       a native executable of main(io: Io), by direct LLVM and
+                               `cleverlibc` (no C compiler, no C runtime): opt, llc and the
+                               system's linker. --keep-ll keeps the IR as prog.ll
+clever c F --exe --via-c -o prog [--keep-c]
+                               the same through C and $CC (also --backend c): the C goes to a
+                               temporary directory removed after $CC runs; --keep-c (and -g)
+                               keep it as prog.c, with the parallel runtime in prog.rt/. Taken
+                               by itself for what only it has: --link, --asan, -g, --keep-c,
+                               --split-units, --caps=host, --trap=return, --heap=host, --dit,
+                               --check-elisions, --count-checks, --trust-report, a program with
+                               foreign functions or an `@sandbox(..)` policy, a machine without
+                               LLVM. With --llvm (--backend llvm) those are errors
 clever c F --count-checks      the counting build (SPEC-v2 §7.3): a 64-bit counter before every
                                guard and at every function entry, written at exit to
                                clever-counts.json (or $CLEVER_COUNTS); never for timing
@@ -35,6 +69,8 @@ clever wasm F -o out.wasm      emit a wasm binary (-o required) by the LLVM rout
                                (`wasm-c`) linked with clang (`CLEVER_CC`, else the first clang
                                found with the wasm32 target); `CLEVER_WASM_CFLAGS` replaces the
                                default `-O3`. `--via-c` names this route explicitly.
+                               `--wasm-features=modern` lets clang use 128-bit SIMD, bulk memory,
+                               sign extension and saturating conversions (default `mvp`)
 clever wasm F -o out.wasm --direct
                                Clever's own Wasm 2.0 emitter (Backend/WasmDirect.lean): no clang,
                                no LLVM, no wasm-opt; the same exports, imports and ABI. Proved in
@@ -74,17 +110,25 @@ def usage : String :=
   clever c F [-o out.c] [--no-opt] [--opt-off P1,P2,...] [--count-checks] [--freestanding]
   clever c F --check-stack                      the stack cost of every export and recursive function; exit 1 above @limits(stack = ..)
   clever wasm F -o out.wasm [--no-opt] [--opt-off P1,P2,...] [--via-c | --direct]
+    wasm (C route), build --target wasm: [--wasm-features=mvp|modern]  modern: SIMD, bulk memory, sign extension, saturating conversions
   clever wasm-c F [-o out.c] [--no-opt]
     c, wasm, wasm-c: [--caps=host] [--trap=return] [--heap=host (wasm)]
     c, wasm, wasm-c: [--no-zeroize-secrets]  keep the stack of secret computations (erased by default, SPEC-v1 §9.7)
     c: [--dit]  exports that handle Secret<..> data run with the ARMv8.4 DIT bit set
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
   clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
+  clever c F --exe -o prog [--dev|--release] [--cgu N] [--keep-ll]
+      a native executable of main(io: Io), by direct LLVM and cleverlibc (the default; needs LLVM's opt and llc)
+  clever c F --exe --via-c | --backend c -o prog [--link host.c ...] [--keep-c] [--asan] [-g]
+      the same through C and $CC. Also taken, without --via-c, for an option LLVM does not have (--link, --asan, -g,
+      --keep-c, --split-units, --caps=host, --trap=return, --heap=host, --dit, --check-elisions, --count-checks,
+      --trust-report), a program with foreign functions or an @sandbox(..) policy, or without LLVM installed;
+      with --llvm | --backend llvm these are errors
+      --keep-c keeps the C source as prog.c (removed by default; -g keeps it)
+  clever c F --exe --platform linux-arm64|linux-x86_64|darwin-arm64 -o prog      an executable for another machine
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
-  clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
-  clever c F --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--llvm [--keep-ll]] [--release] -o prog
-  clever c F --backend llvm [-o module.ll]          emit LLVM IR directly (--llvm is equivalent)
-      [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
+  clever c F --exe --via-c --cleverlibc [--platform P] [--keep-c] -o prog      through C, with cleverlibc for a runtime
+  clever c F --backend llvm [-o module.ll]          emit LLVM IR, not C (--llvm is equivalent)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
   clever run --jit|--natir|--clang F [--calls FILE] [--jit-bench N] [-- ARGS]
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
@@ -202,54 +246,71 @@ partial def readStdin : IO ByteArray := do
     if b.isEmpty then pure acc else go (acc ++ b)
   go .empty
 
-/-- `clever run F main [--clock T] [--seed S] [--root DIR] [--net FILE] [-- ARGS]` (SPEC-v3
-§4.5): the program in the reference interpreter (`Driver.runWorld`). -/
-def cmdRunMain (file : String) (clock seed : Nat) (engine : Flow.InterpFast.Engine := .fast)
-    (root net : Option String := none) (progArgs : List String := [])
-    (env : List (String × String) := []) :
-    IO UInt32 :=
-  withSource file fun src => do
-    match Driver.frontend src with
-    | .error e => reportError file e
-    | .ok core =>
-      match ← Driver.runWorld core clock seed engine root net progArgs env with
-      | .ok code => return code
-      | .error e => reportError file e
+/-- `clever run F fn args...`. `core?` is the program when the caller has checked it already, for
+this machine: it is used when the target answers `targetOs()` the same way. -/
+def cmdRunSrc (file src fnName : String) (args : List String) (target : Option String)
+    (optimize : Bool) (manifest : Option String := none)
+    (opts : Flow.Optimize.Options := {}) (engine : Flow.InterpFast.Engine := .fast)
+    (stats : Bool := false) (core? : Option Core.Program := none) : IO UInt32 := do
+  let t ← match target with
+    | none => pure Flow.Target.interp
+    | some s => match Flow.Target.ofString? (if s == "js" then "w32" else s) with
+      | some t => pure t
+      | none => IO.eprintln s!"clever run: unknown target {s}"; return 2
+  let proven ← match ← provenOf file src manifest with
+    | .ok p => pure p
+    | .error e => IO.eprintln e; return 1
+  let host := Core.Platform.host
+  let pf := Driver.platformOf t
+  let prepared := match core? with
+    | some core =>
+      if pf.os == host.os && pf.arch == host.arch then
+        Driver.prepareRunCore core fnName args t optimize proven opts
+      else Driver.prepareRun src fnName args t optimize proven opts
+    | none => Driver.prepareRun src fnName args t optimize proven opts
+  let res ← match prepared with
+    | .error e => pure (.error e)
+    | .ok (core, m, vals) =>
+      if !stats then pure (Driver.runPrepared engine core m fnName vals) else do
+      let t0 ← IO.monoNanosNow
+      -- `t0 - t0` keeps the run after the first clock reading
+      let r := Driver.runPrepared engine core m fnName (vals.take (vals.length + (t0 - t0)))
+      match r with
+      | .error e => pure (.error e)
+      | .ok r =>
+        let t1 ← IO.monoNanosNow
+        let ns := t1 - t0
+        let per := if r.steps == 0 then 0 else ns * 100 / r.steps
+        IO.eprintln s!"stats: engine {engine.name}, \
+          {r.steps} instructions, {ns / 1000} us, {per / 100}.{toString (per % 100 + 100) |>.drop 1} ns/instruction"
+        pure (.ok r)
+  match res with
+  | .ok r =>
+    IO.println r.render
+    return (if r.outcome matches .ok _ then 0 else 3)
+  | .error e => reportError file e
 
 def cmdRun (file fnName : String) (args : List String) (target : Option String)
     (optimize : Bool) (manifest : Option String := none)
     (opts : Flow.Optimize.Options := {}) (engine : Flow.InterpFast.Engine := .fast)
     (stats : Bool := false) : IO UInt32 :=
+  withSource file fun src =>
+    cmdRunSrc file src fnName args target optimize manifest opts engine stats
+
+/-- `clever run F main`: `main(io: Io)` (SPEC-v3 §4.5; `[--clock T] [--seed S] [--root DIR]
+[--net FILE] [-- ARGS]`) runs with the world in the reference interpreter (`Driver.runWorld`); a
+`main` without capabilities is an ordinary function. The front end runs once, to tell which. -/
+def cmdRunMain (file : String) (o : Opts) (opts : Flow.Optimize.Options)
+    (engine : Flow.InterpFast.Engine) : IO UInt32 :=
   withSource file fun src => do
-    let t ← match target with
-      | none => pure Flow.Target.interp
-      | some s => match Flow.Target.ofString? (if s == "js" then "w32" else s) with
-        | some t => pure t
-        | none => IO.eprintln s!"clever run: unknown target {s}"; return 2
-    let proven ← match ← provenOf file src manifest with
-      | .ok p => pure p
-      | .error e => IO.eprintln e; return 1
-    let res ← if !stats then pure (Driver.run src fnName args t optimize proven opts engine)
-      else match Driver.prepareRun src fnName args t optimize proven opts with
-        | .error e => pure (.error e)
-        | .ok (core, m, vals) => do
-          let t0 ← IO.monoNanosNow
-          -- `t0 - t0` keeps the run after the first clock reading
-          let r := Driver.runPrepared engine core m fnName (vals.take (vals.length + (t0 - t0)))
-          match r with
-          | .error e => pure (.error e)
-          | .ok r =>
-            let t1 ← IO.monoNanosNow
-            let ns := t1 - t0
-            let per := if r.steps == 0 then 0 else ns * 100 / r.steps
-            IO.eprintln s!"stats: engine {engine.name}, \
-              {r.steps} instructions, {ns / 1000} us, {per / 100}.{toString (per % 100 + 100) |>.drop 1} ns/instruction"
-            pure (.ok r)
-    match res with
-    | .ok r =>
-      IO.println r.render
-      return (if r.outcome matches .ok _ then 0 else 3)
+    match Driver.frontend src with
     | .error e => reportError file e
+    | .ok core =>
+      if (core.findFunc? "clever_main").isNone then
+        return ← cmdRunSrc file src "main" [] o.target o.optimizes o.useProofs opts engine o.stats (some core)
+      match ← Driver.runWorld core o.clock o.seed engine o.root o.net o.progArgs o.env with
+      | .ok code => return code
+      | .error e => reportError file e
 
 /-- `clever run F --calls CALLS [--target T]`: every call of CALLS (one `fn args...` per
 line; blank lines skipped) against the program elaborated and lowered once (`Driver.runCall`).
@@ -371,7 +432,7 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
       try
         h.putStr csrc
         h.flush
-        let args := Driver.wasmCFlags ++ Driver.wasmCExtraFlags csrc ++ opt ++
+        let args := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ opt ++
           ["-x", "c", tmp.toString, "-o", p]
         let r ← IO.Process.output { cmd := cc, args := args.toArray }
         unless r.stderr.isEmpty do IO.eprint r.stderr
@@ -430,7 +491,10 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
           else pure []
         -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
         let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O3"]
-        let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
+        -- functions and data nothing reaches are left out (cleverlibc's target does so itself)
+        let (stripCc, stripLd) := if host.debugFile.isSome || cleverlibc then ([], [])
+          else Pkg.Build.deadStrip pf.os
+        let ccArgs := #["-std=c11"] ++ opt ++ stripCc.toArray ++ stripLd.toArray ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
           (if cleverlibc then (if release && pf.os == "linux" then #["-Wl,-s"] else #[]) else #["-lpthread"])
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
@@ -484,6 +548,30 @@ def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (m
       return 0
     catch e =>
       reportError file (toString e)
+
+/-- `clever c F --exe` by direct LLVM and `cleverlibc`. What only the C backend can build is left
+to `viaC`, unless LLVM was asked for by name. -/
+def cmdExeLLVM (file : String) (o : Opts) (opts : Flow.Optimize.Options) (viaC : IO UInt32) :
+    IO UInt32 :=
+  withSource file fun src => do
+    let some path := o.out | IO.eprintln "clever c --exe: -o prog is required"; return 2
+    let platform := (o.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
+    let proven ← match ← provenOf file src o.useProofs o.verify with
+      | .ok p => pure p
+      | .error e => IO.eprintln e; return 1
+    -- the validator is strict in a release, as in `Pkg.Build`'s, unless its mode is given
+    let opts := if o.profile == some "release" && o.tv.isNone && (← IO.getEnv "CLEVER_TV").isNone then
+        { opts with validate := true, tvStrict := true, tvLog := false }
+      else opts
+    let cores ← if o.cgu.isNone then Pkg.Build.cpuCount else pure 1
+    match Cli.LLVM.compileShards src o opts platform proven cores with
+    | .ok shards => Cli.LLVM.buildShards shards path platform o.keepLL o.profile o.jobs (!o.noCache)
+    | .error (.source e) => reportError file e
+    | .error (.unsupported e) =>
+      -- (`--cleverlibc` through C has the same limits)
+      if o.forcesLLVM || o.cleverlibc then return ← reportError file e
+      Pkg.Build.noteC file e
+      viaC
 
 def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
   let name := leanModuleName out
@@ -557,10 +645,29 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
 
 def mainCompiler (argv : List String) : IO UInt32 := do
   let (pos, o) := parseOpts argv
-  let { out, target, calls, useProofs, .. } := o
+  if let some b := o.badBackend then
+    IO.eprintln s!"clever: --backend {b}: expected llvm, c or natir"
+    return 2
   if o.natir && o.llvm then
     IO.eprintln "clever: choose one backend (--llvm or --natir)"
     return 2
+  if o.viaC && (o.natir || o.forcesLLVM) then
+    IO.eprintln s!"clever: choose one backend (--via-c or {if o.natir then "--natir" else o.llvmFlag})"
+    return 2
+  if o.viaC && !["c", "wasm"].contains (pos.headD "") then
+    IO.eprintln "clever: --via-c (--backend c) is an option of `clever c`, `clever wasm` and `clever build`"
+    return 2
+  let exeC := pos.head? == some "c" && o.exe && !o.natir
+  -- the backend of an executable: LLVM, unless the C one is named, needed or all there is here
+  let mut llvmExe := exeC && !o.viaC && o.needsC.isEmpty
+  if llvmExe && !o.forcesLLVM then
+    if let some why ← Cli.LLVM.missing? (o.platform.getD Cross.hostPlatform) then
+      Pkg.Build.noteC ((pos.drop 1).headD "the program") why
+      llvmExe := false
+  -- `cleverlibc` through C is built by the target of a named platform
+  let o := if exeC && !llvmExe && o.cleverlibc && o.platform.isNone then
+      { o with platform := some Cross.hostPlatform } else o
+  let { out, target, calls, useProofs, .. } := o
   if o.keepNatir && !(o.natir && o.exe) then
     IO.eprintln "clever: --keep-natir requires --natir --exe"
     return 2
@@ -612,23 +719,26 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.host.freestanding && o.exe then
     IO.eprintln "clever c: --freestanding cannot be combined with --exe"
     return 2
-  if o.keepLL && !(o.llvm && o.exe) then
-    IO.eprintln "clever: --keep-ll requires --llvm --exe"
+  if o.keepLL && !exeC then
+    IO.eprintln "clever: --keep-ll is an option of `clever c F --exe` (and `clever build`)"
     return 2
-  if o.llvm && (pos.head? != some "c" || o.keepC || o.checkStack || countChecks ||
-      o.checkElisions || o.host.freestanding || o.host.trapReturn || o.host.heapHost ||
-      o.host.dit || o.printSandbox || o.debug || !o.links.isEmpty ||
-      o.splitUnits || o.cache || o.profile.any (· != "release") || (o.exe && !o.cleverlibc) ||
+  if o.cgu.isSome && !exeC then
+    IO.eprintln "clever: --cgu is an option of `clever c F --exe` (and `clever build`)"
+    return 2
+  if o.forcesLLVM && !o.needsC.isEmpty then
+    IO.eprintln (Cli.llvmConflict o.llvmFlag o.needsC)
+    return 2
+  if o.llvm && (pos.head? != some "c" || o.checkStack || o.host.freestanding || o.printSandbox ||
       o.platform.any (fun pl => pl != "darwin-arm64" && !Cross.platforms.contains pl)) then
-    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-ll] -o prog"
+    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe [--platform linux-arm64|linux-x86_64|darwin-arm64] [--dev|--release] [--cgu N] [--keep-ll] -o prog"
     return 2
   if o.keepC && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
     return 2
-  if o.cleverlibc && (pos.head? != some "c" || !o.exe || o.platform.isNone ||
-      !o.links.isEmpty || o.splitUnits || o.cache || o.host.trapReturn || o.host.heapHost ||
-      o.host.dit || o.profile.any (· != "release")) then
-    IO.eprintln "use clever c FILE --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-c] without host runtime options or links"
+  if o.cleverlibc && (!exeC ||
+      !o.links.isEmpty || o.splitUnits || (!llvmExe && o.cache) || o.host.trapReturn || o.host.heapHost ||
+      o.host.dit || o.profile.any (fun p => p != "release" && !(llvmExe && p == "dev"))) then
+    IO.eprintln "use clever c FILE --exe --cleverlibc [--platform linux-arm64|linux-x86_64|darwin-arm64] [--release] [--via-c [--keep-c]] without host runtime options or links"
     return 2
   if o.keepC && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
     IO.eprintln "clever c --exe: --keep-c is not an option of the incremental build (--split-units, --cache, --dev, --release, --asan), whose C units stay in its cache; CLEVER_BUILD_DUMP=DIR writes them to DIR"
@@ -673,13 +783,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     return 2
   match pos with
   | ["check", file] => cmdCheck file (← Build.Cache.dir? o.cache o.noCache)
-  | ["run", file, "main"] =>
-    -- `main(io: Io)` runs with the world; a plain `main()` is an ordinary function
-    let plain ← (do
-      let src ← Driver.loadSource file
-      pure (match Driver.hasIoMain src with | .ok b => !b | .error _ => false)) <|> pure false
-    if plain then cmdRun file "main" [] target optimize useProofs opts engine o.stats
-    else cmdRunMain file o.clock o.seed engine o.root o.net o.progArgs o.env
+  | ["run", file, "main"] => cmdRunMain file o opts engine
   | ["run", file] =>
     match calls with
     | some cf => cmdRunCalls file cf target optimize useProofs opts engine
@@ -687,24 +791,24 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | "run" :: file :: fnName :: args =>
     cmdRun file fnName args target optimize useProofs opts engine o.stats
   | ["c", file] =>
+    let exeViaC : IO UInt32 := do
+      if !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+        cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
+          (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
+          o.platform
+      else cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC o.cleverlibc (o.profile == some "release")
     if o.natir then cmdNatIR file o opts
+    else if llvmExe then cmdExeLLVM file o opts exeViaC
     else if o.llvm then withSource file fun src => do
-      let platform := (o.platform.bind Core.Platform.ofCross?).getD { Core.Platform.host with os := "linux" }
+      let platform := (o.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
       let proven ← match ← provenOf file src useProofs o.verify with
         | .ok p => pure p
         | .error e => IO.eprintln e; return 1
-      match Cli.LLVM.compile src o opts platform proven with
-      | .error e => reportError file e
-      | .ok ir =>
-        if !o.exe then return ← writeText out ir
-        let some path := out | IO.eprintln "clever LLVM: -o prog is required"; return 2
-        Cli.LLVM.build ir path platform o.keepLL (o.profile == some "release")
+      match Cli.LLVM.compileShards src o opts platform proven 1 with
+      | .error e => reportError file e.text
+      | .ok shards => writeText out shards[0]!
     else if o.checkStack then cmdCheckStack file
-    else if o.exe && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
-      cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
-        (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
-        o.platform
-    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC o.cleverlibc (o.profile == some "release")
+    else if o.exe then exeViaC
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1
@@ -862,6 +966,24 @@ def main (argv0 : List String) : IO UInt32 := do
   -- `--consensus` (SPEC-v3 §5.7) applies to every command that reads a program
   if argv0.contains "--consensus" then Driver.consensusBuild.set true
   let argv := argv0.filter (· != "--consensus")
+  -- `--wasm-features=SET` (before `--`; what follows is the program's) likewise
+  let own := argv.takeWhile (· != "--")
+  let isFeat := fun (a : String) => a == "--wasm-features" || a.startsWith "--wasm-features="
+  let feats := own.filter isFeat
+  let argv := own.filter (!isFeat ·) ++ argv.drop own.length
+  if let some f := feats.getLast? then
+    let set := (f.drop "--wasm-features=".length).toString
+    if f == "--wasm-features" || (Driver.wasmFeatureSets.lookup set).isNone then
+      IO.eprintln s!"clever: {f}: expected --wasm-features={"|".intercalate (Driver.wasmFeatureSets.map (·.1))}"
+      return 2
+    let viaC := match argv.head? with
+      | some "wasm" => !own.contains "--direct"
+      | some "build" => ((own.dropWhile (· != "--target")).drop 1).head? == some "wasm"
+      | _ => false
+    unless viaC do
+      IO.eprintln "clever: --wasm-features is an option of `clever wasm` by the C route and of `clever build --target wasm`: clang chooses the instructions there"
+      return 2
+    Driver.wasmFeatures.set set
   -- the one-shot compile commands read their program once (`Driver.loadSource`)
   if ["c", "wasm"].contains ((parseOpts argv).1.headD "") then Driver.loadMemoOn.set true
   -- `--require-noabort` (SPEC-v3 §4.3) with a command that does not check it is an error, not

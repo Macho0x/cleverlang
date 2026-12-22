@@ -1,0 +1,9 @@
+export fun f(): U64 {
+  var s = "abcdef"
+  var n = 0u64
+  for (c in s.codepoints()) {
+    n = n + 1u64
+    s = "xy"
+  }
+  n
+}

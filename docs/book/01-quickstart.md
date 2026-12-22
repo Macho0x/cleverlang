@@ -49,9 +49,11 @@ clever c app.clvr --exe --platform linux-x86_64 -o app       # one file
 clever build --release --platform linux-arm64                # a package, into build/linux-arm64/
 ```
 
-A Linux executable is static (musl, position-independent, RELRO, stack protector): one file that runs on any Linux kernel of that CPU, with nothing installed there, including programs with `--sandbox` or `@sandbox`. The toolchain carries what it is built from (`lib/targets/`: musl 1.2.6, LLVM's compiler-rt and clang's headers, built from pinned sources by `tools/cross/build-linux-targets.sh`), and it is compiled by the clang and lld of the Lean that `clever prove` uses, so install that Lean (`elan toolchain install leanprover/lean4:v4.34.0`, or yes at the installer's question). Nothing of the machine's own C compiler or libraries takes part, so the same program, built to the same output name, gives the same bytes on every machine. Native builds, without `--platform`, are unchanged.
+A Linux executable is static (position-independent, RELRO): one file that runs on any Linux kernel of that CPU, with nothing installed there, including programs with `--sandbox` or `@sandbox`. It is built by LLVM's `opt`, `llc` and `ld.lld` with cleverlibc, Clever's own runtime, and holds no C library.
 
-Not with `--platform`: `--asan`, `--debug`, tests (they run on this machine), and `--link` of objects already compiled for this machine (C sources are compiled for the target). macOS as a target comes later. A static executable contains musl, whose MIT license asks that its notice travel with copies: `lib/targets/linux-*/licenses/` has it.
+With `--via-c`, or when the program or an option needs the C route (see [below](#building-from-source)), the executable is linked with musl instead. The toolchain carries what it is built from (`lib/targets/`: musl 1.2.6, LLVM's compiler-rt and clang's headers, built from pinned sources by `tools/cross/build-linux-targets.sh`), and it is compiled by the clang and lld of the Lean that `clever prove` uses, so install that Lean (`elan toolchain install leanprover/lean4:v4.34.0`, or yes at the installer's question). Nothing of the machine's own C compiler or libraries takes part, so the same program, built to the same output name, gives the same bytes on every machine.
+
+Not with `--platform`: `--asan`, `--debug`, tests (they run on this machine), and `--link` of objects already compiled for this machine (C sources are compiled for the target). macOS as a target of `--via-c` comes later. A static executable built through C contains musl, whose MIT license asks that its notice travel with copies: `lib/targets/linux-*/licenses/` has it.
 
 An install made before the toolchain commands existed linked `clever` straight into `~/.local/bin`, so `clever toolchain` is not there yet: run the install command once more. It puts `~/.clever/bin` in place and points those links at it.
 
@@ -60,6 +62,7 @@ An install made before the toolchain commands existed linked `clever` straight i
 Clever's compiler is written in **Lean 4.34.0** (core Lean only — no Mathlib). You will need:
 
 - [elan](https://github.com/leanprover/elan) (reads [`lean-toolchain`](../../lean-toolchain) automatically)
+- LLVM 18 or newer (`opt` and `llc`, and `ld.lld` for Linux; Homebrew's `llvm` and `lld` are found by themselves), for native executables. Without it they are built through C, with a note
 - `clang` (for C compilation; for `clever wasm`, an LLVM `clang` with `wasm32` target + `wasm-ld`, discovered automatically or set via `CLEVER_CC`)
 - Node.js 24+ (to run Wasm / JS output)
 - Python 3.9+ (for test and doc-test tools)
@@ -185,6 +188,8 @@ For programs with `fun main(io: Io)` (see [Chapter 5](05-capabilities-concurrenc
 clever c hello.clvr --exe -o hello
 ./hello
 ```
+
+On macOS (Apple silicon) and Linux (ARM64 and x86-64), `--exe` and `clever build` go from Clever to LLVM, with no C compiler and no C runtime. `--via-c` (or `--backend c`) takes the C route instead. Some options and programs only have that route and take it by themselves: `--link` and `[link]` objects, `--asan`, `-g`, `--keep-c`, `--caps=host` and `@sandbox(..)` policies. Say `--llvm` to make that an error.
 
 Here is a minimal standalone `main(io: Io)` program:
 

@@ -2,7 +2,7 @@ build      program                  sha256:9f9f7a41cd0198dbc7c3eee50177cc5997147
 target     route                    c (native; C printed for the host's C compiler)
 checked    trap sites               0
            scheduled order          202 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                51 of 51 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 51 of 51; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
+           optimizer                51 of 51 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 51 of 51; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     1 not proven (not checked 1)

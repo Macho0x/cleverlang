@@ -7,8 +7,11 @@ Apple Silicon, for example, use `export PATH=/opt/homebrew/opt/llvm/bin:/opt/hom
 c=.lake/build/bin/clever
 "$c" c tests/cases/vec_compress.clvr --backend llvm -o pack.ll
 "$c" c tests/cleverlibc/hello_args.clvr --exe --platform linux-arm64 \
-  --cleverlibc --llvm --release --keep-ll -o hello
+  --release --keep-ll -o hello
 ```
+
+This backend is the default for `--exe` and `clever build`; `--llvm` makes
+it an error, rather than a build through C, when something needs C.
 
 The first command writes library IR. Imports, including any live heap or
 parallel runtime hooks, are the embedder's responsibility. The second writes

@@ -1,0 +1,21 @@
+// The heap limit is exact to the byte. A block costs 16 bytes and its size
+// rounded up to 16, and main's record takes one of 32: 65488 bytes fit in
+// 64 KiB and 65489 do not.
+@limits(heap = 64 KiB)
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  // leave free blocks and cached mappings behind first
+  var sum = 0u64
+  for (i in 0u64 until 200u64) {
+    var a = Bytes.zeros(i * 97u64)
+    var b = Bytes.zeros(30000u64)
+    b[i] = 1u8
+    sum = sum + a.len + b[i].toU64()
+  }
+  if (sum == 0u64) { return 1u8 }
+  val over = args.len()
+  var c = Bytes.zeros(65488u64 + over)
+  c[65487u64] = 7u8
+  out.println(b"fits")
+  c[65487u64] - 7u8
+}

@@ -1,0 +1,8 @@
+// `is` on an enum of one variant has nothing to test, but still evaluates its operand.
+enum Only { V(val b: Bytes) }
+data R(val e: Only)
+fun mk(): Bytes = Bytes.zeros(1u64)
+export fun f(i: U64): U64 {
+  val rs = [R(Only.V(mk())), R(Only.V(mk()))]
+  if (rs[i].e is Only.V) 1u64 else 0u64
+}

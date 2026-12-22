@@ -1,0 +1,1 @@
+4:13: `s` cannot be changed inside `for (.. in s.codepoints())`

@@ -1,12 +1,12 @@
 import Clever.Backend.WGSL
 import Clever.Gpu.Emit
-import Lean.Data.Json
+import Clever.Util.Json
 
 /-! Host-visible shader interfaces. All indices are those used by the selected target.
 Offsets and sizes describe buffer memory, independently of vertex attribute packing. -/
 namespace Clever.Backend.GpuReflection
 
-open Lean (Json toJson)
+open Clever.Util (Json toJson)
 open Clever.Gpu
 
 private def fieldJson (f : Field) : Json :=
@@ -39,7 +39,7 @@ private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
       bs := bs.push b
   if !f.unsized.isEmpty then
     let n := f.unsized.length
-    let b := binding f.lengthsBinding "cs_lengths" "buffer" "read"
+    let b := binding m.lengthsBinding "cs_lengths" "buffer" "read"
     bs := bs.push (((((((b.setObjVal! "type" "array<u32>").setObjVal! "minBindingSize" (toJson (4 * n))).setObjVal!
       "arrayStride" 4).setObjVal! "runtimeSized" true).setObjVal! "addressSpace" "constant").setObjVal!
       "hidden" "elementCounts").setObjVal! "lengthsOf" (toJson (f.unsized.map (·.name))))
@@ -108,12 +108,17 @@ def manifest (target : Target) (m : Gpu.Module) (legacy : List Json) : String :=
       if m.usesTextureTable then obj.setObjVal! "textureTable" (Json.mkObj [
         ("encoding", "MTLResourceID"), ("entryBytes", 8), ("namespace", "buffer")]) else obj
     | .spirv =>
+      -- A writable storage buffer outside compute is a device feature, whether or not it is stored to.
+      let writes (st : Stage) := m.funcs.any fun f => f.stage == st && f.params.any (·.writable)
       let obj := (obj.setObjVal! "descriptorSet" 0).setObjVal! "spirvVersion" "1.5"
       let exts : List String := if m.usesRayQuery then
         ["VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_KHR_ray_query"] else []
       let features : List String := (if m.usesRayQuery then ["accelerationStructure", "rayQuery"] else []) ++
         (if m.usesTextureTable then ["runtimeDescriptorArray", "shaderSampledImageArrayNonUniformIndexing",
-          "descriptorBindingPartiallyBound", "descriptorBindingVariableDescriptorCount"] else [])
+          "descriptorBindingPartiallyBound", "descriptorBindingVariableDescriptorCount"] else []) ++
+        (if writes .vertex then ["vertexPipelineStoresAndAtomics"] else []) ++
+        (if writes .fragment then ["fragmentStoresAndAtomics"] else []) ++
+        (if m.usesIntrinsic "simdShuffle" then ["subgroups"] else [])
       let obj := (obj.setObjVal! "requiredExtensions" (toJson exts)).setObjVal! "requiredFeatures" (toJson features)
       match spirvWarnings m with
       | [] => obj

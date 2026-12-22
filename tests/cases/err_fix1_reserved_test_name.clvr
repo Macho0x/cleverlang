@@ -1,0 +1,4 @@
+export fun clvtest__leak(k: Secret<U64>): U64 {
+  if (k == 42u64) { return 1u64 }
+  k
+}

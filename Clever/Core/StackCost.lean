@@ -68,7 +68,9 @@ def bindsOf (env : RecordEnv) (e : Expr) : Nat :=
 /-- `frameCost(f)` (SPEC-v3 §2.5). -/
 def frameCost (env : RecordEnv) (f : Func) : Nat :=
   let params := f.params.foldl (fun a q => a + paramSlot env q) 0
-  let locals := (f.body.map (bindsOf env)).getD 0
+  -- a `requires` clause runs in the callee's frame, at every call
+  let locals := (f.body.map (bindsOf env)).getD 0 +
+    f.requires.foldl (fun a r => a + bindsOf env r.clause) 0
   32 + alignUp (params + locals) 16
 
 /-- The call graph and the costs of a program. -/
@@ -86,7 +88,8 @@ def graph (p : Program) : Graph := Id.run do
     p.funcs.foldl (fun h f => if h.contains f.name then h else h.insert f.name f) {}
   let names := p.funcs.map (·.name)
   let succ : Std.HashMap String (List String) := funcs.fold (fun h n f =>
-    h.insert n (((f.body.map Expr.callees).getD []).filter funcs.contains)) {}
+    h.insert n ((((f.body.map Expr.callees).getD []) ++
+      f.requires.flatMap (·.clause.callees)).filter funcs.contains)) {}
   let frame : Std.HashMap String Nat := funcs.fold (fun h n f =>
     h.insert n (if f.body.isNone then 0 else frameCost env f)) {}
   let mut recursive : Std.HashSet String := {}

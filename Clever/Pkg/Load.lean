@@ -23,9 +23,11 @@ of the build and builds the combined source that `Pkg.Resolve` reads (see there)
 Dependencies are found through `[deps]`: `path` (relative to the manifest) or, when only
 `hash` is given, the store entry `<store>/sha256-<hex>` written by `clever fetch`. When a
 `hash` is given it is checked against the package's **content hash**: SHA-256 over its
-`clever.toml`, its `.clv` files and the C files its `[link] objects` lists (paths inside
-the package), sorted by relative path, each as `path NUL size NUL bytes`. The store
-is `$CLEVER_CACHE/store`, else `~/.clever/store`.
+`clever.toml`, its `.clv` files, the C files its `[link] objects` lists and the package's files
+those include, directly or through one another (`linkFiles`; paths inside the package), sorted
+by relative path, each as `path NUL size NUL bytes`. A build refuses a C file that includes
+anything else but the system's headers (`Cli.Pkg.compileObjects` asks the C compiler). The store
+is `$CLEVER_CACHE/store` (when set and not empty), else `~/.clever/store`.
 
 A build reads nothing else: no environment variable other than `CLEVER_CACHE` (here) and
 `HOME` (to find `~/.clever`), no clock, no network (§8.5).
@@ -138,19 +140,71 @@ def sourcesOf (dir : FilePath) : IO (List (FilePath × String)) := do
   if ← srcMode dir then return (← srcTree dir).map fun (r, m) => (dir / r, m)
   return (← clvFiles dir).map (·, "")
 
+/-- `p`, a relative path, without its `.` parts and with each `x/..` removed; `none` when it
+leaves the directory it is relative to (or is absolute). -/
+def normalRel (p : String) : Option String := Id.run do
+  if p.startsWith "/" then return none
+  let mut out : List String := []
+  for c in p.splitOn "/" do
+    if c.isEmpty || c == "." then continue
+    if c == ".." then
+      match out with
+      | [] => return none
+      | _ :: rest => out := rest
+    else out := c :: out
+  return some ("/".intercalate out.reverse)
+
+/-- The files a C source names in quotes: `#include "x"`, on every branch of its `#if`s and in
+its comments too (a superset of what a compiler reads). `#import`, `#include_next` and `#embed`
+are read the same way; a name made by a macro is not seen (`linkFiles`). -/
+def quotedIncludes (text : String) : List String :=
+  (text.splitOn "\n").filterMap fun l =>
+    let t := l.trimAscii.toString
+    if !t.startsWith "#" then none else
+    let t := (t.drop 1).toString.trimAscii.toString
+    if !["include", "import", "embed"].any (t.startsWith ·) then none else
+    match t.splitOn "\"" with
+    | _ :: n :: _ => if n.isEmpty then none else some n
+    | _ => none
+
+/-- The C a package contributes to a program: the files its `[link] objects` lists and the
+package's own files they include in quotes, transitively, as sorted paths relative to `dir`.
+This reads the text and runs no compiler, so the content hash is the same on every machine;
+what the text does not show (a name made by a macro, a file outside the package) is an error
+when the object is compiled (`Cli.Pkg.compileObjects`). -/
+def linkFiles (dir : FilePath) (m : Manifest) : IO (List String) := do
+  let mut seen : List String := []
+  let mut todo : List String := []
+  for o in m.objects do
+    if o.startsWith "/" || (o.splitOn "/").contains ".." then
+      throw (IO.userError s!"{← display (dir / manifestFile)}: a [link] object is a path inside the package, not `{o}`")
+    todo := todo ++ [o]
+  while !todo.isEmpty do
+    let f := todo.head!
+    todo := todo.tail
+    if seen.contains f then continue
+    seen := f :: seen
+    let some text := String.fromUTF8? (← IO.FS.readBinFile (dir / f)) | continue
+    let base := match (f.splitOn "/").dropLast with
+      | [] => ""
+      | ds => "/".intercalate ds ++ "/"
+    for n in quotedIncludes text do
+      let some r := (if n.startsWith "/" then none else normalRel (base ++ n)) | continue
+      let p := dir / r
+      if (← p.pathExists) && !(← p.isDir) then todo := todo ++ [r]
+  return seen.eraseDups.mergeSort (· ≤ ·)
+
 /-- The files that make up a package: `clever.toml`, its source files (those directly in its
-directory, or every one below `src/`, `srcMode`) and the `[link] objects` its manifest lists,
-as paths relative to the directory, sorted. -/
+directory, or every one below `src/`, `srcMode`), the `[link] objects` its manifest lists and
+the files of the package those include (`linkFiles`), as paths relative to the directory,
+sorted. -/
 def packageFiles (dir : FilePath) : IO (List String) := do
   let es ← dir.readDir
   let mut names := (es.toList.map (·.fileName)).filter (fun n => isSourceFile n || n == manifestFile)
   if ← srcMode dir then names := names ++ (← srcTree dir).map (·.1)
   if names.contains manifestFile then
     if let .ok m := parseManifest manifestFile (← IO.FS.readFile (dir / manifestFile)) then
-      for o in m.objects do
-        if o.startsWith "/" || (o.splitOn "/").contains ".." then
-          throw (IO.userError s!"{← display (dir / manifestFile)}: a [link] object is a path inside the package, not `{o}`")
-        names := names ++ [o]
+      names := names ++ (← linkFiles dir m)
   return names.eraseDups.mergeSort (· ≤ ·)
 
 /-- Content hashes computed in this process, by directory (a build reads each package once). -/
@@ -171,8 +225,11 @@ where contentHashUncached (dir : FilePath) : IO String := do
     buf := buf ++ n.toUTF8 ++ ByteArray.mk #[0] ++ (toString bytes.size).toUTF8 ++ ByteArray.mk #[0] ++ bytes
   return "sha256:" ++ Proof.Sha256.hex buf
 
+/-- `$CLEVER_CACHE/store`, else `~/.clever/store`. An empty `CLEVER_CACHE` is an unset one: as a
+path it would be the working directory, whose files may be somebody else's. -/
 def storeRoot : IO FilePath := do
-  if let some c ← IO.getEnv "CLEVER_CACHE" then return (c : FilePath) / "store"
+  if let some c ← IO.getEnv "CLEVER_CACHE" then
+    if !c.isEmpty then return (c : FilePath) / "store"
   let home := (← IO.getEnv "HOME").getD "."
   return (home : FilePath) / ".clever" / "store"
 

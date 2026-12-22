@@ -1,0 +1,11 @@
+// A zero element would not have gone through the constructor's `requires`.
+value class NonZero(val v: U64) requires v != 0u64
+data Wrap(val a: Array<NonZero, 2>)
+export fun f(): U64 {
+  val b = Buf<NonZero>.zeros(4u64)
+  b.len
+}
+export fun g(): U64 {
+  val b = Buf<Wrap>.zeros(4u64)
+  b.len
+}

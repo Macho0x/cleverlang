@@ -3,9 +3,10 @@ import Clever.Hash.Fast
 
 /-! # `--platform`: building an executable for another machine
 
-`clever c F --exe --platform P` and `clever build --platform P` compile the C a program
-becomes for the platform `P` (`linux-x86_64`, `linux-arm64`) on whatever machine runs
-`clever`, as Go's `GOOS`/`GOARCH` do. A Linux executable is static (musl, position-independent,
+Direct LLVM (`Clever/Cli/LLVM.lean`), the default for executables, needs none of this. With
+`--via-c`, or for what only C has, `clever c F --exe --platform P` and `clever build --platform P`
+compile the C a program becomes for the platform `P` (`linux-x86_64`, `linux-arm64`) on
+whatever machine runs `clever`, as Go's `GOOS`/`GOARCH` do. A Linux executable is static (musl, position-independent,
 RELRO, stack protector): one file that runs on any Linux kernel of that CPU, with nothing
 installed there.
 
@@ -23,7 +24,7 @@ Two inputs, neither from the machine:
 
 Nothing of the machine's C compiler, headers or libraries takes part, so the executable is
 the same, byte for byte, whichever machine builds it (`tools/cross/test-linux.sh`).
-Native builds (no `--platform`) are unchanged. -/
+Native builds through C (no `--platform`) use the machine's compiler. -/
 
 namespace Clever.Cross
 

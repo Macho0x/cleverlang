@@ -1,0 +1,8 @@
+// The right operand of `||` never comes back, but the left one may decide: `b` is still moved.
+fun size(b: Bytes): U64 = b.len
+export fun f(c: Bool): U64 {
+  val b = Bytes.zeros(3u64)
+  val n = size(b)
+  val t = c || { return 0u64 }
+  n + size(b)
+}

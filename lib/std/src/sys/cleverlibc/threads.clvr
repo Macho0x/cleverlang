@@ -1,29 +1,81 @@
 // Persistent team. The submission lock protects batch setup/teardown only.
 // Workers acquire the published epoch and release a completion before the
 // caller can recycle any queue storage, task frames or the reactor.
+//
+// Words of the shared block. Groups that different threads write at the same
+// time are at least 128 bytes apart, the line size of Apple Silicon.
+//   0 .. 127    read by everyone, written rarely
+//   256, 384    batch epoch, completions
+//   512         file mapping lock (mapping.clvr)
+//   640         task lock
+//   768 .. 927  scheduler state, all under the task lock
+//   1088        the word idle workers sleep on
+const maxWorkers: U64 = 256
+const tStop: U64 = 0
+const tSubmit: U64 = 8
+const tDeques: U64 = 16
+const tLimit: U64 = 24
+const tSize: U64 = 32
+const tBase: U64 = 40
+const tFn: U64 = 48
+const tContext: U64 = 56
+const tCount: U64 = 64
+const tStep: U64 = 72
+const tDispatch: U64 = 80
+const tReactor: U64 = 88
+const tLocking: U64 = 96
+const tBuckets: U64 = 104
+const tSignals: U64 = 112
+const tWaker: U64 = 120
+const tParSlots: U64 = 128
+const tEpoch: U64 = 256
+const tDone: U64 = 384
+const tMapping: U64 = 512
+const tLock: U64 = 640
+const tKnown: U64 = 768
+const tActive: U64 = 776
+const tWaits: U64 = 784
+const tSleepers: U64 = 792
+const tPending: U64 = 800
+const tBlocked: U64 = 808
+const tPolling: U64 = 816
+const tPollUntil: U64 = 824
+const tPoked: U64 = 832
+const tWatch: U64 = 840
+const tLinger: U64 = 848
+const tBatch: U64 = 856
+const tHalt: U64 = 864
+const tWaiters: U64 = 872
+const tScopes: U64 = 888
+const tTimers: U64 = 904
+const tTimerCount: U64 = 920
+const tSleep: U64 = 1088
 unsafe fun team(i: U64): RawPtr = offset(sysabi_pool(), i)
-unsafe fun configureTeam() {
+
+// CLEVER_THREADS: any positive decimal number, clamped to 64.
+unsafe partial fun configureTeam() {
   val p = setting(0x545f524556454c43, 0x534441455248, 14)
   if (sysabi_present(p)) {
     var v = 0u64
-    for (i in 0u64 until 3u64) {
-      val c = byteAt(p, i)
-      if (c == 0 && v > 0) {
-        putWord(team(80), 0, smaller(v, 64))
-        growTeam(64, sysabi_load(team(16), acquire))
-        return
-      }
-      if (c < 48 || c > 57) { break }
-      v = v *% 10 +% c -% 48
+    var i = 0u64
+    while (byteAt(p, i) >= 48 && byteAt(p, i) <= 57) {
+      v = smaller(v *% 10 +% byteAt(p, i) -% 48, 64)
+      i = i +% 1
+    }
+    if (i != 0 && byteAt(p, i) == 0 && v != 0) {
+      putWord(team(tLimit), 0, v)
+      growTeam(v, sysabi_load(team(tEpoch), acquire))
+      return
     }
   }
-  putWord(team(80), 0, smaller(sysabi_cpus(), 64))
+  putWord(team(tLimit), 0, smaller(sysabi_cpus(), 64))
 }
 
-// Chase-Lev: top and bottom on separate cache lines. Only the owner
-// pushes/pops at bottom. Thieves compete with each other and the last
+// Chase-Lev: top at 0 and bottom at 128, with the ring beside bottom. Only the
+// owner pushes/pops at bottom. Thieves compete with each other and the last
 // pop at top. Slots are atomic even for a losing thief racing ring reuse.
-unsafe fun deque(i: U64): RawPtr = offset(getPtr(team(32), 0), i *% 256)
+const dequeSize: U64 = 384
+unsafe fun deque(i: U64): RawPtr = offset(getPtr(team(tDeques), 0), i *% dequeSize)
 unsafe fun localDeque(): RawPtr = deque(wordAt(tls(8), 0))
 unsafe fun ringSlot(r: RawPtr, i: U64): RawPtr = offset(r, 16u64 +% (i & wordAt(r, 8)) *% 8)
 unsafe fun newRing(old: U64, size: U64): RawPtr {
@@ -73,7 +125,7 @@ unsafe fun findWork(fair: Bool): U64 {
   val q = localDeque()
   val id = if (fair) stealWork(q) else popWork(q)
   if (id != sysFail) { return id }
-  val size = sysabi_load(team(72), acquire)
+  val size = sysabi_load(team(tSize), acquire)
   val me = wordAt(tls(8), 0)
   for (k in 1u64 until size) {
     val other = stealWork(deque((me +% k) % size))
@@ -81,121 +133,351 @@ unsafe fun findWork(fair: Bool): U64 {
   }
   sysFail
 }
-unsafe fun growTeam(demand: U64, previous: U64) {
-  val size = sysabi_load(team(72), relaxed)
-  val target = smaller(demand, wordAt(team(80), 0))
-  for (i in size until target) {
+// Start workers until there are `target`. Each is published before it runs, so
+// an allocation about to fail finds its credit. A thread the system refuses
+// leaves a smaller team.
+unsafe fun launchTo(target: U64, previous: U64) {
+  for (i in sysabi_load(team(tSize), relaxed) until smaller(target, maxWorkers)) {
     val q = deque(i)
     sysabi_store(q, 1, relaxed)
     sysabi_store(offset(q, 128), 1, relaxed)
-    sysabi_store(offset(q, 136), addr(newRing(0, 256)), relaxed)
-    if (i != 0) { launch(i, previous) }
+    if (sysabi_load(offset(q, 136), relaxed) == 0) {
+      sysabi_store(offset(q, 136), addr(newRing(0, 256)), relaxed)
+    }
+    sysabi_store(team(tSize), i +% 1, release)
+    if (i != 0 && !launch(i, previous)) {
+      sysabi_store(team(tSize), i, release)
+      return
+    }
   }
-  if (target > size) { sysabi_store(team(72), target, release) }
 }
-unsafe fun prepareTeam(demand: U64) {
-  if (sysabi_load(team(72), relaxed) == 0) {
-    putWord(team(32), 0, addr(mapPages(64 *% 256)))
+// The base is how many workers may run at once: what the work has asked for,
+// up to the configured limit. Blocked workers do not count (beginBlocking).
+unsafe fun growTeam(demand: U64, previous: U64) {
+  val target = smaller(demand, wordAt(team(tLimit), 0))
+  if (wordAt(team(tBase), 0) < target) { putWord(team(tBase), 0, target) }
+  launchTo(target, previous)
+}
+unsafe partial fun prepareTeam(demand: U64) {
+  if (sysabi_load(team(tSize), relaxed) == 0) {
+    putWord(team(tDeques), 0, addr(mapPages(maxWorkers *% dequeSize)))
     configureTeam()
   }
-  growTeam(demand, sysabi_load(team(16), acquire))
+  growTeam(demand, sysabi_load(team(tEpoch), acquire))
 }
-unsafe partial fun runBatch() {
-  putWord(tls(40), 0, 1)
-  val fn = wordAt(team(56), 0)
-  val ctx = wordAt(team(64), 0)
-  if (fn == 0) { pollTasks(ptr(ctx), wordAt(team(112), 0), sysFail, sysFail) }
-  else {
-    val count = wordAt(team(40), 0)
-    val step = wordAt(team(48), 0)
-    while (true) {
-      val lo = findWork(false)
-      if (lo == sysFail) { break }
-      sysabi_invoke(fn, ctx, lo, lo +% smaller(step, count -% lo))
+
+// Per-epoch par records (8 slots, each 8704 bytes, lazily mapped on first top-level par for):
+//   0: slotEpoch (atomic, Dekker-guarded with readers at 128)
+//   8: fn, 16: ctx, 24: step, 32: ranges (<= 64), 40: totalChunks
+//   128: readers (atomic count of workers inspecting this slot)
+//   256: doneChunks (atomic count of completed chunks; caller returns when doneChunks == totalChunks)
+//   384 + w*128: per-range {cur (atomic), end} on its own 128-byte cache line for contiguous splitting
+const parSlotCount: U64 = 8
+const parSlotStride: U64 = 8704
+const parMaxRanges: U64 = 64
+unsafe fun ensureParSlots(): RawPtr {
+  val p = wordAt(team(tParSlots), 0)
+  if (p != 0) { return ptr(p) }
+  val base = mapPages(parSlotCount *% parSlotStride)
+  putWord(team(tParSlots), 0, addr(base))
+  base
+}
+unsafe fun parSlot(epoch: U64): RawPtr =
+  offset(ptr(sysabi_load(team(tParSlots), acquire)), ((epoch >> 1) & 7) *% parSlotStride)
+
+unsafe partial fun claimPar(slot: RawPtr, me: U64) {
+  val fn = wordAt(slot, 8)
+  val ctx = wordAt(slot, 16)
+  val step = wordAt(slot, 24)
+  val ranges = wordAt(slot, 32)
+  val totalChunks = wordAt(slot, 40)
+  val donePtr = offset(slot, 256)
+  val startIdx = me % ranges
+  putWord(tls(40), 0, 2)
+  for (k in 0u64 until ranges) {
+    val rIdx = (startIdx +% k) % ranges
+    val r = offset(slot, 384u64 +% rIdx *% 128)
+    val end = wordAt(r, 8)
+    while (sysabi_load(r, relaxed) < end) {
+      val lo = sysabi_fetchAdd(r, step, relaxed)
+      if (lo >= end) { break }
+      val hi = smaller(lo +% step, end)
+      sysabi_invoke(fn, ctx, lo, hi)
+      if (sysabi_fetchAdd(donePtr, 1, acqRel) +% 1 == totalChunks) { wake(donePtr, 1) }
     }
   }
   putWord(tls(40), 0, 0)
 }
+
+unsafe partial fun runPar(epoch: U64) {
+  val slot = parSlot(epoch)
+  val readers = offset(slot, 128)
+  sysabi_fetchAdd(readers, 1, seqCst)
+  if (sysabi_load(slot, seqCst) == epoch) {
+    claimPar(slot, wordAt(tls(8), 0))
+  }
+  if (sysabi_fetchAdd(readers, sysFail, acqRel) == 1) { wake(readers, 1) }
+}
+
+// TLS 40: 0 outside a batch, 1 in a task batch, 2 inside a parallel range body.
+unsafe partial fun runBatch() {
+  putWord(tls(40), 0, 1)
+  val ctx = wordAt(team(tContext), 0)
+  pollTasks(ptr(ctx), wordAt(team(tDispatch), 0))
+  putWord(tls(40), 0, 0)
+}
+// Even epochs run sysio_tasks (submit joins via tDone); odd epochs run top-level
+// sysio_parallel (caller joins via doneChunks without waiting for late-waking workers).
 unsafe partial fun sysio_worker() {
   initStack()
   var epoch = wordAt(tls(56), 0)
   while (true) {
-    while (sysabi_load(team(16), acquire) == epoch) { park(team(16), epoch) }
-    epoch = sysabi_load(team(16), acquire)
-    runBatch()
-    val last = sysabi_load(team(72), acquire) -% 2
-    if (sysabi_fetchAdd(team(24), 1, acqRel) == last) { wake(team(24), 1) }
+    val cur = sysabi_load(team(tEpoch), acquire)
+    if (cur == epoch) { park(team(tEpoch), epoch) }
+    else {
+      epoch = cur
+      if (cur & 1 == 0) {
+        runBatch()
+        val last = sysabi_load(team(tSize), acquire) -% 2
+        if (sysabi_fetchAdd(team(tDone), 1, acqRel) == last) { wake(team(tDone), 1) }
+      } else {
+        runPar(cur)
+      }
+    }
   }
 }
 unsafe partial fun submit(ctx: U64, fn: U64) {
-  val initial = sysabi_load(team(72), relaxed)
-  putWord(team(56), 0, fn)
-  putWord(team(64), 0, ctx)
-  sysabi_store(team(24), 0, relaxed)
-  sysabi_fetchAdd(team(16), 1, release)
-  if (initial > 1) { wake(team(16), initial -% 1) }
+  val initial = sysabi_load(team(tSize), relaxed)
+  putWord(team(tFn), 0, fn)
+  putWord(team(tContext), 0, ctx)
+  sysabi_store(team(tDone), 0, relaxed)
+  val prev = sysabi_load(team(tEpoch), relaxed)
+  val next = if (prev & 1 == 0) prev +% 2 else prev +% 1
+  sysabi_store(team(tEpoch), next, release)
+  if (initial > 1) { wake(team(tEpoch), initial -% 1) }
   runBatch()
-  val size = sysabi_load(team(72), acquire)
-  var done = sysabi_load(team(24), acquire)
+  val size = sysabi_load(team(tSize), acquire)
+  var done = sysabi_load(team(tDone), acquire)
   while (done != size -% 1) {
-    park(team(24), done)
-    done = sysabi_load(team(24), acquire)
+    park(team(tDone), done)
+    done = sysabi_load(team(tDone), acquire)
   }
   for (i in 0u64 until size) {
     // Unscoped actors can still have a queued empty-mailbox poll at
     // shutdown. No work from this run may enter the next one.
     val q = deque(i)
-    for (k in 5u64 until 12u64) { flushMagazine(magazine(q, k), k) }
     sysabi_store(q, 1, relaxed)
     sysabi_store(offset(q, 128), 1, relaxed)
     val r = getPtr(q, 136)
     var old = wordAt(r, 0)
     putWord(r, 0, 0)
     while (old != 0) {
-      val prev = wordAt(ptr(old), 0)
+      val prevRing = wordAt(ptr(old), 0)
       unmap(ptr(old), 16u64 +% (wordAt(ptr(old), 8) +% 1) *% 8)
-      old = prev
+      old = prevRing
     }
   }
 }
 unsafe partial fun sysio_parallel(n: U64, ctx: U64, fn: U64) {
   if (n == 0) { return }
-  if (n < 4 || wordAt(tls(40), 0) != 0) { sysabi_invoke(fn, ctx, 0, n); return }
-  sysio_lock(team(8))
+  val mode = wordAt(tls(40), 0)
+  if (n < 4 || mode == 2) { sysabi_invoke(fn, ctx, 0, n); return }
+  if (mode == 1) { nestedRange(n, ctx, fn); return }
+  sysio_lock(team(tSubmit))
   prepareTeam(n)
-  val size = sysabi_load(team(72), relaxed)
-  val step = (n -% 1) / (size *% 16) +% 1
-  putWord(team(40), 0, n)
-  putWord(team(48), 0, step)
-  for (i in 0u64 until (n -% 1) / step +% 1) { pushWork(deque(i % size), i *% step) }
-  submit(ctx, fn)
-  sysio_unlock(team(8))
+  val size = sysabi_load(team(tSize), relaxed)
+  if (size <= 1) {
+    putWord(tls(40), 0, 2)
+    sysabi_invoke(fn, ctx, 0, n)
+    putWord(tls(40), 0, 0)
+    sysio_unlock(team(tSubmit))
+    return
+  }
+  val slotsBase = ensureParSlots()
+  val prev = sysabi_load(team(tEpoch), relaxed)
+  val next = if (prev & 1 == 0) prev +% 1 else prev +% 2
+  val slot = offset(slotsBase, ((next >> 1) & 7) *% parSlotStride)
+  val readers = offset(slot, 128)
+  // Invalidate any prior epoch that used this slot and wait for any slow reader.
+  sysabi_store(slot, 0, seqCst)
+  while (true) {
+    val r = sysabi_load(readers, seqCst)
+    if (r == 0) { break }
+    park(readers, r)
+  }
+  val ranges = smaller(smaller(size, parMaxRanges), n)
+  val step = (n -% 1) / (ranges *% 8) +% 1
+  val q = n / ranges
+  val rem = n % ranges
+  var curStart = 0u64
+  var totalChunks = 0u64
+  for (w in 0u64 until ranges) {
+    val len = q +% (if (w < rem) 1u64 else 0u64)
+    val end = curStart +% len
+    val rw = offset(slot, 384u64 +% w *% 128)
+    sysabi_store(rw, curStart, relaxed)
+    putWord(rw, 8, end)
+    totalChunks = totalChunks +% (len -% 1) / step +% 1
+    curStart = end
+  }
+  putWord(slot, 8, fn)
+  putWord(slot, 16, ctx)
+  putWord(slot, 24, step)
+  putWord(slot, 32, ranges)
+  putWord(slot, 40, totalChunks)
+  val donePtr = offset(slot, 256)
+  sysabi_store(donePtr, 0, relaxed)
+  sysabi_store(slot, next, release)
+  sysabi_store(team(tEpoch), next, release)
+  if (ranges > 1) { wake(team(tEpoch), ranges -% 1) }
+  claimPar(slot, 0)
+  for (spin in 0u64 until 256u64) {
+    if (sysabi_load(donePtr, acquire) == totalChunks) { sysio_unlock(team(tSubmit)); return }
+  }
+  while (true) {
+    val done = sysabi_load(donePtr, acquire)
+    if (done == totalChunks) { break }
+    park(donePtr, done)
+  }
+  sysio_unlock(team(tSubmit))
+}
+
+// A parallel range inside a task. The caller publishes {fn, ctx, n, step,
+// next 128, pending 256} in its TLS and pushes helper words, tagged in bit 63,
+// beside the task ids in its deque. Whoever takes one claims chunks until none
+// is left. The caller does the same, takes back the helpers nobody stole and
+// waits for the others. It never runs an unrelated task in between: that task
+// would sit on top of a frame that cannot suspend. The record outlives every
+// helper because each one, late or not, counts itself out of `pending`.
+const helperTag: U64 = 0x8000000000000000
+fun isHelper(id: U64): Bool = id != sysFail && id >> 63 != 0
+unsafe partial fun claimChunks(root: RawPtr) {
+  val fn = wordAt(root, 0)
+  val ctx = wordAt(root, 8)
+  val n = wordAt(root, 16)
+  val step = wordAt(root, 24)
+  putWord(tls(40), 0, 2)
+  while (true) {
+    val lo = sysabi_fetchAdd(offset(root, 128), step, relaxed)
+    if (lo >= n) { break }
+    sysabi_invoke(fn, ctx, lo, lo +% smaller(step, n -% lo))
+  }
+  putWord(tls(40), 0, 1)
+}
+unsafe partial fun runHelper(id: U64) {
+  val root = ptr(id & ~helperTag)
+  claimChunks(root)
+  if (sysabi_fetchAdd(offset(root, 256), sysFail, acqRel) == 1) { wake(offset(root, 256), 1) }
+}
+// Below this much work left, waking other threads costs more than it saves.
+const forkCost: U64 = 20000
+unsafe partial fun nestedRange(n: U64, ctx: U64, fn: U64) {
+  val step = (n -% 1) / (wordAt(team(tLimit), 0) *% 16) +% 1
+  val t0 = sysabi_clock(false)
+  putWord(tls(40), 0, 2)
+  sysabi_invoke(fn, ctx, 0, step)
+  val spent = sysabi_clock(false) -% t0
+  val rest = (n -% step +% step -% 1) / step
+  if (wordAt(team(tLimit), 0) == 1 || rest < 2 || spent < forkCost / rest) {
+    if (step < n) { sysabi_invoke(fn, ctx, step, n) }
+    putWord(tls(40), 0, 1)
+    return
+  }
+  putWord(tls(40), 0, 1)
+  val root = tls(3200)
+  putWord(root, 0, fn)
+  putWord(root, 8, ctx)
+  putWord(root, 16, n)
+  putWord(root, 24, step)
+  sysabi_store(offset(root, 128), step, relaxed)
+  val s = getPtr(team(tContext), 0)
+  sysio_taskLock(s)
+  if (sysabi_load(team(tStop), relaxed) == 0) { growTeam(n, sysabi_load(team(tEpoch), acquire) -% 1) }
+  val helpers = smaller(sysabi_load(team(tSize), relaxed) -% 1, rest)
+  sysabi_store(offset(root, 256), helpers, relaxed)
+  for (i in 0u64 until helpers) { pushWork(localDeque(), addr(root) | helperTag) }
+  rouse(helpers)
+  releaseTasks()
+  claimChunks(root)
+  // Nothing else pushes here meanwhile, so unstolen helpers are on top.
+  val pending = offset(root, 256)
+  while (true) {
+    val id = popWork(localDeque())
+    if (!isHelper(id)) {
+      if (id != sysFail) { pushWork(localDeque(), id) }
+      break
+    }
+    sysabi_fetchAdd(pending, sysFail, relaxed)
+  }
+  for (spin in 0u64 until 256u64) { if (sysabi_load(pending, acquire) == 0) { return } }
+  while (true) {
+    val left = sysabi_load(pending, acquire)
+    if (left == 0) { break }
+    park(pending, left)
+  }
 }
 
 // Flow's movable table, wait lists, live counts and reactor registrations
 // share the same lock as the compiler-generated channel/actor operations.
-// Only ids cross that boundary. Active counts queued and executing frames;
-// at zero the last participant can block in the reactor without racing a
-// producer. Other idle participants park on the publication sequence.
+// Only ids cross that boundary. Active counts queued and executing frames.
+//
+// Idle workers. The first becomes the poller: it blocks in the reactor, not in
+// the lock, until an event, the earliest deadline or a poke. The others sleep
+// on tSleep. A computing task can therefore never stop timers or sockets.
+//
+// Waking a thread costs more than most tasks run for, so a single task left
+// for the current worker's next turn, or a poller leaving with one task, only
+// calls `nudge`. One idle worker, the watch, then looks around every half
+// millisecond for as long as that keeps happening: nothing stays runnable but
+// unseen for longer, and a ping-pong between two tasks pays no system call.
+const watchTick: U64 = 500000
+const watchTicks: U64 = 8
 unsafe partial fun sysio_taskLock(s: RawPtr) {
-  if (wordAt(team(80), 0) > 1) { sysio_lock(team(88)) }
+  if (wordAt(team(tLocking), 0) != 0) { sysio_lock(team(tLock)) }
 }
 unsafe fun releaseTasks() {
-  if (wordAt(team(80), 0) > 1) { sysio_unlock(team(88)) }
+  if (wordAt(team(tLocking), 0) != 0) { sysio_unlock(team(tLock)) }
 }
-unsafe fun notifyTasks(n: U64) {
-  // Count outstanding notifications until their recipients reacquire the
-  // lock. A burst of submissions need not re-wake the same sleeper.
-  val sleepers = wordAt(team(704), 0) -% wordAt(team(736), 0)
-  if (sleepers == 0) { return }
-  val count = smaller(sleepers, n)
-  advance(team(736), 0, count)
-  sysabi_fetchAdd(team(104), 1, release)
-  wake(team(104), count)
+unsafe fun state(i: U64): U64 = wordAt(team(i), 0)
+unsafe fun setState(i: U64, v: U64) { putWord(team(i), 0, v) }
+// Workers neither blocked nor idle, counting those already being woken.
+unsafe fun awake(): U64 =
+  sysabi_load(team(tSize), relaxed) -% state(tBlocked) -% state(tSleepers) +% state(tPending) -%
+    (if (state(tPoked) != 0) 0u64 else state(tPolling))
+unsafe fun poke() {
+  if (state(tPolling) != 0 && state(tPoked) == 0) {
+    setState(tPoked, 1)
+    pokeReactor()
+  }
+}
+// Wake up to n idle workers, the poller last, never more than may run.
+// tPending counts wakes until their recipients reacquire the lock: a burst of
+// submissions need not re-wake the same sleeper.
+unsafe fun rouse(n: U64) {
+  val idle = state(tSleepers) -% state(tPending)
+  if (idle == 0 && state(tPolling) == 0) { return }
+  val running = awake()
+  val base = state(tBase)
+  if (running >= base) { return }
+  val want = smaller(n, base -% running)
+  val count = smaller(idle, want)
+  if (count != 0) {
+    advance(team(tPending), 0, count)
+    sysabi_fetchAdd(team(tSleep), 1, release)
+    wake(team(tSleep), count)
+  }
+  if (count < want) { poke() }
+}
+unsafe fun nudge() {
+  setState(tLinger, watchTicks)
+  if (state(tWatch) == 0) { rouse(1) }
 }
 unsafe fun enqueue(id: U64) {
-  advance(team(120), 0, 1)
-  pushWork(localDeque(), id)
+  advance(team(tActive), 0, 1)
+  val q = localDeque()
+  val behind = sysabi_load(q, relaxed) != sysabi_load(offset(q, 128), relaxed)
+  pushWork(q, id)
+  if (state(tBatch) == 0) { if (behind) { rouse(1) } else { nudge() } }
 }
 // Each vector is {base, capacity in bytes}. No references survive growth.
 unsafe fun vectorEntry(v: RawPtr, i: U64, stride: U64): RawPtr {
@@ -218,14 +500,14 @@ unsafe fun freeVector(v: RawPtr) {
 }
 unsafe fun absorb(s: RawPtr) {
   val n = wordAt(s, 8)
-  val size = sysabi_load(team(72), relaxed)
-  if (n > size && size < wordAt(team(80), 0)) {
+  if (n > sysabi_load(team(tSize), relaxed) && state(tBase) < state(tLimit) &&
+      sysabi_load(team(tStop), relaxed) == 0) {
     // Late workers join this epoch, even if the root stops before they run.
-    growTeam(n, sysabi_load(team(16), acquire) -% 1)
+    growTeam(n, sysabi_load(team(tEpoch), acquire) -% 1)
   }
   val tab = getPtr(s, 24)
-  for (i in wordAt(team(96), 0) until n) { absorbTask(tab, i) }
-  putWord(team(96), 0, n)
+  for (i in state(tKnown) until n) { absorbTask(tab, i) }
+  setState(tKnown, n)
   // Flow reuses finished slots (Executor `free`): each reused id is pushed on
   // `fresh` (s+48, id+1, linked through aux+48*id+32) below the high-water mark.
   var f = wordAt(s, 48)
@@ -245,14 +527,13 @@ unsafe fun absorbTask(tab: RawPtr, i: U64) {
   val entry = offset(tab, i *% 32)
   if (wordAt(entry, 24) == 0) {
     val sc = wordAt(entry, 16)
-    if (sc != 0) { advance(vectorEntry(team(168), sc, 8), 0, 1) }
+    if (sc != 0) { advance(vectorEntry(team(tScopes), sc, 8), 0, 1) }
     enqueue(i)
-    notifyTasks(1)
   }
 }
 unsafe fun sysio_taskUnlock(s: RawPtr) {
   // one branch on every unlock: new ids past the known count, or reused ones on `fresh`
-  if ((wordAt(s, 8) ^ wordAt(team(96), 0)) | wordAt(s, 48) != 0) { absorb(s) }
+  if ((wordAt(s, 8) ^ state(tKnown)) | wordAt(s, 48) != 0) { absorb(s) }
   releaseTasks()
 }
 
@@ -260,14 +541,14 @@ unsafe fun sysio_taskUnlock(s: RawPtr) {
 // the generation while Flow still holds its lock. A signal between the
 // failed operation and saving its continuation must not be lost.
 unsafe fun bucket(key: U64): RawPtr =
-  offset(getPtr(team(184), 0), ((key *% 0x9e3779b97f4a7c15) >> 52) *% 24)
+  offset(getPtr(team(tBuckets), 0), ((key *% 0x9e3779b97f4a7c15) >> 52) *% 24)
 // Waiter nodes {key, next, heap slot + 1, _}, one per task id. A read wait
 // with a deadline is in two places at once: its socket's list and the timer
 // heap, as {deadline, id | combined}. The heap keeps the node's slot current,
 // so whichever fires first takes the other out: readiness removes the heap
 // entry (O(log n), nothing stale left behind), expiry unlinks the node.
 const combined: U64 = 0x4000000000000000
-unsafe fun waiter(link: U64): RawPtr = offset(getPtr(team(144), 0), (link -% 1) *% 32)
+unsafe fun waiter(link: U64): RawPtr = offset(getPtr(team(tWaiters), 0), (link -% 1) *% 32)
 unsafe fun sysio_waitKey(key: U64) {
   putWord(tls(56), 0, key)
   if (key >> 60 < 5) { putWord(tls(376), 0, wordAt(bucket(key), 0)) }
@@ -281,7 +562,7 @@ unsafe fun sysio_ioKey(key: U64, deadline: U64, poll: U64): U64 {
 unsafe fun blockTask(id: U64, key: U64) {
   val b = bucket(key)
   val tail = wordAt(b, 16)
-  val node = vectorEntry(team(144), id, 32)
+  val node = vectorEntry(team(tWaiters), id, 32)
   putWord(node, 0, key)
   putWord(node, 8, 0)
   if (tail == 0) { putWord(b, 8, id +% 1) }
@@ -312,7 +593,7 @@ unsafe partial fun sysio_signal(key: U64) {
       val tag = key >> 60
       if (tag == 3 || tag == 4) { return }
       if (tag == 5 || tag == 6) {
-        advance(team(136), 0, sysFail)
+        advance(team(tWaits), 0, sysFail)
         val at = wordAt(node, 16)
         if (at != 0) {
           putWord(node, 16, 0)
@@ -326,18 +607,64 @@ unsafe partial fun sysio_signal(key: U64) {
 
 const readKey: U64 = 0x5000000000000000
 const writeKey: U64 = 0x6000000000000000
+// A socket enters the reactor once per direction, edge triggered, and stays
+// until it is closed: a wait costs no system call. An edge is reported once,
+// also when nobody waits for it, so each one is counted in word 8 of the
+// socket's slot (0 for a new socket, see track):
+//   bits 0, 1    registered for reads, for writes
+//   bits 2..33   read edges,  bits 34..63  write edges
+// A call that would block has read that word before it asked the kernel, and
+// leaves it in TLS for the wait that follows (blockedOn). An edge the task has
+// not seen has then changed its count, whichever thread took it, and the task
+// tries again instead of sleeping. Comparing counts rather than consuming one
+// `ready` bit keeps several tasks on one socket from hiding edges from each
+// other. Counts only grow under the task lock.
+const readEdge: U64 = 4
+const writeEdge: U64 = 0x400000000
+const readEdges: U64 = 0x3fffffffc
+const writeEdges: U64 = 0xfffffffc00000000
+unsafe fun edgeWord(fd: U64): RawPtr = offset(slot(fd), 8)
+unsafe fun edgesOf(fd: U64): U64 = sysabi_load(edgeWord(fd), acquire)
+// TLS 408: descriptor + 1, bit 32 for a write; 416: edgesOf before the call.
+// pollTask clears it before each dispatch.
+unsafe fun blockedOn(fd: U64, write: Bool, seen: U64) {
+  putWord(tls(408), 0, (fd +% 1) | (if (write) 0x100000000u64 else 0u64))
+  putWord(tls(416), 0, seen)
+}
+unsafe fun isSocket(fd: U64): Bool {
+  val k = kindOf(fd)
+  k == 7 || k == 8 || k == 10
+}
 unsafe partial fun socketInterest(fd: U64): U64 {
   val r = if (hasWaiter(readKey | fd)) 1u64 else 0u64
   if (hasWaiter(writeKey | fd)) r | 4 else r
 }
 unsafe partial fun socketReady(fd: U64, mask: U64) {
+  if (isSocket(fd)) {
+    sysabi_fetchAdd(edgeWord(fd), (if (mask & 1 != 0) readEdge else 0u64) +% (if (mask & 4 != 0) writeEdge else 0u64), acqRel)
+  }
   if (mask & 1 != 0) { sysio_signal(readKey | fd) }
   if (mask & 4 != 0) { sysio_signal(writeKey | fd) }
-  val rest = socketInterest(fd)
-  if (rest != 0 && !armSocket(fd, rest)) {
-    sysio_signal(readKey | fd)
-    sysio_signal(writeKey | fd)
+}
+// Whether the task may sleep until the next edge: nothing happened to the
+// socket since it said it would block. A wait that no such answer precedes may
+// have left bytes behind, for which no edge will come: ask the kernel.
+unsafe fun stillBlocked(fd: U64, write: Bool): Bool {
+  if (isSocket(fd) && wordAt(tls(408), 0) == (fd +% 1) | (if (write) 0x100000000u64 else 0u64)) {
+    return (edgesOf(fd) ^ wordAt(tls(416), 0)) & (if (write) writeEdges else readEdges) == 0
   }
+  pollFor(fd, if (write) 4u64 else 1u64, sysFail, 0) == 0
+}
+unsafe partial fun watchSocket(fd: U64, write: Bool): Bool {
+  val add = if (write) 4u64 else 1u64
+  // Another kind of descriptor has no word for this: register it every time.
+  if (!isSocket(fd)) { return armSocket(fd, socketInterest(fd), add) }
+  val bit = if (write) 2u64 else 1u64
+  val on = edgesOf(fd) & 3
+  if (on & bit != 0) { return true }
+  if (!armSocket(fd, (on & 1) | ((on & 2) << 1), add)) { return false }
+  sysabi_fetchAdd(edgeWord(fd), bit, acqRel)
+  true
 }
 unsafe partial fun unblockTask(id: U64) {
   val b = bucket(wordAt(waiter(id +% 1), 0))
@@ -355,13 +682,13 @@ unsafe partial fun unblockTask(id: U64) {
   }
 }
 unsafe partial fun timerReady(x: U64) {
-  advance(team(136), 0, sysFail)
+  advance(team(tWaits), 0, sysFail)
   val id = x & 0xffffffff
   if (x & combined != 0) {
     // The deadline came first: leave the socket's list, then run.
     putWord(waiter(id +% 1), 16, 0)
     unblockTask(id)
-    advance(team(136), 0, sysFail)
+    advance(team(tWaits), 0, sysFail)
   }
   enqueue(id)
 }
@@ -392,12 +719,12 @@ unsafe partial fun suspendTask(id: U64, key: U64, deadline: U64) {
     val fd = ioFd(value)
     if (fd == sysFail) { enqueue(id); return }
     val k = (key & 0xf000000000000000) | fd
-    val mask = socketInterest(fd) | (if (tag == 5) 1u64 else 4u64)
-    if (armSocket(fd, mask)) {
-      advance(team(136), 0, 1)
+    if (stillBlocked(fd, tag == 6) && watchSocket(fd, tag == 6)) {
+      advance(team(tWaits), 0, 1)
       blockTask(id, k)
       // One wake: readiness, a close or the deadline, whichever is first.
       if (deadline != 0) { armTimer(id | combined, deadline) }
+      else if (state(tPolling) == 0) { nudge() }
     } else { enqueue(id) }
   } else if (key == 0 || wordAt(tls(376), 0) != wordAt(bucket(key), 0)) {
     enqueue(id)
@@ -407,24 +734,26 @@ unsafe partial fun completeTask(s: RawPtr, id: U64) {
   val entry = offset(getPtr(s, 24), id *% 32)
   putWord(entry, 24, 2)
   if (id == 0) {
-    sysabi_store(team(0), 1, release)
-    notifyTasks(64)
+    // End of the run: every sleeper, the poller and each blocked wait.
+    sysabi_store(team(tStop), 1, release)
+    setState(tPending, state(tSleepers))
+    sysabi_fetchAdd(team(tSleep), 1, release)
+    wake(team(tSleep), 2147483647)
+    poke()
+    if (state(tHalt) != 0) { tripHalt(state(tHalt) -% 1) }
     return
   }
   sysio_signal(0x1000000000000000u64 | id)
   val sc = wordAt(entry, 16)
   if (sc != 0) {
-    val live = vectorEntry(team(168), sc, 8)
+    val live = vectorEntry(team(tScopes), sc, 8)
     advance(live, 0, sysFail)
     if (wordAt(live, 0) == 0) { sysio_signal(0x2000000000000000u64 | sc) }
   }
 }
 
-// One timer min-heap per reactor, {deadline, id} pairs in team(712) with the
-// count at team(728), on every platform: no descriptor per sleep. The reactor
-// wait itself times out at the first deadline. Only while a nested blocking
-// socket call may sleep in poll on the reactor (team(744) == 2) does armFirst
-// program the platform's single kernel timer for the earliest deadline.
+// One timer min-heap per reactor, {deadline, id} pairs, on every platform: no
+// descriptor per sleep. The poller's wait times out at the first deadline.
 unsafe fun heapPut(heap: RawPtr, i: U64, deadline: U64, id: U64) {
   putWord(heap, i *% 16, deadline)
   putWord(heap, i *% 16 +% 8, id)
@@ -455,19 +784,21 @@ unsafe partial fun siftDown(heap: RawPtr, start: U64, n: U64, deadline: U64, id:
   heapPut(heap, i, deadline, id)
 }
 unsafe partial fun armTimer(id: U64, deadline: U64) {
-  val i = advance(team(728), 0, 1)
-  vectorEntry(team(712), i, 16)
-  val at = siftUp(getPtr(team(712), 0), i, deadline, id)
-  advance(team(136), 0, 1)
-  if (at == 0 && wordAt(team(744), 0) == 2) { armFirst(deadline) }
+  val i = advance(team(tTimerCount), 0, 1)
+  vectorEntry(team(tTimers), i, 16)
+  siftUp(getPtr(team(tTimers), 0), i, deadline, id)
+  advance(team(tWaits), 0, 1)
+  // This worker expires a yield itself once it runs out of tasks.
+  if (deadline == 0 || state(tPolling) == 0) { nudge() }
+  else if (deadline < state(tPollUntil)) { poke() }
 }
-// Take entry `at` out of the heap. A kernel timer armed for it fires once
-// more and finds nothing due (drainEvents then re-arms for the new first).
+// Take entry `at` out of the heap. The poller may wake for it once more and
+// finds nothing due.
 unsafe partial fun removeTimer(at: U64) {
-  val heap = getPtr(team(712), 0)
-  val n = wordAt(team(728), 0) -% 1
-  putWord(team(728), 0, n)
-  advance(team(136), 0, sysFail)
+  val heap = getPtr(team(tTimers), 0)
+  val n = wordAt(team(tTimerCount), 0) -% 1
+  putWord(team(tTimerCount), 0, n)
+  advance(team(tWaits), 0, sysFail)
   if (at == n) { return }
   val deadline = wordAt(heap, n *% 16)
   val id = wordAt(heap, n *% 16 +% 8)
@@ -475,152 +806,277 @@ unsafe partial fun removeTimer(at: U64) {
   else { siftDown(heap, at, n, deadline, id) }
 }
 unsafe partial fun expireTimers() {
-  val heap = getPtr(team(712), 0)
-  var n = wordAt(team(728), 0)
-  val now = sysabi_clock(false)
+  var n = state(tTimerCount)
+  if (n == 0) { return }
+  val heap = getPtr(team(tTimers), 0)
+  val now = if (wordAt(heap, 0) == 0) 0u64 else sysabi_clock(false)
   while (n != 0 && wordAt(heap, 0) <= now) {
     val top = wordAt(heap, 8)
     n = n -% 1
     siftDown(heap, 0, n, wordAt(heap, n *% 16), wordAt(heap, n *% 16 +% 8))
-    putWord(team(728), 0, n)
+    setState(tTimerCount, n)
     // After the heap is whole again: a combined wait's node drops its slot.
     timerReady(top)
   }
-  if (n != 0 && wordAt(team(744), 0) != 0) { armFirst(wordAt(heap, 0)) }
 }
 
-// A synchronous socket operation leaves its caller claimed. Service other
-// frames on a fresh TLS block, preserving arena caches and the worker id.
-unsafe partial fun serviceWait(ep: U64, deadline: U64): U64 {
-  val prev = sysabi_tls()
-  val next = mapPages(tlsSize)
-  putWord(next, 0, addr(next))
-  putWord(next, 8, wordAt(prev, 8))
-  putWord(next, 24, wordAt(prev, 24))
-  putWord(next, 32, wordAt(prev, 32))
-  putWord(next, 40, wordAt(prev, 40) +% 1)
-  putWord(next, 360, wordAt(prev, 360))
-  sysabi_install(next)
-  val n = pollTasks(getPtr(team(64), 0), wordAt(team(112), 0), ep, deadline)
-  sysabi_install(prev)
-  putWord(prev, 24, wordAt(next, 24))
-  putWord(prev, 360, wordAt(next, 360))
-  if (n == 1) { sysio_memcpy(tls(32768), offset(next, 32768), epoll_event_size) }
-  unmap(next, tlsSize)
-  n
-}
-unsafe partial fun waitEvent(ep: U64, ms: U64): U64 {
-  val depth = wordAt(tls(40), 0)
-  if (ms == 0 || depth == 0 || depth >= 64 || wordAt(team(56), 0) != 0) {
-    return epollWait(ep, 1, ms)
-  }
-  val n = epollWait(ep, 1, 0)
-  if (n != 0) { return n }
-  val deadline = if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
-  serviceWait(ep, deadline)
-}
-unsafe fun parkSocket(ep: U64, deadline: U64) {
-  val fds = tls(96)
-  putWord(fds, 0, ep | 0x100000000)
-  putWord(fds, 8, wordAt(team(128), 0) | 0x100000000)
-  var ms = sysFail
-  if (deadline != sysFail) {
-    val now = sysabi_clock(false)
-    if (now >= deadline) { return }
-    ms = (deadline -% now +% 999999) / 1000000
-  }
-  val n = waitEither(fds, ms)
-  if (failed(n) && n != interrupted) { die(126) }
-}
-unsafe partial fun pollTasks(s: RawPtr, cb: U64, ep: U64, deadline: U64): U64 {
-  var ticks = 0u64
-  var id = findWork(false)
-  sysio_taskLock(s)
-  // The first nested socket wait needs timers visible to waitEither, too.
-  if (ep != sysFail && wordAt(team(744), 0) == 0) { putWord(team(744), 0, 1) }
-  while (sysabi_load(team(0), acquire) == 0) {
-    if (ep != sysFail) {
-      val n = epollWait(ep, 1, 0)
-      if (n != 0 || (deadline != sysFail && sysabi_clock(false) >= deadline)) {
-        if (id != sysFail) { pushWork(localDeque(), id) }
-        releaseTasks()
-        return n
-      }
-    }
-    ticks = ticks +% 1
-    // Recheck under the publication lock before registering a sleeper.
-    if (id == sysFail) { id = findWork(false) }
-    if (wordAt(team(136), 0) != 0 && (id == sysFail || ticks & 31 == 0)) {
-      val before = wordAt(team(120), 0)
-      drainEvents(if (before == 0) sysFail else 0u64)
-      // Amortize a kernel wake across a batch of completions. The current
-      // worker drains small bursts locally; its queue is still stealable.
-      val ready = wordAt(team(120), 0) -% before
-      if (ready >= 8) { notifyTasks(ready / 8) }
-      if (id == sysFail) { id = findWork(false) }
-    }
-    if (id != sysFail) {
-      val entry = offset(getPtr(s, 24), id *% 32)
-      val fn = wordAt(entry, 8)
-      val frame = getPtr(entry, 0)
-      releaseTasks()
-      putWord(tls(56), 0, 0)
-      putWord(tls(400), 0, 0)
-      val result = sysabi_dispatch(cb, fn, frame, s)
-      val key = wordAt(tls(56), 0)
-      val deadline = wordAt(tls(400), 0)
-      // Find the next job outside the critical section. Commit this poll
-      // and read the next frame under one acquisition of the table lock.
-      val next = findWork(key == 0x7000000000000000 || ticks & 31 == 0)
-      sysio_taskLock(s)
-      advance(team(120), 0, sysFail)
-      if (result == 0) { completeTask(s, id) }
-      else { suspendTask(id, key, deadline) }
-      id = next
-    } else if (ep != sysFail) {
-      releaseTasks()
-      parkSocket(ep, deadline)
-      sysio_taskLock(s)
-    } else if (wordAt(team(120), 0) == 0) {
-      // An interrupted reactor wait may not have produced any ready work.
-      if (wordAt(team(136), 0) == 0) { die(126) }
-    } else {
-      val epoch = sysabi_load(team(104), acquire)
-      advance(team(704), 0, 1)
-      releaseTasks()
-      park(team(104), epoch)
-      sysio_taskLock(s)
-      advance(team(704), 0, sysFail)
-      if (wordAt(team(736), 0) != 0) { advance(team(736), 0, sysFail) }
+// Synchronous waits. A task that must block in the kernel keeps its frame and
+// its thread, and gives up its place in the team: another idle worker, or a
+// new thread when there is none, runs tasks meanwhile. No task ever runs on
+// top of a blocked frame, so a wait depends on nothing but its own event.
+// Past maxWorkers threads a blocked task holds its place. Afterwards there may
+// be one runnable worker too many; the next to finish a task goes to sleep.
+unsafe fun inTask(): Bool = wordAt(tls(40), 0) == 1 && wordAt(team(tFn), 0) == 0
+unsafe partial fun beginBlocking() {
+  // A team of one elides the task lock while it cannot be contended.
+  if (state(tLocking) == 0) { setState(tLocking, 1) }
+  sysio_taskLock(getPtr(team(tContext), 0))
+  advance(team(tBlocked), 0, 1)
+  if (sysabi_load(team(tStop), relaxed) == 0) {
+    if (state(tSleepers) != state(tPending) || state(tPolling) == 1) { rouse(1) }
+    else if (awake() < state(tBase)) {
+      launchTo(sysabi_load(team(tSize), relaxed) +% 1, sysabi_load(team(tEpoch), acquire) -% 1)
     }
   }
   releaseTasks()
-  0
+}
+unsafe partial fun endBlocking() {
+  sysio_taskLock(getPtr(team(tContext), 0))
+  advance(team(tBlocked), 0, sysFail)
+  releaseTasks()
+}
+// The descriptor that ends every blocked wait when the run does. Created by
+// the first one.
+unsafe partial fun haltFd(): U64 {
+  sysio_taskLock(getPtr(team(tContext), 0))
+  if (state(tHalt) == 0) {
+    val fd = newHalt()
+    if (!failed(fd)) {
+      setState(tHalt, fd +% 1)
+      if (sysabi_load(team(tStop), relaxed) != 0) { tripHalt(fd) }
+    }
+  }
+  val h = state(tHalt)
+  releaseTasks()
+  h -% 1
+}
+// Wait for one descriptor: 1 ready, 0 the time passed or the run ended,
+// sysFail on an error. The mask is POLLIN 1, POLLOUT 4 on both systems.
+unsafe partial fun waitFd(fd: U64, mask: U64, ms: U64): U64 {
+  val now = pollFor(fd, mask, sysFail, 0)
+  if (now != 0 || ms == 0) { return now }
+  val deadline = if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
+  if (!inTask()) {
+    flushAside()
+    return pollFor(fd, mask, sysFail, deadline)
+  }
+  val halt = haltFd()
+  beginBlocking()
+  flushAside()
+  val r = pollFor(fd, mask, halt, deadline)
+  endBlocking()
+  r
+}
+unsafe fun pollFor(fd: U64, mask: U64, halt: U64, deadline: U64): U64 {
+  val fds = tls(96)
+  for (i in 0u64 until sysMax) {
+    putWord(fds, 0, fd | (mask << 32))
+    putWord(fds, 8, (halt & 0xffffffff) | 0x100000000)
+    var ms = if (deadline == 0) 0u64 else sysFail
+    if (deadline != 0 && deadline != sysFail) {
+      val now = sysabi_clock(false)
+      ms = if (now >= deadline) 0u64 else (deadline -% now +% 999999) / 1000000
+    }
+    val n = pollFds(fds, if (halt == sysFail) 1u64 else 2u64, ms)
+    if (n == 0) { return 0 }
+    if (n <= 2) {
+      val ready = get16(fds, 6)
+      return if (ready == 0) 0u64 else if (ready & 32 != 0) sysFail else 1u64
+    }
+    if (n != interrupted) { return sysFail }
+  }
+  sysFail
+}
+// Hold the caller back without holding back its team.
+unsafe partial fun pause(ms: U64) {
+  val tasks = inTask()
+  if (tasks) { beginBlocking() }
+  pollFds(tls(96), 0, ms)
+  if (tasks) { endBlocking() }
+}
+
+// Hand the work an event batch made runnable to the other workers. This one
+// takes the first task itself; its queue is still stealable. Leaving the
+// reactor with work, while other tasks wait on it, needs the watch too.
+unsafe partial fun applyEvents(n: U64) {
+  val before = state(tActive)
+  setState(tBatch, 1)
+  if (n != 0) { reactorEvents(n) }
+  expireTimers()
+  setState(tBatch, 0)
+  val ready = state(tActive) -% before
+  if (ready >= 8) { rouse(ready / 8) }
+  else if (ready >= 2 || (ready == 1 && state(tWaits) != 0)) { nudge() }
+}
+unsafe partial fun pollReactor() {
+  var wait = sysFail
+  var first = sysFail
+  if (state(tTimerCount) != 0) {
+    first = wordAt(getPtr(team(tTimers), 0), 0)
+    val now = sysabi_clock(false)
+    if (first <= now) { applyEvents(0); return }
+    wait = first -% now
+  }
+  // With nobody asleep behind it, the poller is also the watch.
+  val watching = state(tWatch) == 0 && state(tSleepers) == 0 && state(tLinger) != 0 &&
+    sysabi_load(team(tSize), relaxed) > 1
+  if (watching) { setState(tWatch, 1); wait = smaller(wait, watchTick) }
+  setState(tPollUntil, first)
+  setState(tPoked, 0)
+  setState(tPolling, 1)
+  releaseTasks()
+  val n = reactorWait(wait)
+  sysio_taskLock(getPtr(team(tContext), 0))
+  setState(tPolling, 0)
+  setState(tPoked, 0)
+  if (watching) {
+    if (state(tWatch) == 1) { setState(tWatch, 0) }
+    if (state(tLinger) != 0) { advance(team(tLinger), 0, sysFail) }
+  }
+  applyEvents(n)
+}
+// A worker about to sleep sends off what was printed, outside the task lock.
+// A full pipe may hold it up as it would hold up a task that prints, so
+// somebody else has to see to the waits. True when the task lock was released:
+// look at everything anew.
+unsafe partial fun flushIdle(): Bool {
+  if (!outTry()) { return false }
+  if (state(tWaits) != 0 && state(tPolling) == 0) { nudge() }
+  releaseTasks()
+  drainOut()
+  outUnlock()
+  sysio_taskLock(getPtr(team(tContext), 0))
+  true
+}
+// Look into the reactor on the way to the next task, without the task lock.
+// tPolling is 2 meanwhile: this worker does not sleep there, so it counts as
+// awake and needs no poke. One that went to sleep because of it is told that
+// nobody polls any more.
+unsafe partial fun peekReactor(): U64 {
+  val asleep = state(tSleepers)
+  setState(tPoked, 1)
+  setState(tPolling, 2)
+  releaseTasks()
+  val n = reactorWait(0)
+  sysio_taskLock(getPtr(team(tContext), 0))
+  setState(tPolling, 0)
+  setState(tPoked, 0)
+  if (state(tSleepers) > asleep) { nudge() }
+  n
+}
+unsafe partial fun sleepIdle() {
+  val watching = state(tWatch) != 2 && state(tLinger) != 0
+  if (watching) { setState(tWatch, 2) }
+  val seen = sysabi_load(team(tSleep), acquire)
+  advance(team(tSleepers), 0, 1)
+  releaseTasks()
+  if (watching) { parkFor(team(tSleep), seen, watchTick) } else { park(team(tSleep), seen) }
+  sysio_taskLock(getPtr(team(tContext), 0))
+  advance(team(tSleepers), 0, sysFail)
+  if (state(tPending) != 0) { advance(team(tPending), 0, sysFail) }
+  if (watching) {
+    setState(tWatch, 0)
+    if (state(tLinger) != 0) { advance(team(tLinger), 0, sysFail) }
+  }
+}
+// Run one task to its next suspension; the lock is held before and after.
+// Returns the next id of this worker's choice, sysFail when there is none.
+unsafe partial fun pollTask(s: RawPtr, cb: U64, id: U64, ticks: U64): U64 {
+  val entry = offset(getPtr(s, 24), id *% 32)
+  val fn = wordAt(entry, 8)
+  val frame = getPtr(entry, 0)
+  releaseTasks()
+  putWord(tls(56), 0, 0)
+  putWord(tls(400), 0, 0)
+  putWord(tls(408), 0, 0)
+  val result = sysabi_dispatch(cb, fn, frame, s)
+  val key = wordAt(tls(56), 0)
+  val deadline = wordAt(tls(400), 0)
+  // Find the next job outside the critical section. Commit this poll
+  // and read the next frame under one acquisition of the table lock.
+  val next = findWork(key == 0x7000000000000000 || ticks & 31 == 0)
+  sysio_taskLock(s)
+  advance(team(tActive), 0, sysFail)
+  if (result == 0) { completeTask(s, id) }
+  else { suspendTask(id, key, deadline) }
+  next
+}
+unsafe partial fun pollTasks(s: RawPtr, cb: U64) {
+  var ticks = 0u64
+  var id = findWork(false)
+  sysio_taskLock(s)
+  while (sysabi_load(team(tStop), acquire) == 0) {
+    ticks = ticks +% 1
+    if (isHelper(id)) {
+      releaseTasks()
+      runHelper(id)
+      id = findWork(false)
+      sysio_taskLock(s)
+    } else if (awake() > state(tBase)) {
+      // One runnable worker too many (endBlocking). Its queue stays stealable,
+      // and the workers that remain look there.
+      if (id != sysFail) { pushWork(localDeque(), id) }
+      if (!flushIdle()) { sleepIdle() }
+      id = findWork(false)
+    } else {
+      // Recheck under the publication lock before becoming idle.
+      if (id == sysFail) { id = findWork(false) }
+      if (state(tWaits) != 0 && (id == sysFail || ticks & 31 == 0)) {
+        // The poller, when there is one, sees to the sockets.
+        val sockets = id != sysFail && state(tPolling) == 0 && state(tWaits) != state(tTimerCount)
+        applyEvents(if (sockets) peekReactor() else 0u64)
+        if (id == sysFail) { id = findWork(false) }
+      }
+      if (id == sysFail) {
+        if (flushIdle()) { id = findWork(false) }
+        else {
+          if (state(tActive) == 0 && state(tWaits) == 0) { deadlock() }
+          if (state(tPolling) == 0) { pollReactor() } else { sleepIdle() }
+        }
+      } else if (!isHelper(id)) { id = pollTask(s, cb, id, ticks) }
+    }
+  }
+  releaseTasks()
+  // A caller inside a parallel range is waiting for this one.
+  if (isHelper(id)) { runHelper(id) }
 }
 unsafe partial fun sysio_tasks(s: RawPtr, cb: U64) {
-  sysio_lock(team(8))
+  sysio_lock(team(tSubmit))
   prepareTeam(4)
-  val ep = epollNew()
-  if (failed(ep)) { die(126) }
-  sysabi_store(team(0), 0, relaxed)
-  putWord(team(96), 0, 0)
-  putWord(team(112), 0, cb)
-  putWord(team(120), 0, 0)
-  putWord(team(128), 0, ep)
-  putWord(team(136), 0, 0)
-  putWord(team(744), 0, 0)
+  // Reuse the reactor fd and 96 KiB wait-bucket map across runs (PERF-RT-31).
+  val cachedBuckets = state(tBuckets)
+  if (cachedBuckets == 0) {
+    if (!openReactor()) { schedulerFailure() }
+    setState(tBuckets, addr(mapPages(98304)))
+  } else {
+    sysio_memset(ptr(cachedBuckets), 0, 98304)
+  }
+  sysabi_store(team(tStop), 0, relaxed)
+  setState(tDispatch, cb)
+  setState(tLocking, if (state(tLimit) > 1) 1u64 else 0u64)
+  // tKnown up to tHalt: this run's counters and roles.
+  sysio_memset(team(tKnown), 0, 104)
+  setState(tLinger, watchTicks)
   // This runtime reads `fresh`, so Flow may reuse task and scope slots.
   putWord(s, 56, 1)
-  val buckets = mapPages(98304)
-  putWord(team(184), 0, addr(buckets))
   absorb(s)
   submit(addr(s), 0)
-  releaseTimer()
-  closeFd(ep)
-  unmap(buckets, 98304)
-  freeVector(team(144))
-  freeVector(team(168))
-  freeVector(team(712))
-  putWord(team(728), 0, 0)
-  sysio_unlock(team(8))
+  if (state(tHalt) != 0) { closeFd(state(tHalt) -% 1) }
+  // Drain any stale trigger/edge events before the next run reuses the reactor.
+  while (reactorWait(0) == 256) {}
+  freeVector(team(tWaiters))
+  freeVector(team(tScopes))
+  freeVector(team(tTimers))
+  setState(tTimerCount, 0)
+  sysio_unlock(team(tSubmit))
 }

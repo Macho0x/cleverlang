@@ -994,10 +994,17 @@ def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false)
   let m := Flow.Unswitch.unswitchModule m
   let some entry := m.findFunc? k.entry
     | throw s!"Metal backend: kernel function `{k.entry}` not found"
-  let elems ← analyse k m
-  let traps := trapSet m
   let nc := k.strides.length
   let nb := nc + k.capBufs.length
+  -- What Metal binds (the frontend also prints kernels of other targets, with `allowF64`): 31
+  -- buffers, of which the captured scalars and the trap flag take two; and 4096 bytes of
+  -- `setBytes`, whose first word is the base index (runtime/clever_metal.m).
+  unless allowF64 do
+    for (n, max, what) in [(nb, 29, "arrays"), (k.caps.length, 511, "64-bit words of captured scalars")] do
+      if n > max then
+        throw (k.pos.errorAt s!"{k.what}: the body uses {n} {what}; a Metal launch takes at most {max}")
+  let elems ← analyse k m
+  let traps := trapSet m
   -- A captured `@constant` parameter is read through the `constant` address space, and so
   -- is every helper instance it reaches.
   let space (i : Nat) : Space :=

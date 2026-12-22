@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.2] — 2026-12-23
+
+CleverLang 0.4.2 makes **Direct LLVM + `cleverlibc`** the default native executable backend, delivers a comprehensive compiler/runtime/GPU soundness overhaul (fixing all 18 audited P0s plus 100+ P1/P2 bugs across Core, Flow, Linear/Validate, LLVM, Wasm, GPU, `cleverlibc`, and Driver/Prover, and superseding PR #85 and PR #88), and ships major compiler, CLI, runtime, and codegen speedups.
+
+### Native Executables & Direct LLVM Default
+
+- **Direct LLVM is the default.** `clever c F --exe`, `clever build`, and `clever test-pkg` build native executables with Direct LLVM and `cleverlibc` on macOS (Apple silicon) and Linux (ARM64 and x86-64). `--via-c` or `--backend c` selects the legacy C route.
+- **C fallback where needed.** `--link` and `[link]` objects, `--asan`, `-g`, `--keep-c`, `--split-units`, `--single-tu`, `--caps=host`, `--trap=return`, `--heap=host`, `--dit`, `--check-elisions`, `--count-checks`, `--trust-report`, `--freestanding`, `@sandbox(..)` policies, and hosts without LLVM 18+ automatically use the C route (or report a clear error when `--llvm` / `--backend llvm` is forced).
+- **LLVM CGU sharding, caching & profiles (`clever build` / `clever c --exe`):** adds size-adaptive CGU sharding (`--cgu N`), per-shard object caching, ThinLTO cache dir on `--release`, `--dev` (`-O0` direct `llc`), `--keep-ll`, and `-mcpu=apple-m1` scheduling on Darwin.
+- **`--sandbox` on Direct LLVM:** installs Seatbelt (macOS) and Landlock+seccomp (Linux) before `main` directly on LLVM + `cleverlibc` binaries.
+- **Differences from C-route executables:** a failed run-time check exits with the same status without printing a `trap:` line; `CLEVER_NET` exits 126 before opening a socket.
+
+### Performance
+
+- **3.2× smaller CLI binary & 6.2× faster startup:** dropped all `Lean.*` imports reachable from `Main.lean` via a lightweight vendored `Clever.Util.Json`, detached soundness proof modules from the CLI binary, and made `SystemIO.program` lazy (**133 MB → 39 MiB**, `clever --version` **63.1 ms → 10.2 ms**).
+- **Direct LLVM & Flow codegen:** hardware `llvm.sqrt.f64` (**108×**), fast `U128` div/rem (**33–42×**), branchless constant-time `U128 % (2^k - c)` (**3.7×**), LLVM SHA-256/512 hardware lowering (**3–9×**), `noalias` allocators & `align 16` heap headers, Flow CoW uniqueness hoisting (**3.5–13×**), `Buf.push` strip-mining (**2.3–3.1×**), SIMD early-exit byte search/compare (**6–9×**, skipped on `Secret`), small `<= 16B` register aggregate ABI (**2.9×**), `zeros(n)` length facts & loop versioning (**1.9–3.0×**), deferred narrow-sum overflow (**4.3–6.4×**), and `--wasm-features=modern` (`-msimd128 -mbulk-memory -msign-ext -mnontrapping-fptoint`).
+- **Compiler, Linear solver, Prover & `clever test`:** parallel `emitLLVM`, indexed persistent `Path` & incremental `SliceState`, compact flat `FLin`, kernel-proven `@[csimp]` O(N) `Validate` write/read/label sets (0 `sorry`), binary-heap `Sched`, single-pass worklist `prune`, ordinal lambda names & token-stream build cache keys, `Interp.prepare`-once + parallel `clever test` (**180–580×**), and native SHA-256 in `clever lock`.
+- **`cleverlibc` & stdlib:** folds in and hardens PR #85 (capped/charged large-block cache), per-worker 128B-padded heap credits, TLS magazines, 4 MiB arenas, unzeroed `hrealloc` capacity, nested `par for` + 8-slot Dekker chunk-counted `par`, reusable kqueue/epoll reactor + edge-triggered polling, Linux vDSO `clock_gettime`, buffered piped `stdout`, DNS TTL/negative cache + parallel A/AAAA, Darwin `getattrlistbulk` + $O(N \log N)$ cached `fs.entry(k)`, HashMap single-load SIMD probe, SIMD hex/JSON formatters, overlapping tail `memcpy`/`memmove`/`memset`, and `sumFast`/`dotFast`.
+
+### Soundness, Security & Backend Fixes
+
+- **Core, Moves, Secrecy & Arenas (incl. PR #88):** fixes short-circuit `&&`/`||` move join (`CORE-01`), hoisted view root invalidation (`CORE-02`), `value class` `&mut`/`zeros` invariant bypasses (`CORE-03/04`), `spawn` inner-block & mutable scalar-capture write-back (`CORE-05`), `clvtest__` & `locked`/`actor` secrecy leaks (`CORE-06/07`), `unsafe fun` values (`CORE-08`), receiver index evaluation order (`CORE-09`), `Secret` constants (`CORE-23`), arena sibling escapes (PR #88), and compile-time DoS bombs (`CORE-25/26`, `LOWER-11`, `OPT-03`).
+- **Flow, Linear, Validator & Lowering:** fixes `Linear` `sext`/`trunc` source-width key miscompile (`OPT-01`), adds `Validate.Recheck` with honest `linRechecked`/`linAssumed` trust reporting (`OPT-02`), fixes early-exit heap leaks, `@noabort(strict)` holes, iterative `Buf` drop, and host-boundary `Bool` / value checks (`LOWER-01..11`, `LEG-01/02`).
+- **LLVM, Wasm, Sandbox & Driver/Prover:** real System V / AAPCS64 C ABI in `LLVM/Abi.lean`, default secret stack erasure (0/64 leaked words), library stack checks, host target triple default (`CPU-16`), Linux ThinLTO `@llvm.used` entry preservation, Wasm `memory.grow` safety (`RT-09`), embedded `proof_audit.lean` (`PROOF-01`), header hashing (`SYS-01`), and `clever fetch` git option hardening (`SYS-05`).
+- **GPU Backends:** fixes 23 audited issues across CUDA, Vulkan SPIR-V (separate decorated/plain types passing `spirv-val`), Metal, WGSL (exact `F32` `/` and `sqrt`), `clever_cuda.c`, and `clever_metal.m`.
+
+---
+
 ## [0.4.1] — 2026-12-22
 
 CleverLang 0.4.1 brings native Vulkan SPIR-V codegen, inline hardware ray tracing and kernel specialization for Metal 4 and Vulkan 1.3, unsuffixed integer-to-float literal inference, and translation-validation/runtime fixes from PR #84.

@@ -1,0 +1,10 @@
+data Box<T>(val v: T)
+trait Tag {
+  fun tag(&this): U64
+  law small(x: This): x.tag() < 5u64
+}
+impl<T> Tag for Box<T> {
+  fun tag(&this): U64 = 8u64
+  law small proof by decide
+}
+export fun f(): U64 = Box(1u16).tag()

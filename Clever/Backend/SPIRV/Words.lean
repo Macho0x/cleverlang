@@ -27,6 +27,7 @@ inductive Op where
   | TypeMatrix | TypeRuntimeArray | VectorTimesMatrix | MatrixTimesVector | RayQueryTerminateKHR
   | RayQueryConfirmIntersectionKHR | RayQueryGetIntersectionInstanceCustomIndexKHR | RayQueryGetIntersectionFrontFaceKHR
   | RayQueryGetIntersectionObjectToWorldKHR | RayQueryGetIntersectionWorldToObjectKHR | AtomicIAdd
+  | LogicalAnd | Select | CopyLogical
   deriving BEq, Inhabited
 
 def Op.code : Op → Nat
@@ -90,7 +91,9 @@ def Op.code : Op → Nat
   | .Dot => 148
   | .LogicalEqual => 164
   | .LogicalNotEqual => 165
+  | .LogicalAnd => 167
   | .LogicalNot => 168
+  | .Select => 169
   | .IEqual => 170
   | .INotEqual => 171
   | .UGreaterThan => 172
@@ -125,6 +128,7 @@ def Op.code : Op → Nat
   | .Return => 253
   | .ReturnValue => 254
   | .GroupNonUniformShuffle => 345
+  | .CopyLogical => 400
   | .AtomicIAdd => 234
   | .TypeRayQueryKHR => 4472
   | .RayQueryInitializeKHR => 4473

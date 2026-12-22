@@ -1,0 +1,30 @@
+// RT-02: the task a send makes runnable is found although its sender keeps computing.
+// A warms up so idle workers park, wakes B through a channel, then waits for B
+// with an Atomic. B only needs any other thread to run it.
+suspend fun a(clk: Clock, ch: Channel<U64>, flag: &Atomic<U64>, spins: &Atomic<U64>) {
+  val t0 = clk.now()
+  while (clk.now() -% t0 < 50000000u64) { }
+  ch.send(7u64)
+  val t1 = clk.now()
+  while (flag.load() == 0u64) {
+    if (clk.now() -% t1 > 3000000000u64) { spins.store(1u64); break }
+  }
+}
+suspend fun b(ch: Channel<U64>, flag: &Atomic<U64>) {
+  val x = ch.receive()
+  flag.store(x)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val ch = Channel<U64>(1u64)
+  val flag = Atomic<U64>(0u64)
+  val stuck = Atomic<U64>(0u64)
+  scope {
+    spawn { b(ch, flag) }
+    spawn { a(clock, ch, flag, stuck) }
+  }
+  if (stuck.load() == 1u64) { out.println(b"the receiver never ran"); return 1u8 }
+  out.println(b"wakeup ok")
+  0u8
+}

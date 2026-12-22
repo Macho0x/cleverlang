@@ -646,6 +646,10 @@ partial def go (s : LState) : Except String (Array Token) :=
         let shown := if c.toNat < 32 || c.toNat == 127 then s!"U+{c.toNat}" else c.toString
         go (recover s (s.pos.errorAt s!"unexpected character `{shown}`") (oneChar := true))
 
+/-- The characters of `src`, without a list cell for each. -/
+def chars (src : String) : Array Char :=
+  src.foldl (fun a c => a.push c) (Array.mkEmpty src.utf8ByteSize)
+
 /-- Tokenize a whole `.clv` source file.
 
 * Returns the tokens in source order; the last token is always `Tok.eof`.
@@ -654,11 +658,11 @@ partial def go (s : LState) : Except String (Array Token) :=
   as `"line:col: message"` (see `Pos.errorAt`); after one, lexing goes on (`recover`) and all
   of them are reported, joined (`Diag.join`). -/
 def tokenize (src : String) : Except String (Array Token) :=
-  go { src := src.toList.toArray }
+  go { src := chars src }
 
 /-- Tokenize a piece of source that starts at `line:col` of its file (the code of a string
 template, SPEC-v3 §2.7). -/
 def tokenizeAt (src : String) (line col : Nat) : Except String (Array Token) :=
-  go { src := src.toList.toArray, line, col }
+  go { src := chars src, line, col }
 
 end Clever.Syntax.Lexer

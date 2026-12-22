@@ -1,0 +1,11 @@
+// Exact `F32` on WebGPU (SPEC-v3 §5.7): run by tests/gpu/fix6_wgsl_float.ts.
+export fun ops(out: &mut Slice<F32>, x: &Slice<F32>, y: &Slice<F32>, z: &Slice<F32>) {
+  par(gpu) for (i, o in out.chunksExact(6)) {
+    o[0] = x[i] + y[i]
+    o[1] = x[i] - y[i]
+    o[2] = x[i] * y[i]
+    o[3] = x[i] / y[i]
+    o[4] = x[i].sqrt()
+    o[5] = x[i].fma(y[i], z[i])
+  }
+}

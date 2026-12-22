@@ -1,0 +1,32 @@
+// `Map<A_B, C>` and `Map<A, B_C>`, and `Buf<U64>` and a type called like its old mangled name.
+@derive(Eq, Ord)
+data A(val x: U64)
+@derive(Eq, Ord)
+data A_B(val x: U64)
+data C(val x: U64)
+data B_C(val x: U64)
+data BufLU64G(val x: U64)
+export fun ordered(): U64 {
+  var m = Map<A_B, C>()
+  var n = Map<A, B_C>()
+  m.set(A_B(1u64), C(2u64))
+  n.set(A(1u64), B_C(3u64))
+  n.set(A(2u64), B_C(4u64))
+  m.len * 10u64 + n.len
+}
+export fun wide(): U64 {
+  var m = Map<U64, Buf<U64>>()
+  var n = Map<U64, BufLU64G>()
+  m.set(1u64, Buf<U64>.zeros(3u64))
+  n.set(1u64, BufLU64G(2u64))
+  n.set(2u64, BufLU64G(2u64))
+  m.len * 10u64 + n.len
+}
+export fun sets(): U64 {
+  var s = Set<A>()
+  var t = Set<A_B>()
+  s.add(A(1u64))
+  t.add(A_B(1u64))
+  t.add(A_B(2u64))
+  s.len * 10u64 + t.len
+}

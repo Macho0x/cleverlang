@@ -90,7 +90,8 @@ def fnv (s : String) : String := Id.run do
   return String.ofList ((List.range 16).reverse.map fun i => d ((h >>> (4 * i).toUInt64) &&& 15))
 
 def cacheDir : IO System.FilePath := do
-  if let some d ← IO.getEnv "CLEVER_CACHE" then return d
+  if let some d ← IO.getEnv "CLEVER_CACHE" then
+    if !d.isEmpty then return d
   if let some d ← IO.getEnv "XDG_CACHE_HOME" then return System.FilePath.mk d / "clever" / "script"
   let home := (← IO.getEnv "HOME").getD "."
   return System.FilePath.mk home / ".cache" / "clever" / "script"

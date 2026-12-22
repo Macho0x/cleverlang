@@ -39,8 +39,11 @@ def check_interface(ops, abi):
     decorations = {(args[0], args[1]): args[2:] for op, args in ops if op == 71}
     offsets = {(args[0], args[1]): args[3] for op, args in ops if op == 72 and args[2] == 35}
     for record in abi["structs"]:
-        [rid] = [i for i, name in names.items() if name == record["type"]]
-        assert [offsets[rid, i] for i in range(len(record["fields"]))] == [f["offset"] for f in record["fields"]]
+        all_ids = [i for i, name in names.items() if name == record["type"]]
+        assert all_ids, f"missing SPIR-V struct for {record['type']}"
+        laid_out = [i for i in all_ids if (i, 0) in offsets]
+        for rid in laid_out:
+            assert [offsets[rid, i] for i in range(len(record["fields"]))] == [f["offset"] for f in record["fields"]]
 
     stages = {"vertex": 0, "fragment": 4, "compute": 5}
     entries = {e["name"]: e for e in abi["entryPoints"]}

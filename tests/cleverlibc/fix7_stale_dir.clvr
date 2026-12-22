@@ -1,0 +1,17 @@
+// RT-04: a released directory view never names the directory that reuses its descriptor.
+// Two halves of one view of d1. One half releases the directory; another view of d2 is
+// then opened. SPEC: "then every view of that handle fails".
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val (f1, f2) = fs.split()
+  val (a, b) = f1.under(b"d1").split()
+  a.release()
+  val other = f2.under(b"d2")
+  var v = b
+  val h = v.open(b"secret.txt", 0u64)
+  if (h != 0u64) { out.println(b"the stale view opened a file of another directory"); return 1u8 }
+  var w = other
+  if (w.open(b"secret.txt", 0u64) == 0u64) { out.println(b"the current view failed"); return 2u8 }
+  out.println(b"stale view ok")
+  0u8
+}

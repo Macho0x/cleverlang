@@ -1,0 +1,22 @@
+>>> eq
+11
+>>> cmp
+11
+>>> get32
+10
+>>> cprange
+10
+>>> str
+10
+>>> compound
+150
+>>> compound2
+2
+>>> popmix
+1010304
+>>> strCmp
+21
+>>> both
+20
+>>> later
+1

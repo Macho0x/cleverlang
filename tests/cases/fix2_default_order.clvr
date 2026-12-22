@@ -1,0 +1,34 @@
+// Leaving out a default changes nothing about the order the written arguments run in.
+fun h(a: &U64, b: U64, c: U64 = 0u64): U64 = a * 100u64 + b * 10u64 + c
+fun <T> hg(a: &T, n: &U64, b: U64, c: U64 = 0u64): U64 = n * 100u64 + b * 10u64 + c
+fun ht(a: &U64, b: U64, f: (U64) -> U64, c: U64 = 0u64): U64 = f(a) * 100u64 + b * 10u64 + c
+export fun omitted(s: U64): U64 {
+  var i = s
+  val arr = [1u64, 2u64]
+  h(arr[i], { i = i + 1u64
+    3u64 })
+}
+export fun explicit(s: U64): U64 {
+  var i = s
+  val arr = [1u64, 2u64]
+  h(arr[i], { i = i + 1u64
+    3u64 }, 0u64)
+}
+export fun generic(s: U64): U64 {
+  var i = s
+  val arr = [1u64, 2u64]
+  hg(true, arr[i], { i = i + 1u64
+    3u64 })
+}
+export fun template(s: U64): U64 {
+  var i = s
+  val arr = [1u64, 2u64]
+  ht(arr[i], { i = i + 1u64
+    3u64 }, { x -> x + 1u64 })
+}
+export fun named(s: U64): U64 {
+  var i = s
+  val arr = [1u64, 2u64]
+  h(b = { i = i + 1u64
+    3u64 }, a = arr[i])
+}

@@ -371,6 +371,9 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
 Test the effective C name too, including default and explicit member symbols. -/
 def checkPlatformNames (p : Program) : Except String Unit := do
   for f in p.funcs do
+    -- the entry `worldSubst` makes of `main(io: Io)`
+    if f.origin == .user && f.name == "clever_main" then
+      throw (f.pos.errorAt "`clever_main` is reserved: it is the compiler's name for the entry it makes of `main(io: Io)`; rename the function")
     if f.origin.isSystem then
       if f.isExport then throw (f.pos.errorAt "a system module cannot export platform handles or scratch storage")
       if f.isExtern && !(f.name.startsWith "sysabi_") then
@@ -379,6 +382,8 @@ def checkPlatformNames (p : Program) : Except String Unit := do
       let sym := match p.caps.find? (fun (c, _) => f.name.startsWith (c ++ "$")) with
         | some (c, _) => hostSymbol c f
         | none => f.name
+      if sym == "clever_main" then
+        throw (f.pos.errorAt "host symbol `clever_main` is reserved for the program's entry (`main(io: Io)`)")
       if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_"].any (sym.startsWith ·) ||
 
           ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then

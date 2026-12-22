@@ -205,6 +205,10 @@ structure Ctx where
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
   place is added (`none`: outside every statement, none is added at all). -/
   cowPoison : Option CowKill := none
+  /-- Scalar local variables captured by `&mut` in a `$spawn` call in this function: kept in
+  memory (frame-promoted `alloca`) so writes by the spawned task are observed after the scope
+  ends instead of being lost to a premature copy-out at spawn time. -/
+  spawnMutVars : Std.HashSet String := {}
 
 mutual
 /-- Does a `break` in these statements (or their expression blocks) leave the loop whose body
@@ -303,6 +307,12 @@ structure St where
   vcFields : Std.HashMap String Operand := {}
   /-- The `Buf` places whose block is unique or empty here (copy-on-write facts). -/
   cowFacts : List CowKey := []
+  /-- The `Buf` variables whose length is known here (`val b = Buf<T>.zeros(n)`: `n`), each
+  with an operand that never changes (PERF-CG-12). Kept by `lenScope` alone, statement by
+  statement, and used by `assumeStableLen`. -/
+  lenFacts : List (String × Operand) := []
+  /-- The length of the last block `zeros(n)` allocated, for `lenScope`. -/
+  lastZeros : Option Operand := none
 
 abbrev M := ReaderT Ctx (StateT St (Except String))
 
@@ -663,6 +673,20 @@ def pushCell (entry : Operand × Option String) : M Unit :=
     | sc :: rest => sc.push entry :: rest
     | [] => [#[entry]] }
 
+/-- Run `k`, which registers cells in the innermost heap scope; the cells it registered. -/
+def parked (k : M Unit) : M (List Operand) := do
+  let n := ((← get).heapScopes.headD #[]).size
+  k
+  let sc := (← get).heapScopes.headD #[]
+  pure ((sc.extract n sc.size).toList.map (·.1))
+
+/-- Take the cells `cells` out of the innermost heap scope: their values have a new owner. -/
+def unpark (cells : List Operand) : M Unit := do
+  if cells.isEmpty then return
+  modify fun s => { s with heapScopes := match s.heapScopes with
+    | sc :: rest => sc.filter (fun (c, _) => !cells.contains c) :: rest
+    | [] => [] }
+
 /-- The generated drop and share functions of the heap enum `t`. -/
 def heapEnumFns (t : Ty) : M (String × String) := do
   let tb := (← read).heapTb
@@ -737,6 +761,25 @@ def registerSlots (a : Addr) (t : Ty) : M Unit := do
       let c ← fresh .ptr "slot"
       emit (.addr c (addOffset a o))
       pushCell (.local c, some (← heapEnumFns et).1)
+
+/-! **Owned operands and early exits.** An operand that owns a heap value (an argument, a
+field of a literal) has no owner between its evaluation and the call or constructor that
+takes it. When a later operand can leave the expression (a `return`, a propagated `?`, a
+`break`), the value is *parked* meanwhile: it is a cell of the innermost heap scope while the
+later operands are lowered, so every exit among them drops it (`dropScopes`), and it leaves
+the scope at the hand-over (`unpark`). Nothing is stored or reset at run time for that: the
+code after the hand-over simply has no drop of it. -/
+
+/-- Does a value of type `t` own heap blocks (a handle, or an aggregate holding handles)? -/
+def ownsHeap (t : Ty) : M Bool := do
+  if t.isHeap then pure true else if t.isAggregate then isHeapRec t else pure false
+
+/-- Park the owned handle `h` of type `t` (above) in a cell of its own. -/
+def parkHandle (h : Operand) (t : Ty) : M (List Operand) :=
+  parked do let _ ← newCell h "held" t
+
+/-- Park the owned value of type `t` at `a`, whose memory nothing writes until `unpark`. -/
+def parkAt (a : Addr) (t : Ty) : M (List Operand) := parked (registerSlots a t)
 
 /-- Leave the shared empty block in every handle slot of the heap value at `a` (it moved);
 for a heap enum, at every offset any of its variants holds a handle, so that its drop
@@ -866,19 +909,22 @@ def lenOf (h : Operand) : M Operand := do
   modify fun s => { s with loadBounds := s.loadBounds.push (d, Heap.maxCap) }
   pure (.local d)
 
-/-- After a load `len` of the length of `Buf` place `p`: inside a loop that keeps the
+/-- After a load `len` of the length of `Buf` place `p`: the length `p` was allocated with,
+when nothing can have changed it since (`St.lenFacts`); else, inside a loop that keeps the
 length of `p` (`Ctx.stableLens`), the length is the one loaded at the loop's entry. -/
 def assumeStableLen (p : Core.Place) (len : Operand) : M Unit := do
   let .var _ n _ := p | return
   unless (← read).assumes do return
-  let some b := (← read).stableLens.lookup n | return
+  let known := (← get).lenFacts.lookup n
+  let some b := known <|> (← read).stableLens.lookup n | return
   if b == len then return
   -- ghost code (SPEC-v2 §1.3): read by the fact engines, deleted before code is emitted
   let lbl ← newLabel "ghost$len"
   let (_, code) ← collect do
     let d ← fresh (.bv .w1) "samelen"
     emit (.bin d .eq .w64 len b)
-    emit (.assume (.local d) s!"ghost: `{n}.len` unchanged in the loop")
+    emit (.assume (.local d) (if known.isSome then s!"ghost: `{n}.len` is the length of its `zeros`"
+      else s!"ghost: `{n}.len` unchanged in the loop"))
   emit (.block lbl code)
 
 /-- The `Buf` places whose chunks the loop `ParOutline` leaves for `par for (i, c in
@@ -903,6 +949,8 @@ def parRegion (count : Operand) (idxName : String) (body0 : Operand → M Unit) 
   let body (i : Operand) : M Unit := withReader ({ · with brk := none }) (body0 i)
   let s0 ← get
   let outer := s0.locals.size
+  -- (a length named inside would be captured into the region's context)
+  modify fun s => { s with lenFacts := [] }
   let lo ← fresh (.bv .w64) "lo"
   let hi ← fresh (.bv .w64) "hi"
   let i ← fresh (.bv .w64) idxName true
@@ -925,7 +973,7 @@ def parRegion (count : Operand) (idxName : String) (body0 : Operand → M Unit) 
     | .ok t => pure t
     | .error e => throw e
   set { s1 with locals := s1.locals.extract 0 outer, prologue := s0.prologue, vars := s0.vars
-                varSlots := s0.varSlots, dataPtrs := s0.dataPtrs
+                varSlots := s0.varSlots, dataPtrs := s0.dataPtrs, lenFacts := s0.lenFacts
                 thunks := s1.thunks.push t.func }
   let ctx ← fresh .ptr "parctx"
   modify fun s => { s with prologue := s.prologue.push (.alloca ctx t.size 16) }
@@ -1011,6 +1059,24 @@ def stableBufs (s : Core.Stmt) : List (String × Ty × Core.BorrowMode) := Id.ru
     if sc.changed.contains n || sc.binds.contains n || out.any (·.1 == n) then continue
     out := out ++ [(n, t, m)]
   return out
+
+/-- Lower the statement `s` (by `k`) keeping `St.lenFacts`. A fact on a variable that `s` may
+resize, reassign, pass as `&mut` or bind again, at any depth (the scan of `stableBufs`), is
+forgotten before `s` is lowered, so none is used after the change, whatever order `s` runs in
+and however often. What statements inside `s` learnt ends with `s` (their variables do), and
+`b`, bound by `s` itself to `zeros(n)`, has length `n` from here on. -/
+def lenScope (s : Core.Stmt) (k : M Unit) : M Unit := do
+  let facts := (← get).lenFacts
+  let facts := if facts.isEmpty then [] else
+    let sc := Core.foldStmt lenScanE (lenScanStmts {} [s]) s
+    if sc.raw then [] else
+      facts.filter fun (n, _) => !sc.changed.contains n && !sc.binds.contains n
+  modify fun st => { st with lenFacts := facts, lastZeros := none }
+  k
+  let made : List (String × Operand) := match s, (← get).lastZeros with
+    | .let _ n ty _ (.sliceOp _ _ .bufZeros [] _ _), some len => if ty.isBuf then [(n, len)] else []
+    | _, _ => []
+  modify fun st => { st with lenFacts := made ++ facts, lastZeros := none }
 
 /-! ### Copy-on-write facts (the optimized pipeline, SPEC-v3 §2.13)
 
@@ -1198,6 +1264,22 @@ def cowRetE (e : Core.Expr) : Bool := Core.foldExpr cowRetV false e
 
 /-- Does `s` contain a `return`? -/
 def cowRetS (s : Core.Stmt) : Bool := cowRetHere s || Core.foldStmt cowRetV false s
+
+/-- Can evaluating `e` leave the expression it is an operand of: does it contain a `return`
+(a propagated `?` is one) or a `break`? (`true` is conservative.) -/
+def exitsE (e : Core.Expr) : Bool := cowRetE e || exprBreaks e
+
+/-- `exitsE` of the expressions inside a place. -/
+def exitsP (p : Core.Place) : Bool :=
+  Core.foldPlace cowRetV false p || Core.foldPlace blockBreaks false p
+
+def exitsArg : Core.CallArg → Bool
+  | .val e | .refTemp e => exitsE e
+  | .ref p | .refMut p => exitsP p
+
+/-- For each of `es`: can a later one exit early? -/
+def laterExits (es : List Core.Expr) : List Bool :=
+  (es.foldr (fun e (bs, x) => (x :: bs, x || exitsE e)) ([], false)).1
 
 /-- The `Buf` place a write to `p` makes unique (its outermost buffer with a chain). -/
 partial def cowWriteChain : Core.Place → Option CowKey
@@ -1467,12 +1549,27 @@ partial def externTypeNeedsCheck (env : RecordEnv) (t : Ty) (seen : List String 
   | .tuple ts => ts.any fun x => externTypeNeedsCheck env x seen
   | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .rawPtr => false
 
-/-- Does `extern fun f` need a `$checked` wrapper to validate its aggregate/heap return value
-or `&mut` out-parameters (e.g. `Record(Bool)`, `Buf<Bool>`, `String`, `&mut Bool`, `&mut String`,
-issues #77, #79)? -/
+/-- An `extern` the compiler itself supplies: the scheduler's and the locks' operations
+(`clv$..`) and the platform symbols of the embedded I/O runtime, names no program may declare
+(`Core.Caps.checkPlatformNames`). -/
+def isRuntimeExtern (f : Core.Func) : Bool :=
+  f.origin.isSystem ||
+    ["clv$", "sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_"].any
+      (f.name.startsWith ·)
+
+/-- Does the host function `f` return `Bool`s by value (a `Bool`, or a tuple with one)? Such a
+result is received as the byte it is (`importResults`), since a C `bool` that is neither 0 nor
+1 is undefined before any check can read it, and checked in the `$checked` wrapper. -/
+def boolResultBytes (f : Core.Func) : Bool :=
+  f.isExtern && !isRuntimeExtern f && f.ret.components.any (·.isBool)
+
+/-- Does `extern fun f` need a `$checked` wrapper to validate its return value or `&mut`
+out-parameters (e.g. `Bool`, `(Bool, U8)`, `Record(Bool)`, `Buf<Bool>`, `String`, `&mut Bool`,
+`&mut String`, issues #77, #79)? -/
 def externNeedsCheck (env : RecordEnv) (f : Core.Func) : Bool :=
   f.isExtern && !f.name.startsWith "clv$" &&
-  (( (f.ret.isAggregate || f.ret.isHeap) && externTypeNeedsCheck env (hostRetTy f) ) ||
+  (boolResultBytes f ||
+   ((f.ret.isAggregate || f.ret.isHeap) && externTypeNeedsCheck env (hostRetTy f)) ||
    f.params.zipIdx.any fun (q, i) => q.mode == .refMut && externTypeNeedsCheck env (hostParamTy f i q))
 
 /-- How a call of `f` is emitted. A function with `requires` clauses (or an extern whose
@@ -1923,7 +2020,7 @@ partial def scalar (e : Core.Expr) : M (Option Operand) := do
       return some (.local d)
     castScheme t a.ty k fw tw v
   | .intrinsic t op args =>
-    let vs ← (← scalars args).mapM need
+    let vs ← scalarsInOrder args
     let tw ← wOfTy t
     match op, vs with
     | .mulHi, [a, b] =>
@@ -2075,7 +2172,7 @@ partial def casesArms (d : Core.DataDef) (tw : W) (tag : LocalId) (arms : List C
 
 /-- Apply a primitive: one fresh temp per result. -/
 partial def primE (p : Prim) (args : List Core.Expr) : M (List Operand) := do
-  let vs ← (← scalars args).mapM need
+  let vs ← scalarsInOrder args
   let sig := p.flowSig
   let ds ← sig.results.mapM fun t => fresh t "pr"
   emit (.prim ds p vs)
@@ -2087,7 +2184,7 @@ partial def multi (e : Core.Expr) : M (List Operand) := do
   match e.ty with
   | .tuple ts =>
     match e with
-    | .tuple _ es => (← scalars es).mapM need
+    | .tuple _ es => scalarsInOrder es
     | .call _ _ callee args => callMulti ts callee args
     | .prim _ p args => primE p args
     | .ite _ c th el =>
@@ -2115,6 +2212,7 @@ partial def callMulti (ts : List Ty) (callee : String) (args : List Core.CallArg
   if f.params.length != args.length then
     fail s!"call of {callee}: expected {f.params.length} arguments, got {args.length}"
   let (ops, post) ← callArgs (f.params.zip args)
+  recGuard f ops
   let ds ← ts.mapM fun t => do fresh (← vtyOf t) "call"
   let aops ← ensuresOps f ops post
   emit (.call (callKind (← read).env f) ds (callTarget (← read).env f) ops)
@@ -2195,7 +2293,7 @@ partial def slicePlace (p : Core.Place) (write : Bool := false) : M (Addr × Ope
 /-- The operations of unsafe code on `RawPtr` (SPEC-v3 §11.4): heap blocks, loads and stores
 at an address and an offset. The permission token is a ghost (not an argument). -/
 partial def rawOp (t : Ty) (op : Core.SliceOp) (args : List Core.Expr) : M (Option Operand) := do
-  let vs ← args.mapM fun a => do need (← scalar a)
+  let vs ← scalarsInOrder args
   match op, vs with
   | .rawAlloc, [n] =>
     let d ← fresh .ptr "raw"
@@ -2228,7 +2326,7 @@ partial def atomicOp (t : Ty) (op : Core.SliceOp) (places : List Core.Place) (ar
   let h ← cellHandle a
   let at_ ← fresh .ptr "cell"
   emit (.addr at_ { base := h, offset := Heap.offData })
-  let vs ← args.mapM fun x => do need (← scalar x)
+  let vs ← scalarsInOrder args
   let d ← fresh (if aop == .cas then .bv .w1 else .bv w) "atomic"
   emit (.call .direct [d] (Atomic.fnName aop w) (.local at_ :: vs))
   let _ := t
@@ -2337,7 +2435,7 @@ partial def sliceOp (op : Core.SliceOp) (places : List Core.Place) (args : List 
   | .disjoint, _, [a1, n1, a2, n2] =>
     -- v2 §4.2: nested guards reach `trap overlap` only when all four disjuncts are false
     -- (`n1 = 0`, `n2 = 0`, `a1 + n1 ≤ a2`, `a2 + n2 ≤ a1`). The places are not evaluated.
-    let vs ← (← scalars [a1, n1, a2, n2]).mapM need
+    let vs ← scalarsInOrder [a1, n1, a2, n2]
     let [x1, k1, x2, k2] := vs | fail "disjoint: four operands expected"
     if chk then
       let c1 ← bin .ne .w64 k1 (.imm .w64 0) "ovl"
@@ -2379,6 +2477,12 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
       let i := (← read).heapTb.idx (Ty.buf et)
       emit (.call .direct [] (if share then HeapEnum.eshareName i else HeapEnum.edropName i)
         [h, from_, to])
+  -- an element value (in a local or a temporary) parked while the place is evaluated
+  let parkElem (et : Ty) (x : Option Operand) (tmp : Option Addr) : M (List Operand) := do
+    match tmp, x with
+    | some t, _ => if ← isHeapRec et then parkAt t et else pure []
+    | none, some h => if et.isHeap then parkHandle h et else pure []
+    | none, none => pure []
   match op, places, args with
   | .bufNew, [], [] => some <$> emptyBlock
   | .bufLit bytes, [], [] =>
@@ -2390,7 +2494,11 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
     some <$> allocH k (.imm .w64 0) (← elemOf ty)
   | .bufZeros, [], [n] =>
     let k ← need (← scalar n)
-    some <$> allocH k k (← elemOf ty)
+    -- the length as a fact (`lenScope`): a value no later assignment of a `var` changes
+    let len ← if (← read).cowOn && !(← get).ghost then some <$> stabilize k else pure none
+    let h ← allocH k k (← elemOf ty)
+    modify fun s => { s with lastZeros := len }
+    pure (some h)
   | .bufShare, [p], [] =>
     let h ← cellHandle (← cellOf p)
     emit (.call .direct [] Heap.shareFn [h])
@@ -2401,7 +2509,9 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
     -- reserve: its handles change owner, so the temporary is not a cell)
     let x ← if et.isAggregate then pure none else some <$> (stabilize (← need (← scalar v)))
     let tmp ← if et.isAggregate then some <$> aggCopy v else pure none
+    let held ← if exitsP p then parkElem et x tmp else pure []
     let cell ← cellOf p
+    unpark held
     let h ← cellHandle cell
     let len ← lenOf h
     let len1 ← bin .add .w64 len (.imm .w64 1) "len"
@@ -2475,7 +2585,9 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
         | some t, _ => dropSlots t et
         | none, some x => dropHandleTy et x
         | _, _ => pure ()
+    let held ← if exitsP p then parkElem et f ftmp else pure []
     let cell ← cellOf p
+    unpark held
     let h ← cellHandle cell
     let len ← lenOf h
     let shrink ← bin .ult .w64 k len "shrink"
@@ -2635,14 +2747,24 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
   | _, _, _ => fail "malformed Buf operation"
 
 /-- Evaluate scalar expressions left to right, snapshotting slot reads that a later operand
-could overwrite. -/
+could overwrite and parking heap values a later operand could leave behind. -/
 partial def scalars (es : List Core.Expr) : M (List (Option Operand)) := do
   match es with
   | [] => pure []
   | e :: rest =>
     let v ← scalar e
     let v ← if rest.all pureE then pure v else v.mapM stabilize
-    pure (v :: (← scalars rest))
+    let held ← match v with
+      | some h => if e.ty.isHeap && rest.any exitsE then parkHandle h e.ty else pure []
+      | none => pure []
+    let vs ← scalars rest
+    unpark held
+    pure (v :: vs)
+
+/-- `scalars` of operands that all have a value: the one way to lower several operands of an
+operation (a bare `mapM scalar` reads a `var` after a later operand changed it). -/
+partial def scalarsInOrder (es : List Core.Expr) : M (List Operand) := do
+  (← scalars es).mapM need
 
 partial def binary (op : Core.BinOp) (l r : Core.Expr) : M (Option Operand) := do
   match op with
@@ -2737,9 +2859,7 @@ partial def aggInto (e : Core.Expr) (dst : Addr) (isFresh : Bool) : M Unit := do
     let n ← sizeOf e.ty
     if n > 0 then emit (.memcpy dst src n)
   | .record _ rname fields =>
-    let offs ← fieldOffs rname
-    for (fe, off) in fields.zip offs do
-      elemInto fe (addOffset dst off) isFresh
+    fieldsInto e.ty (fields.zip (← fieldOffs rname)) dst isFresh
     -- a locked object's state (SPEC-v3 §10.12): its heap values made unique as it is made,
     -- so no block is shared between the state and its maker
     if rname.startsWith "Locked$" then
@@ -2751,10 +2871,7 @@ partial def aggInto (e : Core.Expr) (dst : Addr) (isFresh : Bool) : M Unit := do
   | .arrayLit t elems =>
     let some (et, _) := t.array? | fail "array literal of non-array type"
     let sz ← sizeOf et
-    let mut k := 0
-    for fe in elems do
-      elemInto fe (addOffset dst (k * sz)) isFresh
-      k := k + 1
+    fieldsInto t (elems.zipIdx.map fun (fe, k) => (fe, k * sz)) dst isFresh
   | .arrayRepeat _ elem n => repeatInto elem n dst isFresh
   | .construct t v fields =>
     -- SPEC-v3 §1.3: the fields left to right, then the object: zero, tag, fields (every byte
@@ -2771,12 +2888,16 @@ partial def aggInto (e : Core.Expr) (dst : Addr) (isFresh : Bool) : M Unit := do
       let ta : Addr := { base := tmp }
       emit (.memset ta 0 size)
       let mut boxes : Array (Nat × Operand × Nat × Ty) := #[]
-      for ((fe, o), fd) in (fields.zip offs).zip vd.fields do
-        if fd.boxed then
-          let bt ← allocaTy fe.ty "box"
-          elemInto fe { base := bt } true
-          boxes := boxes.push (o, bt, ← sizeOf fe.ty, fe.ty)
-        else elemInto fe (addOffset ta o) true
+      let mut held : List Operand := []
+      for (((fe, o), fd), later) in ((fields.zip offs).zip vd.fields).zip (laterExits fields) do
+        let at_ : Addr ← if fd.boxed then do
+            let bt ← allocaTy fe.ty "box"
+            boxes := boxes.push (o, bt, ← sizeOf fe.ty, fe.ty)
+            pure { base := bt }
+          else pure (addOffset ta o)
+        elemInto fe at_ true
+        if later && (← ownsHeap fe.ty) then held := (← parkAt at_ fe.ty) ++ held
+      unpark held
       for (o, bt, sz, ft) in boxes do
         let alloc (c : LocalId) : M Unit := do
           emit (.halloc c (.imm .w64 (Heap.offData + sz)) 16)
@@ -2817,7 +2938,7 @@ partial def aggInto (e : Core.Expr) (dst : Addr) (isFresh : Bool) : M Unit := do
       let ta : Addr := { base := tmp }
       -- the temporary is reused when this point runs again (a loop): zero it each time
       emit (.memset ta 0 size)
-      for (fe, o) in fields.zip offs do elemInto fe (addOffset ta o) true
+      partsInto (fields.zip offs) ta true
       let tw := wOf d.tagWidth
       emit (.store tw ta (.imm tw vd.discr))
       if size > 0 then emit (.memcpy dst ta size)
@@ -2848,6 +2969,30 @@ partial def aggInto (e : Core.Expr) (dst : Addr) (isFresh : Bool) : M Unit := do
   | .sliceOp _ _ .arena [] [b] _ => withArena (aggInto b dst isFresh)
   | .unreachable _ => trapNow .unreachable
   | _ => fail "scalar expression in aggregate position"
+
+/-- Build an object of type `t` at `dst` from its parts `es` (each with its offset), left to
+right. When a part that owns heap values waits for a later one that can exit early, the object
+is built in a temporary first: the exit may write `dst` itself (a `return` builds its value in
+the function's result) before it drops the parts already built. -/
+partial def fieldsInto (t : Ty) (es : List (Core.Expr × Nat)) (dst : Addr) (isFresh : Bool) :
+    M Unit := do
+  let waits ← (es.zip (laterExits (es.map (·.1)))).anyM fun ((e, _), later) => do
+    if later then ownsHeap e.ty else pure false
+  if waits then
+    let tmp ← allocaTy t "held"
+    partsInto es { base := tmp } true
+    let n ← sizeOf t
+    if n > 0 then emit (.memcpy dst { base := tmp } n)
+  else for (e, o) in es do elemInto e (addOffset dst o) isFresh
+
+/-- Evaluate the parts `es` in order into the private memory at `a`, each part that owns heap
+values parked until the last one is there. -/
+partial def partsInto (es : List (Core.Expr × Nat)) (a : Addr) (isFresh : Bool) : M Unit := do
+  let mut held : List Operand := []
+  for ((e, o), later) in es.zip (laterExits (es.map (·.1))) do
+    elemInto e (addOffset a o) isFresh
+    if later && (← ownsHeap e.ty) then held := (← parkAt (addOffset a o) e.ty) ++ held
+  unpark held
 
 partial def elemInto (e : Core.Expr) (a : Addr) (isFresh : Bool) : M Unit := do
   if e.ty.isAggregate then aggInto e a isFresh
@@ -2964,7 +3109,7 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
       crossed := crossed ++ here
     pure crossed
   else pure ops
-  if (← read).recGroup.contains callee && !f.decreases.isEmpty then recCheck f ops
+  recGuard f ops
   let env := (← read).env
   let kind := callKind env f
   let tgt := callTarget env f
@@ -2997,6 +3142,11 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
       emit (.call .direct [c] Heap.cloneFn [.local d, .imm .w64 (← taskEsz t)])
       return some (.local c)
     pure (some (.local d))
+
+/-- The measure check of a call of `f` into the caller's own recursive group (`recCheck`);
+every form of call (`callE`, `callMulti`) goes through it. -/
+partial def recGuard (f : Core.Func) (ops : List Operand) : M Unit := do
+  if (← read).recGroup.contains f.name && !f.decreases.isEmpty then recCheck f ops
 
 /-- SPEC-v3 §3.7: before a call of `f`, a member of the caller's recursive group, with
 argument operands `ops` (Flow parameter order, no `sret`): evaluate `f`'s measure on them
@@ -3034,40 +3184,46 @@ partial def recCheck (f : Core.Func) (ops : List Operand) : M Unit := do
   trapIf (.local bad) .recMeasure
 
 /-- Arguments, each fully evaluated in its position. Returns the operands and the
-instructions to run after the call (copy-back of `&mut` scalar slots). -/
+instructions to run after the call (copy-back of `&mut` scalar slots). An argument that owns
+heap values is parked while the later ones are evaluated, if one of those can exit early. -/
 partial def callArgs : List (Core.Param × Core.CallArg) → M (List Operand × List Inst)
   | [] => pure ([], [])
   | (p, a) :: rest => do
     let restPure := rest.all fun (_, a) => argPure a
-    let (here, post) ← match a with
+    let waits (t : Ty) : M Bool := do
+      if restPure then pure false
+      else if ← ownsHeap t then pure (rest.any (exitsArg ·.2)) else pure false
+    let (here, post, held) ← match a with
       | .val e =>
-        if p.ty.isUnit || e.ty.isUnit then do effect e; pure ([], [])
+        if p.ty.isUnit || e.ty.isUnit then do effect e; pure ([], [], [])
         else if e.ty.isAggregate then do
           let c ← aggCopy e
-          pure ([c.base], [])
+          pure ([c.base], [], ← if ← waits e.ty then parkAt c e.ty else pure [])
         else do
           let v ← need (← scalar e)
           let v ← if restPure then pure v else stabilize v
-          pure ([v], [])
+          pure ([v], [], ← if ← waits e.ty then parkHandle v e.ty else pure [])
       | .ref pl | .refMut pl =>
         if p.ty.isSlice then do
           -- a slice argument is `(ptr, len)`; an array place is a slice of its elements
           let (sa, len) ← slicePlace pl (a matches .refMut _)
-          pure ([← materialize sa, len], [])
+          pure ([← materialize sa, len], [], [])
         else match a with
-          | .refMut _ => refMutPtr pl
+          | .refMut _ => do
+            let (os, post) ← refMutPtr pl
+            pure (os, post, [])
           | _ => do
             let o ← refPtr pl
-            pure (o.toList, [])
+            pure (o.toList, [], [])
       | .refTemp e =>
-        if e.ty.isUnit then do effect e; pure ([], [])
+        if e.ty.isUnit then do effect e; pure ([], [], [])
         else if p.ty.isSlice && e.ty.isHeap then do
           -- a heap temporary lent as a view: its elements, dropped after the call
           let h ← need (← scalar e)
           let len ← lenOf h
           let d ← materialize { base := h, offset := Heap.offData }
           let (_, post) ← collect (dropHandleTy e.ty h)
-          pure ([d, len], post)
+          pure ([d, len], post, ← if ← waits e.ty then parkHandle h e.ty else pure [])
         else do
           let tmp ← allocaTy e.ty "reft"
           if e.ty.isAggregate then aggInto e { base := tmp } true
@@ -3077,8 +3233,9 @@ partial def callArgs : List (Core.Param × Core.CallArg) → M (List Operand × 
           let (_, post) ← collect do
             if e.ty.isHeap then dropHandleTy e.ty (← cellHandle { base := tmp })
             if hr then dropSlots { base := tmp } e.ty
-          pure ([tmp], post)
+          pure ([tmp], post, ← if ← waits e.ty then parkAt { base := tmp } e.ty else pure [])
     let (ops, post') ← callArgs rest
+    unpark held
     pure (here ++ ops, post ++ post')
 
 partial def refPtr (pl : Core.Place) : M (Option Operand) := do
@@ -3235,7 +3392,7 @@ partial def stmt (s : Core.Stmt) : M Unit := do
       emit (.block lab body)
     else atSite s.pos text (stmt1 s)
   if !(← read).cowOn then return ← lower
-  cowScope (cowS (← cowLookM) {} s) lower
+  cowScope (cowS (← cowLookM) {} s) (lenScope s lower)
   -- `var b = Buf<T>()`, `withCapacity(n)`, `zeros(n)`: a new block (or the empty one)
   if let .let _ n ty _ (.sliceOp _ _ op [] _ _) := s then
     if ty.isBuf && (op matches .bufNew | .bufWithCap | .bufZeros) then
@@ -3274,6 +3431,8 @@ partial def stableBounds (s : Core.Stmt) : M (List (String × Operand)) := do
   for (n, t, m) in stableBufs s do
     let some (.mem _) := (← get).vars[n]? | continue
     if (← read).stableLens.any (·.1 == n) then continue
+    -- (the length it was allocated with is a better bound: `lenScope`)
+    if (← get).lenFacts.any (·.1 == n) then continue
     -- ghost code, like the `assume`s that use it (`assumeStableLen`)
     let lbl ← newLabel "ghost$len"
     let wasGhost := (← get).ghost
@@ -3336,7 +3495,12 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
       bindVar name (.mem p)
     else
       let v ← need (← scalar init)
-      letScheme name ty mutable v
+      if mutable && (← read).spawnMutVars.contains name then
+        let p ← allocaTy ty name
+        storeTy ty { base := p } (some v)
+        bindVar name (.mem p)
+      else
+        letScheme name ty mutable v
   | .letTuple _ names init =>
     let vs ← multi init
     for ((n?, _), v) in names.zip vs do
@@ -3513,6 +3677,12 @@ end
 def resultVTys (t : Ty) : List VTy :=
   t.components.filterMap valTy?
 
+/-- The Flow results of the import of `f`: `resultVTys`, with each `Bool` a byte when the
+`$checked` wrapper checks it (`boolResultBytes`). -/
+def importResults (f : Core.Func) : List VTy :=
+  let vts := resultVTys f.ret
+  if boolResultBytes f then vts.map fun t => if t == .bv .w1 then .bv .w8 else t else vts
+
 /-- The clause `c` negated, as a guard condition: a comparison is emitted as its opposite
 (one instruction, the form the fact engine of `Optimize` reads), anything else as `not c`. -/
 def negated (c : Core.Expr) : M Operand := do
@@ -3579,10 +3749,46 @@ partial def hostChecks (env : RecordEnv) (funcs : Std.HashMap String Core.Func)
   | .tuple ts => ts.any (hostChecks env funcs true)
   | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .rawPtr => false
 
+/-- The labels of an element of an array, slice or `Buf` labelled `l`. -/
+def elemLabels : Core.Labels → Core.Labels
+  | .elems e => e
+  | l => l
+
+/-- The labels of a field declared with labels `fl`, in a value labelled `l`. -/
+def partLabels (l fl : Core.Labels) : Core.Labels := if l == .leaf true then l else fl
+
+/-- Does a value of type `t` (labels `l`) hold a `Secret<Bool>` in its own memory, not behind a
+handle? -/
+partial def holdsSecretBool (env : RecordEnv) (l : Core.Labels) (t : Ty)
+    (seen : List String := []) : Bool :=
+  match t with
+  | .bool => labelsSecret l
+  | .array e n => n > 0 && holdsSecretBool env (elemLabels l) e seen
+  | .record r =>
+    !seen.contains r && match env.find? r with
+      | some d => d.fields.any fun f => holdsSecretBool env (partLabels l f.labels) f.ty (r :: seen)
+      | none => false
+  | .adt .. => match env.enumDef? (Core.Strings.eraseTy t) with
+    | some d => !seen.contains d.name && d.variants.any fun v => v.fields.any fun f =>
+        !f.boxed && holdsSecretBool env (partLabels l f.labels) f.ty (d.name :: seen)
+    | none => false
+  | _ => false
+
+/-- The scalar or record elements of nested fixed arrays: what unrolling their check costs. -/
+def arrayLeaves : Ty → Nat
+  | .array e n => n * arrayLeaves e
+  | _ => 1
+
+/-- Up to this many elements of a fixed array are checked one after the other, more in a loop
+(`checkHostValue`): every copy of the check goes through all later passes. -/
+def hostUnrollMax : Nat := 16
+
 mutual
-/-- Validate `len` contiguous elements of type `e` starting at `dataBase` (SPEC-v3 §1.2, §1.3,
-§2.2). When `len == 0` the loop runs zero iterations and never dereferences `dataBase`. -/
-partial def checkHostElements (e : Ty) (dataBase : Addr) (len : Operand) : M Unit := do
+/-- Validate `len` contiguous elements of type `e` (labels `l`) starting at `dataBase` (SPEC-v3
+§1.2, §1.3, §2.2). When `len == 0` the loop runs zero iterations and never dereferences
+`dataBase`. `ro`: see `checkHostValue`. -/
+partial def checkHostElements (e : Ty) (dataBase : Addr) (len : Operand)
+    (l : Core.Labels := .pub) (ro : Bool := false) : M Unit := do
   let ctx ← read
   unless hostChecks ctx.env ctx.funcs true e do return
   let esz ← elemSize (Core.Strings.eraseTy e)
@@ -3594,7 +3800,7 @@ partial def checkHostElements (e : Ty) (dataBase : Addr) (len : Operand) : M Uni
     let done ← bin .uge .w64 (.local idx) len "hdone"
     emit (.brIf done exit)
     let ea ← indexAddr dataBase (.local idx) esz
-    checkHostValue true e ea
+    checkHostValue true e ea l ro
     let next ← bin .add .w64 (.local idx) (.imm .w64 1) "hnext"
     emit (.mov idx next)
     emit (.br lp)
@@ -3604,13 +3810,25 @@ partial def checkHostElements (e : Ty) (dataBase : Addr) (len : Operand) : M Uni
 enum tag in it is a declared discriminant, every `Bool` byte is 0 or 1, every `String` holds
 valid UTF-8, and (when `checkVc` is set) every value-class invariant `C$ok` holds; otherwise
 trap `boundary`. The payload of a variant is checked only under its tag; padding is not read.
-Exhaustive over `Core.Ty`. -/
-partial def checkHostValue (checkVc : Bool) (t : Ty) (a : Addr) : M Unit := do
+Exhaustive over `Core.Ty`.
+
+`l`: the declared labels of the value. A `Secret<Bool>` byte is never tested, since a trap on it
+would be a branch on a secret (SPEC-v1 §9): it is replaced by its low bit, so a host that passes
+0 or 1 sees no difference and any other byte still becomes a `Bool`. `ro`: the memory may not
+be written (elements of a `&Slice`), and such a byte is left as it is. -/
+partial def checkHostValue (checkVc : Bool) (t : Ty) (a : Addr) (l : Core.Labels := .pub)
+    (ro : Bool := false) : M Unit := do
   let ctx ← read
   let env := ctx.env
   unless hostChecks env ctx.funcs checkVc t do return
   match t with
   | .bool =>
+    if labelsSecret l then
+      unless ro do
+        let b ← fresh (.bv .w8) "byte"
+        emit (.load b .w8 a)
+        emit (.store .w8 a (← bin .and .w8 (.local b) (.imm .w8 1) "bit"))
+      return
     let b ← fresh (.bv .w8) "byte"
     emit (.load b .w8 a)
     trapIf (← bin .ugt .w8 (.local b) (.imm .w8 1) "bad") .boundary
@@ -3631,7 +3849,7 @@ partial def checkHostValue (checkVc : Bool) (t : Ty) (a : Addr) : M Unit := do
     let some d := env.find? r | fail s!"unknown record {r}"
     let offs := Core.fieldOffsets env d
     for (fd, o) in d.fields.zip offs do
-      checkHostValue checkVc fd.ty (addOffset a o)
+      checkHostValue checkVc fd.ty (addOffset a o) (partLabels l fd.labels) ro
     if checkVc then
       if let some okFn := vcOkFunc? ctx.funcs r then
         let [fp] := okFn.params | fail s!"Lower: malformed value-class checker {okFn.name}"
@@ -3667,13 +3885,16 @@ partial def checkHostValue (checkVc : Bool) (t : Ty) (a : Addr) : M Unit := do
         emit (.not bad .w1 (.local ok))
         trapIf (.local bad) .boundary
   | .array e n =>
-    let stride := Core.Ty.sizeOf env (Core.Strings.eraseTy e)
-    for i in List.range n do
-      checkHostValue true e (addOffset a (i * stride))
+    if arrayLeaves t > hostUnrollMax then
+      checkHostElements e { base := ← materialize a } (.imm .w64 n) (elemLabels l) ro
+    else
+      let stride := Core.Ty.sizeOf env (Core.Strings.eraseTy e)
+      for i in List.range n do
+        checkHostValue true e (addOffset a (i * stride)) (elemLabels l) ro
   | .buf e =>
     let h ← cellHandle a
     let len ← lenOf h
-    checkHostElements e { base := h, offset := Heap.offData } len
+    checkHostElements e { base := h, offset := Heap.offData } len (elemLabels l)
   | .adt adtName adtArgs =>
     let d ← enumDef (Core.Strings.eraseTy t)
     let tw := wOf d.tagWidth
@@ -3697,8 +3918,8 @@ partial def checkHostValue (checkVc : Bool) (t : Ty) (a : Addr) : M Unit := do
       unless fTys.any (hostChecks env ctx.funcs true) do continue
       let isV ← bin .eq tw (.local tag) (.imm tw vd.discr) "is"
       let (_, code) ← collect do
-        for (fty, o) in fTys.zip (Core.variantFieldOffsets env d vd) do
-          checkHostValue true fty (addOffset a o)
+        for ((fty, fd), o) in (fTys.zip vd.fields).zip (Core.variantFieldOffsets env d vd) do
+          checkHostValue true fty (addOffset a o) (partLabels l fd.labels) ro
       emit (.ite isV code [])
   | .slice _ | .tuple _ => pure ()
   | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .rawPtr => pure ()
@@ -3751,12 +3972,33 @@ structure Notes where
   gpuLoops : List GpuLoop := []
   deriving Repr, Inhabited
 
+/-- Collect the root variable names of `&mut` captures passed to `$spawn` calls in `e`. -/
+private def collectSpawnMutVars (e : Core.Expr) : Std.HashSet String :=
+  let rec placeRoot : Core.Place → Option String
+    | .var _ n _ => some n
+    | .index _ _ b _ _ | .field _ b _ _ _ | .variantField _ b _ _
+    | .sub _ _ b _ _ _ | .records _ _ b _ _ _ => placeRoot b
+    | .const .. => none
+  Core.foldExpr (fun acc e => match e with
+    | .call _ _ callee args =>
+      if callee.endsWith "$spawn" then
+        args.foldl (fun acc a => match a with
+          | .refMut pl => match placeRoot pl with
+            | some n => acc.insert n
+            | none => acc
+          | _ => acc) acc
+      else acc
+    | _ => acc) {} e
+
 def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exported : Bool) :
     Except String (Func × Notes × List Func × Array Site) := do
   let sret := f.ret.isAggregate
   -- the sret pointer, if any, is the first local allocated (id 0)
   let ctx := { ctx with sret := if sret then some (.local 0) else none, fname := name
                         cowOn := ctx.assumes && !f.isSuspend
+                        spawnMutVars := match part with
+                          | .body b => collectSpawnMutVars b
+                          | .wrapper .. => {}
                         loopInvsHere := if !ctx.assumes then [] else
                           f.loopInvs.zipIdx.filterMap fun (li, k) =>
                             if ctx.provenInvs.contains (f.name, k) then
@@ -3872,16 +4114,26 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           withReader ({ · with recGroup := f.recGroup, measure := ms }) (atLine b (cowUnit b (retE b)) f.pos)
     | .wrapper target kind =>
       -- an export first checks the enum tags and `Bool` bytes the host passed (SPEC-v3 §1.2, §1.3)
+      let mut copies : List (LocalId × Operand) := []
       if exported then
         for (q, i) in f.params.zipIdx do
           let hty := hostParamTy f i q
           if hostCheckedParam (← read).env (← read).funcs q hty then
+            -- secret `Bool` bytes are normalized in place (`checkHostValue`); what a `&`
+            -- parameter points to is the host's, so that is done on a copy, passed on instead
+            if q.mode == .ref && holdsSecretBool (← read).env q.labels hty then
+              if let some (.mem (.local p)) := (← get).vars[q.name]? then
+                let c ← allocaTy q.ty "norm"
+                emit (.memcpy { base := c } { base := .local p } (← sizeOf q.ty))
+                bindVar q.name (.mem c)
+                copies := (p, c) :: copies
             atSite f.pos s!"parameter {q.name} from the host" do
               match (← get).vars[q.name]? with
-              | some (.mem ptr) => checkHostValue false hty { base := ptr }
+              | some (.mem ptr) => checkHostValue false hty { base := ptr } q.labels
               | some (.slice ptr len) =>
                 match hty with
-                | .slice et => checkHostElements et { base := ptr } len
+                | .slice et =>
+                  checkHostElements et { base := ptr } len (elemLabels q.labels) (q.mode == .ref)
                 | _ => fail s!"Lower: slice parameter {q.name} of {f.name} has non-slice type {hty}"
               | _ => fail s!"Lower: parameter {q.name} of {f.name} is not in memory"
       for r in f.requires do
@@ -3906,7 +4158,24 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
         emit (.bin ops1 .add .w64 (.local ops) (.imm .w64 1))
         emit (.store .w64 { base := .local p0, offset := 16 } (.local ops1))
       else
-        emit (.call kind (if sret then [] else rs) target (ps.toList.map Operand.local))
+        -- the `Bool` results of a host function arrive as bytes (`importResults`)
+        let raws ← if kind == .extern && boolResultBytes f then
+            (importResults f).mapM fun t => fresh t "raw"
+          else pure rs
+        emit (.call kind (if sret then [] else raws) target
+          (ps.toList.map fun p => (copies.lookup p).getD (.local p)))
+        if raws != rs then
+          let labels := match f.retLabels with
+            | .tuple ls => ls
+            | l => [l]
+          atSite f.pos s!"result of extern `{f.name}`" do
+            for (((raw, r), t), k) in ((raws.zip rs).zip (importResults f)).zipIdx do
+              if (← localTy r) == .bv .w1 && t == .bv .w8 then
+                -- a secret byte is normalized without a branch (its low bit), a public one checked
+                unless labelsSecret (labels.getD k .pub) do
+                  trapIf (← bin .ugt .w8 (.local raw) (.imm .w8 1) "bad") .boundary
+                emit (.trunc r .w8 .w1 (.local raw))
+              else emit (.mov r (.local raw))
         -- Validate values written or returned by an `extern fun` (issue #77): aggregate/heap
         -- returns and `&mut` out-parameters carrying `Bool`/enum/value-class bytes.
         if kind == .extern then
@@ -3915,22 +4184,22 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           let retHost := hostRetTy f
           if sret && hostChecks env funcs true retHost then
             atSite f.pos s!"result of extern `{f.name}`" do
-              checkHostValue true retHost { base := .local ps[0]! }
+              checkHostValue true retHost { base := .local ps[0]! } f.retLabels
           else if f.ret.isHeap && hostChecks env funcs true retHost then
             if let [r0] := rs then
               atSite f.pos s!"result of extern `{f.name}`" do
                 let tmp ← allocaTy (.buf .u8) "extret"
                 emit (.store .w64 { base := tmp } (.local r0))
-                checkHostValue true retHost { base := tmp }
+                checkHostValue true retHost { base := tmp } f.retLabels
           for (q, i) in f.params.zipIdx do
             let hty := hostParamTy f i q
             if q.mode == .refMut && hostChecks env funcs true hty then
               atSite f.pos s!"`&mut` parameter {q.name} of extern `{f.name}`" do
                 match (← get).vars[q.name]? with
-                | some (.mem ptr) => checkHostValue true hty { base := ptr }
+                | some (.mem ptr) => checkHostValue true hty { base := ptr } q.labels
                 | some (.slice ptr len) =>
                   match hty with
-                  | .slice et => checkHostElements et { base := ptr } len
+                  | .slice et => checkHostElements et { base := ptr } len (elemLabels q.labels)
                   | _ => pure ()
                 | _ => pure ()
       emit (.ret (if sret then [] else rs.map Operand.local))
@@ -3974,14 +4243,14 @@ def lowerImport (f : Core.Func) : Import :=
   else
     let params := (if f.ret.isAggregate then [VTy.ptr] else []) ++ f.params.flatMap paramVTys
     match f.varArgs with
-    | none => { name := f.name, params, results := resultVTys f.ret }
+    | none => { name := f.name, params, results := importResults f }
     | some k =>
       -- `@variadic(N)`: the last `k` parameters go through `...` (Elab allowed only one-word
       -- types there: integers, Bool, RawPtr and borrows)
       let vps := f.params.drop (f.params.length - k)
       let signed := vps.flatMap fun q =>
         (paramVTys q).map fun _ => q.mode == .own && q.ty matches .sint _
-      { name := f.name, params, results := resultVTys f.ret
+      { name := f.name, params, results := importResults f
         fixed := some (params.length - (vps.flatMap paramVTys).length), varSigned := signed }
 
 /-- Serialize a folded value with the layout of `Types.lean`. -/

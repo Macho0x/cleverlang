@@ -1,0 +1,161 @@
+// PERF-CG-13: `s = s + x` of narrow elements, summed without checks and checked once. It must
+// overflow exactly when some step does, and say so before any later check of the loop.
+import std.*
+
+export fun sum8(xs: &Slice<U8>, s0: U64): U64 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i].toU64() }
+  s
+}
+
+export fun sum32(xs: &Slice<U32>, s0: U64): U64 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i].toU64() }
+  s
+}
+
+export fun sum32to32(xs: &Slice<U32>, s0: U32): U32 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i] }
+  s
+}
+
+export fun sum8to32(xs: &Slice<U8>, s0: U32): U32 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i].toU32() }
+  s
+}
+
+export fun sum8to8(xs: &Slice<U8>, s0: U8): U8 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i] }
+  s
+}
+
+export fun sum16to16(xs: &Slice<U16>, s0: U16): U16 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = xs[i] + s }
+  s
+}
+
+// U64 elements: nothing to defer
+export fun sum64(xs: &Slice<U64>, s0: U64): U64 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i] }
+  s
+}
+
+// wrapping sums do not trap
+export fun wrap32(xs: &Slice<U32>, s0: U32): U32 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s +% xs[i] }
+  s
+}
+
+// `n` may pass the end: overflow or bounds, whichever the loop meets first
+export fun prefix(xs: &Slice<U32>, s0: U32, n: U64): U32 {
+  var s = s0
+  for (i in 0u64 until n) { s = s + xs[i] }
+  s
+}
+
+export fun window(xs: &Slice<U32>, s0: U32, lo: U64, hi: U64): U32 {
+  var s = s0
+  for (i in lo until hi) { s = s + xs[i] }
+  s
+}
+
+export fun someOf(xs: &Slice<U32>, s0: U32, min: U32): U32 {
+  var s = s0
+  for (i in 0u64 until xs.len) { if (xs[i] >= min) { s = s + xs[i] } }
+  s
+}
+
+export fun count(xs: &Slice<U8>, c0: U8, v: U8): U8 {
+  var c = c0
+  for (i in 0u64 until xs.len) { if (xs[i] == v) { c = c + 1u8 } }
+  c
+}
+
+export fun dot(xs: &Slice<U16>, ys: &Slice<U16>, s0: U64): U64 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i].toU64() * ys[i].toU64() }
+  s
+}
+
+// the sum is read in the loop: every step matters
+export fun steps(xs: &Slice<U32>, s0: U32): U32 {
+  var s = s0
+  var h = 0u32
+  for (i in 0u64 until xs.len) { s = s + xs[i]; h = h ^ s }
+  h
+}
+
+export fun two(xs: &Slice<U32>, a0: U32, b0: U32): U32 {
+  var a = a0
+  var b = b0
+  for (i in 0u64 until xs.len) { a = a + xs[i]; b = b + (xs[i] >> 1) }
+  a ^ b
+}
+
+// leaves before the element that would overflow
+export fun untilMark(xs: &Slice<U32>, s0: U32): U32 {
+  var s = s0
+  for (i in 0u64 until xs.len) {
+    if (xs[i] == 0u32) { break }
+    s = s + xs[i]
+  }
+  s
+}
+
+export fun ofBuf(n: U64, len: U64, v: U32, s0: U32): U32 {
+  var b = Buf<U32>.zeros(len)
+  for (i in 0u64 until len) { b[i] = v }
+  addBuf(b, n, s0)
+}
+
+@cold
+fun addBuf(b: &Buf<U32>, n: U64, s0: U32): U32 {
+  var s = s0
+  for (i in 0u64 until n) { s = s + b[i] }
+  s
+}
+
+export fun nested(xs: &Slice<U32>, w: U64, s0: U32): U32 {
+  var t = s0
+  for (r in 0u64 until 3u64) {
+    var s = 0u32
+    for (i in 0u64 until w) { s = s + xs[r * w + i] }
+    t = t ^ s
+  }
+  t
+}
+
+export fun sumSigned(xs: &Slice<U8>, s0: I32): I32 {
+  var s = s0
+  for (i in 0u64 until xs.len) { s = s + xs[i].toI32() }
+  s
+}
+
+// a shift and a division by the element: valid only where the sum so far has not overflowed
+export fun shiftBy(xs: &Slice<U32>, x: U32): U32 {
+  var s = 4294967264u32
+  var h = 0u32
+  for (i in 0u64 until xs.len) {
+    val z = xs[i]
+    s = s + z
+    h = h ^ (x << z)
+  }
+  h ^ s
+}
+
+export fun divBy(xs: &Slice<U32>, x: U32, s0: U32): U32 {
+  var s = s0
+  var h = 0u32
+  for (i in 0u64 until xs.len) {
+    val z = xs[i]
+    s = s + z
+    h = h ^ (x / z)
+  }
+  h ^ s
+}

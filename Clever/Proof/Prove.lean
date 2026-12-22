@@ -193,13 +193,20 @@ def leanVersion : IO String := do
   | .ok v => pure v
   | .error why => throw (IO.userError (leanNotFound why))
 
+/-- What `leanBinary` answered in this process, by the command it asked. -/
+initialize leanBinaryMemo : IO.Ref (List (String × String)) ← IO.mkRef []
+
 /-- The Lean executable itself (not elan's proxy, which picks a toolchain by working
-directory): `<lean --print-prefix>/bin/lean`, resolved where `clever` runs. -/
+directory): `<lean --print-prefix>/bin/lean`, resolved where `clever` runs. Asked once per
+process. -/
 def leanBinary : IO String := do
   let cmd ← leanCmd
+  if let some b := (← leanBinaryMemo.get).lookup cmd then return b
   let o ← IO.Process.output { cmd, args := #["--print-prefix"] }
   let pre := o.stdout.trimAscii.toString
-  if o.exitCode == 0 && !pre.isEmpty then pure s!"{pre}/bin/lean" else pure cmd
+  let bin := if o.exitCode == 0 && !pre.isEmpty then s!"{pre}/bin/lean" else cmd
+  leanBinaryMemo.modify ((cmd, bin) :: ·)
+  return bin
 
 /-- Compile `dir/Model.lean` to `dir/Model.olean`; returns Lean's diagnostics. Lean wants
 the file inside its working directory, so it runs in `dir`. -/
@@ -224,59 +231,73 @@ def errorLines (out : String) : List (Nat × String) :=
 /-- What Lean says about a model: the laws whose proofs failed (with the first error), the
 audit's lines for the laws `laws` (Clever name, Lean name), and the declarations proof text
 added (`EXTRA`). A law that fails is replaced by `sorry` so that the rest can be audited; an
-error outside every proof is a compiler bug. -/
+error outside every proof is a compiler bug.
+
+The model and its skeleton (every proof a `sorry`) are compiled at the same time, each in its
+own directory: elaborating proof text can run code, and the skeleton is what the audit measures
+the model against. The audit script is this compiler's own (`auditText`), written only once
+both are done, and run outside the user's working directory. -/
 def runModel (parts : ModelParts) (laws : List (String × String)) :
-    IO (List (String × String) × List String × List String) := do
-  let tmp ← IO.FS.createTempDir
-  let real := tmp / "real"
-  let skel := tmp / "skel"
-  IO.FS.createDirAll real
-  IO.FS.createDirAll skel
+    IO (List (String × String) × List String × List String) :=
+  IO.FS.withTempDir fun real => IO.FS.withTempDir fun skel => do
   let text := parts.render
   IO.FS.writeFile (real / "Model.lean") text
   if let some keep ← IO.getEnv "CLEVER_KEEP_MODEL" then IO.FS.writeFile keep text
-  let out ← compileModel real
-  -- attribute errors to laws by position: a theorem's text runs to the next theorem
-  let lines := text.splitOn "\n"
-  let starts := laws.filterMap fun (n, lean) =>
-    (lines.findIdx? (·.startsWith s!"theorem {lean} :")).map fun i => (i + 1, n)
-  let lawAt (n : Nat) : Option String :=
-    (starts.filter (·.1 ≤ n)).getLast?.map (·.2)
-  let errs := errorLines out
-  let mut failed : List (String × String) := []
-  for (n, msg) in errs do
-    match lawAt n with
-    | some l => unless failed.any (·.1 == l) do failed := failed ++ [(l, s!"line {n}: {msg}")]
-    | none =>
-      IO.FS.removeDirAll tmp
-      throw (IO.userError s!"the Lean model does not check outside any proof (line {n}: {msg}); this is a compiler bug")
-  -- laws that failed are replaced by `sorry`, so that the rest can be audited
-  unless failed.isEmpty do
-    let bad := failed.map (·.1)
-    let laws2 := parts.laws.map fun (l : LawPart) =>
-      if bad.contains l.name then { l with unproved := true } else l
-    IO.FS.writeFile (real / "Model.lean") ({ parts with laws := laws2 } : ModelParts).render
-    let out2 ← compileModel real
-    unless (errorLines out2).isEmpty do
-      IO.FS.removeDirAll tmp
-      throw (IO.userError s!"the Lean model still fails after removing the failing proofs:\n{out2}")
   IO.FS.writeFile (skel / "Model.lean") (parts.render true)
-  let outS ← compileModel skel
+  -- (asked for once, before both need it)
+  discard leanBinary
+  let skelT ← IO.asTask (compileModel skel) .dedicated
+  let compiled : IO (List (String × String)) := do
+    let out ← compileModel real
+    -- attribute errors to laws by position: a theorem's text runs to the next theorem
+    let lines := text.splitOn "\n"
+    let starts := laws.filterMap fun (n, lean) =>
+      (lines.findIdx? (·.startsWith s!"theorem {lean} :")).map fun i => (i + 1, n)
+    let lawAt (n : Nat) : Option String :=
+      (starts.filter (·.1 ≤ n)).getLast?.map (·.2)
+    let mut failed : List (String × String) := []
+    for (n, msg) in errorLines out do
+      match lawAt n with
+      | some l => unless failed.any (·.1 == l) do failed := failed ++ [(l, s!"line {n}: {msg}")]
+      | none =>
+        throw (IO.userError s!"the Lean model does not check outside any proof (line {n}: {msg}); this is a compiler bug")
+    -- laws that failed are replaced by `sorry`, so that the rest can be audited
+    unless failed.isEmpty do
+      let bad := failed.map (·.1)
+      let laws2 := parts.laws.map fun (l : LawPart) =>
+        if bad.contains l.name then { l with unproved := true } else l
+      IO.FS.writeFile (real / "Model.lean") ({ parts with laws := laws2 } : ModelParts).render
+      let out2 ← compileModel real
+      unless (errorLines out2).isEmpty do
+        throw (IO.userError s!"the Lean model still fails after removing the failing proofs:\n{out2}")
+    return failed
+  let r ← compiled.toBaseIO
+  -- (the skeleton's process ends before its directory goes)
+  let outS ← IO.wait skelT
+  let failed ← IO.ofExcept r
+  let outS ← IO.ofExcept outS
   unless (errorLines outS).isEmpty do
-    IO.FS.removeDirAll tmp
     throw (IO.userError s!"the Lean model does not check (compiler bug):\n{outS}")
-  let audit ← IO.Process.output {
-    cmd := ← leanCmd
-    env := ← Toolchain.leanEnv
-    args := #["--run", ← findAudit, real.toString, skel.toString] ++
-      (laws.map fun (_, lean) => s!"{modelName}.{lean}").toArray }
-  IO.FS.removeDirAll tmp
-  let alines := audit.stdout.splitOn "\n"
-  let extras := alines.filterMap fun l =>
-    if l.startsWith "EXTRA " then some (l.drop 6).toString else none
-  if audit.exitCode != 0 then
-    throw (IO.userError s!"proof audit failed: {audit.stderr}")
-  pure (failed, alines, extras)
+  IO.FS.withTempDir fun auditDir => do
+    let script := auditDir / "proof_audit.lean"
+    IO.FS.writeFile script (← auditText)
+    -- the Lean that compiled the model, whatever the directory: the script asks for its
+    -- sysroot, which elan's `lean` on `PATH` would answer by working directory
+    let bin : System.FilePath := ← leanBinary
+    let sysroot := if bin.isAbsolute then bin.parent.bind (·.parent) else none
+    let audit ← IO.Process.output {
+      cmd := bin.toString
+      cwd := some auditDir
+      env := (← Toolchain.leanEnv) ++
+        (sysroot.map fun r => ("LEAN_SYSROOT", some r.toString)).toArray
+      args := #["--run", script.toString, real.toString, skel.toString] ++
+        (laws.map fun (_, lean) => s!"{modelName}.{lean}").toArray }
+    let alines := audit.stdout.splitOn "\n"
+    let extras := alines.filterMap fun l =>
+      if l.startsWith "EXTRA " then some (l.drop 6).toString else none
+    if audit.exitCode != 0 then
+      throw (IO.userError s!"proof audit failed: {audit.stderr}")
+    pure (failed, alines, extras)
 
 /-! ## The scope of a run: the target's own laws
 
@@ -692,6 +713,34 @@ def quickFalse (t : Kernel.Tm .bool) : Bool := Id.run do
 def isAutoLaw (core : Core.Program) (e : Entry) : Bool :=
   e.kind == "law" && e.name.contains '<' && (core.findLaw? e.name).any (·.proof.isNone)
 
+/-- How many laws are decided at once: `CLEVER_PROVE_JOBS`, else half the machine's processors, at
+most 8 (each law may run a solver with a time limit, and holds its circuit in memory;
+`Tactic.withGates` bounds those). -/
+def proveJobs : IO Nat := do
+  if let some n := (← IO.getEnv "CLEVER_PROVE_JOBS").bind (·.toNat?) then return max 1 n
+  let cpus ← try pure (← Std.Internal.UV.System.cpuInfo).size catch _ => pure 4
+  return max 1 (min 8 (cpus / 2))
+
+/-- `act` on every item, at most `jobs` at a time and started in order; an exception is kept with
+its item. -/
+def eachParallel {α β : Type} (jobs : Nat) (xs : Array α) (act : α → IO β) :
+    IO (Array (Except IO.Error β)) := do
+  if xs.size ≤ 1 || jobs ≤ 1 then return ← xs.mapM fun x => (act x).toBaseIO
+  let next ← IO.mkRef 0
+  let out ← IO.mkRef (Array.replicate xs.size (none : Option (Except IO.Error β)))
+  let worker : IO Unit := do
+    repeat
+      let i ← next.modifyGet fun i => (i, i + 1)
+      let some x := xs[i]? | break
+      let r ← (act x).toBaseIO
+      out.modify (·.set! i (some r))
+  let ws ← (List.range (min jobs xs.size)).mapM fun _ => IO.asTask worker .dedicated
+  for w in ws do IO.ofExcept (← IO.wait w)
+  return (← out.get).map (·.getD (.error (IO.userError "internal error: a law was not decided")))
+
+/-- What the word kernel said of a law: a refusal, or the solver's times and the kernel's. -/
+abbrev WordVerdict := Except String (String × Nat)
+
 /-- Laws and `ensures` clauses whose `proof by` text is a Clever proof (SPEC-v3 §9.3): the
 Lean model states them as kernel axioms, and here Clever's kernel checks them, in an order
 where every law a script names (a lemma) comes first. A law named as a lemma that Lean
@@ -702,6 +751,12 @@ Every certificate the kernel accepted is kept in `cache` under a hash of its cla
 (`Tactic.claimHash`); a later run that meets the claim hands it to the kernel, which rechecks it,
 and starts the solver only if the kernel rejects it (SPEC-v3 §9.3 K3: the fast, untrusted side is
 skipped, the kernel's check never is).
+
+Laws are decided on `proveJobs` threads. A law over words sees no law but those its script names, so
+each waits for those only. A law over data may use any law proven before it: the laws that name none
+of the undecided ones are tried together with the lemmas proven so far, and one that fails is
+tried again in its place in the order, with all that was proven before it, before its verdict
+stands. The verdicts do not depend on the number of threads.
 
 `known` holds verdicts that are not decided again, by law or invariant name (`prove` with
 `incremental`, which licenses nothing; empty otherwise): a proven one is a lemma to the rest
@@ -875,7 +930,28 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   -- lemmas nobody wrote, each checked by the kernel: every function that evaluates at every
   -- argument, then the laws of derived instances over enums (`Eq.reflexive<E>`, ..)
   let mut recCtx : Array (String × Kernel.Rec.Law) := #[]
-  if recSigOk then recCtx := (← Tactic.Rec.autoTotals recCx (store [])).toArray
+  -- the laws over words, translated once
+  let klaws : Std.HashMap String (Except String Kernel.FromCore.KLaw) := entries.foldl (fun m e =>
+    if names.contains e.name || used.contains e.name then m.insert e.name (kernelLaw core e) else m) {}
+  let isWordLaw (n : String) : Bool := match klaws[n]? with | some (.ok _) => true | _ => false
+  -- the functions the statements this run asks the data kernel about call, with the lemmas and
+  -- companions their scripts name and the expressions in them: only those get automatic lemmas
+  let lawTerms (L : Kernel.Rec.Law) : List Kernel.Rec.Tm := L.claim :: L.hyps
+  let named (n : String) : List Kernel.Rec.Tm := ((recLaw? n).map (lawTerms ·.law)).getD []
+  let autoLaws := entries.filter fun e => isAutoLaw core e && !known.contains e.name &&
+    (recLaw? e.name).any (·.law.tys.any (· matches .data _))
+  let dataLaws := scripts.filter fun (n, _) => !known.contains n && !isWordLaw n && (recLaw? n).isSome
+  let invsToDo := recInvs.filter fun ig => !known.contains ig.name
+  let roots : List Nat :=
+    if autoLaws.isEmpty && dataLaws.isEmpty && invsToDo.isEmpty then [] else
+    let ts := autoLaws.flatMap (fun e => named e.name) ++
+      dataLaws.flatMap (fun (n, _) => named n ++ (recExprsOf n).map (·.2)) ++
+      (used ++ companions).flatMap named ++
+      invsToDo.flatMap fun ig => ((ig.start.toList ++ [ig.step, ig.exit]).flatMap lawTerms) ++
+        [ig.hiT, ig.inv, ig.cond, ig.meas] ++ ig.retFact.toList
+    (ts.flatMap Tactic.Rec.callees ++ invsToDo.flatMap fun ig => [ig.lf, ig.pass, ig.disp]).eraseDups
+  if recSigOk && !roots.isEmpty then
+    recCtx := (← Tactic.Rec.autoTotals recCx (store []) (some roots)).toArray
   if (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome then
     IO.eprintln s!"kernel: automatic lemmas: {", ".intercalate (recCtx.toList.map (·.1))}"
   if recSigOk then
@@ -907,7 +983,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
         blockedLeanLemmas := blockedLeanLemmas.insert e.name
       else
         let mut added := false
-        if let .ok kl := kernelLaw core e then
+        if let some (.ok kl) := klaws[e.name]? then
           ctx := ctx.push (e.name, kl)
           added := true
         if let some r := recLaw? e.name then
@@ -950,15 +1026,158 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   let budget := ((← IO.getEnv "CLEVER_SIMP_BUDGET").bind (·.toNat?)).getD 1500
   let withBudget : IO Tactic.Rec.Cx := do
     pure { recCx with steps := some (← IO.mkRef 0), stepLimit := budget }
+  let jobs ← proveJobs
+  let showTimes := (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome
+  let blockedOf (ts : List Kernel.Tactic) : List String :=
+    (Kernel.scriptLaws ts).filter (blockedLeanLemmas.contains ·)
+  -- the laws over words, on their own threads: each with the lemmas its script names, once those
+  -- are decided (`order` has them first, so a law waits only for one another worker has begun)
+  let wordLaws : Array (Entry × List Kernel.Tactic × Kernel.FromCore.KLaw) := (order.filterMap fun n => do
+    let ts ← scripts.lookup n
+    if known.contains n || !(blockedOf ts).isEmpty then none
+    let .ok kl ← klaws[n]? | none
+    return (← entries.find? (·.name == n), ts, kl)).toArray
+  let wordAt : Std.HashMap String Nat := wordLaws.zipIdx.foldl (fun m ((e, _, _), i) => m.insert e.name i) {}
+  let wordPromises ← wordLaws.mapM fun _ => IO.Promise.new (α := Except IO.Error WordVerdict)
+  let wordVerdict (i : Nat) : IO WordVerdict := do
+    let some p := wordPromises[i]? | throw (IO.userError "internal error: no such law")
+    IO.ofExcept (← IO.wait p.result!)
+  -- proven before this run, or by Lean
+  let given : List (String × Kernel.FromCore.KLaw) := ctx.toList ++ order.filterMap fun n => do
+    if !(known[n]?).any (isKernelStatus ·.status) then none
+    let .ok kl ← klaws[n]? | none
+    return (n, kl)
+  let decideWord (ts : List Kernel.Tactic) (kl : Kernel.FromCore.KLaw) : IO WordVerdict := do
+    let mut mine : List (String × Kernel.FromCore.KLaw) := []
+    for l in Kernel.scriptLaws ts do
+      if let some g := given.lookup l then mine := mine ++ [(l, g)]
+      else if let some i := wordAt[l]? then
+        if (← wordVerdict i).isOk then
+          if let some (_, _, g) := wordLaws[i]? then mine := mine ++ [(l, g)]
+    let lemmas := mine.zipIdx.map fun ((ln, l), i) =>
+      ({ name := ln, idx := i, claim := l.claim, params := l.params } : Tactic.Lemma)
+    let bvCount ← IO.mkRef 0
+    let times ← IO.mkRef ""
+    let gates ← IO.mkRef 0
+    -- at first a certificate, from the cache or the solver, is taken unchecked: the kernel checks
+    -- it once, in the law's proof below. The solver's go to the cache when that is accepted
+    let optimist ← IO.mkRef true
+    let unchecked ← IO.mkRef false
+    let fresh ← IO.mkRef ([] : List (String × String))
+    let runBV (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String String) := do
+      let i ← bvCount.modifyGet fun i => (i, i + 1)
+      let nodes := claim.sizeUpTo Kernel.FromCore.maxSize
+      let h := Tactic.claimHash claim
+      let cached ← match h with
+        | some h => cache.text? h ".lrat"
+        | none => pure none
+      let trust ← optimist.get
+      if trust then
+        if let some c := cached then
+          unchecked.set true
+          gates.modify (max · ((Tactic.goalGates? claim).getD 0))
+          times.modify (· ++ s!" bv#{i}: {nodes} nodes, certificate from the cache;")
+          return .ok c
+      let (r, ts, tk, cert) ← Tactic.proveBV claim timeout cached (check := !trust)
+        (note := fun n => gates.modify (max · n))
+      noteAnswer r
+      match r, cert with
+      | .ok (), some c =>
+        if trust then unchecked.set true
+        if let some h := h then
+          if cert != cached then fresh.modify ((h, c) :: ·)
+        let how := if cert == cached then "certificate from the cache" else s!"solver {ts} ms"
+        times.modify (· ++ s!" bv#{i}: {nodes} nodes, {how}{if trust then "" else s!", kernel {tk} ms"};")
+        return .ok c
+      | .ok (), none => return .error "no certificate"
+      | .error m, _ => return .error m
+    let cx : Tactic.Cx := {
+      params := kl.params, lemmas
+      elabExpr := (elabKernelExpr src kl.params · elab_)
+      bv := runBV }
+    -- the tactics' error, or the kernel's verdict on their proof and its time
+    let attempt : IO (Except String (Except String Unit × Nat)) := do
+      bvCount.set 0
+      times.set ""
+      fresh.set []
+      match ← (Tactic.run cx ts kl.claim).run with
+      | .error m => return .error m
+      | .ok proof =>
+        Tactic.withGates (← gates.get) do
+          let t0 ← IO.monoMsNow
+          let verdict ← Tactic.checkQuietly (mine.map (·.2.claim)) kl.claim proof
+          return .ok (verdict, (← IO.monoMsNow) - t0)
+    let r ← attempt
+    let r ← match r with
+      | .ok (.ok (), _) => pure r
+      | _ =>
+        -- perhaps a certificate that does not prove its claim: now each is checked by itself,
+        -- and the solver runs for those the kernel refuses
+        if ← unchecked.get then do optimist.set false; attempt else pure r
+    match r with
+    | .error m => return .error m
+    | .ok (.error m, _) => return .error s!"the kernel rejected the proof: {m}"
+    | .ok (.ok (), checkMs) =>
+      for (h, c) in ← fresh.get do cache.putText h ".lrat" c
+      return .ok (← times.get, checkMs)
+  let nextWord ← IO.mkRef 0
+  let wordWorker : IO Unit := do
+    repeat
+      let i ← nextWord.modifyGet fun i => (i, i + 1)
+      let some (_, ts, kl) := wordLaws[i]? | break
+      let r ← (decideWord ts kl).toBaseIO
+      if let some p := wordPromises[i]? then p.resolve r
+  let wordTasks ← (List.range (min jobs wordLaws.size)).mapM fun _ => IO.asTask wordWorker .dedicated
+  -- when a data proof fails: the automatic lemmas of the whole signature too, once
+  let allTotals ← IO.mkRef false
+  let widen (Δ : Array (String × Kernel.Rec.Law)) : IO (Array (String × Kernel.Rec.Law)) := do
+    if ← allTotals.get then return Δ
+    allTotals.set true
+    return (← Tactic.Rec.autoTotals recCx (store []) none Δ.toList).toArray
+  -- a loop invariant with the lemmas `Δ`: does its start hold where the loop is (else it is proven
+  -- where a law reaches the loop)?
+  let tryInv (Δ : Array (String × Kernel.Rec.Law)) (ig : Kernel.Rec.FromCore.InvGen) :
+      IO (Except String Bool) := do
+    let texts := [ig.start?.getD "", ig.step?.getD ""]
+    let mut startHere := false
+    if let some L := ig.start then
+      if let .error m ← checked (ig.name ++ ".start") texts Δ.toList L do
+          (Tactic.Rec.proveStart (← withBudget) Δ.toList ig L).run then
+        return .error s!"start: {m}"
+      startHere := true
+    if let .error m ← checked (ig.name ++ ".step") texts Δ.toList ig.step do
+        (Tactic.Rec.proveStep (← withBudget) Δ.toList ig).run then
+      return .error s!"step: {m}"
+    let ctx1 := Δ.toList ++ [(ig.name ++ ".step", ig.step)]
+    if let .error m ← checked (ig.name ++ ".exit") texts ctx1 ig.exit do
+        (Tactic.Rec.proveExit (← withBudget) ctx1 Δ.size ig []).run then
+      return .error s!"exit: {m}"
+    return .ok startHere
+  let tryData (Δ : Array (String × Kernel.Rec.Law)) (n : String) : IO (Except String Unit) := do
+    let some rl := recLaw? n | return .error "internal error: no such law"
+    let some ts := scripts.lookup n | return .error "internal error: no such script"
+    let some e := entries.find? (·.name == n) | return .error "internal error: no such entry"
+    let exprs := recExprsOf n
+    let script := (proofTextOf core e).getD "" :: exprs.map fun (x, t) =>
+      x ++ " = " ++ (Tactic.Rec.encodeTm recFns t).getD "?"
+    checked n script Δ.toList rl.law do
+      (Tactic.Rec.prove (← withBudget) Δ.toList rl ts exprs).run
+  -- the attempts made together so far, by name, with the number of lemmas they had
+  let mut tried : Std.HashMap String (Except String Bool × Nat) := {}
+  let loopsOf : Std.HashMap String (Std.HashSet Nat) := invsToDo.foldl (fun m ig =>
+    m.insert ig.name (Tactic.Rec.reachFns recCx [ig.lf])) {}
+  let mut undecided : Std.HashSet String := order.foldl (·.insert ·) {}
   for n in order ++ [""] do
     -- the invariants whose scripts' laws are done (all of them before the end)
     let ready := invPending.filter fun ig => n == "" || !(invDeps ig).contains n
     invPending := invPending.filter fun ig => !(ready.any (·.name == ig.name))
+    let mut waiting := ready
     for ig in ready do
       let fail (msg : String) : Entry :=
         { name := ig.name, kind := "invariant", function := some ig.fname,
           key := invKey ig, status := "failed", message := msg }
       if let some k := known[ig.name]? then
+        waiting := waiting.drop 1
         if isKernelStatus k.status then
           recCtx := recCtx.push (ig.name ++ ".step", ig.step) |>.push (ig.name, ig.exit)
           let (lNames, lAxs) := leanDepsOf kernelLeanDeps (invDeps ig)
@@ -967,173 +1186,129 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
                                        key := invKey ig }
         continue
       let t0 ← IO.monoMsNow
-      -- the start, when the loop is reached on every path of its function's body
-      let texts := [ig.start?.getD "", ig.step?.getD ""]
-      let startOk ← match ig.start with
-        | none => pure (Except.ok false)
-        | some L =>
-          match ← checked (ig.name ++ ".start") texts recCtx.toList L do
-              (Tactic.Rec.proveStart (← withBudget) recCtx.toList ig L).run with
-          | .error m => pure (.error s!"start: {m}")
-          | .ok () => pure (.ok true)
-      if let .error m := startOk then
-        invOut := invOut.push (fail m)
-        continue
-      let startHere := match startOk with | .ok b => b | .error _ => false
-      match ← checked (ig.name ++ ".step") texts recCtx.toList ig.step do
-          (Tactic.Rec.proveStep (← withBudget) recCtx.toList ig).run with
+      if !tried.contains ig.name then
+        -- with it, those after it whose loops reach no loop still waiting before them
+        let mut batch : Array Kernel.Rec.FromCore.InvGen := #[]
+        let mut before : List Nat := []
+        for jg in waiting do
+          if !known.contains jg.name && !tried.contains jg.name &&
+              !before.any (fun l => (loopsOf[jg.name]?).any (·.contains l)) then
+            batch := batch.push jg
+          before := jg.lf :: before
+        let Δ := recCtx
+        for (jg, r) in batch.zip (← eachParallel jobs batch (tryInv Δ)) do
+          tried := tried.insert jg.name (← IO.ofExcept r, Δ.size)
+      waiting := waiting.drop 1
+      let mut r := .error "internal error: not tried"
+      let mut size := 0
+      if let some (r', k) := tried[ig.name]? then r := r'; size := k
+      if !r.isOk && recCtx.size > size then
+        size := recCtx.size
+        r ← tryInv recCtx ig
+      if !r.isOk then
+        recCtx ← widen recCtx
+        if recCtx.size > size then r ← tryInv recCtx ig
+      match r with
       | .error m =>
-        if (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome then
-          IO.eprintln s!"kernel: {ig.name}: step failed after {(← IO.monoMsNow) - t0} ms"
-        invOut := invOut.push (fail s!"step: {m}")
-      | .ok () =>
-          let stepName := ig.name ++ ".step"
-          let ctx1 := recCtx.toList ++ [(stepName, ig.step)]
-          match ← checked (ig.name ++ ".exit") texts ctx1 ig.exit do
-              (Tactic.Rec.proveExit (← withBudget) ctx1 recCtx.size ig []).run with
-          | .error m => invOut := invOut.push (fail s!"exit: {m}")
-          | .ok () =>
-              recCtx := recCtx.push (stepName, ig.step) |>.push (ig.name, ig.exit)
-              let t1 ← IO.monoMsNow
-              if (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome then
-                IO.eprintln s!"kernel: {ig.name}: invariant proven in {t1 - t0} ms"
-              let lem := invDeps ig
-              let (lNames, lAxs) := leanDepsOf kernelLeanDeps lem
-              unless lNames.isEmpty do
-                kernelLeanDeps := kernelLeanDeps.insert ig.name (lNames, lAxs)
-              let ok : Entry :=
-                { name := ig.name, kind := "invariant", function := some ig.fname,
-                  key := invKey ig,
-                  status := if lNames.isEmpty then kernelStatus else kernelLeanStatus,
-                  axioms := if lNames.isEmpty then [] else lAxs,
-                  message := "invariant (data)" ++ (if startHere then "" else ", start where used") ++
-                    (if lem.isEmpty then "" else s!"; uses {formatLemmas kernelLeanDeps lem}") }
-              invOut := invOut.push ok
+        if showTimes then
+          IO.eprintln s!"kernel: {ig.name}: {((m.splitOn ":").headD "")} failed after {(← IO.monoMsNow) - t0} ms"
+        invOut := invOut.push (fail m)
+      | .ok startHere =>
+        recCtx := recCtx.push (ig.name ++ ".step", ig.step) |>.push (ig.name, ig.exit)
+        if showTimes then
+          IO.eprintln s!"kernel: {ig.name}: invariant proven in {(← IO.monoMsNow) - t0} ms"
+        let lem := invDeps ig
+        let (lNames, lAxs) := leanDepsOf kernelLeanDeps lem
+        unless lNames.isEmpty do
+          kernelLeanDeps := kernelLeanDeps.insert ig.name (lNames, lAxs)
+        let ok : Entry :=
+          { name := ig.name, kind := "invariant", function := some ig.fname,
+            key := invKey ig,
+            status := if lNames.isEmpty then kernelStatus else kernelLeanStatus,
+            axioms := if lNames.isEmpty then [] else lAxs,
+            message := "invariant (data)" ++ (if startHere then "" else ", start where used") ++
+              (if lem.isEmpty then "" else s!"; uses {formatLemmas kernelLeanDeps lem}") }
+        invOut := invOut.push ok
     if n == "" then continue
+    let before := undecided
+    undecided := undecided.erase n
     let some e := entries.find? (·.name == n) | continue
     let some ts := scripts.lookup n | continue
     if let some k := known[n]? then
       if isKernelStatus k.status then
-        if let .ok kl := kernelLaw core e then ctx := ctx.push (n, kl)
         if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
         let (lNames, lAxs) := leanDepsOf kernelLeanDeps (Kernel.scriptLaws ts)
         unless lNames.isEmpty do kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
       out := out.insert n (keep e k)
       continue
-    let blocked := (Kernel.scriptLaws ts).filter (blockedLeanLemmas.contains ·)
+    let blocked := blockedOf ts
     if !blocked.isEmpty then
       let msg := s!"cannot use Lean lemma(s) {", ".intercalate blocked} that depend on Clever kernel axioms"
       out := out.insert n { e with status := "failed", axioms := [], message := msg }
       continue
-    match kernelLaw core e with
-    | .error m =>
+    let fail (msg : String) : Entry := { e with status := "failed", axioms := [], message := msg }
+    -- the entry of a proven law, with the Lean-proven lemmas it rests on; `label` is how
+    let lem := Kernel.scriptLaws ts
+    let (lNames, lAxs) := leanDepsOf kernelLeanDeps lem
+    let proven (label : String) : Entry := { e with
+      status := if lNames.isEmpty then kernelStatus else kernelLeanStatus,
+      axioms := if lNames.isEmpty then [] else lAxs,
+      message := label ++ (if lem.isEmpty then "" else s!"; uses {formatLemmas kernelLeanDeps lem}") }
+    let mut label? : Option String := none
+    if let some i := wordAt[n]? then
+      match ← wordVerdict i with
+      | .error m => out := out.insert n (fail m)
+      | .ok (times, checkMs) =>
+        if showTimes then IO.eprintln s!"kernel: {n}:{times} proof checked in {checkMs} ms"
+        label? := some (match ts with
+          | [.bv _] => "bv"
+          | [.linear] => "linear"
+          | [.ring] => "ring"
+          | [.modp] => "modp"
+          | _ => "script")
+    else
       -- not a law over words alone: the data kernel
-      let fail (msg : String) : Entry := { e with status := "failed", axioms := [], message := msg }
       match recRes.lookup n with
-      | some (.ok rl) =>
+      | some (.ok _) =>
         if !recSigOk then
           out := out.insert n (fail "internal error: the data kernel's signature does not type-check (`clever kernel rec F` shows it)")
         else
           let tt0 ← IO.monoMsNow
-          let exprs := recExprsOf n
-          let script := (proofTextOf core e).getD "" :: exprs.map fun (x, t) =>
-            x ++ " = " ++ (Tactic.Rec.encodeTm recFns t).getD "?"
-          match ← checked n script recCtx.toList rl.law do
-              (Tactic.Rec.prove (← withBudget) recCtx.toList rl ts exprs).run with
-          | .error m2 =>
-            if (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome then
-              IO.eprintln s!"kernel: {n}: failed after {(← IO.monoMsNow) - tt0} ms"
-            out := out.insert n (fail m2)
+          if !tried.contains n then
+            -- with it, the data laws that name no law still undecided
+            let batch := (order.filter fun m => m == n || (before.contains m && !tried.contains m &&
+              !known.contains m && !wordAt.contains m && (recLaw? m).isSome &&
+              ((scripts.lookup m).any fun ts => (blockedOf ts).isEmpty &&
+                !(Kernel.scriptLaws ts).any before.contains))).toArray
+            let Δ := recCtx
+            for (m, r) in batch.zip (← eachParallel jobs batch (tryData Δ)) do
+              tried := tried.insert m ((← IO.ofExcept r).map fun _ => true, Δ.size)
+          let mut r := .error "internal error: not tried"
+          let mut size := 0
+          if let some (r', k) := tried[n]? then r := r'.map fun _ => (); size := k
+          if !r.isOk && recCtx.size > size then
+            size := recCtx.size
+            r ← tryData recCtx n
+          if !r.isOk then
+            recCtx ← widen recCtx
+            if recCtx.size > size then r ← tryData recCtx n
+          match r with
+          | .error m =>
+            if showTimes then IO.eprintln s!"kernel: {n}: failed after {(← IO.monoMsNow) - tt0} ms"
+            out := out.insert n (fail m)
           | .ok () =>
-            recCtx := recCtx.push (n, rl.law)
-            if (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome then
-              IO.eprintln s!"kernel: {n}: data proof checked in {(← IO.monoMsNow) - tt0} ms"
-            let lem := Kernel.scriptLaws ts
-            let (lNames, lAxs) := leanDepsOf kernelLeanDeps lem
-            unless lNames.isEmpty do
-              kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
-            let msg := "script (data)" ++ (if lem.isEmpty then "" else s!"; uses {formatLemmas kernelLeanDeps lem}")
-            out := out.insert n { e with
-              status := if lNames.isEmpty then kernelStatus else kernelLeanStatus,
-              axioms := if lNames.isEmpty then [] else lAxs,
-              message := msg }
-      | some (.error m2) => out := out.insert n (fail m2)
-      | none => out := out.insert n (fail m)
-    | .ok kl =>
-      let lemmas := (ctx.toList.zip (List.range ctx.size)).map fun ((ln, l), i) =>
-        ({ name := ln, idx := i, claim := l.claim, params := l.params } : Tactic.Lemma)
-      let bvCount ← IO.mkRef 0
-      let times ← IO.mkRef ""
-      let optimist ← IO.mkRef true
-      let runBV (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String String) := do
-        let i ← bvCount.modifyGet fun i => (i, i + 1)
-        let h := Tactic.claimHash claim
-        let cached ← match h with
-          | some h => cache.text? h ".lrat"
-          | none => pure none
-        -- a certificate from the cache is checked once, with the rest of the law's proof below
-        if ← optimist.get then
-          if let some c := cached then
-            times.modify (· ++ s!" bv#{i}: {claim.sizeUpTo Kernel.FromCore.maxSize} nodes, certificate from the cache;")
-            return .ok c
-        let (r, ts, tk, cert) ← Tactic.proveBV claim timeout cached
-        noteAnswer r
-        match r, cert with
-        | .ok (), some c =>
-          if let some h := h then
-            if cert != cached then cache.putText h ".lrat" c
-          let how := if cert == cached then "certificate from the cache" else s!"solver {ts} ms"
-          times.modify (· ++ s!" bv#{i}: {claim.sizeUpTo Kernel.FromCore.maxSize} nodes, {how}, kernel {tk} ms;")
-          return .ok c
-        | .ok (), none => return .error "no certificate"
-        | .error m, _ => return .error m
-      let cx : Tactic.Cx := {
-        params := kl.params, lemmas
-        elabExpr := (elabKernelExpr src kl.params · elab_)
-        bv := runBV }
-      -- the tactics' error, or the kernel's verdict on their proof and its time
-      let attempt : IO (Except String (Except String Unit × Nat)) := do
-        bvCount.set 0
-        times.set ""
-        match ← (Tactic.run cx ts kl.claim).run with
-        | .error m => return .error m
-        | .ok proof =>
-          let t0 ← IO.monoMsNow
-          let verdict ← Tactic.checkQuietly (ctx.toList.map (·.2.claim)) kl.claim proof
-          return .ok (verdict, (← IO.monoMsNow) - t0)
-      let r ← attempt
-      let usedCache := ((← times.get).splitOn "from the cache").length > 1
-      let r ← match r with
-        | .ok (.ok (), _) => pure r
-        | _ =>
-          -- perhaps a certificate that does not prove its claim: now each is checked by itself,
-          -- and the solver runs for those the kernel refuses
-          if usedCache then do optimist.set false; attempt else pure r
-      match r with
-      | .error m => out := out.insert n { e with status := "failed", axioms := [], message := m }
-      | .ok (verdict, checkMs) =>
-        match verdict with
-        | .error m => out := out.insert n { e with status := "failed", axioms := [], message := s!"the kernel rejected the proof: {m}" }
-        | .ok () =>
-          ctx := ctx.push (n, kl)
-          if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
-          if (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome then
-            IO.eprintln s!"kernel: {n}:{← times.get} proof checked in {checkMs} ms"
-          let lem := (Kernel.scriptLaws ts)
-          let (lNames, lAxs) := leanDepsOf kernelLeanDeps lem
-          unless lNames.isEmpty do
-            kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
-          let tacticLabel := match ts with
-            | [.bv _] => "bv"
-            | [.linear] => "linear"
-            | [.ring] => "ring"
-            | [.modp] => "modp"
-            | _ => "script"
-          let msg := tacticLabel ++ (if lem.isEmpty then "" else s!"; uses {formatLemmas kernelLeanDeps lem}")
-          out := out.insert n { e with
-            status := if lNames.isEmpty then kernelStatus else kernelLeanStatus,
-            axioms := if lNames.isEmpty then [] else lAxs,
-            message := msg }
+            if showTimes then IO.eprintln s!"kernel: {n}: data proof checked in {(← IO.monoMsNow) - tt0} ms"
+            label? := some "script (data)"
+      | some (.error m) => out := out.insert n (fail m)
+      | none =>
+        out := out.insert n (fail (match klaws[n]? with
+          | some (.error m) => m
+          | _ => "internal error: the law was not translated"))
+    if let some label := label? then
+      if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
+      unless lNames.isEmpty do kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
+      out := out.insert n (proven label)
+  for t in wordTasks do IO.ofExcept (← IO.wait t)
   pure (entries.map (fun e => (out.get? e.name).getD e) ++ invOut.toList, ← unsure.get)
 
 def describe (e : Entry) : String :=

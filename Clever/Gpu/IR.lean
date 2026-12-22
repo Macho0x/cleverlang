@@ -55,6 +55,9 @@ inductive Expr where
   | unary (op : String) (arg : Expr) | binary (op : String) (lhs rhs : Expr)
   | call (fn : Call) (args : List Expr) | field (base : Expr) (name : String) (swizzle : Bool)
   | index (base idx : Expr)
+  /-- `e`, a read of the unsized binding `array`, or the zero of `ty` when that binding has no
+  elements: with a count of 0 no index is in range, so there is nothing to clamp to. -/
+  | guarded (array : String) (ty : Ty) (e : Expr)
   deriving Repr, BEq, Inhabited
 
 inductive Stmt where
@@ -147,12 +150,16 @@ def Module.usesMotion (m : Module) : Bool :=
   m.funcs.any fun f => f.params.any (·.ty == .accel true) || f.intrinsics.contains "rayQueryTraceMotion"
 
 /-- Unsized buffers and texture tables of an entry point, in parameter order. Their element
-counts arrive in the hidden `cs_lengths` buffer, which follows the highest source binding. -/
+counts arrive in the hidden `cs_lengths` buffer (`Module.lengthsBinding`). -/
 def Func.unsized (f : Func) : List Param :=
   f.params.filter fun a => (a.attr matches .binding _) && (a.ty matches .runtimeArray _)
 
-def Func.lengthsBinding (f : Func) : Nat :=
-  (f.params.filterMap fun a => match a.attr with | .binding n => some n | _ => none).foldl max 0 + 1
+/-- The binding of `cs_lengths`: one past every source binding of the module. The stages of a
+pipeline share one descriptor set, so a slot that is free in one entry point may be taken in
+another. -/
+def Module.lengthsBinding (m : Module) : Nat :=
+  ((m.funcs.flatMap (·.params)).filterMap fun a =>
+    match a.attr with | .binding n => some n | _ => none).foldl max 0 + 1
 
 def Func.lengthIndex (f : Func) (n : String) : Nat := f.unsized.findIdx (·.name == n)
 

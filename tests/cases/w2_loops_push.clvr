@@ -1,0 +1,76 @@
+// PERF-CG-06: Strip-mined counted Buf.push loop regression tests.
+import std.*
+
+data Rec(val k: U64, val v: U64, val w: U32)
+
+fun mix(s: U64): U64 {
+  var z = s
+  z = (z ^ (z >> 30)) *% 13787848793156543929u64
+  z = (z ^ (z >> 27)) *% 10723151780598845931u64
+  z ^ (z >> 31)
+}
+
+const golden: U64 = 11400714819323198485u64
+
+export fun testU64Push(n: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i *% golden) }
+  var s = b.len
+  for (i in 0u64 until b.len) { s = s +% b[i] }
+  s
+}
+
+export fun testBytePush(n: U64): U64 {
+  var b = Buf<U8>()
+  for (i in 0u64 until n) { b.push(((i *% golden) >> 56).truncU8()) }
+  var s = b.len
+  for (i in 0u64 until b.len) { s = s +% b[i].toU64() }
+  s
+}
+
+export fun testCapPush(cap: U64, n: U64): U64 {
+  var b = Buf<U64>.withCapacity(cap)
+  for (i in 0u64 until n) { b.push(i *% 17u64 +% 3u64) }
+  var s = b.len
+  for (i in 0u64 until b.len) { s = s +% b[i] }
+  s
+}
+
+export fun testRecPush(n: U64): U64 {
+  var b = Buf<Rec>()
+  for (i in 0u64 until n) { b.push(Rec(mix(i *% golden), i, i.truncU32())) }
+  var s = b.len
+  for (i in 0u64 until b.len) { s = s +% b[i].k ^ b[i].v +% b[i].w.toU64() }
+  s
+}
+
+// Push onto a shared &mut Buf: original must remain untouched
+fun pushMore(b: &mut Buf<U64>, n: U64) {
+  for (i in 0u64 until n) { b.push(i +% 100u64) }
+}
+
+export fun testSharedPush(n: U64): U64 {
+  var orig = Buf<U64>()
+  orig.push(7u64)
+  orig.push(11u64)
+  var copy = orig.share()
+  pushMore(copy, n)
+  var sOrig = orig.len *% 1000000u64
+  for (i in 0u64 until orig.len) { sOrig = sOrig +% orig[i] }
+  var sCopy = copy.len *% 10000u64
+  for (i in 0u64 until copy.len) { sCopy = sCopy +% copy[i] }
+  sOrig +% sCopy
+}
+
+// Loop-carried mutable scalar state inside pushed expression
+export fun testStatefulPush(n: U64): U64 {
+  var b = Buf<U64>()
+  var st = 1u64
+  for (i in 0u64 until n) {
+    st = st *% 6364136223846793005u64 +% i +% 1u64
+    b.push(st)
+  }
+  var s = st
+  for (i in 0u64 until b.len) { s = s ^ b[i] }
+  s
+}

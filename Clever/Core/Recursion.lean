@@ -218,8 +218,12 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
   let ix : Std.HashMap String Func :=
     funcs.foldl (fun h f => if h.contains f.name then h else h.insert f.name f) {}
   let find (n : String) : Option Func := ix.get? n
+  -- the calls a call of `f` runs: its body's, and those of its `requires` clauses, which are
+  -- checked at every call
+  let requiresCalls (f : Func) : List (String × Pos) :=
+    (f.requires.flatMap (callsOf ·.clause)).map fun (c, p) => (norm c, p)
   let bodyCalls (f : Func) : List (String × Pos) :=
-    ((f.body.map callsOf).getD []).map fun (c, p) => (norm c, p)
+    ((f.body.map callsOf).getD []).map (fun (c, p) => (norm c, p)) ++ requiresCalls f
   let succIx : Std.HashMap String (List String) :=
     ix.fold (fun h n f => h.insert n ((bodyCalls f).map (·.1))) {}
   let succ (n : String) : List String := succIx.getD n []
@@ -234,6 +238,12 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
     -- the member declared first, and its first call into the group
     let some first := members.head? | continue
     let callIn (f : Func) := (bodyCalls f).find? fun (c, _) => comp.contains c
+    -- a `requires` clause runs in the callee, after the caller's measure check: no measure or
+    -- structural argument guards a call in it (a group of `partial fun`s may diverge anyway)
+    unless members.all (·.isPartial) do
+      for f in members do
+        if let some (c, p) := (requiresCalls f).find? fun (c, _) => comp.contains c then
+          throw (p.errorAt s!"the `requires` clause of `{f.name}` calls `{c}`, which is in its own recursive group: a `requires` clause runs at every call, so the recursion would not end (SPEC-v3 §3.7)")
     -- structural recursion over a recursive enum (no member has a measure)
     let arity := (members.map (·.params.length)).foldl min (first.params.length)
     let structural := members.all (·.decreases.isEmpty) &&

@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import Clever.Util.Json
 import Std.Data.HashMap
 import Clever.Driver
 import Clever.Core.Effects
@@ -52,39 +52,65 @@ Owner: `script`.
 
 namespace Clever.Lsp
 
-open Lean
+open Clever.Util
 
 /-! ## Framing -/
 
-/-- Read exactly `n` bytes (fewer at end of input). -/
+/-- Read exactly `n` bytes (fewer at end of input), at most 1 MiB at a time: `n` is what a header
+says, and nothing is allocated for bytes that have not come. -/
 partial def readExact (h : IO.FS.Stream) (n : Nat) (acc : ByteArray := .empty) : IO ByteArray := do
   if acc.size ≥ n then return acc
-  let chunk ← h.read (USize.ofNat (n - acc.size))
+  let chunk ← h.read (USize.ofNat (min (n - acc.size) 1048576))
   if chunk.isEmpty then return acc
   readExact h n (acc ++ chunk)
 
 def trimCrLf (s : String) : String :=
   String.ofList (s.toList.reverse.dropWhile (fun c => c == '\n' || c == '\r')).reverse
 
-/-- One message, or `none` at end of input. -/
-partial def readMessage (h : IO.FS.Stream) : IO (Option Json) := do
+/-- What reading one message gives. -/
+inductive Incoming where
+  | message (j : Json)
+  /-- Something that is not a message; the input after it can still be read. -/
+  | malformed (why : String)
+  /-- End of input. -/
+  | eof
+
+/-- A header line as its name, in lower case (names are compared without case, as HTTP's), and
+its value; `none` when it is not one. -/
+def headerField? (l : String) : Option (String × String) :=
+  match l.splitOn ":" with
+  | n :: v :: vs => some (n.trimAscii.toString.toLower, (":".intercalate (v :: vs)).trimAscii.toString)
+  | _ => none
+
+/-- The next message. A header without a usable `Content-Length`, a body that is not UTF-8 or
+not JSON, and a header line that is not UTF-8 are `malformed`: only the end of the input ends
+the session. -/
+partial def readMessage (h : IO.FS.Stream) : IO Incoming := do
   let mut len : Option Nat := none
+  let mut lines := 0
+  let mut bad : Option String := none
   repeat
-    let line ← h.getLine
-    if line.isEmpty then return none
+    let line? ← try some <$> h.getLine catch _ => pure none
+    let some line := line? | bad := some "a header line is not UTF-8"; lines := lines + 1; continue
+    if line.isEmpty then return .eof
     let l := trimCrLf line
-    if l.isEmpty then break
-    let pre := "Content-Length:"
-    if l.startsWith pre then
-      len := (String.ofList ((l.toList.drop pre.length).filter (· != ' '))).toNat?
-  let some n := len | return none
+    if l.isEmpty then
+      -- (blank lines before a header are skipped)
+      if lines == 0 then continue else break
+    lines := lines + 1
+    if let some ("content-length", v) := headerField? l then
+      match v.toNat? with
+      | some n => len := some n
+      | none => bad := some s!"Content-Length is not a number: {v.take 40}"
+  let some n := len | return .malformed (bad.getD "a header without Content-Length")
   let bytes ← readExact h n
+  if bytes.size < n then return .eof
   match String.fromUTF8? bytes with
-  | none => return none
+  | none => return .malformed "the body is not UTF-8"
   | some s =>
     match Json.parse s with
-    | .ok j => return some j
-    | .error _ => return some Json.null
+    | .ok j => return .message j
+    | .error e => return .malformed s!"the body is not JSON: {e}"
 
 def writeMessage (h : IO.FS.Stream) (j : Json) : IO Unit := do
   let b := j.compress.toUTF8
@@ -1159,7 +1185,13 @@ def capabilities : Json :=
     ("serverInfo", Json.mkObj [("name", "clever"), ("version", "0.3")])]
 
 partial def loop (inp out : IO.FS.Stream) (st : State) : IO UInt32 := do
-  let some msg ← readMessage inp | return (if st.shutdown then 0 else 1)
+  let msg ← match ← readMessage inp with
+    | .eof => return (if st.shutdown then 0 else 1)
+    | .malformed why =>
+      -- ParseError (JSON-RPC 2.0): the id of what could not be read is null
+      respondError out Json.null (-32700) s!"parse error: {why}"
+      return ← loop inp out st
+    | .message j => pure j
   let meth := (getStr msg ["method"]).getD ""
   let id := (msg.getObjVal? "id").toOption
   let params := (msg.getObjVal? "params").toOption.getD Json.null

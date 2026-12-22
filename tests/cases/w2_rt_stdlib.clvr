@@ -1,0 +1,156 @@
+// Wave-2 stdlib & prelude regressions:
+// - PERF-RT-16: HashMap single-load probe, getOrInsert, remove, retain, clear, CoW share
+// - PERF-RT-24: SIMD 16-byte strFmtHex and strFmtJson across lengths & escape positions
+// - PERF-CG-15: sumFast and dotFast deterministic 8-accumulator reductions
+import std.collections.*
+import std.hash.*
+import std.math.*
+
+// ---- PERF-RT-16: HashMap ----
+
+@derive(Eq)
+data ColK(val id: U64)
+
+impl Hash for ColK {
+  fun <H: Hasher> hash(&this, h: &mut H) { h.writeWord(0x123456789abcdef0u64, 8u64) }
+}
+
+export fun hmProbeAndOps(): Bool {
+  var m = hashMapOf<ColK, U64>()
+  m.reserve(40u64)
+  for (i in 0u64 until 36u64) { m.set(ColK(i), i * 10u64) }
+  // Remove half to create tombstones across groups
+  for (i in 0u64 until 18u64) {
+    if ((m.remove(ColK(i * 2u64)) ?: 9999u64) != i * 20u64) { return false }
+  }
+  if (m.len() != 18u64) { return false }
+  // Verify existing keys past tombstones are found and updated, and new keys reuse tombstones
+  for (i in 0u64 until 18u64) {
+    val k = ColK(i * 2u64 + 1u64)
+    if ((m.get(k) ?: 9999u64) != (i * 2u64 + 1u64) * 10u64) { return false }
+    if ((m.insert(k, i + 100u64) ?: 9999u64) != (i * 2u64 + 1u64) * 10u64) { return false }
+  }
+  for (i in 0u64 until 18u64) {
+    val k = ColK(100u64 + i)
+    if (m.getOrInsert(k, i + 500u64) != i + 500u64) { return false }
+    if (m.getOrInsert(k, 9999u64) != i + 500u64) { return false }
+  }
+  if (m.len() != 36u64) { return false }
+  val snap = m.share()
+  m.retain { k, v -> k.id >= 100u64 }
+  if (m.len() != 18u64 || snap.len() != 36u64) { return false }
+  m.clear()
+  m.isEmpty() && snap.len() == 36u64 && (snap.get(ColK(1u64)) ?: 0u64) == 100u64
+}
+
+// ---- PERF-RT-24: SIMD Hex & JSON formatting ----
+
+fun hexDigitRef(d: U8): U8 = if (d < 10u8) { d + 48u8 } else { d + 87u8 }
+
+fun hexExpected(b: &Bytes): String {
+  var out = Bytes()
+  for (x in b) {
+    out.push(hexDigitRef(x >> 4))
+    out.push(hexDigitRef(x & 15u8))
+  }
+  String(out)
+}
+
+export fun hexAllLengths(): Bool {
+  val lens: Array<U64, 12> = [0u64, 1u64, 3u64, 4u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 100u64]
+  for (idx in 0u64 until 12u64) {
+    val n = lens[idx]
+    var b = Bytes()
+    for (i in 0u64 until n) { b.push(((i * 37u64 + idx * 13u64) & 255u64).truncU8()) }
+    val want = hexExpected(b)
+    if ("${b}" != want) { return false }
+    if (showStr(b) != "x\"${want}\"") { return false }
+  }
+  true
+}
+
+fun jsonExpected(b: &Bytes): String {
+  var out = Bytes()
+  out.push(34u8)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 34u8 || c == 92u8) { out.push(92u8); out.push(c) }
+    else if (c == 10u8) { out.push(92u8); out.push(110u8) }
+    else if (c == 13u8) { out.push(92u8); out.push(114u8) }
+    else if (c == 9u8) { out.push(92u8); out.push(116u8) }
+    else if (c == 8u8) { out.push(92u8); out.push(98u8) }
+    else if (c == 12u8) { out.push(92u8); out.push(102u8) }
+    else if (c < 32u8) {
+      out.push(92u8); out.push(117u8); out.push(48u8); out.push(48u8)
+      out.push(hexDigitRef(c >> 4u8)); out.push(hexDigitRef(c & 15u8))
+    } else { out.push(c) }
+  }
+  out.push(34u8)
+  String(out)
+}
+
+fun <T: Show> showStr(x: &T): String = "${x}"
+
+export fun jsonAllPatterns(): Bool {
+  // Clean strings across SIMD boundaries + UTF-8 multi-byte (>= 0x80 must NOT be escaped)
+  val clean = "0123456789abcdef0123456789abcdef_éü日本語_0123456789abcdef!"
+  if (showStr(clean) != jsonExpected(clean.utf8)) { return false }
+  // Escape at every single lane offset 0..33
+  for (pos in 0u64 until 34u64) {
+    var raw = Bytes()
+    for (i in 0u64 until 40u64) {
+      if (i == pos) { raw.push(34u8) } else { raw.push(97u8 + (i % 26u64).truncU8()) }
+    }
+    val s = String(raw)
+    if (showStr(s) != jsonExpected(s.utf8)) { return false }
+  }
+  // All control bytes 0x00..0x1f + '"' + '\\' + plain + UTF-8
+  var ctrl = Bytes()
+  for (c in 0u64 until 32u64) { ctrl.push(c.truncU8()) }
+  ctrl.push(34u8)
+  ctrl.push(92u8)
+  ctrl.append(b"plain_0123456789abcdef_tail")
+  val cs = String(ctrl)
+  showStr(cs) == jsonExpected(cs.utf8)
+}
+
+// ---- PERF-CG-15: sumFast & dotFast ----
+
+fun sumRef8(xs: &Slice<F64>): F64 {
+  var acc: Array<F64, 8> = [0.0f64; 8]
+  for (i in 0u64 until xs.len) {
+    val j = i & 7u64
+    acc[j] = acc[j] + xs[i]
+  }
+  ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
+fun dotRef8(a: &Slice<F64>, b: &Slice<F64>): F64
+  requires a.len == b.len
+{
+  var acc: Array<F64, 8> = [0.0f64; 8]
+  for (i in 0u64 until a.len) {
+    val j = i & 7u64
+    acc[j] = acc[j] + a[i] * b[i]
+  }
+  ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
+export fun floatReductionsExact(): Bool {
+  val lens: Array<U64, 10> = [0u64, 1u64, 2u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 65u64]
+  for (idx in 0u64 until 10u64) {
+    val n = lens[idx]
+    var a = Buf<F64>()
+    var b = Buf<F64>()
+    for (i in 0u64 until n) {
+      val x = (i + 1u64).toF64() * 0.125f64 + 1.0f64 / (i + 3u64).toF64()
+      val y = (n - i).toF64() * 0.25f64 - 0.5f64 / (i + 2u64).toF64()
+      a.push(x)
+      b.push(y)
+    }
+    if (sumFast(a.sub(0u64, n)).toBits() != sumRef8(a.sub(0u64, n)).toBits()) { return false }
+    if (dotFast(a.sub(0u64, n), b.sub(0u64, n)).toBits() !=
+        dotRef8(a.sub(0u64, n), b.sub(0u64, n)).toBits()) { return false }
+  }
+  true
+}

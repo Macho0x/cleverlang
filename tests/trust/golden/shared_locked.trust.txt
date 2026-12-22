@@ -3,7 +3,7 @@ target     route                    c (native; C printed for the host's C compil
            limits                   heap 64 MiB (SPEC-v3 §2.5)
 checked    trap sites               38 (overflow 32, out of memory 4, deadlock 1, unreachable 1)
            scheduled order          80 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                59 of 59 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 59 of 59; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
+           optimizer                59 of 59 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 59 of 59; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
            heap runtime             refines the model (Flow helpers and allocator; differential and sanitizer builds)
 assumed    extern contracts         11: clv$scopeBegin, clv$scopeEnd, three$task0$spawn, three$task1$spawn, three$task2$spawn, clv$locked$Book$add, clv$locked$Book$note, clv$locked$Book$keep, clv$locked$Book$lastOne, clv$locked$Book$copyLog, clv$locked$Book$summary
@@ -27,7 +27,7 @@ function Book$copyLog  (tests/cases/shared_locked.clvr:12)
   schedule    reordered      1 regions (11 items), validated
 function Book$summary  (tests/cases/shared_locked.clvr:13)
   checks      remaining      overflow 4
-  schedule    reordered      1 regions (18 items), validated
+  schedule    reordered      1 regions (16 items), validated
 function use  (tests/cases/shared_locked.clvr:16)
   checks      remaining      overflow 6
   schedule    reordered      6 regions (97 items), validated

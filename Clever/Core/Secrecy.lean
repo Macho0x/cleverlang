@@ -1,6 +1,7 @@
 import Clever.Par
 import Clever.Core.Walk
 import Clever.Prim.Hw
+import Clever.Syntax.Tests
 import Std.Data.HashMap
 
 /-!
@@ -620,9 +621,10 @@ whose mask variable was read, and the report. -/
 def runFunc (prog : Program) (f : Func) (hoist : Option (List String)) :
     Except String (Func × List String × FuncReport) := do
   -- an in-source test (`Syntax.Tests`, only in the program `clever test` builds) is checked
-  -- like a law's claim: it may compare secrets, it is never compiled
+  -- like a law's claim: it may compare secrets, it is never compiled. No source can declare
+  -- such a name (`Parser.checkReserved`)
   let ctx : Ctx := { prog, fname := f.name, retTy := f.ret, retL := norm f.ret f.retLabels,
-                     bind := f.bindLabels, hoist, lenient := f.name.startsWith "clvtest__" }
+                     bind := f.bindLabels, hoist, lenient := Syntax.Tests.isTestFn f.name }
   let act : M Func := do
     setPos f.pos
     for q in f.params do bind q.name q.ty q.labels

@@ -1,5 +1,5 @@
 import Clever.Toolchain
-import Lean.Data.Json
+import Clever.Util.Json
 import Clever.Proof.Key
 
 /-!
@@ -100,17 +100,27 @@ def leanVersion? : IO (Except String String) := do
         (if said.isEmpty then " and printed nothing" else s!": {said}"))
   catch e => return .error s!"`{cmd}` could not be started ({e})"
 
-/-- `tools/proof_audit.lean`: `CLEVER_PROOF_AUDIT`, the working directory, or beside the
-compiler's build tree. -/
-def findAudit : IO String := do
-  if let some p ← IO.getEnv "CLEVER_PROOF_AUDIT" then return p
-  let here : System.FilePath := "tools" / "proof_audit.lean"
-  if ← here.pathExists then return here.toString
-  let cand ← Toolchain.libFile ("tools" / "proof_audit.lean") ("tools" / "proof_audit.lean")
-  match cand with
-  | some p => if ← p.pathExists then return p.toString
-  | none => pure ()
-  throw (IO.userError "tools/proof_audit.lean not found (set CLEVER_PROOF_AUDIT)")
+/-- The text of `tools/proof_audit.lean`, embedded in this compiler: the script that decides
+whether Lean's verdict on a law stands. It is never looked for in the working directory, whose
+files may be somebody else's: whoever writes the judge writes the verdict. (`include_str` is not
+a tracked input: edit this comment with the file, rev 1.) -/
+def auditScript : String := include_str "../../tools/proof_audit.lean"
+
+/-- `CLEVER_PROOF_AUDIT`: another audit script, for work on the script itself. -/
+def auditOverride? : IO (Option String) := do
+  return (← IO.getEnv "CLEVER_PROOF_AUDIT").filter (!·.isEmpty)
+
+/-- The audit script of this run: `auditScript`, or the file `CLEVER_PROOF_AUDIT` names. -/
+def auditText : IO String := do
+  match ← auditOverride? with
+  | some p => IO.FS.readFile p
+  | none => return auditScript
+
+/-- Say on standard error that the verdicts of this run rest on another audit script. -/
+def warnAuditOverride : IO Unit := do
+  if let some p ← auditOverride? then
+    IO.eprintln s!"clever prove: warning: CLEVER_PROOF_AUDIT is set: {p} decides which Lean proofs \
+      count, not the audit built into this compiler; a wrong script makes a false law `proven`"
 
 /-! ## The handle -/
 
@@ -122,7 +132,7 @@ structure Cache where
   fingerprint : Task (Option String) := .pure none
   /-- The answer of `lean --version`, once asked for. -/
   lean   : IO.Ref (Option (Task (Except String String)))
-  /-- SHA-256 of `tools/proof_audit.lean` (it decides a Lean law's verdict). -/
+  /-- SHA-256 of the audit script (`auditText`: it decides a Lean law's verdict). -/
   audit  : Task String := .pure ""
   /-- Read nothing (`--verify`); certificates are then not used either. -/
   off    : Bool := false
@@ -132,9 +142,10 @@ def Cache.openDir (dir : Option String) (off : Bool := false) : IO Cache := do
   let shared ← match ← IO.getEnv "CLEVER_PROVE_CACHE" with
     | some p => pure (if p.isEmpty then none else some (FilePath.mk p))
     | none => pure none
+  warnAuditOverride
   let fp ← (IO.asTask compilerFingerprint (prio := .dedicated))
   let audit ← IO.asTask do
-    try return Sha256.hex (← IO.FS.readBinFile (← findAudit)) catch _ => return "none"
+    try return Sha256.hexOfString (← auditText) catch _ => return "none"
   return { dir := (dir.getD "out/proof-cache" : String), shared
            fingerprint := fp.map fun | .ok r => r | .error _ => none
            audit := audit.map fun | .ok r => r | .error _ => "none"
@@ -185,23 +196,23 @@ private def Verdict.sum (v : Verdict) (kind key : String) : String :=
   keyOf (["clever-cache-entry-v1", kind, key, toString v.entries.length] ++
     v.entries.flatMap entryFields ++ v.lines)
 
-private def entryJson (e : Entry) : Lean.Json :=
+private def entryJson (e : Entry) : Clever.Util.Json :=
   .mkObj [("name", .str e.name), ("kind", .str e.kind),
     ("function", match e.function with | some f => .str f | none => .null),
     ("key", .str e.key), ("status", .str e.status),
     ("axioms", .arr (e.axioms.map .str).toArray), ("message", .str e.message)]
 
 private def Verdict.json (v : Verdict) (kind key : String) : String :=
-  Lean.Json.compress (.mkObj [("cache", 1), ("kind", .str kind), ("key", .str key),
+  Clever.Util.Json.compress (.mkObj [("cache", 1), ("kind", .str kind), ("key", .str key),
     ("entries", .arr (v.entries.map entryJson).toArray),
     ("lines", .arr (v.lines.map .str).toArray),
     ("sum", .str (v.sum kind key))]) ++ "\n"
 
 private def Verdict.parse (text kind key : String) : Option Verdict := do
-  let j ← (Lean.Json.parse text).toOption
+  let j ← (Clever.Util.Json.parse text).toOption
   let str (f : String) : Option String := (j.getObjValAs? String f).toOption
   guard (str "kind" == some kind && str "key" == some key)
-  let es ← (j.getObjValAs? (Array Lean.Json) "entries").toOption
+  let es ← (j.getObjValAs? (Array Clever.Util.Json) "entries").toOption
   let es ← es.toList.mapM entryOfJson
   let ls ← (j.getObjValAs? (Array String) "lines").toOption
   let v : Verdict := { entries := es, lines := ls.toList }

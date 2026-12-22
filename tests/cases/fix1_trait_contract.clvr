@@ -1,0 +1,24 @@
+// The contract of a trait method holds of every impl, over the impl's own parameter names.
+data X(val n: U64)
+data Box<T>(val v: T)
+data W(val x: X) : Pos by x
+trait Pos {
+  fun bound(&this): U64
+  fun at(&this, k: U64): U64
+    requires k < bound(this)
+}
+impl Pos for X {
+  fun bound(&this): U64 = this.n
+  fun at(&this, idx: U64): U64
+    requires idx != 7u64
+  = idx + 1u64
+}
+impl<T: Pos> Pos for Box<T> {
+  fun bound(&this): U64 = 3u64
+  fun at(&this, j: U64): U64 = j * 10u64
+}
+fun <T: Pos> use(x: &T, k: U64): U64 = x.at(k)
+export fun plain(n: U64, k: U64): U64 = use(X(n), k)
+export fun direct(n: U64, k: U64): U64 = X(n).at(k)
+export fun boxed(k: U64): U64 = use(Box(X(100u64)), k)
+export fun by(n: U64, k: U64): U64 = use(W(X(n)), k)

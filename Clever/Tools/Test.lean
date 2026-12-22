@@ -109,6 +109,12 @@ structure Harness where
   gen    : GenEnv
   /-- Instruction budget of one call. -/
   fuel   : Nat := 50000000
+  /-- `module` compiled for the interpreter, once: entry `k` for calls whose buffers take at most
+  `bufBytes k` bytes, made when the first such call comes (tasks share it). -/
+  prepared : Array (Thunk (Except String Flow.Interp.Prepared)) := #[]
+
+/-- The buffer sizes modules are compiled for (`Harness.prepared`): 256 bytes to 16 MiB. -/
+def bufBytes (k : Nat) : Nat := 256 * 4 ^ k
 
 def Harness.build (p : Program) (fuel : Nat := 50000000) : Except String Harness := do
   let checkers := p.laws.map lawChecker ++
@@ -116,12 +122,21 @@ def Harness.build (p : Program) (fuel : Nat := 50000000) : Except String Harness
   let core := { p with funcs := p.funcs ++ checkers }
   let module ← Driver.toFlow core .interp
   pure { source := p, core, module, cases := lawCases p,
-         gen := { GenEnv.ofProgram p with maps := true }, fuel }
+         gen := { GenEnv.ofProgram p with maps := true }, fuel
+         prepared := (Array.range 9).map fun k =>
+           Thunk.mk fun _ => Flow.Interp.prepare { fuel } module (bufBytes k) }
 
 /-- Run `fn` in the reference interpreter. -/
 def Harness.call (h : Harness) (fn : String) (args : List Value) :
     Except String Flow.Interp.RunResult :=
-  Flow.Interp.runFunctionWith { fuel := h.fuel } h.core h.module fn args
+  Flow.Interp.runFunctionVia (fun cfg m fn args mem heap cells => do
+    -- the data segments sit above the space for the buffers, not right above the buffers: no
+    -- program can tell
+    let some (k : Nat) := (List.range h.prepared.size).find? (mem.size ≤ bufBytes ·)
+      | Flow.Interp.callFuncWith cfg m fn args mem heap cells
+    let some P := h.prepared[k]? | Flow.Interp.callFuncWith cfg m fn args mem heap cells
+    Flow.Interp.callPrepared (← P.get) cfg.fuel fn args mem heap cells)
+    { fuel := h.fuel } h.core h.module fn args
 
 /-- What one input says about a law. -/
 inductive Verdict where
@@ -350,9 +365,14 @@ def Harness.testLaw (h : Harness) (c : LawCase) (n seed : Nat) : LawResult := Id
                        why := s!"requires too narrow for random testing ({accepted} of {ran} accepted)" }
   return { base with inputs := ran, accepted }
 
+/-- `testLaw` for each of `cases`, in tasks of their own; the results in the order of `cases`. The
+inputs depend on the seed alone, so scheduling cannot show in a result. -/
+def Harness.testLaws (h : Harness) (cases : List LawCase) (n seed : Nat) : List LawResult :=
+  (Par.parMap (h.testLaw · n seed) cases.toArray (minChunk := 1)).toList
+
 /-- Test every law (or only `only`). -/
 def Harness.testAll (h : Harness) (n seed : Nat) (only : Option String := none) : List LawResult :=
-  (h.cases.filter fun c => only.all (· == c.name)).map (h.testLaw · n seed)
+  h.testLaws (h.cases.filter fun c => only.all (· == c.name)) n seed
 
 /-- The report lines of one law (SPEC-v1 §11.1). `cmd` is the command whose rerun line is
 printed: `clever test`, or `clever script --test` for a script (`clever test` does not
@@ -523,11 +543,11 @@ def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bo
   let mut tot : TestTotals := {}
   -- tests
   let tests := tests.filter fun t => law.all (· == t.name)
-  let tres := tests.map (h.runTest src · n seed)
+  let tres := (Par.parMap (h.runTest src · n seed) tests.toArray (minChunk := 1)).toList
   -- laws
   let cases := h.cases.filter fun c => law.all (· == c.name) && !c.name.startsWith Syntax.Tests.fnPrefix
   let skipped := cases.filter (proven.contains ·.name)
-  let results := (cases.filter (!proven.contains ·.name)).map (h.testLaw · n seed)
+  let results := h.testLaws (cases.filter (!proven.contains ·.name)) n seed
   if json then
     let tj := tres.map fun r =>
       "{ " ++ s!"\"test\": {jsonStr r.name}, \"status\": {jsonStr r.status}, \"inputs\": {r.inputs}" ++

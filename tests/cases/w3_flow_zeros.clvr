@@ -1,0 +1,129 @@
+// PERF-CG-12, first step: the length of `val b = Buf<T>.zeros(n)` is a fact, so `b[i]` under
+// `for (i in 0 until n)` has no bounds check. The fact ends when anything may change the
+// length: each `*Stale` function reads past the new end and must still trap.
+import std.*
+
+export fun fill(n: U64): U64 {
+  var b = Buf<U64>.zeros(n)
+  for (i in 0u64 until n) { b[i] = i *% i +% 1u64 }
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% b[i] }
+  s
+}
+
+// one past the end: the length is n, not n + 1
+export fun past(n: U64): U64 {
+  val b = Buf<U64>.zeros(n)
+  var s = 0u64
+  for (i in 0u64 until n +% 1u64) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+export fun lcs(a: &Slice<U8>, b: &Slice<U8>): U64 {
+  val m = b.len
+  var dp = Buf<U64>.zeros(m + 1u64)
+  for (i in 0u64 until a.len) {
+    var diag = 0u64
+    for (j in 0u64 until m) {
+      val up = dp[j + 1u64]
+      val left = dp[j]
+      var v = if (up > left) { up } else { left }
+      if (a[i] == b[j]) { v = diag +% 1u64 }
+      diag = up
+      dp[j + 1u64] = v
+    }
+  }
+  dp[m]
+}
+
+export partial fun sieve(n: U64): U64 {
+  var p = Buf<U8>.zeros(n)
+  var cnt = 0u64
+  for (i in 2u64 until n) {
+    if (p[i] == 0u8) {
+      cnt = cnt +% 1u64
+      var j = i +% i
+      while (j < n) { p[j] = 1u8; j = j +% i }
+    }
+  }
+  cnt
+}
+
+// the length is the value `k` had, not the one it has now
+export fun lenOfVar(n: U64, add: U64): U64 {
+  var k = n
+  val b = Buf<U64>.zeros(k)
+  k = k +% add
+  var s = 0u64
+  for (i in 0u64 until k) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+export fun truncateStale(n: U64, m: U64): U64 {
+  var b = Buf<U64>.zeros(n)
+  b.truncate(m)
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+export fun assignStale(n: U64, m: U64): U64 {
+  var b = Buf<U64>.zeros(n)
+  if (m < n) { b = Buf<U64>.zeros(m) }
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+fun shrink(b: &mut Buf<U64>, m: U64) { b.truncate(m) }
+
+export fun callStale(n: U64, m: U64): U64 {
+  var b = Buf<U64>.zeros(n)
+  shrink(b, m)
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+// the change comes later in the loop's body than the read it affects
+export fun loopStale(n: U64, at: U64): U64 {
+  var b = Buf<U64>.zeros(n)
+  var s = 0u64
+  for (i in 0u64 until n) {
+    s = s +% b[i] +% 1u64
+    if (i == at) { b.truncate(i) }
+  }
+  s
+}
+
+// a push makes it longer: reads up to the new end are fine
+export fun pushAfter(n: U64): U64 {
+  var b = Buf<U64>.zeros(n)
+  b.push(7u64)
+  var s = 0u64
+  for (i in 0u64 until n +% 1u64) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+// an inner variable of the same name and another length
+export fun shadow(n: U64, m: U64): U64 {
+  val b = Buf<U64>.zeros(m)
+  var s = 0u64
+  if (n > 0u64) {
+    val b = Buf<U64>.zeros(n)
+    for (i in 0u64 until n) { s = s +% b[i] +% 1u64 }
+  }
+  for (i in 0u64 until n) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+// allocated again, with another length, in every iteration
+export fun perRow(n: U64): U64 {
+  var s = 0u64
+  for (r in 0u64 until n) {
+    var row = Buf<U64>.zeros(r)
+    for (i in 0u64 until r) { row[i] = i +% r }
+    for (i in 0u64 until r) { s = s +% row[i] }
+  }
+  s
+}

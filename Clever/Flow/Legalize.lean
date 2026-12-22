@@ -65,6 +65,8 @@ structure VEnv where
   f          : Func
   tys        : Std.HashMap LocalId Local
   allowIdx64 : Bool := false
+  /-- The module's functions by name (the first of each name, as `Module.findFunc?`). -/
+  fix        : Std.HashMap String Func := {}
 
 /-- Width of byte counts and heap sizes: `bv 32` on `w32`, else `bv 64`. -/
 def VEnv.countW (e : VEnv) : W := if e.t == some .w32 then .w32 else .w64
@@ -235,7 +237,7 @@ where
       expectTy v (.vec lane n) "vstore"
     | .assume c _ => checkCond c
     | .par callee ctx count =>
-      match e.m.findFunc? callee with
+      match e.fix.get? callee with
       | some g =>
         unless g.paramTys == [.ptr, .bv .w64, .bv .w64] && g.results.isEmpty do
           vfail s!"par: `{callee}` must take (ptr, i64, i64) and return nothing"
@@ -253,7 +255,7 @@ where
     | .call kind ds callee args =>
       let (ps, rs) ← match kind with
         | .direct =>
-          match e.m.findFunc? callee with
+          match e.fix.get? callee with
           | some g => pure (g.paramTys, g.results)
           | none => vfail s!"call of unknown function {callee}"
         | .extern =>
@@ -301,8 +303,13 @@ where
       unless vs.length == e.f.results.length do vfail "ret: value count"
       for (v, r) in vs.zip e.f.results do expectTy v r "ret"
 
-def validateFunc (m : Module) (t : Option Target) (exact : Bool) (f : Func)
-    (allowVec : Bool := false) (allowIdx64 : Bool := false) : Except String Unit := do
+/-- The functions of `m` by name: the first of each name, as `Module.findFunc?` finds. -/
+def funcsByName (m : Module) : Std.HashMap String Func :=
+  m.funcs.foldl (fun s f => s.insertIfNew f.name f) {}
+
+/-- `fix`: `funcsByName m`. -/
+def validateFunc (m : Module) (t : Option Target) (exact : Bool) (fix : Std.HashMap String Func)
+    (f : Func) (allowVec : Bool := false) (allowIdx64 : Bool := false) : Except String Unit := do
   let mut tys : Std.HashMap LocalId Local := {}
   for l in f.locals do
     if tys.contains l.id then throw s!"invalid Flow in `{f.name}`: duplicate local {l.id}"
@@ -312,7 +319,7 @@ def validateFunc (m : Module) (t : Option Target) (exact : Bool) (f : Func)
     tys := tys.insert l.id l
   for p in f.params do
     unless tys.contains p do throw s!"invalid Flow in `{f.name}`: undeclared parameter {p}"
-  let env : VEnv := { m, t, exact, f, tys, allowIdx64 }
+  let env : VEnv := { m, t, exact, f, tys, allowIdx64, fix }
   let ((), writes) ← ((vInsts [] f.body).run env).run {}
   for (id, n) in writes.toList do
     if f.params.contains id then
@@ -327,9 +334,10 @@ wasm/w32 restrictions. Does not check dominance of temps. -/
 def validate (t : Option Target) (m : Module) (allowVec : Bool := false)
     (allowIdx64 : Bool := false) : Except String Unit := do
   let exact := t == none || t == some .c
+  let fix := funcsByName m
   -- every function on its own, in parallel tasks; the first failure in module order is the
   -- error, as one after the other
-  discard <| Par.parMapE (fun f => validateFunc m t exact f allowVec allowIdx64) m.funcs.toArray
+  discard <| Par.parMapE (fun f => validateFunc m t exact fix f allowVec allowIdx64) m.funcs.toArray
   if let some t := t then
     for i in m.imports do
       for ty in i.params ++ i.results do
@@ -1438,87 +1446,186 @@ where
       | .switch _ _ as d => do as.forM (go fn ·.2); go fn d
       | _ => pure ()
 
-/-- Insert `{0, 1}` boundary checks after widened scalar `Bool` calls to `extern` imports. -/
-private partial def rwExtBools (boolImps : Std.HashSet String) (is : List Inst)
-    (n : LocalId) (ex : Array Local) (ss : Array Site) :
-    List Inst × LocalId × Array Local × Array Site :=
-  is.foldl (init := ([], n, ex, ss)) fun (acc, n, ex, ss) inst =>
-    match inst with
-    | .call .extern [r] callee _ =>
-      if boolImps.contains callee then
-        let badId := n
-        let n := n + 1
-        let ex := ex.push { id := badId, name := "bad_ext_bool", ty := .bv .w32 }
-        let siteId := ss.size
-        let ss := ss.push { reason := .boundary, text := s!"result of extern `{callee}`" }
-        let chk : List Inst := [
-          inst,
-          .bin badId .ugt .w32 (.local r) (.imm .w32 1),
-          .ite (.local badId) [.trap .boundary siteId] []
-        ]
-        (acc ++ chk, n, ex, ss)
-      else (acc ++ [inst], n, ex, ss)
-    | .ite c t e =>
-      let (t', n, ex, ss) := rwExtBools boolImps t n ex ss
-      let (e', n, ex, ss) := rwExtBools boolImps e n ex ss
-      (acc ++ [.ite c t' e'], n, ex, ss)
-    | .block lbl b =>
-      let (b', n, ex, ss) := rwExtBools boolImps b n ex ss
-      (acc ++ [.block lbl b'], n, ex, ss)
-    | .loop lbl b =>
-      let (b', n, ex, ss) := rwExtBools boolImps b n ex ss
-      (acc ++ [.loop lbl b'], n, ex, ss)
-    | .switch w sc arms dflt =>
-      let (arms', n, ex, ss) := arms.foldl (init := ([], n, ex, ss)) fun (aa, n, ex, ss) (k, b) =>
-        let (b', n, ex, ss) := rwExtBools boolImps b n ex ss
-        (aa ++ [(k, b')], n, ex, ss)
-      let (dflt', n, ex, ss) := rwExtBools boolImps dflt n ex ss
-      (acc ++ [.switch w sc arms' dflt'], n, ex, ss)
-    | other => (acc ++ [other], n, ex, ss)
+/-- What a value the host hands over needs before the code may rely on its narrow type. -/
+inductive HostFix where
+  /-- A `Bool` (`bv 1` widened to `bv 32`): trap `boundary` unless it is 0 or 1. -/
+  | bool
+  /-- A `bv 8` or `bv 16` widened to `bv 32`: keep the low bits (`and` with this mask). A host
+  may pass `-1` for an `I8`; the widened form is zero-extended. -/
+  | mask (m : Nat)
 
-/-- Validate widened scalar `Bool` parameters (`bv 1` → `bv 32`) of exported functions at
-entry and widened scalar `Bool` results of `extern` imports on return (SPEC-v3 §1.2, §1.5):
-any host value other than `0` or `1` traps `boundary`.
-When `skipSecret` is set (wasm targets), only parameters in `f.secretParams` are skipped so
-constant-time `Secret<Bool>` exports keep zero secret-dependent branches (SPEC-v1 §9) while
-public `Bool` parameters of functions that also take another `Secret` parameter are still
-validated (issue #78). -/
-def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Module := Id.run do
-  let mut byName : Std.HashMap String (List (LocalId × String)) := {}
+/-- The check a host value of type `t` needs on a target that widens narrow integers. -/
+def HostFix.of : VTy → Option HostFix
+  | .bv .w1 => some .bool
+  | .bv .w8 => some (.mask W.w8.mask)
+  | .bv .w16 => some (.mask W.w16.mask)
+  | _ => none
+
+/-- How many values one `bv` or `ptr` of type `t` became on target `tgt` (`flatTy`: pairs of
+limbs, split again on `w32`). Vectors that are left at this point stay one value. -/
+def flatCount (tgt : Target) : VTy → Nat
+  | .bv .w128 => if tgt == .w32 then 4 else 2
+  | .bv .w64 => if tgt == .w32 then 2 else 1
+  | _ => 1
+
+/-- The positions among the legalized results of `i` that need a check, with the check. -/
+def importFixes (tgt : Target) (i : Import) : Array (Nat × HostFix) :=
+  (i.results.foldl (fun (k, out) t =>
+    (k + flatCount tgt t, match HostFix.of t with
+      | some h => out.push (k, h)
+      | none => out)) ((0, #[]) : Nat × Array (Nat × HostFix))).2
+
+/-- The locals and trap sites added so far while host values are checked. -/
+private structure HostSt where
+  next   : LocalId
+  locals : Array Local := #[]
+  sites  : Array Site
+
+/-- A new `bv 32` temp. -/
+private def HostSt.temp (s : HostSt) (name : String) : LocalId × HostSt :=
+  (s.next, { s with next := s.next + 1,
+                    locals := s.locals.push { id := s.next, name, ty := .bv .w32 } })
+
+/-- Trap `boundary` (at a new site described by `text`) unless `x` is 0 or 1. -/
+private def HostSt.checkBool (s : HostSt) (x : LocalId) (name text : String) :
+    List Inst × HostSt :=
+  let (bad, s) := s.temp name
+  let k := s.sites.size
+  ([.bin bad .ugt .w32 (.local x) (.imm .w32 1), .ite (.local bad) [.trap .boundary k] []],
+   { s with sites := s.sites.push { reason := .boundary, text } })
+
+/-- Collect locals directly checked as `Bool` (`ugt x 1` followed by `trap .boundary`, allowing
+`mov` copies between the comparison and the branch) so widening `bv 8` extern results for
+`boolResultBytes` does not mask away high bits before the `> 1` trap, even before post-legalize
+copy propagation removes the `mov` or after `$checked` wrappers are inlined into callers. -/
+private partial def collectBoolChecked (is : List Inst) : Std.HashSet LocalId := Id.run do
+  let mut s : Std.HashSet LocalId := {}
+  let mut ugts : Std.HashMap LocalId LocalId := {}
+  for inst in is do
+    match inst with
+    | .bin bad .ugt .w32 (.local x) (.imm .w32 1) =>
+      ugts := ugts.insert bad x
+    | .mov dst (.local src) =>
+      if let some x := ugts.get? src then
+        ugts := ugts.insert dst x
+      else
+        ugts := ugts.erase dst
+    | .ite (.local bad') [.trap .boundary _] [] =>
+      if let some x := ugts.get? bad' then
+        s := s.insert x
+    | .ite _ t e =>
+      s := (collectBoolChecked t).fold (·.insert ·) ((collectBoolChecked e).fold (·.insert ·) s)
+    | .block _ b | .loop _ b =>
+      s := (collectBoolChecked b).fold (·.insert ·) s
+    | .switch _ _ as d =>
+      for (_, b) in as do s := (collectBoolChecked b).fold (·.insert ·) s
+      s := (collectBoolChecked d).fold (·.insert ·) s
+    | _ => pure ()
+  return s
+
+/-- Check and mask the narrow results of every call of an `extern` import (`fixes`: the
+positions by import): a masked result is written to a new temp first. -/
+private partial def rwExtResults (fixes : Std.HashMap String (Array (Nat × HostFix)))
+    (boolChecked : Std.HashSet LocalId) (is : List Inst) : StateM HostSt (List Inst) := do
+  let mut out : Array Inst := #[]
+  for i in is do
+    match i with
+    | .call .extern ds callee args =>
+      match fixes.get? callee with
+      | none => out := out.push i
+      | some fs =>
+        let mut ds := ds.toArray
+        let mut post : List Inst := []
+        for (k, h) in fs do
+          let some d := ds[k]? | continue
+          match h with
+          | .bool =>
+            let (c, s) := (← get).checkBool d "bad_ext_bool" s!"result of extern `{callee}`"
+            set s
+            post := post ++ c
+          | .mask m =>
+            if m == W.w8.mask && boolChecked.contains d then
+              continue
+            let (raw, s) := (← get).temp "ext_raw"
+            set s
+            ds := ds.set! k raw
+            post := post ++ [.bin d .and .w32 (.local raw) (.imm .w32 m)]
+        out := (out.push (.call .extern ds.toList callee args)) ++ post.toArray
+    | .ite c t e => out := out.push (.ite c (← rwExtResults fixes boolChecked t) (← rwExtResults fixes boolChecked e))
+    | .block l b => out := out.push (.block l (← rwExtResults fixes boolChecked b))
+    | .loop l b => out := out.push (.loop l (← rwExtResults fixes boolChecked b))
+    | .switch c w as d =>
+      let as ← as.mapM fun (ks, b) => do pure (ks, ← rwExtResults fixes boolChecked b)
+      out := out.push (.switch c w as (← rwExtResults fixes boolChecked d))
+    | _ => out := out.push i
+  return out.toList
+
+/-- Make the narrow values the host hands over valid: the parameters of exported functions at
+entry, and the results of `extern` imports after each call, whatever their number (SPEC-v3
+§1.2, §1.5; issue #77). Legalization widens `bv 1/8/16` to `bv 32` and everything after it
+relies on the value being below `2^1/2^8/2^16` (a `U8` index into 256 elements has no bounds
+check), but a wasm or JS host passes any 32 bits.
+
+* a `Bool` other than `0` or `1` traps `boundary`. With `skipSecret` (wasm targets) the
+  parameters in `f.secretParams` are skipped, so that constant-time `Secret<Bool>` exports keep
+  zero secret-dependent branches (SPEC-v1 §9), while public `Bool` parameters of functions
+  that also take another `Secret` parameter are still checked (issue #78);
+* a `bv 8` or `bv 16` keeps its low bits: one `and`, no branch, so secret values get it too.
+
+`orig` is the module before legalization, `leg` after it (`leg.target`). -/
+def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Except String Module := do
+  let tgt := leg.target.getD .wasm
+  let mut byName : Std.HashMap String (List (LocalId × String × HostFix)) := {}
   for f in orig.funcs do
     if f.export_.isSome then
-      let bps := f.params.filterMap fun id =>
-        if skipSecret && f.secretParams.contains id then none
-        else match f.locals.find? (·.id == id) with
-          | some l => if l.ty == .bv .w1 then some (id, l.name) else none
-          | none => none
-      if !bps.isEmpty then byName := byName.insert f.name bps
-  -- Extern imports that return a scalar `Bool` (`bv 1` → `bv 32`, issue #77)
-  let mut boolImps : Std.HashSet String := {}
-  for imp in orig.imports do
-    if imp.results == [.bv .w1] then boolImps := boolImps.insert imp.name
-  if byName.isEmpty && boolImps.isEmpty then return leg
+      let tys : Std.HashMap LocalId Local := f.locals.foldl (fun m l => m.insertIfNew l.id l) {}
+      let ps := f.params.filterMap fun id => do
+        let l ← tys.get? id
+        let h ← HostFix.of l.ty
+        if h matches .bool then guard !(skipSecret && f.secretParams.contains id)
+        pure (id, l.name, h)
+      if !ps.isEmpty then byName := byName.insert f.name ps
+  let mut fixes : Std.HashMap String (Array (Nat × HostFix)) := {}
+  for i in orig.imports do
+    let fs := importFixes tgt i
+    if fs.isEmpty then continue
+    if let some i' := leg.findImport? i.name then
+      unless (i.results.map (flatCount tgt)).sum == i'.results.length do
+        throw s!"Legalize ({tgt}): internal error: the results of import {i.name} do not line up"
+    fixes := fixes.insert i.name fs
+  if byName.isEmpty && fixes.isEmpty then return leg
   let mut sites := leg.sites
   let mut fs : Array Func := #[]
   for f in leg.funcs do
-    let bps := byName[f.name]?.getD []
-    let mut next := f.nextLocalId
-    let mut extra : Array Local := #[]
-    let mut checks : Array Inst := #[]
-    for (pid, pname) in bps do
-      if f.params.contains pid then
-        let badId := next
-        next := next + 1
-        extra := extra.push { id := badId, name := "bad_bool", ty := .bv .w32 }
-        let siteId := sites.size
-        sites := sites.push { reason := .boundary, text := s!"parameter {pname} from the host" }
-        checks := checks.push (.bin badId .ugt .w32 (.local pid) (.imm .w32 1))
-        checks := checks.push (.ite (.local badId) [.trap .boundary siteId] [])
-    let (body', _, extra', sites') :=
-      if boolImps.isEmpty then (f.body, next, extra, sites)
-      else rwExtBools boolImps f.body next extra sites
-    sites := sites'
-    fs := fs.push { f with locals := f.locals ++ extra'.toList, body := checks.toList ++ body' }
+    let mut st : HostSt := { next := f.nextLocalId, sites }
+    let mut entry : Array Inst := #[]
+    -- a masked parameter keeps its name in the body as a temp; the host's value arrives in a
+    -- new parameter
+    let mut raws : Std.HashMap LocalId LocalId := {}
+    for (p, name, h) in byName[f.name]?.getD [] do
+      unless f.params.contains p do continue
+      match h with
+      | .bool =>
+        let (c, st') := st.checkBool p "bad_bool" s!"parameter {name} from the host"
+        st := st'
+        entry := entry ++ c.toArray
+      | .mask m =>
+        let (raw, st') := st.temp name
+        st := st'
+        raws := raws.insert p raw
+        entry := entry.push (.bin p .and .w32 (.local raw) (.imm .w32 m))
+    let boolChecked := collectBoolChecked f.body
+    let (body, st') := if fixes.isEmpty then (f.body, st) else (rwExtResults fixes boolChecked f.body).run st
+    sites := st'.sites
+    let host (x : LocalId) : LocalId := raws.getD x x
+    fs := fs.push { f with
+      params := f.params.map host
+      -- a secret value is secret in the parameter and in the temp
+      secretParams := f.secretParams.flatMap fun x => if raws.contains x then [host x, x] else [x]
+      extents := f.extents.map fun (p, n, k) =>
+        (p, (match n with | .local x => .local (host x) | o => o), k)
+      locals := f.locals ++ st'.locals.toList
+      body := entry.toList ++ body }
   return { leg with funcs := fs.toList, sites }
 
 /-- Legalize for `Target.wasm`, but keep `mulhiU 64` (also inside 128-bit multiplies) as one
@@ -1527,7 +1634,7 @@ helper clang compiles to straight-line `i64` code. The result is valid wasm Flow
 backend expands a kept `mulhiU 64` the same way Legalize does). -/
 def legalizeWasmC (m : Module) : Except String Module := do
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec := true } m
-  let m' := checkExportBools m m' (skipSecret := true)
+  let m' ← checkExportBools m m' (skipSecret := true)
   validate (some .wasm) m' (allowVec := true)
   pure m'
 
@@ -1543,7 +1650,7 @@ def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true)
   let m := Unswitch.unswitchModule m
   let m ← if keepVec then pure m else Scalarize.run m
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
-  let m' := checkExportBools m m' (skipSecret := true)
+  let m' ← checkExportBools m m' (skipSecret := true)
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1556,7 +1663,7 @@ def legalizeWasmDirectSelective (m : Module) (keepFns : Std.HashSet String)
   let m ← if anyKept then Scalarize.runSelective m keepFns.contains else Scalarize.run m
   let keepVec := anyKept || !m.funcs.any (fun f => f.locals.any (·.ty matches .vec ..))
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
-  let m' := checkExportBools m m' (skipSecret := true)
+  let m' ← checkExportBools m m' (skipSecret := true)
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1596,7 +1703,7 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     -- `switch` (`WasmIsel`): each becomes its `ite` chain before the `bv 1` tests widen
     let m0 ← Scalarize.run (Unswitch.unswitchModule m)
     let m' ← legalizeWith { wasmCfg with shortMulhi } m0
-    let m' := checkExportBools m0 m' (skipSecret := true)
+    let m' ← checkExportBools m0 m' (skipSecret := true)
     validate (some .wasm) m'
     pure m'
   | .w32 => do
@@ -1611,7 +1718,7 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     -- `mulhiU 32` stays one instruction: the JS printer computes it exactly with two
     -- float products (`Backend.Js.binExpr`), the interpreter natively
     let m' ← legalizeWith { w32Cfg with shortMulhi, keepMulhi := true, keepFloat := true } m1
-    let m' := checkExportBools m0 m' (skipSecret := false)
+    let m' ← checkExportBools m0 m' (skipSecret := false)
     validate (some .w32) m'
     pure m'
 

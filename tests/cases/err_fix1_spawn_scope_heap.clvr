@@ -1,0 +1,14 @@
+// A heap value of the scope's own block is dropped before the scope waits for its tasks.
+fun sum(b: &Bytes): U64 {
+  var s = 0u64
+  for (x in b) { s = s + x.toU64() }
+  s
+}
+export suspend fun f(n: U64): U64 {
+  var r = [0u64]
+  scope {
+    val b = Bytes.zeros(n)
+    spawn { r[0] = sum(b) }
+  }
+  r[0]
+}

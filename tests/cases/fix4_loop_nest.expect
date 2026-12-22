@@ -1,0 +1,12 @@
+>>> nest 0 0
+0
+>>> nest 0 2
+11229344636547121664
+>>> nest 0 3
+18231719971169760660
+>>> table 0
+99
+>>> table 1
+trap: index out of bounds
+>>> table 100
+trap: index out of bounds

@@ -1,6 +1,31 @@
-// One outstanding UDP request per resolver call. A connected UDP socket
-// restricts replies to the configured resolver. Buffers are per thread.
+// DNS resolver with:
+//   - 64-entry TTL-bounded cache (positive 1..300s, negative <= 5s)
+//   - /etc/resolv.conf and /etc/hosts caches keyed by (mtime, size), re-stat'd at most once/s
+//   - Parallel A + AAAA queries over a single connected UDP socket matched by transaction ID
+//
+// Global storage via sysabi_dns() (128 bytes):
+//   0: lock word
+//   8: state page (65536 bytes, lazily mapped on first non-literal resolve)
+//
+// State page layout (65536 bytes):
+//   0..255:   header (LRU clock, active server/port, resolv.conf cache, hosts cache)
+//   256..20735: 64 DNS cache entries * 320 bytes:
+//               0: expiresNs, 8: ip (v4 / ip6 / sysFail), 16..31: ip6bytes,
+//               32: nameLen, 40: lruSeq, 48..303: lowercased name
+//   24576..65535: 40960 bytes packed /etc/hosts entries:
+//               0: ip, 8..23: ip6bytes, 24: nameLen, 32..: lowercased name (8-byte aligned)
+const dnsCacheEntries: U64 = 64
+const dnsEntryStride: U64 = 320
+const dnsTableOff: U64 = 256
+const dnsHostsOff: U64 = 24576
+const dnsHostsCap: U64 = 40960
+const dnsMiss: U64 = 0xfffffffffffffffe
+const dnsCheckIntervalNs: U64 = 1000000000
+const dnsNegTtlNs: U64 = 5000000000
+
 fun white(c: U64): Bool = c == 32 || c == 9 || c == 13
+fun asciiLower(c: U64): U64 = if (c >= 65 && c <= 90) c +% 32 else c
+
 unsafe fun resolverPath(path: RawPtr, hosts: Bool) {
   if (hosts) {
     putWord(path, 0, 0x736f682f6374652f)
@@ -11,9 +36,44 @@ unsafe fun resolverPath(path: RawPtr, hosts: Bool) {
   putWord(path, 8, 0x666e6f632e766c6f)
   putByte(path, 16, 0)
 }
-unsafe partial fun nameserver(): U64 {
-  val custom = setting(0x445f524556454c43, 0x534e, 10)
-  if (sysabi_present(custom)) { return literalIp(custom, sysabi_length(custom)) }
+
+unsafe fun dnsState(): RawPtr {
+  val p = wordAt(sysabi_dns(), 8)
+  if (p != 0) { return ptr(p) }
+  val page = mapPages(65536)
+  putWord(sysabi_dns(), 8, addr(page))
+  page
+}
+
+unsafe fun clearDnsEntries(st: RawPtr) {
+  for (i in 0u64 until dnsCacheEntries) {
+    putWord(st, dnsTableOff +% i *% dnsEntryStride, 0)
+  }
+}
+
+unsafe partial fun flushDns() {
+  sysio_lock(sysabi_dns())
+  val p = wordAt(sysabi_dns(), 8)
+  if (p != 0) {
+    val st = ptr(p)
+    clearDnsEntries(st)
+    putWord(st, 40, 0)
+    putWord(st, 96, 0)
+  }
+  sysio_unlock(sysabi_dns())
+}
+
+unsafe fun lowerCopy(dst: RawPtr, src: RawPtr, n: U64) {
+  for (i in 0u64 until n) { putByte(dst, i, asciiLower(byteAt(src, i))) }
+}
+
+unsafe fun statConfig(hosts: Bool): Bool {
+  val path = tls(1536)
+  resolverPath(path, hosts)
+  statAt(cwd, path, 0) == 0
+}
+
+unsafe partial fun parseResolvConf(): U64 {
   val path = tls(1536)
   resolverPath(path, false)
   val fd = openAt(cwd, path, 0x80000)
@@ -38,6 +98,287 @@ unsafe partial fun nameserver(): U64 {
     i = i +% 1
   }
   sysFail
+}
+
+unsafe partial fun nameserver(): U64 {
+  val custom = setting(0x445f524556454c43, 0x534e, 10)
+  if (sysabi_present(custom)) { return literalIp(custom, sysabi_length(custom)) }
+  val now = sysabi_clock(false)
+  sysio_lock(sysabi_dns())
+  val st = dnsState()
+  if (wordAt(st, 40) != 0 && now -% wordAt(st, 48) < dnsCheckIntervalNs) {
+    val ip = wordAt(st, 72)
+    if (ip == ip6) { sysio_memcpy(tls(1568), offset(st, 80), 16) }
+    sysio_unlock(sysabi_dns())
+    return ip
+  }
+  if (statConfig(false)) {
+    val mt = statTime()
+    val sz = wordAt(tls(1024), statx_bytes)
+    if (wordAt(st, 40) != 0 && wordAt(st, 56) == mt && wordAt(st, 64) == sz) {
+      putWord(st, 48, now)
+      val ip = wordAt(st, 72)
+      if (ip == ip6) { sysio_memcpy(tls(1568), offset(st, 80), 16) }
+      sysio_unlock(sysabi_dns())
+      return ip
+    }
+    val ip = parseResolvConf()
+    putWord(st, 40, 1)
+    putWord(st, 48, now)
+    putWord(st, 56, mt)
+    putWord(st, 64, sz)
+    putWord(st, 72, ip)
+    if (ip == ip6) { sysio_memcpy(offset(st, 80), tls(1568), 16) }
+    sysio_unlock(sysabi_dns())
+    return ip
+  }
+  putWord(st, 40, 0)
+  sysio_unlock(sysabi_dns())
+  sysFail
+}
+
+// Parse /etc/hosts into the packed in-memory cache; returns false if it overflows
+// dnsHostsCap (callers then fall back to streaming hostsFileStream).
+unsafe partial fun loadHostsCache(st: RawPtr): Bool {
+  val path = tls(1536)
+  resolverPath(path, true)
+  val fd = openAt(cwd, path, 0x80000)
+  if (failed(fd)) { putWord(st, 128, 0); return true }
+  val buf = tls(131072)
+  var used = 0u64
+  var skip = false
+  var outUsed = 0u64
+  var overflow = false
+  while (!overflow) {
+    var r = interrupted
+    while (r == interrupted) { r = k3(nr(63, 0), fd, addr(buf) +% used, 65535u64 -% used) }
+    if (failed(r)) { break }
+    val end = used +% r
+    var start = 0u64
+    for (i in 0u64 until end +% 1) {
+      if ((i == end && r == 0) || (i < end && byteAt(buf, i) == 10)) {
+        var at = start
+        if (!skip) {
+          while (at < i && white(byteAt(buf, at))) { at = at +% 1 }
+          val ipStart = at
+          while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
+          val ipLen = at -% ipStart
+          val ip = if (ipLen > 0) literalIp(offset(buf, ipStart), ipLen) else sysFail
+          if (ip != sysFail) {
+            while (at < i) {
+              while (at < i && byteAt(buf, at) <= 32) { at = at +% 1 }
+              if (at == i || byteAt(buf, at) == 35) { break }
+              val name = at
+              while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
+              val nl = at -% name
+              if (nl > 0 && nl <= 254) {
+                val stride = 32u64 +% ((nl +% 7) & ~7u64)
+                if (outUsed +% stride > dnsHostsCap) { overflow = true; break }
+                val ent = offset(st, dnsHostsOff +% outUsed)
+                putWord(ent, 0, ip)
+                if (ip == ip6) { sysio_memcpy(offset(ent, 8), tls(1568), 16) }
+                putWord(ent, 24, nl)
+                lowerCopy(offset(ent, 32), offset(buf, name), nl)
+                outUsed = outUsed +% stride
+              }
+            }
+          }
+        }
+        if (overflow) { break }
+        skip = false
+        start = i +% 1
+      }
+    }
+    if (r == 0 || overflow) { break }
+    used = end -% start
+    if (used == 65535) { skip = true; used = 0 }
+    sysio_memmove(buf, offset(buf, start), used)
+  }
+  closeFd(fd)
+  if (overflow) { return false }
+  putWord(st, 128, outUsed)
+  true
+}
+
+// Host aliases are case insensitive. Streaming fallback when /etc/hosts exceeds
+// the in-memory parsed cache.
+unsafe partial fun hostsFileStream(host: RawPtr, n: U64): U64 {
+  val path = tls(1536)
+  resolverPath(path, true)
+  val fd = openAt(cwd, path, 0x80000)
+  if (failed(fd)) { return sysFail }
+  val buf = tls(131072)
+  var used = 0u64
+  var skip = false
+  var found = sysFail
+  while (true) {
+    var r = interrupted
+    while (r == interrupted) { r = k3(nr(63, 0), fd, addr(buf) +% used, 65535u64 -% used) }
+    if (failed(r)) { break }
+    val end = used +% r
+    var start = 0u64
+    for (i in 0u64 until end +% 1) {
+      if ((i == end && r == 0) || (i < end && byteAt(buf, i) == 10)) {
+        var at = start
+        if (!skip) {
+          while (at < i && white(byteAt(buf, at))) { at = at +% 1 }
+          val ipStart = at
+          while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
+          val len = at -% ipStart
+          while (at < i) {
+            while (at < i && byteAt(buf, at) <= 32) { at = at +% 1 }
+            if (at == i || byteAt(buf, at) == 35) { break }
+            val name = at
+            while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
+            if (at -% name == n) {
+              var matchName = true
+              for (j in 0u64 until n) {
+                if (asciiLower(byteAt(buf, name +% j)) != asciiLower(byteAt(host, j))) { matchName = false; break }
+              }
+              if (matchName) {
+                found = literalIp(offset(buf, ipStart), len)
+                if (found != sysFail) { break }
+              }
+            }
+          }
+        }
+        if (found != sysFail) { break }
+        skip = false
+        start = i +% 1
+      }
+    }
+    if (r == 0 || found != sysFail) { break }
+    used = end -% start
+    if (used == 65535) { skip = true; used = 0 }
+    sysio_memmove(buf, offset(buf, start), used)
+  }
+  closeFd(fd)
+  found
+}
+
+unsafe partial fun hostsFile(host: RawPtr, n: U64): U64 {
+  val lower = tls(22536)
+  lowerCopy(lower, host, n)
+  val now = sysabi_clock(false)
+  sysio_lock(sysabi_dns())
+  val st = dnsState()
+  var mode = wordAt(st, 96)
+  if (mode == 0 || now -% wordAt(st, 104) >= dnsCheckIntervalNs) {
+    if (statConfig(true)) {
+      val mt = statTime()
+      val sz = wordAt(tls(1024), statx_bytes)
+      if (mode != 0 && wordAt(st, 112) == mt && wordAt(st, 120) == sz) {
+        putWord(st, 104, now)
+      } else {
+        val ok = loadHostsCache(st)
+        mode = if (ok) 1u64 else 2u64
+        putWord(st, 96, mode)
+        putWord(st, 104, now)
+        putWord(st, 112, mt)
+        putWord(st, 120, sz)
+      }
+    } else {
+      mode = 1
+      putWord(st, 96, 1)
+      putWord(st, 104, now)
+      putWord(st, 112, 0)
+      putWord(st, 120, 0)
+      putWord(st, 128, 0)
+    }
+  }
+  if (mode == 2) {
+    sysio_unlock(sysabi_dns())
+    return hostsFileStream(host, n)
+  }
+  val total = wordAt(st, 128)
+  var at = 0u64
+  while (at < total) {
+    val ent = offset(st, dnsHostsOff +% at)
+    val nl = wordAt(ent, 24)
+    if (nl == n && sysio_memcmp(offset(ent, 32), lower, n) == 0i32) {
+      val ip = wordAt(ent, 0)
+      if (ip == ip6) { sysio_memcpy(tls(1568), offset(ent, 8), 16) }
+      sysio_unlock(sysabi_dns())
+      return ip
+    }
+    at = at +% 32u64 +% ((nl +% 7) & ~7u64)
+  }
+  sysio_unlock(sysabi_dns())
+  sysFail
+}
+
+unsafe fun serverMatches(st: RawPtr, server: U64, server6: RawPtr, port: U64): Bool {
+  if (wordAt(st, 8) != server || wordAt(st, 32) != port) { return false }
+  if (server == ip6 && sysio_memcmp(offset(st, 16), server6, 16) != 0i32) { return false }
+  true
+}
+
+unsafe fun syncCacheServer(st: RawPtr, server: U64, server6: RawPtr, port: U64) {
+  if (!serverMatches(st, server, server6, port)) {
+    clearDnsEntries(st)
+    putWord(st, 8, server)
+    if (server == ip6) { sysio_memcpy(offset(st, 16), server6, 16) }
+    putWord(st, 32, port)
+  }
+}
+
+// Returns IPv4 / ip6 on positive hit, sysFail on negative hit, dnsMiss on miss.
+unsafe partial fun dnsCacheLookup(lower: RawPtr, n: U64, server: U64, server6: RawPtr, port: U64): U64 {
+  val now = sysabi_clock(false)
+  sysio_lock(sysabi_dns())
+  val st = dnsState()
+  if (!serverMatches(st, server, server6, port)) {
+    sysio_unlock(sysabi_dns())
+    return dnsMiss
+  }
+  for (i in 0u64 until dnsCacheEntries) {
+    val ent = offset(st, dnsTableOff +% i *% dnsEntryStride)
+    val exp = wordAt(ent, 0)
+    if (exp > now && wordAt(ent, 32) == n && sysio_memcmp(offset(ent, 48), lower, n) == 0i32) {
+      val seq = wordAt(st, 0) +% 1
+      putWord(st, 0, seq)
+      putWord(ent, 40, seq)
+      val ip = wordAt(ent, 8)
+      if (ip == ip6) { sysio_memcpy(tls(1568), offset(ent, 16), 16) }
+      sysio_unlock(sysabi_dns())
+      return ip
+    }
+  }
+  sysio_unlock(sysabi_dns())
+  dnsMiss
+}
+
+unsafe partial fun dnsCachePut(lower: RawPtr, n: U64, server: U64, server6: RawPtr, port: U64, ip: U64, ttlNs: U64) {
+  val now = sysabi_clock(false)
+  val exp = now +% ttlNs
+  sysio_lock(sysabi_dns())
+  val st = dnsState()
+  syncCacheServer(st, server, server6, port)
+  var target = dnsCacheEntries
+  var lruIdx = 0u64
+  var lruSeq = sysFail
+  for (i in 0u64 until dnsCacheEntries) {
+    val ent = offset(st, dnsTableOff +% i *% dnsEntryStride)
+    val curExp = wordAt(ent, 0)
+    if (curExp > now && wordAt(ent, 32) == n && sysio_memcmp(offset(ent, 48), lower, n) == 0i32) {
+      target = i
+      break
+    }
+    if (curExp <= now && target == dnsCacheEntries) { target = i }
+    val u = wordAt(ent, 40)
+    if (u < lruSeq) { lruSeq = u; lruIdx = i }
+  }
+  if (target == dnsCacheEntries) { target = lruIdx }
+  val seq = wordAt(st, 0) +% 1
+  putWord(st, 0, seq)
+  val ent = offset(st, dnsTableOff +% target *% dnsEntryStride)
+  putWord(ent, 0, exp)
+  putWord(ent, 8, ip)
+  if (ip == ip6) { sysio_memcpy(offset(ent, 16), tls(1568), 16) }
+  putWord(ent, 32, n)
+  putWord(ent, 40, seq)
+  sysio_memcpy(offset(ent, 48), lower, n)
+  sysio_unlock(sysabi_dns())
 }
 
 unsafe fun dnsQuery(q: RawPtr, host: RawPtr, n: U64): U64 {
@@ -92,6 +433,7 @@ unsafe fun dnsName(pkt: RawPtr, n: U64, start: U64, dst: RawPtr): U64 {
   sysFail
 }
 
+// Parse answer and record the clamped TTL (1..300s) in tls(22528).
 unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
   if (n < qn || n > 65535 || get16(pkt, 0) != get16(q, 0) ||
       readBE(pkt, 2) & 0xfa0f != 0x8000 || readBE(pkt, 4) != 1 ||
@@ -100,84 +442,38 @@ unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
   val owner = tls(22272)
   sysio_memcpy(wanted, offset(q, 12), qn -% 16)
   var at = qn
+  var minTtl = 300u64
   for (i in 0u64 until readBE(pkt, 6)) {
     at = dnsName(pkt, n, at, owner)
     if (at > n || n -% at < 10) { return sysFail }
     val typ = readBE(pkt, at)
     val cls = readBE(pkt, at +% 2)
+    val ttl = (readBE(pkt, at +% 4) << 16) | readBE(pkt, at +% 6)
     val len = readBE(pkt, at +% 8)
     at = at +% 10
     if (n -% at < len) { return sysFail }
     if (cls == 1 && sysio_memcmp(wanted, owner, sysabi_length(wanted) +% 1) == 0i32) {
       val question = readBE(q, qn -% 4)
-      if (typ == question && typ == 1 && len == 4) { return get32(pkt, at) }
+      if (typ == question && typ == 1 && len == 4) {
+        val clamped = if (ttl < 1) 1u64 else if (ttl < minTtl) ttl else minTtl
+        putWord(tls(22528), 0, clamped)
+        return get32(pkt, at)
+      }
       if (typ == question && typ == 28 && len == 16) {
+        val clamped = if (ttl < 1) 1u64 else if (ttl < minTtl) ttl else minTtl
+        putWord(tls(22528), 0, clamped)
         sysio_memcpy(tls(1568), offset(pkt, at), 16)
         return ip6
       }
-      if (typ == 5 && dnsName(pkt, n, at, wanted) != at +% len) { return sysFail }
+      if (typ == 5) {
+        if (ttl < minTtl) { minTtl = ttl }
+        if (dnsName(pkt, n, at, wanted) != at +% len) { return sysFail }
+      }
     }
     at = at +% len
   }
   sysFail
 }
-
-// Host aliases are case insensitive. Keep the incomplete final line
-// across reads and skip overlong lines without treating suffixes as names.
-unsafe partial fun hostsFile(host: RawPtr, n: U64): U64 {
-  val path = tls(1536)
-  resolverPath(path, true)
-  val fd = openAt(cwd, path, 0x80000)
-  if (failed(fd)) { return sysFail }
-  val buf = tls(131072)
-  var used = 0u64
-  var skip = false
-  var found = sysFail
-  while (true) {
-    var r = interrupted
-    while (r == interrupted) { r = k3(nr(63, 0), fd, addr(buf) +% used, 65535u64 -% used) }
-    if (failed(r)) { break }
-    val end = used +% r
-    var start = 0u64
-    for (i in 0u64 until end +% 1) {
-      if ((i == end && r == 0) || (i < end && byteAt(buf, i) == 10)) {
-        var at = start
-        if (!skip) {
-          while (at < i && white(byteAt(buf, at))) { at = at +% 1 }
-          val ipStart = at
-          while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
-          val len = at -% ipStart
-          while (at < i) {
-            while (at < i && byteAt(buf, at) <= 32) { at = at +% 1 }
-            if (at == i || byteAt(buf, at) == 35) { break }
-            val name = at
-            while (at < i && byteAt(buf, at) > 32 && byteAt(buf, at) != 35) { at = at +% 1 }
-            if (at -% name == n) {
-              var matchName = true
-              for (j in 0u64 until n) {
-                if (asciiLower(byteAt(buf, name +% j)) != asciiLower(byteAt(host, j))) { matchName = false; break }
-              }
-              if (matchName) {
-                found = literalIp(offset(buf, ipStart), len)
-                if (found != sysFail) { break }
-              }
-            }
-          }
-        }
-        if (found != sysFail) { break }
-        skip = false
-        start = i +% 1
-      }
-    }
-    if (r == 0 || found != sysFail) { break }
-    used = end -% start
-    if (used == 65535) { skip = true; used = 0 }
-    sysio_memmove(buf, offset(buf, start), used)
-  }
-  closeFd(fd)
-  found
-}
-fun asciiLower(c: U64): U64 = if (c >= 65 && c <= 90) c +% 32 else c
 
 unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: U64): Bool {
   var done = 0u64
@@ -191,11 +487,13 @@ unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: 
   true
 }
 
-unsafe partial fun dnsTcp(server: U64, port: U64, q: RawPtr, n: U64, reply: RawPtr): U64 {
+unsafe partial fun dnsTcp(server: U64, server6: RawPtr, port: U64, q: RawPtr, n: U64, reply: RawPtr): U64 {
+  if (server == ip6) { sysio_memcpy(tls(1568), server6, 16) }
   val fd = socketFd(false, server)
   if (failed(fd)) { return sysFail }
   val limit = sysabi_clock(false) +% 2000000000
   val frame = tls(16382)
+  if (addr(q) != addr(tls(16384))) { sysio_memcpy(tls(16384), q, n) }
   be16(frame, 0, n)
   var answer = sysFail
   if (nonblock(fd, true)) {
@@ -203,7 +501,7 @@ unsafe partial fun dnsTcp(server: U64, port: U64, q: RawPtr, n: U64, reply: RawP
     if ((r == 0 || (r == 0xffffffffffffff8d && waitFd(fd, 4, 2000) == 1 && connectionOk(fd))) &&
         dnsTransfer(fd, frame, n +% 2, true, limit) && dnsTransfer(fd, reply, 2, false, limit)) {
       val len = readBE(reply, 0)
-      if (len >= n && dnsTransfer(fd, reply, len, false, limit)) { answer = dnsAnswer(q, n, reply, len) }
+      if (len >= n && dnsTransfer(fd, reply, len, false, limit)) { answer = dnsAnswer(tls(16384), n, reply, len) }
     }
   }
   closeFd(fd)
@@ -231,25 +529,81 @@ unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
   if (local != sysFail) { return local }
   val server = nameserver()
   if (server == sysFail) { return sysFail }
+  val server6 = tls(22792)
+  if (server == ip6) { sysio_memcpy(server6, tls(1568), 16) }
   val port = dnsPort()
-  val q = tls(16384)
+  val lower = tls(22536)
+  lowerCopy(lower, host, n)
+  val cached = dnsCacheLookup(lower, n, server, server6, port)
+  if (cached != dnsMiss) { return cached }
+  val q4 = tls(16384)
+  val qn = dnsQuery(q4, host, n)
+  if (qn == 0) { return sysFail }
+  val id4 = get16(q4, 0)
+  val q6 = tls(16896)
+  sysio_memcpy(q6, q4, qn)
+  sysabi_entropy(q6, 2)
+  if (get16(q6, 0) == id4) { putByte(q6, 0, byteAt(q6, 0) ^ 1) }
+  val id6 = get16(q6, 0)
+  be16(q6, qn -% 4, 28)
+  if (server == ip6) { sysio_memcpy(tls(1568), server6, 16) }
+  val fd = socketFd(true, server)
+  if (failed(fd)) { return sysFail }
   val reply = tls(131072)
-  for (attempt in 0u64 until 2u64) {
-    val qn = dnsQuery(q, host, n)
-    if (qn == 0) { return sysFail }
-    if (attempt == 1) { be16(q, qn -% 4, 28) }
-    val fd = socketFd(true, server)
-    if (failed(fd)) { return sysFail }
-    var answer = sysFail
-    if (k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server)) == 0 &&
-        socketData(fd, q, qn, true, 0, 0) == qn && waitFd(fd, 1, 2000) == 1) {
+  var answer = sysFail
+  var done4 = false
+  var done6 = false
+  var trunc4 = false
+  var trunc6 = false
+  var gotReply = false
+  if (k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server)) == 0 &&
+      socketData(fd, q4, qn, true, 0, 0) == qn) {
+    val sent6 = socketData(fd, q6, qn, true, 0, 0) == qn
+    if (!sent6) { done6 = true }
+    val limit = sysabi_clock(false) +% 2000000000
+    while (!done4 || !done6) {
+      val now = sysabi_clock(false)
+      if (now >= limit) { break }
+      val rem = (limit -% now +% 999999) / 1000000
+      if (waitFd(fd, 1, rem) != 1) { break }
       val got = socketData(fd, reply, 4096, false, 0, 0)
-      if (got >= 12 && got <= 4096 && get16(reply, 0) == get16(q, 0) && readBE(reply, 2) & 0xfa00 == 0x8200) {
-        answer = dnsTcp(server, port, q, qn, reply)
-      } else { answer = dnsAnswer(q, qn, reply, got) }
+      if (got < 12 || got > 4096) { break }
+      val rid = get16(reply, 0)
+      val truncated = readBE(reply, 2) & 0xfa00 == 0x8200
+      if (!done4 && rid == id4) {
+        done4 = true
+        gotReply = true
+        if (truncated) { trunc4 = true }
+        else {
+          val a = dnsAnswer(q4, qn, reply, got)
+          if (a != sysFail) { answer = a; break }
+        }
+      } else if (!done6 && rid == id6) {
+        done6 = true
+        gotReply = true
+        if (truncated) { trunc6 = true }
+        else {
+          val a = dnsAnswer(q6, qn, reply, got)
+          if (a != sysFail) { answer = a; break }
+        }
+      }
     }
-    closeFd(fd)
-    if (answer != sysFail) { return answer }
+  }
+  closeFd(fd)
+  if (answer == sysFail && trunc4) {
+    answer = dnsTcp(server, server6, port, q4, qn, reply)
+  }
+  if (answer == sysFail && trunc6) {
+    answer = dnsTcp(server, server6, port, q6, qn, reply)
+  }
+  if (answer != sysFail) {
+    val ttlSec = wordAt(tls(22528), 0)
+    val clamped = if (ttlSec < 1) 1u64 else if (ttlSec > 300) 300u64 else ttlSec
+    dnsCachePut(lower, n, server, server6, port, answer, clamped *% 1000000000)
+    return answer
+  }
+  if (gotReply) {
+    dnsCachePut(lower, n, server, server6, port, sysFail, dnsNegTtlNs)
   }
   sysFail
 }

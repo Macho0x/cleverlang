@@ -1,0 +1,30 @@
+>>> testInc 0 5
+0
+>>> testInc 1 5
+8
+>>> testInc 20 7
+200
+>>> testSharedInc 0 10
+0
+>>> testSharedInc 1 10
+10020
+>>> testSharedInc 15 10
+255405
+>>> testAliasedCopy 0
+0
+>>> testAliasedCopy 1
+1
+>>> testAliasedCopy 12
+132144
+>>> testRecStep 0 0
+500000
+>>> testRecStep 10 0
+500000
+>>> testRecStep 10 10
+1514500
+>>> testRecStep 10 5
+1003500
+>>> testRecStep 10 11
+trap: index out of bounds
+>>> testRecStep 0 1
+trap: index out of bounds

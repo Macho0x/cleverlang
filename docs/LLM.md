@@ -1,8 +1,8 @@
 # CleverLang 0.4 · from source to a working CLI
 
 Start with `clever check app.clvr`. Build with `clever c app.clvr --exe --release -o app`.
-For direct LLVM, use `clever c app.clvr --exe --llvm --cleverlibc --platform darwin-arm64 --release -o app`
-(or `linux-arm64`, `linux-x86_64`). Emit NatIR with `clever c app.clvr --natir`.
+Executables are built by direct LLVM with cleverlibc (`opt` and `llc` 18 or newer); add `--via-c` for the C
+route and `--platform darwin-arm64` (or `linux-arm64`, `linux-x86_64`) for another machine. Emit NatIR with `clever c app.clvr --natir`.
 Simulate with `clever run app.clvr main`, use `clever run --jit app.clvr` with a JIT-enabled compiler,
 and check laws with `clever prove app.clvr`.
 

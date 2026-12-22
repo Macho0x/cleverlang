@@ -1,0 +1,30 @@
+// Two views of one root are checked before the call: no argument may replace the root after.
+fun g(x: &Slice<U64>, y: &mut Slice<U64>, n: U64): U64 {
+  y[7u64] = 5u64
+  x[0u64] + n
+}
+export fun assign(): U64 {
+  var b = Buf<U64>.zeros(4096u64)
+  g(b.sub(0u64, 8u64), b.sub(4088u64, 8u64), { b = Buf<U64>.zeros(16u64)
+    1u64 })
+}
+export fun resize(): U64 {
+  var b = Buf<U64>.zeros(4096u64)
+  g(b.sub(0u64, 8u64), b.sub(4088u64, 8u64), { b.resize(0u64, 0u64)
+    1u64 })
+}
+fun h(x: &mut Slice<U64>, y: &Slice<U64>): U64 {
+  x[7u64] = 5u64
+  y[0u64]
+}
+export fun operand(): U64 {
+  var b = Buf<U64>.zeros(4096u64)
+  h(b.sub(4088u64, 8u64), b.sub({ b = Buf<U64>.zeros(8u64)
+    0u64 }, 8u64))
+}
+export fun viewCopy(): U64 {
+  var b = Buf<U64>.zeros(4096u64)
+  b.sub(4088u64, 8u64).copyFrom(b.sub({ b = Buf<U64>.zeros(8u64)
+    0u64 }, 8u64))
+  b.len
+}

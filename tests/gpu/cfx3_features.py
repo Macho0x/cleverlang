@@ -114,7 +114,7 @@ def check_manifest(abi):
     assert lengths["lengthsOf"] == ["materials", "uvs", "textures", "hits"]
     assert shade["materials"]["arrayStride"] == 32 and shade["hits"]["arrayStride"] == 64
     shadow = bindings(abi, "foliageShadow")
-    assert shadow["cs_lengths"]["binding"] == 4 and shadow["cs_lengths"]["lengthsOf"] == ["materials", "textures"]
+    assert shadow["cs_lengths"]["binding"] == 8 and shadow["cs_lengths"]["lengthsOf"] == ["materials", "textures"]
 
 
 def check_constant(out):

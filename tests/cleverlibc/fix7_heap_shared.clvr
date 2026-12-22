@@ -1,0 +1,28 @@
+// The limit stays exact when many workers hold heap credit: every round, 32
+// tasks leave credit and cached blocks with their workers, then one block
+// takes all that is left. The scheduler's frames count too, so the runner
+// finds the size that just fits with one worker, 16 bytes less per argument,
+// and requires the same size with more.
+@limits(heap = 1 MiB)
+suspend fun churn(k: U64, total: &Atomic<U64>) {
+  for (i in 0u64 until 300u64) {
+    var b = Bytes.zeros((k * 31u64 + i * 53u64) % 9000u64 + 1u64)
+    if (b[b.len - 1u64] != 0u8) { total.fetchAdd(1000000u64) }
+    b[0u64] = 255u8
+    b[b.len - 1u64] = 255u8
+  }
+  total.fetchAdd(1u64)
+}
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val total = Atomic<U64>(0u64)
+  for (r in 0u64 until 20u64) {
+    scope { for (k in 0u64 until 32u64) { spawn { churn(k, total) } } }
+    var big = Bytes.zeros(1048000u64 - args.len() * 16u64)
+    if (big[0u64] != 0u8 || big[900000u64] != 0u8) { return 1u8 }
+    big[900000u64] = 1u8
+  }
+  if (total.load() != 640u64) { return 2u8 }
+  out.println(b"heap shared ok")
+  0u8
+}

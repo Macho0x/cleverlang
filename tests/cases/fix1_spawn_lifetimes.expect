@@ -1,0 +1,10 @@
+>>> before 100
+500
+>>> awaited 100
+600
+>>> innerAwaited 4
+5
+>>> innerScope 7
+35
+>>> frameArray 20
+41

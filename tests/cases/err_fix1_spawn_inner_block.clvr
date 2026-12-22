@@ -1,0 +1,22 @@
+fun sum(b: &Bytes): U64 {
+  var s = 0u64
+  for (x in b) { s = s + x.toU64() }
+  s
+}
+fun mk(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(5u8) }
+  b
+}
+export suspend fun f(n: U64): U64 {
+  var r = 0u64
+  scope {
+    if (n > 0u64) {
+      val b = mk(n)
+      spawn { r = sum(b) }
+    }
+    val c = Bytes.zeros(n)
+    val d = Bytes.zeros(n)
+  }
+  r
+}

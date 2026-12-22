@@ -120,13 +120,12 @@ expect "check warnings (again)" "$T/k2" "hit (source)"
 ok "hit: clever c and clever check, a second run is a source hit, byte-identical, warnings replayed"
 
 # ---- 3. formatting, comments and moved lines: a program hit, with the new positions
-# (prog.clvr imports std, whose lambdas are named by their line in the combined source: its
-# edits keep its lines; shadow.clvr imports nothing, and its edit moves lines)
+# (lambdas use per-function ordinals, so shifting lines in a program over std also hits)
 perl -pe 's/^\/\/ The program/\/\/ This program/; s/x \*% 2u64/x  *%  2u64  \/\/ doubled/; s/\{ a \/ b \}/{a\/b}/' "$P/prog.clvr" > "$P/cosmetic.clvr"
 cmp -s "$P/prog.clvr" "$P/cosmetic.clvr" && bad "cosmetic edit: changed nothing"
 case_c "cosmetic edit" "$P/cosmetic.clvr" "hit (program)"
 { printf '\n\n'; cat "$P/prog.clvr"; } > "$P/shifted.clvr"
-case_c "lines added to a program over std" "$P/shifted.clvr" "miss, stored"
+case_c "lines added to a program over std" "$P/shifted.clvr" "hit (program)"
 { printf '\n\n// moved down\n'; cat "$P/shadow.clvr"; } > "$P/shadow2.clvr"
 case_c "moved lines (warnings)" "$P/shadow2.clvr" "hit (program)"
 cmp -s "$T/r.err" "$T/off.err" && bad "moved lines: the warnings did not move" || true

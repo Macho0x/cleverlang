@@ -1,0 +1,8 @@
+>>> f 0
+1154
+>>> viewCopy 0
+7
+>>> viewCopy 1
+70
+>>> viewCopy 7
+trap: index out of bounds

@@ -1,0 +1,24 @@
+>>> testP2 0
+3
+>>> testP2 1
+9
+>>> testP2 100
+10637087920249155295
+>>> testBranch 0
+8
+>>> testBranch 1
+8
+>>> testBranch 50
+18937647
+>>> testMix 0
+10
+>>> testMix 1
+10
+>>> testMix 50
+3686
+>>> testRec 0
+30
+>>> testRec 1
+32
+>>> testRec 20
+288

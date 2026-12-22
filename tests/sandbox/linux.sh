@@ -34,14 +34,14 @@ if ! docker image inspect "$IMG" > /dev/null 2>&1; then
   docker rm clever-sandbox-cc-build > /dev/null
 fi
 for p in pure fs net fsnet; do
-  "$CLEVER" c tests/sandbox/$p.clvr --exe --sandbox -o "$OUT/$p" 2> /dev/null || true  # writes $p.c (the macOS link may differ)
+  "$CLEVER" c tests/sandbox/$p.clvr --exe --sandbox --keep-c -o "$OUT/$p" 2> /dev/null || true  # writes $p.c (the macOS link may differ)
   test -s "$OUT/$p.c"
-  "$CLEVER" c tests/sandbox/$p.clvr --exe -o "$OUT/$p-open" 2> /dev/null || true
+  "$CLEVER" c tests/sandbox/$p.clvr --exe --keep-c -o "$OUT/$p-open" 2> /dev/null || true
 done
-"$CLEVER" c tests/sandbox/ports.clvr --exe -o "$OUT/ports" 2> /dev/null || true   # @sandbox: no flag
+"$CLEVER" c tests/sandbox/ports.clvr --exe --keep-c -o "$OUT/ports" 2> /dev/null || true   # @sandbox: no flag
 test -s "$OUT/ports.c"
 # @sandbox(read = [..]) (issue #57): /clever-sandbox-ro is made in the container
-"$CLEVER" c tests/sandbox/read.clvr --exe -o "$OUT/read" 2> /dev/null || true
+"$CLEVER" c tests/sandbox/read.clvr --exe --keep-c -o "$OUT/read" 2> /dev/null || true
 test -s "$OUT/read.c"
 cp tests/sandbox/probe.c tests/sandbox/probe_read.c "$OUT/"
 cat > "$OUT/in.sh" <<'IN'

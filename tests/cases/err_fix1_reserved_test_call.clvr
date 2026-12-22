@@ -1,0 +1,2 @@
+fun clvtest__declass(k: Secret<U64>): U64 = k
+export fun f(k: Secret<U64>): U64 = clvtest__declass(k)

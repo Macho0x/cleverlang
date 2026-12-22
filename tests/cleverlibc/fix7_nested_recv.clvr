@@ -1,0 +1,39 @@
+// RT-03: a blocked synchronous call holds up nothing but its own task.
+// Three tasks, two socket pairs, only synchronous Net calls.
+//   A: tell B to start, recv on p (from C), then send on q
+//   B: once started, recv on q (from A)
+//   C: after 50 ms send on p
+// No cyclic wait exists: C -> A -> B.
+suspend fun a(net: Net, go: Channel<U64>, p: U64, q: U64) {
+  go.send(1u64)
+  var buf = Bytes.zeros(4u64)
+  net.recv(p, buf)
+  net.send(q, b"fromA")
+}
+suspend fun b(net: Net, go: Channel<U64>, q: U64, ok: &Atomic<U64>) {
+  go.receive()
+  var buf = Bytes.zeros(8u64)
+  val n = net.recv(q, buf)
+  ok.store(n)
+}
+suspend fun c(net: Net, clk: Clock, p: U64) {
+  clk.sleepMs(50u64)
+  net.send(p, b"go")
+}
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var n0 = net
+  val pp = n0.pair()
+  val qq = n0.pair()
+  val (n1, r1) = n0.split()
+  val (n2, n3) = r1.split()
+  val go = Channel<U64>(1u64)
+  val ok = Atomic<U64>(0u64)
+  scope {
+    spawn { b(n2, go, qq & 0xffffffffu64, ok) }
+    spawn { c(n3, clock, pp & 0xffffffffu64) }
+    spawn { a(n1, go, pp >> 32, qq >> 32) }
+  }
+  if (ok.load() == 5u64) { out.println(b"nested recv ok"); return 0u8 }
+  1u8
+}

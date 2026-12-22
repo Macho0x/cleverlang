@@ -14,8 +14,17 @@ fun decimal(b: &Bytes): U64 {
   x
 }
 
-// per handle: [0] open, [1] bytes echoed, [2] close once sent; the unsent bytes in `pend`
-partial fun drain(net: &mut Net, p: U64, c: U64, pend: &mut Buf<U8>, st: &mut Buf<U64>): Bool {
+// the row of connection `h` in `st` (a handle is a number to look up, not a small index), else
+// `st.len / 3`. A row: [0] the handle (0: closed), [1] bytes echoed, [2] close once sent
+fun row(st: &Buf<U64>, h: U64): U64 {
+  for (i in 0u64 until st.len / 3u64) {
+    if (st[3u64 * i] == h) { return i }
+  }
+  st.len / 3u64
+}
+
+// sends the unsent bytes `pend` of `c`
+partial fun drain(net: &mut Net, p: U64, c: U64, pend: &mut Buf<U8>): Bool {
   if (pend.len == 0u64) { return true }
   val r = net.send(c, pend)
   if (r == fsFail) { return false }
@@ -60,34 +69,37 @@ partial fun main(io: Io) {
           val c = net.accept(l)
           if (c == 0) { break }
           net.watch(p, c, 1)
-          for (j in st.len until 3u64 * c + 3u64) { st.push(0u64) }
-          st[3u64 * c] = 1u64
-          st[3u64 * c + 1u64] = 0u64
-          st[3u64 * c + 2u64] = 0u64
+          val i = row(st, 0u64)
+          for (j in st.len until 3u64 * i + 3u64) { st.push(0u64) }
+          st[3u64 * i] = c
+          st[3u64 * i + 1u64] = 0u64
+          st[3u64 * i + 2u64] = 0u64
         }
-      } else if (3u64 * h < st.len && st[3u64 * h] == 1u64) {
+      }
+      val at = 3u64 * row(st, h)
+      if (at < st.len) {
         var shut = false
         if (fl & 2u64 != 0u64 && pendOf == h) {
-          if (!drain(net, p, h, pend, st)) { shut = true }
+          if (!drain(net, p, h, pend)) { shut = true }
         }
-        if (!shut && fl & 1u64 != 0u64 && (pend.len == 0u64 || pendOf == h) && st[3u64 * h + 2u64] == 0u64) {
+        if (!shut && fl & 1u64 != 0u64 && (pend.len == 0u64 || pendOf == h) && st[at + 2u64] == 0u64) {
           val r = net.recv(h, buf)
           if (r == 0u64 || r == fsFail) { shut = true }
           else if (r != netAgain) {
             pendOf = h
             pend.append(buf.sub(0u64, r))
-            st[3u64 * h + 1u64] = st[3u64 * h + 1u64] + r
-            for (j in 0u64 until r) { if (buf[j] == 10u8) { st[3u64 * h + 2u64] = 1u64 } }
-            if (!drain(net, p, h, pend, st)) { shut = true }
+            st[at + 1u64] = st[at + 1u64] + r
+            for (j in 0u64 until r) { if (buf[j] == 10u8) { st[at + 2u64] = 1u64 } }
+            if (!drain(net, p, h, pend)) { shut = true }
           }
         }
-        if (!shut && st[3u64 * h + 2u64] == 1u64 && pend.len == 0u64) { shut = true }
+        if (!shut && st[at + 2u64] == 1u64 && pend.len == 0u64) { shut = true }
         if (shut) {
           net.close(h)
-          st[3u64 * h] = 0u64
+          st[at] = 0u64
           if (pendOf == h) { pend.clear() }
           out.write(b"echoed ")
-          out.printU64(st[3u64 * h + 1u64])
+          out.printU64(st[at + 1u64])
           closed = closed + 1u64
         }
       }

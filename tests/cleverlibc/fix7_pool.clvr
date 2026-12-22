@@ -1,0 +1,43 @@
+// RT-02: jobs sent to parked workers run in parallel.
+// 8 workers wait on a job channel. After an idle moment the dispatcher sends 8
+// jobs of ~100 ms CPU each. With parallel workers: ~100 ms. Serial: ~800 ms.
+partial fun work(clk: &mut Clock): U64 {
+  val t0 = clk.now()
+  var x = 1u64
+  while (clk.now() -% t0 < 100000000u64) {
+    for (i in 0u64 until 1000u64) { x = x *% 6364136223846793005u64 +% i }
+  }
+  x
+}
+suspend fun worker(clk: Clock, jobs: Channel<U64>, done: Channel<U64>) {
+  val j = jobs.receive()
+  var c = clk
+  done.send(work(c) | j | 1u64)
+}
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var clk = clock
+  var took = 0u64
+  val jobs = Channel<U64>(8u64)
+  val done = Channel<U64>(8u64)
+  scope {
+    var i = 0u64
+    while (i < 8u64) {
+      val (c1, c2) = clk.split()
+      clk = c2
+      spawn { worker(c1, jobs, done) }
+      i = i + 1u64
+    }
+    clk.sleepMs(100u64)
+    val t0 = clk.now()
+    i = 0u64
+    while (i < 8u64) { jobs.send(i); i = i + 1u64 }
+    i = 0u64
+    while (i < 8u64) { done.receive(); i = i + 1u64 }
+    took = (clk.now() -% t0) / 1000000u64
+  }
+  if (took < 500u64) { out.println(b"pool ok"); return 0u8 }
+  out.write(b"8 jobs of 100 ms on 8 workers took (ms): ")
+  out.printU64(took)
+  1u8
+}

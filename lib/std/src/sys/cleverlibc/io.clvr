@@ -1,4 +1,7 @@
-// Process words: argc, argv, envp, clock flag/value, seed flag/value, root.
+// Process words: argc, argv, envp, clock flag/value, seed flag/value, root 56,
+// stop flag 64, signals trapped 88; on Linux the vDSO clock 72, AT_EXECFN 80;
+// on Darwin the CPU count 96, once `--sandbox` has read it.
+unsafe fun stopFlag(): RawPtr = offset(sysabi_process(), 64)
 unsafe fun sysabi_argc(): U64 = wordAt(sysabi_process(), 0)
 unsafe fun sysabi_arg(i: U64): RawPtr = getPtr(getPtr(sysabi_process(), 8), i *% 8)
 unsafe fun sysabi_length(p: RawPtr): U64 {
@@ -44,6 +47,12 @@ unsafe fun sysabi_value(seed: Bool): U64 = wordAt(sysabi_process(), if (seed) 48
 
 unsafe fun sysabi_clock(wall: Bool): U64 {
   val ts = tls(80)
+  if (targetOs() == "linux") {
+    val fn = wordAt(sysabi_process(), 72)
+    if (fn != 0 && sysabi_jit_call4(fn, if (wall) 0u64 else 1u64, addr(ts), 0, 0) & 0xffffffff == 0) {
+      return wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
+    }
+  }
   if (k3(nr(113, 228), if (wall) 0u64 else 1u64, addr(ts), 0) != 0) { return 0 }
   wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
 }
@@ -61,21 +70,162 @@ unsafe fun sysabi_entropy(dst: RawPtr, n: U64) {
 unsafe fun clever_io_random(log: RawPtr): U64 = sysio_random(log, tls(112))
 
 fun stdioResult(k: U64): U64 =
-  if (k == 0xfffffffffffffffc) sysIntr else if (k > sysMax) 0u64 else k
-unsafe fun sysabi_output(stream: U64, p: RawPtr, n: U64): U64 {
-  if (n == 0) {
-    putByte(tls(120), 0, 10)
-    return stdioResult(k3(nr(64, 1), stream, addr(tls(120)), 1))
-  }
-  stdioResult(k3(nr(64, 1), stream, addr(p), n))
+  if (k == interrupted) sysIntr else if (k > sysMax) 0u64 else k
+unsafe fun sysabi_input(p: RawPtr, n: U64): U64 {
+  sysio_flush()
+  stdioResult(k3(nr(63, 0), 0, addr(p), n))
 }
-unsafe fun sysabi_input(p: RawPtr, n: U64): U64 = stdioResult(k3(nr(63, 0), 0, addr(p), n))
+
+// Standard output. A terminal gets each print at once, text and line break in
+// one write. For anything else the bytes collect here and go out together:
+// when the next print does not fit, and before anything that lets the outside
+// notice that they are missing:
+//   - a read of standard input, a write to standard error, a mode change of
+//     the terminal, and an empty write, which is the explicit flush;
+//   - a network operation, and a scheduler worker or a synchronous wait that
+//     is about to sleep (threads.clvr);
+//   - every end of the process: a return from main, `trap: <reason>`, and the
+//     trap instruction of a failed check (sysio_trap_signal).
+// A signal that kills the process from outside is not among them.
+//
+// Words of sysabi_stdout: lock 0; mode 8 (0 unknown, 1 collect, 2 write at
+// once); pending bytes 16; the bytes themselves from 128. Their number is
+// PIPE_BUF on Linux: a pipe takes such a write whole, and a line is never
+// split over two writes, so the lines of processes sharing a pipe stay whole.
+const outRoom: U64 = 4096
+unsafe fun outWord(i: U64): RawPtr = offset(sysabi_stdout(), i)
+unsafe fun outPending(): Bool = sysabi_load(outWord(16), relaxed) != 0
+unsafe fun outUnlock() { if (sharedHeap) { sysio_unlock(outWord(0)) } }
+
+unsafe fun sysio_flush() {
+  if (outPending()) {
+    if (sharedHeap) { sysio_lock(outWord(0)) }
+    drainOut()
+    outUnlock()
+  }
+}
+// The flush of a call that has nothing to print: a network operation, a wait,
+// an idle worker. While the reader of a full pipe does not read, one thread is
+// in `write` with the lock; the others must go on. Its holder writes every
+// pending byte, or is a print whose own thread flushes later.
+unsafe fun outTry(): Bool = outPending() && (!sharedHeap || tryLock(outWord(0)))
+unsafe fun flushAside() {
+  if (outTry()) {
+    drainOut()
+    outUnlock()
+  }
+}
+// With the lock held. Bytes nobody can take (a closed pipe, a full disk) are
+// dropped, as an unbuffered write would drop them.
+unsafe fun drainOut() {
+  val n = wordAt(outWord(16), 0)
+  if (n != 0) {
+    writeAll(1, outWord(128), n)
+    sysabi_store(outWord(16), 0, relaxed)
+  }
+}
+// How many bytes of p descriptor fd took: n unless it failed. It may be
+// O_NONBLOCK, set by whoever shares it with this process: wait for room then.
+unsafe fun writeAll(fd: U64, p: RawPtr, n: U64): U64 {
+  var done = 0u64
+  for (i in 0u64 until sysMax) {
+    if (done >= n) { break }
+    val k = k3(nr(64, 1), fd, addr(p) +% done, n -% done)
+    if (k == wouldBlock) {
+      if (pollFor(fd, 4, sysFail, sysFail) != 1) { break }
+    } else if (k == 0 || failed(k)) {
+      if (k != interrupted) { break }
+    } else { done = done +% k }
+  }
+  done
+}
+// p[0, n) at dst, and a line break after it when size is n + 1.
+unsafe fun putLine(dst: RawPtr, p: RawPtr, n: U64, size: U64) {
+  sysio_memcpy(dst, p, n)
+  if (size != n) { putByte(dst, n, 10) }
+}
+
+// The first print looks at the descriptor. A closed one is not worth keeping
+// bytes for: they would end up in the next file that gets its number.
+unsafe fun openOut() {
+  val r = k3(nr(29, 16), 1, 0x5401, addr(tls(160)))
+  if (r == 0 || r == 0xfffffffffffffff7) { putWord(outWord(8), 0, 2) }
+  else {
+    putWord(outWord(8), 0, 1)
+    trapAction(sysabi_trap_handler())
+  }
+}
+// A failed check executes `brk` (SIGTRAP) on arm64, `ud2` (SIGILL) on x86-64.
+// The handler flushes, restores the default action and returns to that
+// instruction, which then ends the process with the status it always had.
+unsafe fun trapAction(handler: U64) {
+  if (targetOs() == "darwin") { sysabi_darwin_signal(5u32, handler); return }
+  val act = sysio_memset(tls(1472), 0, 32)
+  putWord(act, 0, handler)
+  // {handler, flags, restorer, mask}
+  if (targetArch() == "x86_64") {
+    putWord(act, 8, 0x4000000)
+    putWord(act, 16, sysabi_jit_restorer())
+  }
+  kernel(nr(134, 13), nr(5, 4), addr(act), 0, 8, 0, 0)
+}
+// Compiled checks are never under the output lock, so the thread that trapped
+// does not hold it.
+unsafe fun sysio_trap_signal(signo: U32, info: RawPtr, uc: RawPtr) {
+  sysio_flush()
+  trapAction(0)
+}
+
+unsafe fun stdoutPut(p: RawPtr, n: U64, size: U64): U64 {
+  if (size == 0) { sysio_flush(); return 0 }
+  if (sharedHeap) { sysio_lock(outWord(0)) }
+  if (wordAt(outWord(8), 0) == 0) { openOut() }
+  if (size > outRoom -% wordAt(outWord(16), 0)) { drainOut() }
+  var done = size
+  if (size > outRoom) {
+    done = writeAll(1, p, n)
+    if (done == n && size != n) {
+      putByte(outWord(128), 0, 10)
+      sysabi_store(outWord(16), 1, relaxed)
+      done = size
+    }
+  } else {
+    val at = wordAt(outWord(16), 0)
+    putLine(outWord(128u64 +% at), p, n, size)
+    sysabi_store(outWord(16), at +% size, relaxed)
+  }
+  if (wordAt(outWord(8), 0) == 2) { drainOut() }
+  outUnlock()
+  done
+}
+// Standard error is never buffered, and follows what was printed before it.
+unsafe fun stderrPut(p: RawPtr, n: U64, size: U64): U64 {
+  sysio_flush()
+  val line = tls(32768)
+  if (size <= outRoom) {
+    putLine(line, p, n, size)
+    return writeAll(2, line, size)
+  }
+  val done = writeAll(2, p, n)
+  if (done != n || size == n) { return done }
+  putByte(line, 0, 10)
+  done +% writeAll(2, line, 1)
+}
+// Replaces `output` of sys/console.clvr, which has the same contract.
+unsafe fun output(log: RawPtr, p: RawPtr, n: U64, newline: Bool) {
+  val size = if (newline) n +% 1 else n
+  val done = if (wordAt(log, 0) == 2) stderrPut(p, n, size) else stdoutPut(p, n, size)
+  advance(log, 8, done)
+  if (newline && done == size) { advance(log, 16, 1) }
+}
+
 unsafe partial fun clever_io_print_u64(log: RawPtr, x: U64) { sysio_decimal(log, x, tls(128)) }
 unsafe partial fun clever_io_read_byte(log: RawPtr): U64 = sysio_readByte(log, tls(152))
 unsafe fun clever_io_term(log: RawPtr): U64 =
   if (k3(nr(29, 16), wordAt(log, 0), 0x5401, addr(tls(160))) == 0) 1u64 else 0u64
 
 unsafe partial fun clever_io_raw(log: RawPtr, on: U64): U64 {
+  sysio_flush()
   val lk = offset(sysabi_terminal(), 112)
   sysio_lock(lk)
   val r = ttySet(on != 0)

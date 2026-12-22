@@ -1,0 +1,5 @@
+# errors: 4
+`b` is borrowed by `g` and modified by a later argument of the same call
+`b` is borrowed by `g` and modified by a later argument of the same call
+`b` is passed as `&mut` to `h` and modified by another argument of the same call
+`copyFrom`: `b` is modified by the offset or length of one of its two views

@@ -1,4 +1,4 @@
-import Clever.Core.Core
+import Clever.Core.Walk
 import Clever.Flow.CallGraph
 
 /-!
@@ -12,12 +12,19 @@ the interval pass or a proven `ensures` removed is gone, every other one is coun
 
 Reachability follows the module's direct calls from the function's Flow entry points (the
 function itself and, for a function with `requires`, its body `f$impl`; a callee that was
-inlined contributes its sites to the caller's body). The obligation does not cover
-resource traps (`out of memory`, `stack overflow`), `boundary` traps, or traps inside host
-externs and capability members: those are counted separately (`allocates`, `check points`,
-`host calls`), and `@noabort(strict)` requires all three counts to be zero.
+inlined contributes its sites to the caller's body), and from the step functions of the tasks
+and actors it can start or send to, which the scheduler calls (`taskRoots`). The obligation
+does not cover resource traps (`out of memory`, `stack overflow`), `boundary` traps, or traps
+inside host externs and capability members: those are counted separately (`allocates`,
+`check points`, `host calls`), and `@noabort(strict)` requires all three counts to be zero.
+Every `Inst.trap` counts somewhere (`scan`), so none is left when `strict` holds.
 
-`check points` counts the `boundary` traps and the reachable functions of recursive
+`strict` also bounds the stack: without recursion the frames of the longest call chain
+(`stackNeed`) must fit in `stackBound`, since a frame larger than the thread's stack faults
+where no check can trap.
+
+`check points` counts the `boundary` traps, the traps of the abstract stack limit
+(`@limits(stack = ..)`, `Flow.StackLimit`) and the reachable functions of recursive
 strongly connected components of the call graph (SPEC-v3 §2.5: each is a stack check point;
 `decreases` bounds termination, not depth, so a recursive function's stack is not bounded
 at compile time). The exception is a total cycle of `@musttail` functions on the C target
@@ -42,7 +49,7 @@ structure Reach where
   sites      : List SiteRef := []
   /-- resource traps (`out of memory`) and allocation instructions -/
   allocates  : Bool := false
-  /-- boundary and stack check points -/
+  /-- `boundary` traps, traps of the abstract stack limit and stack check points -/
   checkPoints : Nat := 0
   /-- calls of host externs (and capability members in host mode) -/
   hostCalls  : Nat := 0
@@ -54,11 +61,6 @@ structure Reach where
 CPU fences by the C backend, not external hosted runtime calls. -/
 def isMmioSymbol (n : String) : Bool := n.startsWith "clever_mmio_"
 
-/-- Is this trap reason excluded from the plain `@noabort` obligation (resource and boundary traps)? -/
-def excluded : TrapReason → Bool
-  | .outOfMemory | .stackOverflow | .boundary => true
-  | _ => false
-
 mutual
 partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
     List Inst → Reach × List String × List String
@@ -67,12 +69,11 @@ partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
     let (r, seen) := acc
     let (r, seen, next) : Reach × List String × List String := match i with
       | .trap .outOfMemory _ => ({ r with allocates := true }, seen, [])
-      | .trap .boundary _ => ({ r with checkPoints := r.checkPoints + 1 }, seen, [])
+      | .trap .boundary _ | .trap .stackOverflow _ =>
+        ({ r with checkPoints := r.checkPoints + 1 }, seen, [])
       | .trap reason site =>
-        if excluded reason then (r, seen, [])
-        else
-          let info := (m.sites[site]?).getD {}
-          ({ r with sites := r.sites ++ [{ func := fn, reason, info }] }, seen, [])
+        let info := (m.sites[site]?).getD {}
+        ({ r with sites := r.sites ++ [{ func := fn, reason, info }] }, seen, [])
       | .call .extern _ callee _ =>
         if isMmioSymbol callee then (r, seen, [])
         else ({ r with hostCalls := r.hostCalls + 1 }, seen, [])
@@ -138,9 +139,10 @@ on the native C target, a cycle made only of `@musttail` functions runs in one f
 `partial fun` the group is also total (a `decreases` measure or structural recursion,
 `Core.Recursion`), so the cycle neither grows the stack nor runs without end. A `partial`
 `@musttail` cycle, and every cycle on wasm, JS and the interpreter (no tail calls there),
-stays a check point. -/
+stays a check point; so does every cycle under `@limits(stack = ..)`, whose count goes up at
+each call, tail calls included, and traps. -/
 def tailExempt (core : Core.Program) (m : Module) : Std.HashSet String :=
-  if m.target != some .c then {} else
+  if m.target != some .c || m.limits.abstractStack.isSome then {} else
   let base (n : String) : String := if n.endsWith "$impl" then (n.dropEnd 5).toString else n
   let tb := CallGraph.tailBounded m
   let total (n : String) : Bool :=
@@ -158,6 +160,95 @@ def roots (f : Core.Func) : List String :=
   let entry := [f.name, Core.implName f.name]
   if f.isSuspend then entry ++ [f.name ++ "$new", f.name ++ "$step", f.name ++ "$body$new", f.name ++ "$body$step"]
   else entry
+
+/-! ### Tasks and actors
+
+The body of a `spawn` and the members of an actor become step functions that the scheduler
+calls (`clv$dispatch`): no Flow call leads to them from the function that starts them. In Core
+the edge is a call of an `extern` (`X$spawn`, `clv$start$A`, `clv$send$A$m`), also when the
+optimizer has inlined everything around it, so the tasks are found there. -/
+
+/-- The task `X` started by the extern `X$spawn`. -/
+def spawned? (n : String) : Option String :=
+  if n.endsWith "$spawn" then some (n.dropEnd "$spawn".length).toString else none
+
+/-- The actor class an extern `clv$start$A` or `clv$send$A$m` starts or sends to. -/
+def actor? (n : String) : Option String :=
+  match n.splitOn "$" with
+  | ["clv", "start", a] | "clv" :: "send" :: a :: _ => some a
+  | _ => none
+
+/-- Core function ↦ its callees, for a program that starts tasks or actors; else empty. -/
+def taskCalls (core : Core.Program) : Std.HashMap String (List String) :=
+  if !core.funcs.any (fun f => f.isExtern && ((spawned? f.name).isSome || (actor? f.name).isSome))
+  then {} else
+  core.funcs.foldl (fun h f => h.insert f.name ((f.body.map (·.callees.eraseDups)).getD [])) {}
+
+/-- The step functions of the tasks and actors that the Core function `f` can start or send to,
+itself or through what it calls or starts. `calls`: `taskCalls`; `known`: the functions of the
+Flow module. A step function the optimizer inlined is looked for in the dispatcher. -/
+partial def taskRoots (calls : Std.HashMap String (List String)) (known : String → Bool)
+    (f : String) : List String :=
+  if calls.isEmpty then [] else go [f] {} []
+where
+  step (n : String) : String := if known (n ++ "$step") then n ++ "$step" else "clv$dispatch"
+  go (work : List String) (seen : Std.HashSet String) (out : List String) : List String :=
+    match work with
+    | [] => out.reverse.eraseDups
+    | n :: rest =>
+      if seen.contains n then go rest seen out else
+      let seen := seen.insert n
+      match spawned? n, actor? n with
+      | some task, _ => go (task :: rest) seen (step task :: (task ++ "$new") :: out)
+      | none, some a =>
+        -- any message can be waiting when the actor runs
+        let pre := s!"clv$send${a}$"
+        let members := calls.keys.filterMap fun g =>
+          if g.startsWith pre then some (a ++ "$" ++ (g.drop pre.length).toString) else none
+        go (members ++ rest) seen (step (a ++ "$actor") :: out)
+      | none, none => go (calls.getD n [] ++ rest) seen out
+
+/-! ### Stack frames -/
+
+/-- The bytes of stack memory the body `is` reserves, whatever path runs: a backend declares
+every `alloca` of a function in its one frame. -/
+partial def frameBytes (is : List Inst) : Nat :=
+  is.foldl (fun n i => match i with
+    | .alloca _ size _ => n + (size + 15) / 16 * 16
+    | .block _ b | .loop _ b => n + frameBytes b
+    | .ite _ t e => n + frameBytes t + frameBytes e
+    | .switch _ _ as d => as.foldl (fun n a => n + frameBytes a.2) (n + frameBytes d)
+    | _ => n) 0
+
+/-- The most stack memory `strict` accepts for one call chain: 256 KiB, half of the smallest
+stack a thread has by default on the hosted targets (macOS, 512 KiB), or the program's own
+`@limits(stack = ..)` when that is larger. -/
+def stackBound (m : Module) : Nat := max (256 * 1024) (m.limits.abstractStack.getD 0)
+
+/-- Function ↦ the frames of the longest call chain from it, in bytes, and the function with
+the largest frame on that chain. The members of a cycle count once, by their largest frame:
+that is all a cycle of tail calls uses (`tailExempt`), and any other fails `strict` anyway. -/
+partial def stackNeeds (m : Module) : Std.HashMap String (Nat × String) :=
+  let succ := CallGraph.edges m
+  let frames : Std.HashMap String Nat := m.funcs.foldl (fun h f => h.insert f.name (frameBytes f.body)) {}
+  let tarjan : StateM CallGraph.St Unit := m.funcs.forM fun f => do
+    unless (← get).num.contains f.name do CallGraph.visit succ f.name
+  let cycle : Std.HashMap String (List String) :=
+    (tarjan.run {}).2.comps.foldl (fun h c => c.foldl (·.insert · c) h) {}
+  let rec need (n : String) : StateM (Std.HashMap String (Nat × String)) (Nat × String) := do
+    if let some r := (← get).get? n then return r
+    let members := cycle.getD n [n]
+    let own := members.foldl (fun b f =>
+      if frames.getD f 0 > b.1 then (frames.getD f 0, f) else b) (0, n)
+    let mut below : Nat × Nat × String := (0, 0, n)
+    for c in (members.flatMap (succ.getD · [])).eraseDups do
+      if members.contains c || !frames.contains c then continue
+      let (sum, big) ← need c
+      if sum > below.1 then below := (sum, frames.getD big 0, big)
+    let r := (own.1 + below.1, if below.2.1 > own.1 then below.2.2 else own.2)
+    modify fun h => members.foldl (·.insert · r) h
+    return r
+  ((m.funcs.forM fun f => discard (need f.name)).run {}).2
 
 /-- What the obligation of one `@noabort` function came to. -/
 structure Verdict where
@@ -177,8 +268,13 @@ def verdicts (core : Core.Program) (m : Module) : List Verdict :=
   let table := scans m
   let cyclic := CallGraph.recursive m
   let exempt := tailExempt core m
+  let calls := taskCalls core
+  let needs := if fs.any (·.noabortStrict) then stackNeeds m else {}
   fs.map fun f =>
-    let r := reachIn table (roots f)
+    let own := roots f
+    -- (a function without code of its own in this build is reported below, whatever it starts)
+    let rs := if own.any table.contains then own ++ taskRoots calls table.contains f.name else own
+    let r := reachIn table rs
     let recs := r.funcs.filter fun n => cyclic.contains n && !exempt.contains n
     let r := { r with checkPoints := r.checkPoints + recs.length }
     let recNote := if recs.isEmpty then "" else s!"; recursive: {", ".intercalate recs}"
@@ -194,8 +290,17 @@ def verdicts (core : Core.Program) (m : Module) : List Verdict :=
         s!"{s.func}: {s.reason}{whereAt}"
       mk false s!"noabort     {f.name}: FAILED (sites {"; ".intercalate sites})"
     else if f.noabortStrict then
-      if r.allocates || r.checkPoints > 0 || r.hostCalls > 0 then
-        mk false s!"noabort     {f.name}: FAILED (strict: {counts}{recNote})"
+      let (stack, big) := rs.foldl (fun b n => match needs.get? n with
+        | some x => if x.1 > b.1 then x else b
+        | none => b) (0, f.name)
+      let deep := stack > stackBound m
+      let stackNote := if !deep then "" else
+        s!"; stack: {stack} bytes of frames, largest in {big}, more than {stackBound m}"
+      if r.allocates || r.checkPoints > 0 || r.hostCalls > 0 || deep then
+        let v := mk false s!"noabort     {f.name}: FAILED (strict: {counts}{recNote}{stackNote})"
+        if !deep then v else
+        let info : Site := { pos := f.pos, reason := .stackOverflow, text := s!"{stack} bytes of frames" }
+        { v with reach := { r with sites := [{ func := big, reason := .stackOverflow, info }] } }
       else
         mk true s!"noabort     {f.name}: noabort: proven"
     else

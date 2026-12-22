@@ -28,6 +28,24 @@ def ofBits? : Nat → Option W
 
 def modulus (w : W) : Nat := 2 ^ w.bits
 def mask (w : W) : Nat := w.modulus - 1
+
+/-- `modulus` as compiled (`@[csimp] modulus_eq_lit`): a literal per width, not a big-number
+power on every use. The definition above stays what every proof unfolds. -/
+def modulusLit : W → Nat
+  | .w1 => 2 | .w8 => 256 | .w16 => 65536 | .w32 => 4294967296
+  | .w64 => 18446744073709551616 | .w128 => 340282366920938463463374607431768211456
+
+/-- `mask` as compiled (`@[csimp] mask_eq_lit`). -/
+def maskLit : W → Nat
+  | .w1 => 1 | .w8 => 255 | .w16 => 65535 | .w32 => 4294967295
+  | .w64 => 18446744073709551615 | .w128 => 340282366920938463463374607431768211455
+
+@[csimp] theorem modulus_eq_lit : @modulus = @modulusLit := by
+  funext w; cases w <;> rfl
+
+@[csimp] theorem mask_eq_lit : @mask = @maskLit := by
+  funext w; cases w <;> rfl
+
 def wrap (w : W) (n : Nat) : Nat := n % w.modulus
 
 /-- The two's-complement reading of the bits `n < 2^w`: `n` if `n < 2^(w-1)`, else

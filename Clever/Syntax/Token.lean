@@ -159,7 +159,8 @@ def editDistance (a b : String) : Nat := Id.run do
 /-- The candidate closest to `n`, if one is close enough to be a likely misspelling: equal
 ignoring case, or within an edit distance of a third of the name's length (at least 1). -/
 def closest? (n : String) (cands : List String) : Option String :=
-  let cands := cands.eraseDups.filter (· != n)
+  -- (duplicates are harmless: the first match and the first minimum win)
+  let cands := cands.filter (· != n)
   match cands.find? (·.toLower == n.toLower) with
   | some c => some c
   | none =>

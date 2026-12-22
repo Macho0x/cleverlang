@@ -1,0 +1,24 @@
+// PERF-RT-05: `par for` inside tasks uses the team, and several of them at
+// once neither lose a chunk nor deadlock.
+fun mix(x: U64, n: U64): U64 {
+  var h = x
+  for (i in 0u64 until n) { h = (h ^ i) *% 0x9e3779b97f4a7c15u64 }
+  h
+}
+suspend fun fill(k: U64, rounds: U64, bad: &Atomic<U64>) {
+  var b = Buf<U64>.zeros(4096u64)
+  for (r in 0u64 until rounds) {
+    par for (i, x in b.elements()) { x = mix(i + k + r, 200u64) }
+    for (i in 0u64 until 64u64) {
+      if (b[i * 64u64] != mix(i * 64u64 + k + r, 200u64)) { bad.fetchAdd(1u64) }
+    }
+  }
+}
+suspend fun main(io: Io): U8 {
+  val bad = Atomic<U64>(0u64)
+  fill(1u64, 40u64, bad)
+  scope { for (k in 0u64 until 12u64) { spawn { fill(k, 20u64, bad) } } }
+  if (bad.load() != 0u64) { io.out.printU64(bad.load()); return 1u8 }
+  io.out.println(b"nested par ok")
+  0u8
+}

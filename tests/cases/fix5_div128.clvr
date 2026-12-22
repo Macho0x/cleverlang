@@ -1,0 +1,9 @@
+// 128-bit division on every route: variable divisors (quotients of one and of
+// two words, corrected digits) and constant ones, which the LLVM backend multiplies by a
+// reciprocal. The arm64 and x86-64 hosts with random operands: fix5_llvm/div128_host.c.
+export fun divRem(a: U128, b: U128): (U128, U128) = (a / b, a % b)
+export fun divRemS(a: I128, b: I128): (I128, I128) = (a / b, a % b)
+export fun by10(a: U128): (U128, U128) = (a / 10u128, a % 10u128)
+export fun byE19(a: U128): (U128, U128) = (a / 10000000000000000000u128, a % 10000000000000000000u128)
+export fun byM127(a: U128): (U128, U128) = (a / 170141183460469231731687303715884105727u128, a % 170141183460469231731687303715884105727u128)
+export fun byM7(a: I128): (I128, I128) = (a / -7i128, a % -7i128)

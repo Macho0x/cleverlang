@@ -335,7 +335,14 @@ partial def expr (p : Pos) : Expr → MM Unit
         return
     recv p a
   | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => expr p a
-  | .binary _ q _ a b => do expr (pick q p) a; expr (pick q p) b
+  | .binary _ q op a b => do
+    expr (pick q p) a
+    let decided := (← get).cur
+    expr (pick q p) b
+    -- `a && b`, `a || b`: when `a` decides, `b` does not run and control goes on from the
+    -- state after `a` (also when `b` never comes back: `c || { return x }`)
+    if op == .and || op == .or then
+      modify fun s => { s with cur := join decided s.cur }
   | .index ft q a i _ => do
     let q := pick q p
     if (← read).env ft then
@@ -463,19 +470,20 @@ partial def loop (p : Pos) (body : MM Unit) : MM Unit := do
 
 /-- A `while (cond) { body }` loop always evaluates `cond` at least once; when `cond` is false
 control exits with the post-condition state (including any moves performed by `cond`), without
-running `body` (issue #75). -/
+running `body` (issue #75). `cond` (with the measure) belongs to the enclosing loop, as in
+Elab: a `break` in it leaves that loop, so its state goes to the enclosing loop's exits. -/
 partial def whileLoop (p : Pos) (cond : MM Unit) (body : MM Unit) : MM Unit := do
-  let outer := (← get).brks
+  let mut outer := (← get).brks
   let mut inS := (← get).cur
   let mut exits : State := none
   let mut converged := false
   for _ in [0:64] do
-    modify fun s => { s with cur := inS, brks := none }
-    let afterC ← withReader ({ · with inLoop := true }) do
-      cond
-      let afterC := (← get).cur
-      body
-      pure afterC
+    modify fun s => { s with cur := inS, brks := outer }
+    cond
+    let afterC := (← get).cur
+    outer := (← get).brks
+    modify fun s => { s with brks := none }
+    withReader ({ · with inLoop := true }) body
     let st ← get
     exits := join exits (join afterC st.brks)
     let next := join inS st.cur
@@ -614,6 +622,11 @@ def checkProgram (prog : Program) : Except String Unit := do
         let direct := if body.any (heapWorkS (RecordEnv.isHeapTy prog.datas)) then
           some ((body.findSome? (heapWhatS prog.datas)).getD "a heap value") else none
         if let some what := parBad callees direct then parErr q what
+  let checkNonFunc (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
+    let ctx : Ctx := { where_, env := (RecordEnv.isHeapTy prog.datas),
+                       inst := false, datas := prog.datas }
+    ((expr pos e).run ctx).run' {}
+    Arenas.checkExpr prog.datas where_ pos e
   -- every function on its own, in parallel tasks (the first error in program order is the
   -- error, as one after the other)
   let checkFunc (f : Func) : Except String Unit := do
@@ -626,6 +639,10 @@ def checkProgram (prog : Program) : Except String Unit := do
       ((expr f.pos b).run ctx).run' {}
     -- the static rules of `arena { }` (SPEC-v3 §2.6)
     Arenas.checkFunc prog.datas f
+    for r in f.requires do
+      checkNonFunc s!"`requires` of `{f.name}`" r.pos r.clause
+    for e in f.ensures do
+      checkNonFunc s!"`ensures` of `{f.name}`" e.pos e.claim
   discard <| Par.parMapE checkFunc prog.funcs.toArray
   -- a heap value cannot be moved by a contract clause (Elab rejects it; checked again here)
   for f in prog.funcs do
@@ -634,5 +651,10 @@ def checkProgram (prog : Program) : Except String Unit := do
           | .var t _ .own => RecordEnv.isHeapTy prog.datas t
           | _ => false) false r.clause then
         throw (r.pos.errorAt s!"a `requires` clause of `{f.name}` moves a heap value")
+  -- laws and constant initializers follow the same move and arena rules as functions
+  for l in prog.laws do
+    checkNonFunc s!"law `{l.name}`" l.pos l.claim
+  for c in prog.consts do
+    checkNonFunc s!"constant `{c.name}`" c.pos c.init
 
 end Clever.Core.Moves

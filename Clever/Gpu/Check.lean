@@ -56,7 +56,10 @@ private def Ty.value : Ty → Bool | .num .. | .record _ | .bool | .mat4x3 => tr
 private def checkBuiltin (p : Pos) (stage : Stage) (output : Bool) (f : Field) : Check Unit := do
   match f.attr with
   | .location n =>
-    unless stage != .compute && n < 16 && f.ty.numeric do error p "expected a numeric graphics location in 0..15"
+    -- Fragment outputs are color attachments: Metal and WebGPU have eight of them.
+    let limit := if stage == .fragment && output then 8 else 16
+    unless stage != .compute && n < limit && f.ty.numeric do
+      error p s!"expected a numeric graphics location in 0..{limit - 1}"
   | .builtin n =>
     let expected := match stage, output, n with
       | .vertex, false, "vertex_index" | .vertex, false, "instance_index"
@@ -158,8 +161,6 @@ private def signature (rs : List Record) (d : Syntax.FunDecl) : Check Func := do
   let f : Func := { name := d.name, stage := st, params := ps, sharedVars, body := [], callees := [], intrinsics := []
                     result := (← d.ret.mapM (resolveTy names)).getD .unit
                     workgroup := (dims ++ [1, 1]).take 3 }
-  if !f.unsized.isEmpty && f.lengthsBinding ≥ 31 then
-    error d.pos s!"the hidden element-count buffer of `Array<T>` bindings needs @binding({f.lengthsBinding}), past the portable Metal range"
   checkInterface rs d.pos f
   return f
 
@@ -186,6 +187,8 @@ private structure Uses where
   /-- IR names of the function's query locals. Sibling scopes may reuse a source name, but
   the Metal printer finds a query's kind by its IR name, so a reused name gets a suffix. -/
   queryNames : List String := []
+  /-- Temporaries that fix the evaluation order (`settle`), by IR name. -/
+  temps : List (String × Ty) := []
 
 private abbrev M := StateT Uses Check
 private abbrev Value := Ty × Expr
@@ -297,6 +300,13 @@ private def floatLiteral (p : Pos) (m : Nat) (k : Int) : Check Expr := do
     else s!"{m}.0e{k}f"
   return .literal text f32 bits
 
+/-- A call on a handle from an empty texture table does not run and yields zero: there is no
+handle to pass. -/
+private def guardHandles (call : List Expr → Expr) (t : Ty) (args : List Expr) : Expr :=
+  let tables := args.filterMap fun | .guarded arr (.texture _) _ => some arr | _ => none
+  let args := args.map fun | .guarded _ (.texture _) x => x | x => x
+  tables.eraseDups.foldl (fun e arr => .guarded arr t e) (call args)
+
 private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
   match e with
   | .ident p n =>
@@ -325,6 +335,8 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
     | .record rn =>
       let some f := (c.records.find? (·.name == rn)).bind (fun r => r.fields.find? (·.name == n))
         | error p s!"unknown field `{rn}.{n}`"
+      -- The guard of an empty buffer stays outermost, so one field is read, not the record.
+      if let .guarded arr _ x := a then return (f.ty, .guarded arr f.ty (.field x n false))
       return (f.ty, .field a n false)
     | .num s lanes =>
       if lanes > 1 && n.length > 0 && n.length ≤ 4 && n.toList.all ("xyzw".toList.take lanes |>.contains ·) then
@@ -335,8 +347,9 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
     if let (.runtimeArray el, a) ← expr c base then
       let (t, i) ← expr c idx
       unless t == u32 do error p "array indices must be U32"
-      -- Clamp to the host-supplied element count.
-      return (el, .index a (.call (.intrinsic "min") [i, .call (.intrinsic "$lastIndex") [a]]))
+      let .var root := a | error p "expected an array"
+      -- Clamp to the host-supplied element count; a count of 0 has no last index.
+      return (el, .guarded root el (.index a (.call (.intrinsic "min") [i, .call (.intrinsic "$lastIndex") [a]])))
     let (.array el count, a) ← expr c base | error p "expected an array"
     let (t, i) ← expr c idx
     unless t == u32 do error p "array indices must be U32"
@@ -365,7 +378,7 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
     if let some f := helper then
       unless f.stage == .helper && f.params.map (·.ty) == ts do error p s!"invalid call to shader function `{n}`"
       modify fun s => { s with callees := n :: s.callees }
-      return (f.result, .call (.helper n) as_)
+      return (f.result, guardHandles (.call (.helper n)) f.result as_)
     if n == "atomicAdd" then
       -- The first operand is a place, not a value: an element of a writable U32 array.
       let place : Option String := match (args.map (fun a => a.value) : List Syntax.Expr) with
@@ -375,10 +388,12 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
       unless ts == [u32, u32] do error p "atomicAdd needs an element of a U32 array and a U32"
       unless (c.locals.find? (·.name == root)).any (·.writable) do error p s!"cannot write immutable `{root}`"
       modify fun s => { s with intrinsics := n :: s.intrinsics }
-      return (u32, .call (.intrinsic n) as_)
+      match as_ with
+      | [.guarded arr _ dest, v] => return (u32, .guarded arr u32 (.call (.intrinsic n) [dest, v]))
+      | _ => return (u32, .call (.intrinsic n) as_)
     let t ← mathType p n ts
     modify fun s => { s with intrinsics := n :: s.intrinsics }
-    return (t, .call (.intrinsic n) as_)
+    return (t, guardHandles (.call (.intrinsic n)) t as_)
   | _ => error e.pos "expression outside the shader profile"
 
 private def isQueryConstructor : Expr → Bool
@@ -393,6 +408,140 @@ private def lvalue : Syntax.LValue → Syntax.Expr
   | .var p n => .ident p n
   | .index p base i => .index p (lvalue base) i
   | .field p base n => .field p (lvalue base) n
+
+/-! ### Evaluation order
+
+Clever evaluates operands from left to right and an assignment's index before its value. C++
+leaves the order of operands and arguments open and evaluates the value of an assignment
+first, so an expression with an effect (`atomicAdd`, `rayQueryProceed`) whose order a printer
+could change is split into temporaries here. Everything else is pure and stays one expression. -/
+
+private def isEffect : Expr → Bool
+  | .call (.intrinsic n) _ => n == "atomicAdd" || n == "rayQueryProceed"
+  | .guarded _ _ e => isEffect e
+  | _ => false
+
+/-- The operands evaluated before the node itself, in source order. The array of an index is a
+place and not evaluated. -/
+private partial def operands : Expr → List Expr
+  | .literal .. | .var _ => []
+  | .unary _ a | .field a _ _ => [a]
+  | .binary _ l r => [l, r]
+  | .index _ i => [i]
+  | .call (.intrinsic "atomicAdd") [.index _ i, v] => [i, v]
+  | .call _ args => args
+  | .guarded _ _ e => operands e
+
+private partial def withOperands : Expr → List Expr → Expr
+  | .unary op _, [a] => .unary op a
+  | .field _ n sw, [a] => .field a n sw
+  | .binary op _ _, [l, r] => .binary op l r
+  | .index a _, [i] => .index a i
+  | .call fn@(.intrinsic "atomicAdd") [.index a _, _], [i, v] => .call fn [.index a i, v]
+  | .call fn _, args => .call fn args
+  | .guarded arr t e, xs => .guarded arr t (withOperands e xs)
+  | e, _ => e
+
+private partial def hasEffect (e : Expr) : Bool := isEffect e || (operands e).any hasEffect
+
+/-- An effect cannot change the value of `e`: it reads no buffer and no ray query. -/
+private partial def stable : Expr → Bool
+  | .index .. => false
+  | .call (.intrinsic n) args => !isEffect (.call (.intrinsic n) args) && !n.startsWith "rayQuery" && args.all stable
+  | .guarded _ _ e => stable e
+  | e => (operands e).all stable
+
+/-- Every target evaluates `e` in source order as it stands: at most one operand of each node
+has an effect and the others do not depend on it, or the node is a C++ `&&` or `||`. -/
+private partial def sequenced (e : Expr) : Bool :=
+  !hasEffect e || match e with
+  | .binary "&&" l r | .binary "||" l r => sequenced l && sequenced r
+  | _ =>
+    let (effects, rest) := (operands e).partition hasEffect
+    match e, effects with
+    | _, [] => true
+    | .guarded .., _ => false  -- an operand runs whether the buffer is empty or not
+    | _, [x] => rest.all stable && sequenced x
+    | _, _ => false
+
+private partial def typeOf (c : Context) (temps : List (String × Ty)) : Expr → Ty
+  | .literal _ t _ | .guarded _ t _ | .call (.construct t) _ => t
+  | .var n => (temps.lookup n).getD (((c.locals.find? (·.name == n)).map (·.ty)).getD .unit)
+  | .unary _ a => typeOf c temps a
+  | .binary op l r =>
+    let (a, b) := (typeOf c temps l, typeOf c temps r)
+    if ["==", "!=", "<", "<=", ">", ">=", "&&", "||"].contains op then .bool
+    else if a == .mat4x3 then .num .f32 3 else if b == .mat4x3 then .num .f32 4
+    else if a == f32 then b else a
+  | .call (.helper n) _ => ((c.funcs.find? (·.name == n)).map (·.result)).getD .unit
+  | .call (.intrinsic n) args =>
+    if n == "atomicAdd" || n == "$lastIndex" then u32 else
+    let ts := args.map (typeOf c temps)
+    match mathType {} n ts with | .ok t => t | .error _ => ts.headD .unit
+  | .field a n sw =>
+    match typeOf c temps a with
+    | .num s _ => if sw then .num s n.length else .unit
+    | .record r => (((c.records.find? (·.name == r)).bind fun r => r.fields.find? (·.name == n)).map (·.ty)).getD .unit
+    | _ => .unit
+  | .index a _ => match typeOf c temps a with | .array el _ | .runtimeArray el => el | _ => .unit
+
+/-- Statements to run first, then what is left of the expression. -/
+private abbrev Settle := StateT (Array Stmt) M
+
+private def temp (c : Context) (e : Expr) (mutable := false) : Settle Expr := do
+  let temps := (← getThe Uses).temps
+  let n := s!"$t{temps.length}"
+  let t := typeOf c temps e
+  modifyThe Uses fun s => { s with temps := (n, t) :: temps }
+  modify (·.push (.decl n t mutable e))
+  return .var n
+
+mutual
+/-- `e` without effects: each one runs in a temporary, in source order. -/
+private partial def settle (c : Context) (e : Expr) : Settle Expr := do
+  unless hasEffect e do return e
+  match e with
+  | .binary "&&" l r | .binary "||" l r =>
+    if hasEffect r then
+      -- The right side runs only when the left side leaves the result open.
+      let flag ← temp c (← settle c l) true
+      let (r, body) ← (settle c r).run #[]
+      modify (·.push (.branch (if e matches .binary "&&" .. then flag else .unary "!" flag)
+        (body.push (.assign flag r)).toList []))
+      return flag
+  | _ => pure ()
+  let e' := withOperands e (← settleAll c (operands e))
+  if isEffect e then temp c e' else return e'
+
+/-- Operands from left to right. One that a later effect could change is read before it. -/
+private partial def settleAll (c : Context) (es : List Expr) : Settle (List Expr) := do
+  match es with
+  | [] => return []
+  | e :: rest =>
+    let e ← settle c e
+    let e ← if rest.any hasEffect && !stable e then temp c e else pure e
+    return e :: (← settleAll c rest)
+end
+
+private def ordered (c : Context) (e : Expr) : Settle Expr :=
+  if sequenced e then return e else settle c e
+
+/-- Assign to `dest`, whose index is evaluated before `value`. A store to an empty unsized
+buffer is skipped; its operands still run. -/
+private def assignTo (c : Context) (dest value : Expr) : Settle Unit := do
+  match dest with
+  | .guarded arr _ (.index a i) =>
+    let xs ← settleAll c [i, value]
+    modify (·.push (.branch (.call (.intrinsic "$nonEmpty") [.var arr]) [.assign (.index a xs[0]!) xs[1]!] []))
+  | .index a i =>
+    let inPlace := if hasEffect i then sequenced i && stable value else !hasEffect value || (stable i && sequenced value)
+    let (i, value) ← if inPlace then pure (i, value) else do
+      let xs ← settleAll c [i, value]
+      pure (xs[0]!, xs[1]!)
+    modify (·.push (.assign (.index a i) value))
+  | _ =>
+    let value ← ordered c value
+    modify (·.push (.assign dest value))
 
 private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) : M (List Stmt) := do
   let mut c := ctx
@@ -419,17 +568,25 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
           c := { c with renames := (n, irName) :: c.renames, locals := ⟨irName, t, false⟩ :: c.locals }
         modify fun uses => { uses with queryNames := irName :: uses.queryNames }
         c := { c with lastQuery := some irName }
-      body := body.push (.decl irName t mutVar a)
+      let (a, pre) ← (ordered c a).run #[]
+      body := (body ++ pre).push (.decl irName t mutVar a)
     | .assign p dest op value =>
       let some v := c.locals.find? (·.name == dest.root) | error p "unknown assignment target"
       unless v.writable do error p s!"cannot write immutable `{v.name}`"
       if dest matches .field .. then error p "record fields and vector swizzles are immutable"
       let d ← expr c (lvalue dest)
       unless d.1.value do error p "cannot assign an entire buffer"
+      -- `a[i] op= x` reads and writes one element: `i` is evaluated once.
+      let (d, pre) ← if op.isNone then pure (d, #[]) else (do
+        let [i] := operands d.2 | return d
+        let i ← settle c i
+        let i ← if stable i then pure i else temp c i
+        return (d.1, withOperands d.2 [i]) : Settle Value).run #[]
       let r ← expr c value
       let r ← match op with | some o => binary p o d r | none => pure r
       unless d.1 == r.1 do error p "assignment type mismatch"
-      body := body.push (.assign d.2 r.2)
+      let ((), store) ← (assignTo c d.2 r.2).run #[]
+      body := body ++ pre ++ store
     | .expr p (.ifE _ cond (.block _ yes) no) =>
       let (t, test) ← expr c cond
       unless t == .bool do error p "if condition must be Bool"
@@ -438,26 +595,43 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
         | none => pure []
         | some (.block _ xs) => block branchCtx xs false
         | _ => error p "expected a shader else block"
-      body := body.push (.branch test (← block branchCtx yes false) els)
+      let (test, pre) ← (ordered c test).run #[]
+      body := (body ++ pre).push (.branch test (← block branchCtx yes false) els)
     | .forRange p n ty lo hi ss =>
       let (lt, l) ← expr c lo
       let (ht, h) ← expr c hi
       unless lt == u32 && ht == u32 && (← ty.mapM (fun a => liftM (m := Check) (resolveTy [] a))).getD u32 == u32 do error p "shader range bounds must be U32"
       let inner ← bindLocal c p ⟨n, u32, false⟩
       let uniformBounds := (lo matches .intLit ..) && (hi matches .intLit ..)
-      body := body.push (.range n l h (← block { inner with divergent := c.divergent || !uniformBounds } ss false))
+      -- The bounds are read once, before the first iteration: the body may write what they read.
+      let fixed : Bool := match h with
+        | .literal .. => true
+        | .var n => !(c.locals.find? (·.name == n)).any (·.writable)
+        | _ => false
+      let ((l, h), pre) ← (do
+        let [l, h] ← settleAll c [l, h] | return (l, h)
+        return (l, ← if fixed then pure h else temp c h) : Settle (Expr × Expr)).run #[]
+      body := (body ++ pre).push (.range n l h (← block { inner with divergent := c.divergent || !uniformBounds } ss false))
     | .whileLoop p cond measure ss =>
       if measure.isSome then error p "shader loops take no `decreases` measure"
       -- The condition runs again after each iteration, so it is divergent too.
       let inner := { c with divergent := true }
       let (t, test) ← expr inner cond
       unless t == .bool do error p "while condition must be Bool"
-      body := body.push (.loop test (← block inner ss false))
+      let ss ← block inner ss false
+      if sequenced test then body := body.push (.loop test ss)
+      else
+        -- The condition needs statements of its own: before the loop and after each iteration.
+        let (flag, pre) ← (do temp c (← settle c test) true).run #[]
+        let (test, again) ← (settle c test).run #[]
+        body := (body ++ pre).push (.loop flag (ss ++ again.toList ++ [.assign flag test]))
     | .ret p none =>
       unless last && c.result == .unit do error p "expected a final return matching the result type"
       body := body.push (.ret none)
     | .ret p (some e) | .expr p e =>
       let (t, a) ← expr c e
+      let (a, pre) ← (ordered c a).run #[]
+      body := body ++ pre
       if (s matches .ret ..) || (last && c.result != .unit) then
         unless last && t == c.result && t != .unit do error p "shader return type mismatch or non-final return"
         body := body.push (.ret (some a))
@@ -511,6 +685,10 @@ def elaborate (ast : Syntax.Program) : Check (Syntax.Program × Module) := do
   let rs ← (ds.filterMap fun | .data d => some d | _ => none).mapM makeRecord
   let decls := ds.filterMap fun | .func d => some d | _ => none
   let sigs ← decls.mapM (signature rs)
+  let lengths := (Module.mk rs sigs).lengthsBinding
+  for (d, f) in decls.zip sigs do
+    if !f.unsized.isEmpty && lengths ≥ 31 then
+      error d.pos s!"the hidden element-count buffer of `Array<T>` bindings needs @binding({lengths}), past the portable Metal range"
   let bodies ← (decls.zip sigs).mapM fun (d, f) => do
     let locals := f.params.map (fun a => Local.mk a.name a.ty a.writable) ++
       f.sharedVars.map (fun a => Local.mk a.name a.ty true)

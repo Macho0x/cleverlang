@@ -1,0 +1,12 @@
+>>> forIn 5
+20
+>>> text 12
+"c=12"
+>>> chunks 7
+42
+>>> buf 6
+6
+>>> index 3
+9
+>>> index 2
+0

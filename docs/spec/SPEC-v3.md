@@ -3181,7 +3181,8 @@ Landed by stream `lang-effects` (2026-11-12):
   `--net`, one peer per line in the order connections are made, `listen` succeeding, `recv`
   giving what the peer has left, what the program sends written to standard error as
   `net H: <bytes>`); `runtime/clever_io.c` (POSIX files below `CLEVER_ROOT`, else the current
-  directory; real sockets, or the same oracle with `CLEVER_NET=FILE`); wasm
+  directory; real sockets, or the same oracle with `CLEVER_NET=FILE`; an executable built with
+  `--via-c`: the default one, on cleverlibc, has no oracle and exits 126 when asked for it); wasm
   (`tests/io/main.mjs`: Node's files; the oracle only, since Node has no blocking sockets, so
   without `CLEVER_NET` every network operation fails). The JS target does not run `main(io:
   Io)` programs (none of the standard capabilities is built for it). The Lean model of these

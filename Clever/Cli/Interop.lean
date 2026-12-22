@@ -183,8 +183,11 @@ def retStruct (l : Lang) (rs : List Flow.VTy) : List String :=
   let rty : Flow.VTy → String := fun
     | .bv .w1 => "bool" | .bv w => s!"u{w.bits}" | .ptr => "*mut u8" | .vec .. => "()"
   match l with
-  | .c => [Backend.C.retTyName rs ++ " { " ++
-      " ".intercalate (rs.zipIdx.map fun (t, k) => Backend.C.declare t s!"r{k}" ++ ";") ++ " };", ""]
+  | .c =>
+    -- `clv_u128` is a typedef of the generated C, not of the header
+    let field (t : Flow.VTy) (k : Nat) : String :=
+      if t == .bv .w128 then s!"unsigned __int128 r{k};" else Backend.C.declare t s!"r{k}" ++ ";"
+    [Backend.C.retTyName rs ++ " { " ++ " ".intercalate (rs.zipIdx.map fun (t, k) => field t k) ++ " };", ""]
   | .rust =>
     let n := "ClvRet_" ++ "_".intercalate (rs.map Backend.C.tyTag)
     ["#[repr(C)]", "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",

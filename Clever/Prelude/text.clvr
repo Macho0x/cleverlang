@@ -87,7 +87,8 @@ fun strFmtBool(out: &mut Buf<U8>, b: Bool) {
 
 fun strHexDigit(d: U8): U8 = if (d < 10u8) { d + 48u8 } else { d + 87u8 }
 
-// lowercase hex, two digits per byte
+// lowercase hex, two digits per byte (reference body; native targets run strFmtHexVec)
+@native(strFmtHexVec)
 fun strFmtHex(out: &mut Buf<U8>, b: &Bytes) {
   for (x in b) {
     out.push(strHexDigit(x >> 4))
@@ -95,43 +96,127 @@ fun strFmtHex(out: &mut Buf<U8>, b: &Bytes) {
   }
 }
 
+// SIMD 16-byte lowercase hex formatter: single resize + 16-byte lookup16 nibble expansion
+fun strFmtHexVec(out: &mut Buf<U8>, b: &Bytes) {
+  val n = b.len
+  if (n == 0u64) { return }
+  val base = out.len
+  out.resize(base + n * 2u64, 0u8)
+  val blocks = n / 16u64
+  val table = Vec<U8, 16>(48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102)
+  for (k, src in b.sub(0u64, blocks * 16u64).chunksExact(16),
+    dst in out.sub(base, blocks * 32u64).chunksExact(32)) {
+    val v = Vec<U8, 16>.loadLe(src, 0u64)
+    val hi = lookup16(table, v >> 4)
+    val lo = lookup16(table, v & Vec<U8, 16>.splat(15u8))
+    shuffle2(hi, lo, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23).storeLe(dst, 0u64)
+    shuffle2(hi, lo, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31).storeLe(dst, 16u64)
+  }
+  var i = blocks * 16u64
+  while (n - i >= 4u64) decreases (n - i) {
+    val word = b.loadLe32(i)
+    var encoded = 0u64
+    for (j in 0u64 until 4u64) {
+      val c = (word >> ((j * 8u64) & 31u64).truncU32()).truncU8()
+      val pair = strHexDigit(c >> 4).toU64() | (strHexDigit(c & 15u8).toU64() << 8)
+      encoded = encoded | (pair << ((j * 16u64) & 63u64))
+    }
+    out.storeLe64(base + i * 2u64, encoded)
+    i = i + 4u64
+  }
+  for (j in i until n) {
+    val c = b[j]
+    out[base + j * 2u64] = strHexDigit(c >> 4)
+    out[base + j * 2u64 + 1u64] = strHexDigit(c & 15u8)
+  }
+}
+
 // ---- UTF-8 (RFC 3629 §4): shortest form, no surrogates, at most U+10FFFF -----------------
 
+// escape one JSON-special byte (`"`, `\`, or `< 0x20`)
+fun strFmtJsonEsc(out: &mut Buf<U8>, c: U8) {
+  if (c == 34u8 || c == 92u8) {
+    out.push(92u8)
+    out.push(c)
+  } else if (c == 10u8) {
+    out.push(92u8)
+    out.push(110u8)
+  } else if (c == 13u8) {
+    out.push(92u8)
+    out.push(114u8)
+  } else if (c == 9u8) {
+    out.push(92u8)
+    out.push(116u8)
+  } else if (c == 8u8) {
+    out.push(92u8)
+    out.push(98u8)
+  } else if (c == 12u8) {
+    out.push(92u8)
+    out.push(102u8)
+  } else {
+    out.push(92u8)
+    out.push(117u8)
+    out.push(48u8)
+    out.push(48u8)
+    out.push(strHexDigit(c >> 4u8))
+    out.push(strHexDigit(c & 15u8))
+  }
+}
+
 // a JSON string of the UTF-8 bytes `b` (SPEC-v3 §0.8 F7: `"`, `\`, `\n`, `\r`, `\t`, `\b`, `\f`
-// escaped, other bytes below 0x20 as `\u00xx`, everything else as it is)
+// escaped, other bytes below 0x20 as `\u00xx`, everything else as it is; native targets run
+// strFmtJsonVec)
+@native(strFmtJsonVec)
 fun strFmtJson(out: &mut Buf<U8>, b: &Bytes) {
   out.push(34u8)
   for (i in 0u64 until b.len) {
     val c = b[i]
-    if (c == 34u8 || c == 92u8) {
-      out.push(92u8)
-      out.push(c)
-    } else if (c == 10u8) {
-      out.push(92u8)
-      out.push(110u8)
-    } else if (c == 13u8) {
-      out.push(92u8)
-      out.push(114u8)
-    } else if (c == 9u8) {
-      out.push(92u8)
-      out.push(116u8)
-    } else if (c == 8u8) {
-      out.push(92u8)
-      out.push(98u8)
-    } else if (c == 12u8) {
-      out.push(92u8)
-      out.push(102u8)
-    } else if (c < 32u8) {
-      out.push(92u8)
-      out.push(117u8)
-      out.push(48u8)
-      out.push(48u8)
-      out.push(strHexDigit(c >> 4u8))
-      out.push(strHexDigit(c & 15u8))
+    if (c < 32u8 || c == 34u8 || c == 92u8) {
+      strFmtJsonEsc(out, c)
     } else {
       out.push(c)
     }
   }
+  out.push(34u8)
+}
+
+// SIMD 16-byte JSON string formatter: scans 16 bytes at once for `"`, `\`, or `< 0x20`,
+// bulk-copying clean runs with `out.append`.
+fun strFmtJsonVec(out: &mut Buf<U8>, b: &Bytes) {
+  val n = b.len
+  out.makeUnique()
+  out.push(34u8)
+  var runStart = 0u64
+  var i = 0u64
+  val vCtrl = Vec<U8, 16>.splat(32u8)
+  val vQuote = Vec<U8, 16>.splat(34u8)
+  val vSlash = Vec<U8, 16>.splat(92u8)
+  while (n - i >= 16u64) decreases (n - i) {
+    val v = Vec<U8, 16>.loadLe(b, i)
+    val bad = v.lt(vCtrl) | v.eq(vQuote) | v.eq(vSlash)
+    if (!anyNonZero(bad)) {
+      i = i + 16u64
+    } else {
+      val w = Vec<U64, 2>.from(bad)
+      val lo = w.lane(0)
+      val pos = if (lo != 0u64) { ctz(lo) >> 3 } else { 8u64 + (ctz(w.lane(1)) >> 3) }
+      val hit = i + pos
+      if (hit > runStart) { out.append(b.sub(runStart, hit - runStart)) }
+      strFmtJsonEsc(out, b[hit])
+      i = hit + 1u64
+      runStart = i
+    }
+  }
+  while (i < n) decreases (n - i) {
+    val c = b[i]
+    if (c < 32u8 || c == 34u8 || c == 92u8) {
+      if (i > runStart) { out.append(b.sub(runStart, i - runStart)) }
+      strFmtJsonEsc(out, c)
+      runStart = i + 1u64
+    }
+    i = i + 1u64
+  }
+  if (n > runStart) { out.append(b.sub(runStart, n - runStart)) }
   out.push(34u8)
 }
 

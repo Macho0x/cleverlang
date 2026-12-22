@@ -1,0 +1,8 @@
+>>> hmProbeAndOps
+true
+>>> hexAllLengths
+true
+>>> jsonAllPatterns
+true
+>>> floatReductionsExact
+true

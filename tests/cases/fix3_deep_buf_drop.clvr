@@ -1,0 +1,56 @@
+// Values nested through `Buf` drop in constant stack, like boxed enum fields: through a
+// record, an optional `Buf` and a mix with a boxed enum. The depths here suit the reference
+// interpreter; fix3_gates.sh runs the same functions natively, 10^6 levels deep.
+@limits(heap = 2048 MiB)
+
+data T(val xs: Buf<T>, val n: U64)
+data O(val xs: Buf<O>?, val n: U64)
+data E(val l: L, val xs: Buf<E>)
+enum L { Nil, Cons(val h: U64, val t: L) }
+
+export fun nested(n: U64): U64 {
+  var t = T(Buf<T>(), 0u64)
+  for (i in 0u64 until n) {
+    var k = Buf<T>()
+    k.push(t)
+    k.push(T(Buf<T>(), i))
+    t = T(k, i)
+  }
+  t.n + t.xs.len
+}
+export fun optional(n: U64): U64 {
+  var t = O(null, 0u64)
+  for (i in 0u64 until n) {
+    var k = Buf<O>()
+    k.push(t)
+    t = O(k, i)
+  }
+  t.n
+}
+export fun mixed(n: U64): U64 {
+  var t = E(L.Nil, Buf<E>())
+  for (i in 0u64 until n) {
+    var k = Buf<E>()
+    k.push(t)
+    t = E(L.Cons(i, L.Cons(i, L.Nil)), k)
+  }
+  t.xs.len
+}
+// a shared level survives the drop of one owner; `truncate` drops elements the same way
+export fun shared(n: U64): U64 {
+  var t = T(Buf<T>(), 0u64)
+  for (i in 0u64 until n) {
+    var k = Buf<T>()
+    k.push(t)
+    t = T(k, i)
+  }
+  val keep = t.xs.share()
+  t = T(Buf<T>(), 1u64)
+  var all = Buf<T>()
+  all.push(T(keep.share(), 5u64))
+  all.push(T(keep, 6u64))
+  all.truncate(1u64)
+  val r = all[0].xs.len + all[0].n
+  all.truncate(0u64)
+  r + all.len
+}

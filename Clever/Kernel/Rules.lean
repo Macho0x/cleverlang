@@ -1,5 +1,4 @@
 import Clever.Kernel.Term
-import Lean.Data.RArray
 
 /-!
 # Clever.Kernel.Rules — substitution and the meaning-level lemmas behind the proof rules
@@ -250,6 +249,40 @@ theorem den_replace_congr (A : Env) (y : Nat) {v : Nat} (s₁ s₂ : Tm (.bv v))
   | assert c a ihc iha => simp only [Tm.replace, den, ihc, iha]
 
 /-! ## Substitution -/
+
+/-- Local copies of `Lean.RArray.{ofFn, ofArray, get_ofFn}` (from `Lean.Data.RArray`) in
+`Clever.Lean.RArray` so the kernel and proof tactics do not import the Lean elaborator,
+while avoiding name collisions with `_root_.Lean.RArray.*` when `Lean.Data.RArray` is also
+imported (e.g. by `Clever.Flow.BitEval`). -/
+def _root_.Clever.Lean.RArray.ofFn {α : Type} {n : Nat} (f : Fin n → α) (h : 0 < n) : Lean.RArray α :=
+  go 0 n h (Nat.le_refl _)
+where
+  go (lb ub : Nat) (h1 : lb < ub) (h2 : ub ≤ n) : Lean.RArray α :=
+    if h : lb + 1 = ub then
+      .leaf (f ⟨lb, Nat.lt_of_lt_of_le h1 h2⟩)
+    else
+      let mid := (lb + ub) / 2
+      .branch mid (go lb mid (by omega) (by omega)) (go mid ub (by omega) h2)
+
+def _root_.Clever.Lean.RArray.ofArray {α : Type} (xs : Array α) (h : 0 < xs.size) : Lean.RArray α :=
+  _root_.Clever.Lean.RArray.ofFn (xs[·]) h
+
+theorem _root_.Clever.Lean.RArray.get_ofFn {α : Type} {n : Nat} (f : Fin n → α) (h : 0 < n) (i : Fin n) :
+    (_root_.Clever.Lean.RArray.ofFn f h).get i = f i :=
+  go 0 n h (Nat.le_refl _) (Nat.zero_le _) i.2
+where
+  go lb ub h1 h2 (h3 : lb ≤ i.val) (h4 : i.val < ub) :
+      (_root_.Clever.Lean.RArray.ofFn.go f lb ub h1 h2).get i = f i := by
+    unfold _root_.Clever.Lean.RArray.ofFn.go
+    split
+    · simp only [Lean.RArray.get_eq_getImpl, Lean.RArray.getImpl]
+      congr
+      omega
+    · simp only [Lean.RArray.get_eq_getImpl, Lean.RArray.getImpl]
+      split
+      · rw [← Lean.RArray.get_eq_getImpl]; exact go lb ((lb + ub) / 2) (by omega) (by omega) h3 (by omega)
+      · rw [← Lean.RArray.get_eq_getImpl]; exact go ((lb + ub) / 2) ub (by omega) h2 (by omega) h4
+  termination_by ub - lb
 
 /-- `A` with variable `y` set to the `v`-bit word `x`, over the variables below `n`. -/
 def Env.upd (A : Env) (n y : Nat) (x : BitVec v) : Env :=

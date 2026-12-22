@@ -1,0 +1,1 @@
+`impl B for Box<T>` needs `impl A for Box<T>` (`A` is a supertrait of `B`), which holds only when `T` implements `A`; write the bound `T: A`

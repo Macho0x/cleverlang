@@ -1,0 +1,7 @@
+// SPEC-v3 §5.2: a `par(gpu)` body calls no recursive function, also not through another one.
+fun even(n: U64): U64 decreases (n) = if (n == 0u64) { 1 } else { odd(n - 1) }
+fun odd(n: U64): U64 decreases (n) = if (n == 0u64) { 0 } else { even(n - 1) }
+fun parity(n: U64): U64 = even(n % 8)
+export fun go(out: &mut Slice<U64>) {
+  par(gpu) for (i, o in out.elements()) { o = parity(i) }
+}

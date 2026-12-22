@@ -1,0 +1,9 @@
+data Box<T>(val v: T)
+trait Tag { fun tag(&this): U64 }
+impl Tag for Box<U8> { fun tag(&this): U64 = 8u64 }
+fun <T: Tag> show(x: &T): U64 = x.tag()
+export fun f(): U64 = show(Box(1u8))
+export fun g(): U64 {
+  val b = Box(2u8)
+  b.tag()
+}

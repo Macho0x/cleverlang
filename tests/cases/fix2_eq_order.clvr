@@ -1,0 +1,27 @@
+// The left operand of `==` is read before the right one runs.
+data P(val x: U64, val y: U64)
+export fun f(): U64 {
+  var a = P(1u64, 2u64)
+  val r = a == { a = P(9u64, 9u64)
+    P(1u64, 2u64) }
+  if (r) 1u64 else 0u64
+}
+enum E { A(val n: U64), B }
+export fun g(): U64 {
+  var a = E.A(1u64)
+  val r = a == { a = E.B
+    E.A(1u64) }
+  if (r) 1u64 else 0u64
+}
+export fun h(): U64 {
+  var a = 1u64
+  val r = a == { a = 9u64
+    1u64 }
+  if (r) 1u64 else 0u64
+}
+export fun i(): U64 {
+  var a = [1u64, 2u64]
+  val r = a == { a = [9u64, 9u64]
+    [1u64, 2u64] }
+  if (r) 1u64 else 0u64
+}

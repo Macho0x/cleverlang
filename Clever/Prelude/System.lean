@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 35). -/
+Keep in sync with the embedded files (include_str revision 47). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -34,7 +34,7 @@ def checkPrivate (prog : Syntax.Program) : Except String Unit := do
       if f.isExport then
         throw (f.pos.errorAt "a system module cannot export platform handles or scratch storage")
 
-def program : Except String Syntax.Program := do
+def program (_ : Unit := ()) : Except String Syntax.Program := do
   let mut ds := []
   for (file, src) in sources do
     let p ← (Syntax.Parser.parseProgram src).mapError (s!"sys/{file}:" ++ ·)
@@ -102,6 +102,7 @@ def linuxSources : List (String × String) := [
   ("mapping.clvr", include_str "../../lib/std/src/sys/cleverlibc/mapping.clvr"),
   ("scan.clvr", include_str "../../lib/std/src/sys/cleverlibc/scan.clvr"),
   ("net.clvr", include_str "../../lib/std/src/sys/cleverlibc/net.clvr"),
+  ("signals.clvr", include_str "../../lib/std/src/sys/cleverlibc/signals.clvr"),
   ("dns.clvr", include_str "../../lib/std/src/sys/cleverlibc/dns.clvr"),
   ("math.clvr", include_str "../../lib/std/src/sys/cleverlibc/math.clvr"),
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
@@ -114,7 +115,11 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
   let mut globals := []
   let mut entry := ""
   let files := if darwin then darwinSources ++ linuxSources.filter (·.1 != "linux.clvr") else linuxSources
-  let files := if guarded then files ++
+  -- `sysio_jit_signal`, the process's signal entry point, has one definition: guard.clvr
+  -- extends the stop flag of signals.clvr with the recovery of guarded machine code.
+  -- What cleverlibc defines itself replaces the shared world routine of that name.
+  let mut own : Std.HashSet String := {}
+  let files := if guarded then files.filter (·.1 != "signals.clvr") ++
     [("guard.clvr", include_str "../../lib/std/src/sys/cleverlibc/guard.clvr")] else files
   for (file, src) in files do
     let mut lines := #[]
@@ -148,6 +153,9 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
         if f.isExtern && file != "abi.clvr" && file != "guard.clvr" && !file.startsWith "darwin_arm64/" then continue
+        if file == "console.clvr" then
+          if own.contains f.name then continue
+        else own := own.insert f.name
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
@@ -177,6 +185,7 @@ static inline uint8_t *sysabi_tls(void) { return sysabi_local; }
 static inline void sysabi_install(uint8_t *p) { sysabi_local=p; }
 uint8_t *sysio_thread(uint8_t *);
 static inline uint64_t sysabi_callback(void) { return (uintptr_t)sysio_thread; }
+static inline uint64_t sysabi_jit_restorer(void) { return 0; }
 "#
     else if arm then
     r#"
@@ -193,6 +202,7 @@ static inline uint64_t sysabi_clone(uint64_t n,uint64_t a,uint64_t b,uint64_t t)
   __asm__ volatile("svc #0\n cbnz x0,1f\n bl sysio_worker\n brk #0\n1:":"+r"(x0):"r"(x8),"r"(x1),"r"(x3):"memory","cc");
   return x0;
 }
+static inline uint64_t sysabi_jit_restorer(void) { return 0; }
 __asm__(".text\n.globl _start\n_start:\n mov x0,sp\n bl ENTRY\n brk #0");
 "#
   else
@@ -209,14 +219,22 @@ static inline uint64_t sysabi_clone(uint64_t n,uint64_t a,uint64_t b,uint64_t t)
   __asm__ volatile("syscall\n test %%rax,%%rax\n jnz 1f\n call sysio_worker\n ud2\n1:":"+a"(n):"D"(a),"S"(b),"r"(r8):"rcx","r11","memory","cc");
   return n;
 }
+/* The x86-64 kernel returns from a handler through SA_RESTORER only. */
+__asm__(".text\n.globl clv_sigreturn\n.hidden clv_sigreturn\nclv_sigreturn:\n mov $15,%rax\n syscall\n ud2");
+extern __attribute__((visibility("hidden"))) void clv_sigreturn(void);
+static inline uint64_t sysabi_jit_restorer(void) { return (uintptr_t)clv_sigreturn; }
 __asm__(".text\n.globl _start\n_start:\n mov %rsp,%rdi\n and $-16,%rsp\n call ENTRY\n ud2");
 "#
   let storage := String.join <| u.globals.map fun (sym, bytes, width) =>
-    s!"static _Alignas(64) uint{width*8}_t {sym}_words[{bytes/width}];\n" ++
+    s!"static _Alignas(128) uint{width*8}_t {sym}_words[{bytes/width}];\n" ++
           s!"static inline uint8_t *{sym}(void) \{ return (uint8_t *){sym}_words; }\n"
   storage ++ (arch.replace "ENTRY" u.entry) ++
     atomicInstructions "64" "" ++ atomicInstructions "32" "32" ++
     r#"
+static void sysio_jit_signal(uint32_t,uint8_t *,uint8_t *);
+static inline uint64_t sysabi_jit_handler(void) { return (uintptr_t)sysio_jit_signal; }
+static void sysio_trap_signal(uint32_t,uint8_t *,uint8_t *);
+static inline uint64_t sysabi_trap_handler(void) { return (uintptr_t)sysio_trap_signal; }
 static inline uint64_t sysabi_addr(uint8_t *p) { return (uintptr_t)p; }
 static inline uint8_t *sysabi_ptr(uint64_t p) { return (uint8_t *)p; }
 static inline void sysabi_invoke(uint64_t fn,uint64_t ctx,uint64_t lo,uint64_t hi) {

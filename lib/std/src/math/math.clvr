@@ -908,3 +908,83 @@ fun atan2Quadrant(y: F64, x: F64): Bool {
 // Conventional libm spellings, using the same portable binary64 kernels.
 fun F64.log(this): F64 = this.ln()
 fun F64.fabs(this): F64 = F64.fromBits(this.toBits() & 0x7fffffffffffffffu64)
+
+// ---- deterministic reassociable float reductions (PERF-CG-15) ------------------------------
+//
+// Eight interleaved binary64 accumulators break the serial FP add dependency chain while
+// remaining bit-for-bit deterministic on every target (unlike `-ffast-math`).
+//
+// Fixed reduction order:
+//   For lane j in 0..7, s_j starts at 0.0f64 and accumulates every index i with i % 8 == j
+//   in increasing order of i. The eight partial sums are then combined in the fixed binary
+//   tree order: ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)).
+
+// Sum of `xs` using 8 interleaved accumulators combined in the fixed tree order above.
+fun sumFast(xs: &Slice<F64>): F64 {
+  var s0 = 0.0f64
+  var s1 = 0.0f64
+  var s2 = 0.0f64
+  var s3 = 0.0f64
+  var s4 = 0.0f64
+  var s5 = 0.0f64
+  var s6 = 0.0f64
+  var s7 = 0.0f64
+  val blocks = xs.len / 8u64
+  val full = blocks * 8u64
+  for (k, blk in xs.sub(0u64, full).chunksExact(8)) {
+    s0 = s0 + blk[0u64]
+    s1 = s1 + blk[1u64]
+    s2 = s2 + blk[2u64]
+    s3 = s3 + blk[3u64]
+    s4 = s4 + blk[4u64]
+    s5 = s5 + blk[5u64]
+    s6 = s6 + blk[6u64]
+    s7 = s7 + blk[7u64]
+  }
+  val rem = xs.len - full
+  if (rem > 0u64) { s0 = s0 + xs[full] }
+  if (rem > 1u64) { s1 = s1 + xs[full + 1u64] }
+  if (rem > 2u64) { s2 = s2 + xs[full + 2u64] }
+  if (rem > 3u64) { s3 = s3 + xs[full + 3u64] }
+  if (rem > 4u64) { s4 = s4 + xs[full + 4u64] }
+  if (rem > 5u64) { s5 = s5 + xs[full + 5u64] }
+  if (rem > 6u64) { s6 = s6 + xs[full + 6u64] }
+  ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}
+
+// Dot product of `a` and `b` using 8 interleaved accumulators (each accumulating `a[i] * b[i]`
+// for `i % 8 == j` in increasing order) combined in the fixed tree order
+// `((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))`.
+fun dotFast(a: &Slice<F64>, b: &Slice<F64>): F64
+  requires a.len == b.len
+{
+  var s0 = 0.0f64
+  var s1 = 0.0f64
+  var s2 = 0.0f64
+  var s3 = 0.0f64
+  var s4 = 0.0f64
+  var s5 = 0.0f64
+  var s6 = 0.0f64
+  var s7 = 0.0f64
+  val blocks = a.len / 8u64
+  val full = blocks * 8u64
+  for (k, ax in a.sub(0u64, full).chunksExact(8), bx in b.sub(0u64, full).chunksExact(8)) {
+    s0 = s0 + ax[0u64] * bx[0u64]
+    s1 = s1 + ax[1u64] * bx[1u64]
+    s2 = s2 + ax[2u64] * bx[2u64]
+    s3 = s3 + ax[3u64] * bx[3u64]
+    s4 = s4 + ax[4u64] * bx[4u64]
+    s5 = s5 + ax[5u64] * bx[5u64]
+    s6 = s6 + ax[6u64] * bx[6u64]
+    s7 = s7 + ax[7u64] * bx[7u64]
+  }
+  val rem = a.len - full
+  if (rem > 0u64) { s0 = s0 + a[full] * b[full] }
+  if (rem > 1u64) { s1 = s1 + a[full + 1u64] * b[full + 1u64] }
+  if (rem > 2u64) { s2 = s2 + a[full + 2u64] * b[full + 2u64] }
+  if (rem > 3u64) { s3 = s3 + a[full + 3u64] * b[full + 3u64] }
+  if (rem > 4u64) { s4 = s4 + a[full + 4u64] * b[full + 4u64] }
+  if (rem > 5u64) { s5 = s5 + a[full + 5u64] * b[full + 5u64] }
+  if (rem > 6u64) { s6 = s6 + a[full + 6u64] * b[full + 6u64] }
+  ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+}

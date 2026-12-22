@@ -125,7 +125,10 @@ Other top-level declarations:
 clever check F.clvr [--effects]                       # Parse, elaborate, ownership, secrecy check
 clever run F.clvr fn args... [--target c|wasm|js] [--interp=fast|spec|check] [--stats]
 clever run F.clvr main [--clock T] [--seed S] [--root DIR] [--net FILE] [--env K=V] [-- ARGS...]
-clever c F.clvr [-o out.c] [--exe -o prog [--keep-c]] [--use-proofs M [--verify]] [--require-noabort] [--trust-report R] [-g]
+clever c F.clvr [-o out.c] [--use-proofs M [--verify]] [--require-noabort] [--trust-report R] [-g]
+clever c F.clvr --exe -o prog [--dev|--release] [--cgu N] [--keep-ll] [--sandbox] [--platform P]  # Executable, by direct LLVM + cleverlibc
+clever c F.clvr --exe --via-c -o prog [--keep-c] [--link host.c] [--asan] [-g]                    # Executable, through C
+clever c F.clvr --llvm [-o out.ll]                    # LLVM IR
 clever wasm F.clvr -o out.wasm [--direct] [--use-proofs M [--verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]
 clever wasm-c F.clvr [-o out.c]                       # Freestanding wasm32 C fed to clang
 clever js F.clvr [-o out.mjs] [-g]                    # ES module (32-bit limb legalization)
@@ -154,7 +157,7 @@ clever sim F.clvr --entry f [--seeds 1000] [--from S] [--expect V] [args...]
 ```sh
 clever fetch [DIR]                                   # Fetch deps to content-addressed store
 clever lock [DIR] [--accept]                         # Diff or write trust-surface clever.lock
-clever build [DIR] [-o OUT] [--target c|wasm-c]      # Hermetic package build (enforces clever.lock)
+clever build [DIR] [-o OUT] [--target c|exe|wasm-c] [--dev|--release] [--via-c]  # Hermetic package build (enforces clever.lock)
 clever update DEP --to PATH [--review] [--accept]    # Diff surface & re-prove dep laws locally
 clever header F.clvr [-o F.h] [--caps=host] [--trap=return]
 clever rust F.clvr [-o f.rs] [--caps=host] [--trap=return]
