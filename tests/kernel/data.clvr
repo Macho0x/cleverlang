@@ -327,7 +327,7 @@ fun len3(a: &L): U64 {
   m +% n
 }
 
-law len3Cons(h: U8, t: L): len3(L.Cons(h, t)) == 3u64 *% len(t) +% 3u64
+law len3Cons(h: U8, t: L): len3(L.Cons(h, t.share())) == 3u64 *% len(t) +% 3u64
   proof by simp
 
 // copied, `y` would be 3^40 nodes

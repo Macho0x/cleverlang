@@ -3,7 +3,7 @@ target     route                    c (native; C printed for the host's C compil
 proven     removed checks           2 (bounds 1, overflow 1)
 checked    trap sites               20 (overflow 15, unreachable 4, unwrap 1)
            scheduled order          16 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                11 of 11 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 11 of 11; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
+           optimizer                11 of 11 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 11 of 11; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 1 re-derived, 1 assumed from the linear engine's walk (certificate checked, premises not re-derived)
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
 trusted    C compiler               the host's C compiler (identity left out: --no-env)
            CPU                      executes the instructions as documented

@@ -68,13 +68,53 @@
     {
       "section": "checked",
       "label": "optimizer",
-      "text": "5 of 5 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 5 of 5; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)",
+      "text": "5 of 5 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 5 of 5; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 0 re-derived, 3 assumed from the linear engine's walk (certificate checked, premises not re-derived)",
       "items": [
-        {"function": "Ledger$get", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "Ledger$set", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "total", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "transfer", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "twoTransfers", "validated": true, "inlining": true, "why": "", "inliningWhy": ""}
+        {
+          "function": "Ledger$get",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "Ledger$set",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "total",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "transfer",
+          "validated": true,
+          "inlining": true,
+          "why": "assumed: 1 of 1 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 1
+        },
+        {
+          "function": "twoTransfers",
+          "validated": true,
+          "inlining": true,
+          "why": "assumed: 2 of 2 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 2
+        }
       ]
     },
     {

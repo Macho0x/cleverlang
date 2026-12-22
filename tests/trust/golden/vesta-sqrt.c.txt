@@ -4,7 +4,7 @@ proven     removed checks           214 (bounds 88, overflow 126)
            preconditions            2 discharged at the call site
 checked    trap sites               20 (precondition 5, bounds 15)
            scheduled order          321 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                97 of 97 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 97 of 97; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
+           optimizer                97 of 97 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 97 of 97; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 63 re-derived (proven certificate checker)
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     1 not proven (not checked 1)

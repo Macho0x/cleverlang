@@ -611,7 +611,35 @@ partial def Env.stmt (env : Env) : Stmt → R (Stmt × List String)
     return (.forChunks p par idx srcs' (← (env.bind (idx :: srcs.map (·.name))).stmts body), [])
 end
 
-def Env.param (env : Env) (q : Param) : R Param := do return { q with ty := ← env.ty q.ty }
+def Env.param (env : Env) (q : Param) : R Param := do
+  return { q with ty := ← env.ty q.ty, default := ← q.default.mapM env.expr }
+
+/-- Parameters in order: types in `tenv`; a default value sees the parameters before it
+(SPEC-v3 §1.2). -/
+def Env.params (tenv : Env) (ps : List Param) : R (List Param) := do
+  let mut env := tenv
+  let mut out : List Param := []
+  for q in ps do
+    out := out ++ [{ q with ty := ← tenv.ty q.ty, default := ← q.default.mapM env.expr }]
+    env := env.bind [q.name]
+  return out
+
+/-- Record or variant fields in order: a default value sees the fields before it. -/
+def Env.fields (tenv : Env) (fs : List FieldDecl) : R (List FieldDecl) := do
+  let mut env := tenv
+  let mut out : List FieldDecl := []
+  for fd in fs do
+    out := out ++ [{ fd with ty := ← tenv.ty fd.ty, default := ← fd.default.mapM env.expr }]
+    env := env.bind [fd.name]
+  return out
+
+/-- A trait reference: `Tr`, or `Codec<Scale>` with its marker arguments. -/
+def Env.traitRef (env : Env) (p : Pos) (r : String) : R String := do
+  match r.splitOn "<" with
+  | [n, rest] =>
+    let as ← ((rest.dropEnd 1).toString.splitOn ", ").mapM (env.name p)
+    return s!"{← env.name p n}<{", ".intercalate as}>"
+  | _ => env.name p r
 
 def Env.body (env : Env) : FunBody → R FunBody
   | .expr e => return .expr (← env.expr e)
@@ -627,7 +655,8 @@ def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
   let inner := { tenv.bind localNames with
                  inThis := env.inThis || (match f.params with | p :: _ => p.name == "this" | [] => false) }
   let ens := inner.bind ["result", "old"]
-  let params ← f.params.mapM tenv.param
+  let params ← tenv.params f.params
+  let sharedVars ← tenv.params f.sharedVars
   let ret ← f.ret.mapM tenv.ty
   let body ← inner.body f.body
   let requires ← f.requires.mapM fun (p, e) => return (p, ← inner.expr e)
@@ -642,8 +671,8 @@ def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
   let decreases ← f.decreases.mapM inner.expr
   let models ← f.models.mapM fun (p, g) => return (p, ← env.name p g)
   let native ← f.native.mapM fun (p, g) => return (p, ← env.name p g)
-  let bounds ← f.bounds.mapM fun (tv, trs) => return (tv, ← trs.mapM (env.name f.pos))
-  return { f with name, params, ret, body, requires, ensures, loopInvs, decreases, models, native, bounds }
+  let bounds ← f.bounds.mapM fun (tv, trs) => return (tv, ← trs.mapM (env.traitRef f.pos))
+  return { f with name, params, sharedVars, ret, body, requires, ensures, loopInvs, decreases, models, native, bounds }
 
 /-- The new name of an extension function or operator `R$m`. -/
 def Env.extName (env : Env) (p : Pos) (n : String) : R String := do
@@ -929,10 +958,14 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
     | .data dd => do
       -- a private field is visible in the lines of this file only (SPEC-v3 §8.1)
       let lines := (f.seg.text.splitOn "\n").length
-      let fields ← dd.fields.mapM fun fd => do
-        let ty ← env.ty fd.ty
+      let tenv := env.bind (dd.tparams.map (·.2))
+      let fields ← (← tenv.fields dd.fields).mapM fun fd => do
         let privLines := if fd.priv then some (f.seg.start, f.seg.start + lines) else none
-        return { fd with ty, privLines }
+        return { fd with privLines }
+      let requires ← dd.requires.mapM fun (p, e) => do
+        return (p, ← (tenv.bind (dd.fields.map (·.name))).expr e)
+      let delegates ← dd.delegates.mapM fun (p, tr, fl) => do
+        return (p, ← env.traitRef p tr, fl)
       let capModel ← dd.capModel.mapM fun (p, m) => return (p, ← env.name p m)
       let capMembers ← dd.capMembers.mapM fun m => env.func m m.name keepProofs
       -- the members of an actor or locked class (SPEC-v3 §10.2, §10.12) read the state by
@@ -942,11 +975,12 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
         let st : List Param := dd.fields.map fun f => { pos := f.pos, name := f.name, mode := .refMut, ty := f.ty }
         let r ← env.func { m with params := st ++ m.params } m.name keepProofs
         return { r with params := r.params.drop k }
-      return .data { dd with name := gn dd.name, fields, capModel, capMembers, actorMembers
+      return .data { dd with name := gn dd.name, fields, requires, delegates, capModel, capMembers, actorMembers
                              derivedProofs := derived }
     | .enum e => do
+      let tenv := env.bind (e.tparams.map (·.2))
       let variants ← e.variants.mapM fun v => do
-        return { v with fields := ← v.fields.mapM fun fd => return { fd with ty := ← env.ty fd.ty } }
+        return { v with fields := ← tenv.fields v.fields }
       let repr ← e.repr.mapM env.ty
       return .enum { e with name := gn e.name, repr, variants,
                             derivedProofs := derived }
@@ -959,7 +993,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       return .func { fd' with isExport := fd.isExport && root }
     | .law l => do
       let inner := env.bind (l.params.map (·.name))
-      return .law { l with name := gn l.name, params := ← l.params.mapM env.param,
+      return .law { l with name := gn l.name, params := ← env.params l.params,
                            claim := ← inner.expr l.claim,
                            -- the lock's surface (`depLaws`) records whether it has a proof;
                            -- such a build is never printed as a model
@@ -967,20 +1001,27 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
     | .module p n ps ds => do
       -- members shadow everything else inside the module (SPEC-v2 §3.1)
       let inner := env.bind (ps.map (·.name) ++ ds.map (·.name))
-      let ps' ← ps.mapM env.param
+      let ps' ← env.params ps
       let ds' ← ds.mapM fun md => match md with
         | .const c => return Decl.const { c with ty := ← inner.ty c.ty, value := ← inner.expr c.value }
         | .data dd => do
-          return .data { dd with fields := ← dd.fields.mapM fun fd => return { fd with ty := ← inner.ty fd.ty } }
+          let tenv := inner.bind (dd.tparams.map (·.2))
+          let fields ← tenv.fields dd.fields
+          let requires ← dd.requires.mapM fun (p, e) => do
+            return (p, ← (tenv.bind (dd.fields.map (·.name))).expr e)
+          let delegates ← dd.delegates.mapM fun (p, tr, fl) => do
+            return (p, ← inner.traitRef p tr, fl)
+          return .data { dd with fields, requires, delegates }
         | .enum e => do
+          let tenv := inner.bind (e.tparams.map (·.2))
           let variants ← e.variants.mapM fun v => do
-            return { v with fields := ← v.fields.mapM fun fd => return { fd with ty := ← inner.ty fd.ty } }
+            return { v with fields := ← tenv.fields v.fields }
           return .enum { e with variants }
         | .func fd => return .func (← inner.func fd fd.name keepProofs)
         | .typeAlias tp tn t => return .typeAlias tp tn (← inner.ty t)
         | .law l => do
           let li := inner.bind (l.params.map (·.name))
-          return .law { l with params := ← l.params.mapM inner.param, claim := ← li.expr l.claim,
+          return .law { l with params := ← inner.params l.params, claim := ← li.expr l.claim,
                                proof := if keepProofs then l.proof else none }
         | other => pure other
       return .module p (gn n) ps' ds'

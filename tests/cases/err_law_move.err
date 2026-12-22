@@ -1,0 +1,1 @@
+`b` was moved at 5:46; write `b.share()` before the move to keep a second reference (in law `byValueFirst`)

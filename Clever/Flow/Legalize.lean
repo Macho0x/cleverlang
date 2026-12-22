@@ -1494,19 +1494,29 @@ private def HostSt.checkBool (s : HostSt) (x : LocalId) (name text : String) :
   ([.bin bad .ugt .w32 (.local x) (.imm .w32 1), .ite (.local bad) [.trap .boundary k] []],
    { s with sites := s.sites.push { reason := .boundary, text } })
 
-/-- Collect locals directly checked as `Bool` (`ugt x 1` followed by `trap .boundary`) so widening
-`bv 8` extern results for `boolResultBytes` does not mask away high bits before the `> 1` trap,
-even after `$checked` wrappers are inlined into callers. -/
+/-- Collect locals directly checked as `Bool` (`ugt x 1` followed by `trap .boundary`, allowing
+`mov` copies between the comparison and the branch) so widening `bv 8` extern results for
+`boolResultBytes` does not mask away high bits before the `> 1` trap, even before post-legalize
+copy propagation removes the `mov` or after `$checked` wrappers are inlined into callers. -/
 private partial def collectBoolChecked (is : List Inst) : Std.HashSet LocalId := Id.run do
   let mut s : Std.HashSet LocalId := {}
-  let arr := is.toArray
-  for idx in [0:arr.size] do
-    match arr[idx]! with
+  let mut ugts : Std.HashMap LocalId LocalId := {}
+  for inst in is do
+    match inst with
     | .bin bad .ugt .w32 (.local x) (.imm .w32 1) =>
-      if let some (.ite (.local bad') [.trap .boundary _] []) := arr[idx + 1]? then
-        if bad' == bad then s := s.insert x
-    | .ite _ t e => s := (collectBoolChecked t).fold (·.insert ·) ((collectBoolChecked e).fold (·.insert ·) s)
-    | .block _ b | .loop _ b => s := (collectBoolChecked b).fold (·.insert ·) s
+      ugts := ugts.insert bad x
+    | .mov dst (.local src) =>
+      if let some x := ugts.get? src then
+        ugts := ugts.insert dst x
+      else
+        ugts := ugts.erase dst
+    | .ite (.local bad') [.trap .boundary _] [] =>
+      if let some x := ugts.get? bad' then
+        s := s.insert x
+    | .ite _ t e =>
+      s := (collectBoolChecked t).fold (·.insert ·) ((collectBoolChecked e).fold (·.insert ·) s)
+    | .block _ b | .loop _ b =>
+      s := (collectBoolChecked b).fold (·.insert ·) s
     | .switch _ _ as d =>
       for (_, b) in as do s := (collectBoolChecked b).fold (·.insert ·) s
       s := (collectBoolChecked d).fold (·.insert ·) s

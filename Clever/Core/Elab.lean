@@ -6,6 +6,7 @@ import Clever.Core.Index
 import Clever.Script.Mode
 import Clever.Core.Core
 import Clever.Core.Ownership
+import Clever.Core.Moves
 import Clever.Core.Instantiate
 import Clever.Core.Recursion
 import Clever.Core.Caps
@@ -3078,6 +3079,7 @@ partial def evalAtCompileTime (c : String) (pos : Pos) (ty : Ty) (init : Expr)
       if !more then break
     | .error e =>
       if !more || rounds > 100 then throwAt pos s!"compile-time evaluation of `{c}` failed: {e}"
+  if let .error e := Moves.checkProgram prog then throw e
   let res : Except String Flow.Interp.RunResult := do
     let (m, _) ← Flow.Lower.lowerProgramWith prog
     let m ← Flow.Legalize.legalize .interp m true

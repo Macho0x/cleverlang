@@ -3,7 +3,7 @@ target     route                    c (native; C printed for the host's C compil
 proven     removed checks           25748 (bounds 8363, shift 16, overflow 17351, div 18)
 checked    trap sites               139 (overflow 129, precondition 4, div 2, bounds 4)
            scheduled order          2033 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                635 of 635 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 635 of 635; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
+           optimizer                635 of 635 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 635 of 635; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 373 re-derived, 57 assumed from the linear engine's walk (certificate checked, premises not re-derived)
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
            secret erasure           2 entries of secret computations zero the stack they used, measured at run time (every function records its stack pointer; on AArch64 and x86-64, elsewhere up to 64 KiB) when they return (clv_stack_scrub: memset_s / explicit_bzero behind a barrier; not registers, caller memory or deeper frames); machine code: `clever secrets F --verify-bin`
 assumed    laws                     2 not proven (not checked 2)
@@ -726,7 +726,7 @@ function Bls12G1.bitAt  (lib/crypto/src/ec/weierstrass.clvr:314)
               removed        bounds (range) 1
 function Bls12G1.window  (lib/crypto/src/ec/weierstrass.clvr:317)
   checks      remaining      overflow 2
-              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 16, overflow (linear (3 facts, certificate checked)) 1
+              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
   schedule    reordered      2 regions (12 items), validated
 function Bls12G1.lookup  (lib/crypto/src/ec/weierstrass.clvr:327)
   checks      remaining      overflow 1
@@ -797,7 +797,7 @@ function Bls12G1.bitAtSecret  (lib/crypto/src/ec/weierstrass.clvr:776)
               removed        bounds (range) 1
 function Bls12G1.windowSecret  (lib/crypto/src/ec/weierstrass.clvr:779)
   checks      remaining      overflow 2
-              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 16, overflow (linear (3 facts, certificate checked)) 1
+              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
   schedule    reordered      2 regions (12 items), validated
 function Bls12G1.lookupSecret  (lib/crypto/src/ec/weierstrass.clvr:792)
   checks      remaining      none
@@ -1020,7 +1020,7 @@ function Bls12G2.bitAt  (lib/crypto/src/ec/weierstrass.clvr:314)
               removed        bounds (range) 1
 function Bls12G2.window  (lib/crypto/src/ec/weierstrass.clvr:317)
   checks      remaining      overflow 2
-              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 16, overflow (linear (3 facts, certificate checked)) 1
+              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
   schedule    reordered      2 regions (12 items), validated
 function Bls12G2.lookup  (lib/crypto/src/ec/weierstrass.clvr:327)
   checks      remaining      overflow 1
@@ -1085,7 +1085,7 @@ function Bls12G2.bitAtSecret  (lib/crypto/src/ec/weierstrass.clvr:776)
               removed        bounds (range) 1
 function Bls12G2.windowSecret  (lib/crypto/src/ec/weierstrass.clvr:779)
   checks      remaining      overflow 2
-              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 16, overflow (linear (3 facts, certificate checked)) 1
+              removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
   schedule    reordered      2 regions (12 items), validated
 function Bls12G2.lookupSecret  (lib/crypto/src/ec/weierstrass.clvr:792)
   checks      remaining      none

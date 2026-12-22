@@ -5,7 +5,7 @@ proven     laws                     3 (of which 0 assuming extern axioms, 0 nati
            preconditions            13 discharged at the call site
 checked    trap sites               13 (precondition 13)
            scheduled order          5 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                12 of 12 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 12 of 12; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)
+           optimizer                12 of 12 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 12 of 12; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
            LeanModel printer        links "proven about the model" to the code (the model runs every test call)
 assumed    host obligations         1 exports: valid, non-overlapping buffers; discard `&mut` memory (and the wasm instance) after a trap

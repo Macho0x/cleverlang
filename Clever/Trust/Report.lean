@@ -807,14 +807,23 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
   let tv := built.linear.tv
   let tvOk := tv.filter (·.ok)
   let tvBad := tv.filter (!·.ok)
+  let linRechecked := (tv.map (·.linRechecked.length)).sum
+  let linAssumed := (tv.map (·.linAssumed.length)).sum
+  let linText := if linRechecked == 0 && linAssumed == 0 then
+      "linear removals: none"
+    else if linAssumed == 0 then
+      s!"linear removals: {linRechecked} re-derived (proven certificate checker)"
+    else
+      s!"linear removals: {linRechecked} re-derived, {linAssumed} assumed from the linear engine's walk (certificate checked, premises not re-derived)"
   unless tv.isEmpty do
     rs := add { sec := "checked", label := "optimizer",
                 text := s!"{tvOk.length} of {tv.length} functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); " ++
                   s!"inlining (in {(tv.filter (·.inlining)).length} of {tv.length}; the inliners emit a certificate), " ++
                   "fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); " ++
-                  "linear removals: validated (proven certificate checker)",
+                  linText,
                 items := tv.map fun v => .obj [("function", .str v.func), ("validated", .bool v.ok),
-                  ("inlining", .bool v.inlining), ("why", .str v.why), ("inliningWhy", .str v.inlWhy)] } rs
+                  ("inlining", .bool v.inlining), ("why", .str v.why), ("inliningWhy", .str v.inlWhy),
+                  ("linRechecked", .num v.linRechecked.length), ("linAssumed", .num v.linAssumed.length)] } rs
   unless tvBad.isEmpty do
     rs := add { sec := "tested", label := "not validated",
                 text := s!"{tvBad.length} functions the optimizer's validator could not check: " ++

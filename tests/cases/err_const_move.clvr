@@ -1,0 +1,13 @@
+// Regression: constant initializers must be move-checked before compile-time evaluation.
+fun first(b: Bytes): U8 = b[0u64]
+fun peek(b: &Bytes): U8 = b[0u64]
+fun mk(): Bytes {
+  var b = Bytes()
+  b.push(7u8)
+  b
+}
+
+const X: Bool = {
+  val b = mk()
+  first(b) == peek(b)
+}

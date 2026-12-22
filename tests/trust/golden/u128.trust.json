@@ -79,48 +79,368 @@
     {
       "section": "checked",
       "label": "optimizer",
-      "text": "40 of 40 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 40 of 40; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)",
+      "text": "40 of 40 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 40 of 40; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 0 re-derived, 1 assumed from the linear engine's walk (certificate checked, premises not re-derived)",
       "items": [
-        {"function": "add128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sub128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "mul128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "div128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "rem128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "addw128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "subw128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "mulw128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "neg128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "and128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "or128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "xor128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "not128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "shl128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "shr128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "rotl128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "rotr128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "lt128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "le128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "gt128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "ge128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "eq128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "ne128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "cmp128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "mulwide64", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "lo64", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "hi64", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "make128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "widen8", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "narrow8", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "glmul128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "fib128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "fact128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "isqrt128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "popcount128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "clz128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sum_squares", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "divmod_ok", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "mulmod128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "max128", "validated": true, "inlining": true, "why": "", "inliningWhy": ""}
+        {
+          "function": "add128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sub128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "mul128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "div128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "rem128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "addw128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "subw128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "mulw128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "neg128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "and128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "or128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "xor128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "not128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "shl128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "shr128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "rotl128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "rotr128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "lt128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "le128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "gt128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "ge128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "eq128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "ne128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "cmp128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "mulwide64",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "lo64",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "hi64",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "make128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "widen8",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "narrow8",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "glmul128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "fib128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "fact128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "isqrt128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "popcount128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "clz128",
+          "validated": true,
+          "inlining": true,
+          "why": "assumed: 1 of 1 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 1
+        },
+        {
+          "function": "sum_squares",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "divmod_ok",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "mulmod128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "max128",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        }
       ]
     },
     {

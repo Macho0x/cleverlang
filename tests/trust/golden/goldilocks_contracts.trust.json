@@ -81,20 +81,116 @@
     {
       "section": "checked",
       "label": "optimizer",
-      "text": "12 of 12 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 12 of 12; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: validated (proven certificate checker)",
+      "text": "12 of 12 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 12 of 12; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none",
       "items": [
-        {"function": "add", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "add$impl", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sub", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sub$impl", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "canon", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "addSub", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "addSub$impl", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sum4", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sum4$impl", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "addAny", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sumFirst", "validated": true, "inlining": true, "why": "", "inliningWhy": ""},
-        {"function": "sumFirst$impl", "validated": true, "inlining": true, "why": "", "inliningWhy": ""}
+        {
+          "function": "add",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "add$impl",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sub",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sub$impl",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "canon",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "addSub",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "addSub$impl",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sum4",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sum4$impl",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "addAny",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sumFirst",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        },
+        {
+          "function": "sumFirst$impl",
+          "validated": true,
+          "inlining": true,
+          "why": "",
+          "inliningWhy": "",
+          "linRechecked": 0,
+          "linAssumed": 0
+        }
       ]
     },
     {

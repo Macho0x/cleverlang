@@ -205,6 +205,10 @@ structure Ctx where
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
   place is added (`none`: outside every statement, none is added at all). -/
   cowPoison : Option CowKill := none
+  /-- Scalar local variables captured by `&mut` in a `$spawn` call in this function: kept in
+  memory (frame-promoted `alloca`) so writes by the spawned task are observed after the scope
+  ends instead of being lost to a premature copy-out at spawn time. -/
+  spawnMutVars : Std.HashSet String := {}
 
 mutual
 /-- Does a `break` in these statements (or their expression blocks) leave the loop whose body
@@ -3456,7 +3460,12 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
       bindVar name (.mem p)
     else
       let v ← need (← scalar init)
-      letScheme name ty mutable v
+      if mutable && (← read).spawnMutVars.contains name then
+        let p ← allocaTy ty name
+        storeTy ty { base := p } (some v)
+        bindVar name (.mem p)
+      else
+        letScheme name ty mutable v
   | .letTuple _ names init =>
     let vs ← multi init
     for ((n?, _), v) in names.zip vs do
@@ -3928,12 +3937,33 @@ structure Notes where
   gpuLoops : List GpuLoop := []
   deriving Repr, Inhabited
 
+/-- Collect the root variable names of `&mut` captures passed to `$spawn` calls in `e`. -/
+private def collectSpawnMutVars (e : Core.Expr) : Std.HashSet String :=
+  let rec placeRoot : Core.Place → Option String
+    | .var _ n _ => some n
+    | .index _ _ b _ _ | .field _ b _ _ _ | .variantField _ b _ _
+    | .sub _ _ b _ _ _ | .records _ _ b _ _ _ => placeRoot b
+    | .const .. => none
+  Core.foldExpr (fun acc e => match e with
+    | .call _ _ callee args =>
+      if callee.endsWith "$spawn" then
+        args.foldl (fun acc a => match a with
+          | .refMut pl => match placeRoot pl with
+            | some n => acc.insert n
+            | none => acc
+          | _ => acc) acc
+      else acc
+    | _ => acc) {} e
+
 def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exported : Bool) :
     Except String (Func × Notes × List Func × Array Site) := do
   let sret := f.ret.isAggregate
   -- the sret pointer, if any, is the first local allocated (id 0)
   let ctx := { ctx with sret := if sret then some (.local 0) else none, fname := name
                         cowOn := ctx.assumes && !f.isSuspend
+                        spawnMutVars := match part with
+                          | .body b => collectSpawnMutVars b
+                          | .wrapper .. => {}
                         loopInvsHere := if !ctx.assumes then [] else
                           f.loopInvs.zipIdx.filterMap fun (li, k) =>
                             if ctx.provenInvs.contains (f.name, k) then
