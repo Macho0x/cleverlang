@@ -46,6 +46,10 @@ private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
   let d := entry (entryName f) f.stage.name (if f.stage == .compute then some f.workgroup else none) bs.toList
   let d := d.setObjVal! "sourceName" (toJson f.name)
   let d := d.setObjVal! "inputs" (toJson ((inputs m f).map fieldJson))
+  let specs := f.params.filterMap fun a => match a.attr with
+    | .specialize n => some (Json.mkObj [("id", toJson n), ("name", toJson a.name), ("type", "u32"), ("default", toJson specializeDefault)])
+    | _ => none
+  let d := if specs.isEmpty then d else d.setObjVal! "specializations" (toJson specs)
   let d := d.setObjVal! "outputs" (toJson ((outputs m f).map fieldJson))
   return d.setObjVal! "workgroupStorageBytes" (toJson ((f.sharedVars.map (m.byteSize ·.ty)).sum))
 

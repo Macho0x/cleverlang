@@ -76,6 +76,7 @@ private def ioFields (rs : List Record) (p : Pos) (t : Ty) : Check (List Field) 
 private def checkInterface (rs : List Record) (p : Pos) (f : Func) : Check Unit := do
   let mut inputs : List Field := []
   let mut binds : List Nat := []
+  let mut specs : List Nat := []
   for a in f.params do
     match f.stage, a.attr with
     | .helper, .plain =>
@@ -84,6 +85,9 @@ private def checkInterface (rs : List Record) (p : Pos) (f : Func) : Check Unit 
     | _, .binding n =>
       if binds.contains n then error p s!"duplicate @binding({n})"
       binds := n :: binds
+    | _, .specialize n =>
+      if specs.contains n then error p s!"duplicate @specialize({n})"
+      specs := n :: specs
     | _, .plain => inputs := inputs ++ (← ioFields rs p a.ty)
     | _, _ => inputs := inputs ++ [a.toField]
   if f.stage == .helper then
@@ -107,7 +111,7 @@ private def makeRecord (d : Syntax.DataDecl) : Check Record := do
     let t ← resolveTy [] v.ty
     unless t.numeric && !v.mutable && v.default.isNone && !v.priv do
       error v.pos "shader fields must be public numeric val fields without defaults"
-    if v.gpuAttr matches .binding _ then error v.pos "@binding applies to a resource parameter"
+    if v.gpuAttr matches .binding _ | .specialize _ then error v.pos "@binding and @specialize apply to entry-point parameters"
     pure ({ name := v.name, ty := t, attr := v.gpuAttr } : Field)
   if fs.isEmpty || (fs.map (·.name)).eraseDups.length != fs.length then error d.pos "expected distinct fields in a nonempty shader record"
   pure ⟨d.name, fs⟩
@@ -132,6 +136,8 @@ private def signature (rs : List Record) (d : Syntax.FunDecl) : Check Func := do
         unless a.mode != .own && (el.numeric || (el matches .record _)) do error a.pos "buffer parameters borrow arrays of numeric values or records"
       | .record _ => unless a.mode == .ref do error a.pos "record bindings use &Record"
       | _ => error a.pos "@binding needs a texture, sampler, or borrowed buffer"
+    | .specialize n, _ =>
+      unless n < 256 && ty == u32 && a.mode == .own do error a.pos "@specialize(0..255) needs a U32 parameter"
     | _, _ => unless a.mode == .own do error a.pos "a borrowed buffer needs @binding"
     if a.gpuConstant then
       unless (a.gpuAttr matches .binding _) && a.mode == .ref do
@@ -203,7 +209,8 @@ private def mathType (p : Pos) (n : String) (ts : List Ty) : Check Ty := do
   let f3 := Ty.num .f32 3
   match n, ts with
   | "rayQueryTrace", [.accel false, .num .f32 3, .num .f32 1, .num .f32 3, .num .f32 1] => return .rayQuery (.trace false)
-  | "rayQueryTraceMasked", [.accel false, o, d, .num .f32 1, .num .f32 1, .num .u32 1] =>
+  | "rayQueryTraceMasked", [.accel false, o, d, .num .f32 1, .num .f32 1, .num .u32 1]
+  | "rayQueryTraceAny", [.accel false, o, d, .num .f32 1, .num .f32 1, .num .u32 1] =>
     if o == f3 && d == f3 then return .rayQuery (.trace false)
   | "rayQueryTraceMotion", [.accel true, o, d, .num .f32 1, .num .f32 1, .num .u32 1, .num .f32 1] =>
     if o == f3 && d == f3 then return .rayQuery (.trace true)
@@ -251,8 +258,10 @@ private def binary (p : Pos) (op : Syntax.BinOp) (a b : Value) : Check Value := 
   | .and | .or => if x == .bool && y == .bool then return ans .bool
   | .shl | .shr =>
     if x == u32 && y == u32 then
-      if let .literal _ _ bits := r then
-        if bits < 32 then return ans x
+      -- Shifting by 32 or more is undefined on GPUs: a constant below 32, or `n & constant`.
+      match r with
+      | .literal _ _ bits | .binary "&" _ (.literal _ _ bits) => if bits < 32 then return ans x
+      | _ => pure ()
   | .band | .bor | .bxor => if x == y && x == u32 then return ans x
   | _ => pure ()
   error p s!"unsupported operands for `{op.toString}` (unsigned arithmetic uses +%, -%, *%)"
@@ -357,6 +366,16 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
       unless f.stage == .helper && f.params.map (·.ty) == ts do error p s!"invalid call to shader function `{n}`"
       modify fun s => { s with callees := n :: s.callees }
       return (f.result, .call (.helper n) as_)
+    if n == "atomicAdd" then
+      -- The first operand is a place, not a value: an element of a writable U32 array.
+      let place : Option String := match (args.map (fun a => a.value) : List Syntax.Expr) with
+        | [.index _ (.ident _ root) _, _] => some root
+        | _ => none
+      let some root := place | error p "atomicAdd needs an element of a U32 array and a U32"
+      unless ts == [u32, u32] do error p "atomicAdd needs an element of a U32 array and a U32"
+      unless (c.locals.find? (·.name == root)).any (·.writable) do error p s!"cannot write immutable `{root}`"
+      modify fun s => { s with intrinsics := n :: s.intrinsics }
+      return (u32, .call (.intrinsic n) as_)
     let t ← mathType p n ts
     modify fun s => { s with intrinsics := n :: s.intrinsics }
     return (t, .call (.intrinsic n) as_)
@@ -385,7 +404,7 @@ private partial def block (ctx : Context) (ss : List Syntax.Stmt) (top : Bool) :
       let (t, a) ← expr c init
       if t.isQuery then
         unless isQueryConstructor a && (s matches .valDecl ..) do
-          error p "RayQuery must be an immutable local initialized by rayQueryTrace, rayQueryTraceMasked, rayQueryTraceMotion or rayQueryBegin"
+          error p "RayQuery must be an immutable local initialized by rayQueryTrace, rayQueryTraceMasked, rayQueryTraceAny, rayQueryTraceMotion or rayQueryBegin"
       else unless t.value do error p "expected a shader value"
       if let some ann := ty then
         let annTy ← resolveTy (c.records.map (·.name)) ann

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -114,8 +115,56 @@ def intrinsics(out):
     assert next(e for e in abi["entryPoints"] if e["stage"] == "compute")["workgroupSize"] == [8, 4, 1]
 
 
+def specialization(out):
+    """`@specialize(n)` and `atomicAdd`: every target's constant, its default, and a run on Metal."""
+    plain = out / "special.clvr"
+    plain.write_text("""@compute @workgroup_size(64)
+fun pick(@builtin(global_invocation_id) id: UInt3, @specialize(3) mask: U32, @binding(0) out: &mut Array<U32, 64>) {
+  if (id.x < 64u32) { out[id.x] = mask }
+}
+""")
+    wgsl, abi = compile_shader(plain, out, "wgsl")
+    msl, _ = compile_shader(plain, out, "metal")
+    assert "@id(3) override cs_spec3: u32 = 4294967295u;" in wgsl
+    assert "[[function_constant(3)]]" in msl and "is_function_constant_defined" in msl
+    assert abi["entryPoints"][0]["specializations"] == [{"id": 3, "name": "mask", "type": "u32", "default": 0xffffffff}]
+    src = out / "count.clvr"
+    src.write_text("""@compute @workgroup_size(64)
+fun count(@specialize(3) mask: U32,
+    @binding(0) total: &mut Array<U32, 1>, @binding(1) out: &mut Array<U32, 4096>) {
+  val ticket = atomicAdd(total[0u32], 2u32)
+  if (ticket == 0u32) { out[0u32] = mask }
+  out[ticket >> ((ticket & 0u32) +% 1u32 & 31u32)] = ticket ^ mask
+}
+""")
+    compile_shader(src, out, "metal")
+    result = subprocess.run([CLEVER, "wgsl", src, "-o", out / "count.wgsl"], capture_output=True, text=True)
+    assert result.returncode == 1 and "atomicAdd" in result.stderr, result.stderr
+    binary = out / "count.spv"
+    run(CLEVER, "spirv", src, "-o", binary)
+    words = struct.unpack(f"<{binary.stat().st_size // 4}I", binary.read_bytes())
+    at, code = 5, []
+    while at < len(words):
+        code.append((words[at] & 0xffff, words[at + 1:at + (words[at] >> 16)]))
+        at += words[at] >> 16
+    const = [args for op, args in code if op == 50]  # OpSpecConstant
+    assert len(const) == 1 and const[0][2] == 0xffffffff
+    assert (71, (const[0][1], 1, 3)) in code  # OpDecorate SpecId 3
+    assert any(op == 234 for op, _ in code)  # OpAtomicIAdd
+    if METAL and shutil.which("swiftc"):
+        tool = out / "specialize_run"
+        run("swiftc", "-O", ROOT / "tests/gpu/specialize_run.swift", "-o", tool)
+        result = subprocess.run([tool, out / "count.metal"], capture_output=True, text=True)
+        assert result.returncode in (0, 2), result.stdout + result.stderr
+        print("specialization on hardware:", "passed" if result.returncode == 0 else "no Metal device")
+
+
 def diagnostics(out):
     bad = [
+        ("@compute fun bad(@specialize(0) x: F32) {}", "U32"),
+        ("@gpu fun bad(x: U32, n: U32): U32 = x >> n", "unsupported operands"),
+        ("@compute fun bad(@specialize(1) x: U32, @specialize(1) y: U32) {}", "duplicate @specialize"),
+        ("@gpu fun bad(@specialize(1) x: U32): U32 = x", "interface attributes"),
         ("@fragment fun bad(): Float4 = Float4(workgroupBarrier())", "constructor"),
         ("@gpu fun deriv(x: F32): F32 = fwidth(x)\n@compute fun bad() { val x = deriv(1.0) }", "fragment"),
         ("@compute fun bad(@binding(0) t: Texture2DF32, @binding(0) s: Sampler) {}", "duplicate @binding"),
@@ -179,6 +228,7 @@ if __name__ == "__main__":
         dest = Path(tmp)
         showcase(dest)
         intrinsics(dest)
+        specialization(dest)
         mixed_module(dest)
         package_scope(dest)
         diagnostics(dest)

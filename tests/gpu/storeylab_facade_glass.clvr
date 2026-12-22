@@ -1,9 +1,9 @@
 // Storeylab facade. RGB output is linear for an sRGB render target.
 // Hosts supply clip-space facade vertices and the eye in the facade's tangent frame.
 data MeshIn(@location(0) val point: Float3, @location(1) val uv: Float2,
-            @builtin(vertex_index) val vertex: U32, @builtin(instance_index) val instance: U32)
+  @builtin(vertex_index) val vertex: U32, @builtin(instance_index) val instance: U32)
 data FacadeIO(@builtin(position) val clip: Float4, @location(0) val uv: Float2,
-              @location(1) val eyeRay: Float3)
+  @location(1) val eyeRay: Float3)
 @gpu data Scene(val eye: Float3, val exposure: F32, val grid: Float2, val ior: F32)
 
 @vertex fun facadeVertex(mesh: MeshIn, @binding(0) scene: &Scene): FacadeIO {
@@ -15,18 +15,23 @@ data FacadeIO(@builtin(position) val clip: Float4, @location(0) val uv: Float2,
 @gpu fun agxCurve(x: Float3): Float3 {
   val x2 = x * x
   val x4 = x2 * x2
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - Float3(0.00232)
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 +
+    0.1191 * x - Float3(0.00232)
 }
 
 @gpu fun agx(rgb: Float3): Float3 {
   val inset = Float3(dot(rgb, Float3(0.842479, 0.078434, 0.079224)),
-                     dot(rgb, Float3(0.042328, 0.878469, 0.079166)),
-                     dot(rgb, Float3(0.042376, 0.078434, 0.879143)))
-  val encoded = clamp((log2(max(inset, Float3(0.000001))) + Float3(12.47393)) / Float3(16.5), Float3(0.0), Float3(1.0))
+    dot(rgb, Float3(0.042328, 0.878469, 0.079166)),
+    dot(rgb, Float3(0.042376, 0.078434, 0.879143)))
+  val encoded = clamp(
+    (log2(max(inset, Float3(0.000001))) + Float3(12.47393)) / Float3(16.5),
+    Float3(0.0),
+    Float3(1.0)
+  )
   val c = agxCurve(encoded)
   val outset = Float3(dot(c, Float3(1.196879, -0.098020, -0.099030)),
-                      dot(c, Float3(-0.052896, 1.151903, -0.098962)),
-                      dot(c, Float3(-0.052972, -0.098043, 1.151074)))
+    dot(c, Float3(-0.052896, 1.151903, -0.098962)),
+    dot(c, Float3(-0.052972, -0.098043, 1.151074)))
   pow(max(outset, Float3(0.0)), Float3(2.2))
 }
 
@@ -50,8 +55,8 @@ data FacadeIO(@builtin(position) val clip: Float4, @location(0) val uv: Float2,
 }
 
 @fragment fun facadeGlass(surface: FacadeIO, @binding(0) scene: &Scene,
-    @binding(1) rooms: Texture2D<F32>, @binding(2) linearSampler: Sampler,
-    @binding(3) depthMap: DepthTexture2D): Float4 {
+  @binding(1) rooms: Texture2D<F32>, @binding(2) linearSampler: Sampler,
+  @binding(3) depthMap: DepthTexture2D): Float4 {
   val cells = surface.uv * scene.grid
   val uv = fract(cells)
   val distance = min(uv, Float2(1.0) - uv)
@@ -74,8 +79,8 @@ data FacadeIO(@builtin(position) val clip: Float4, @location(0) val uv: Float2,
 // All invocations reach every barrier, including lanes inactive at a tree level.
 @workgroup_size(64)
 @compute fun reduceLuminance(@builtin(local_invocation_index) lane: U32,
-    @builtin(workgroup_id) group: UInt3, @binding(0) luminance: &Array<F32, 1024>,
-    @binding(1) sums: &mut Array<F32, 16>) {
+  @builtin(workgroup_id) group: UInt3, @binding(0) luminance: &Array<F32, 1024>,
+  @binding(1) sums: &mut Array<F32, 16>) {
   @shared var tile: Array<F32, 64>
   tile[lane] = luminance[group.x *% 64u32 +% lane]
   workgroupBarrier()

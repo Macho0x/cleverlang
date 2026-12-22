@@ -1,18 +1,18 @@
 // Closest opaque triangle along the light ray, at most one hit record per pixel.
 // On a miss the host receives visibility 1 and a zero payload.
 @gpu data ShadowHit(val visible: U32, val distance: F32, val instance: U32,
-                    val primitive: U32, val bary: Float2)
+  val primitive: U32, val bary: Float2)
 
 @ray @compute @workgroup_size(8)
 fun shadowQuery(@builtin(global_invocation_id) pixel: UInt3,
-    @binding(0) scene: AccelStruct, @binding(1) hits: &mut Array<ShadowHit, 64>) {
+  @binding(0) scene: AccelStruct, @binding(1) hits: &mut Array<ShadowHit, 64>) {
   val origin = Float3((F32(pixel.x) + 0.5) / 64.0, 0.25, 0.0)
   val direction = Float3(0.0, 0.0, 1.0)
   val query: RayQuery = rayQueryTrace(scene, origin, 0.001, direction, 10.0)
   var hit = ShadowHit(1u32, 0.0, 0u32, 0u32, Float2(0.0))
   if (rayQueryCommittedHit(query)) {
     hit = ShadowHit(0u32, rayQueryCommittedT(), rayQueryCommittedInstanceId(query),
-                    rayQueryCommittedPrimId(), rayQueryCommittedBary(query))
+      rayQueryCommittedPrimId(), rayQueryCommittedBary(query))
   }
   hits[pixel.x] = hit
 }

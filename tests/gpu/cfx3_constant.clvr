@@ -3,7 +3,7 @@
 
 @compute @workgroup_size(64)
 fun expose(@builtin(global_invocation_id) id: UInt3, @constant @binding(0) scene: &Scene,
-           @binding(1) @constant weights: &Array<F32, 8>, @binding(2) out: &mut Array<Float4, 256>) {
+  @binding(1) @constant weights: &Array<F32, 8>, @binding(2) out: &mut Array<Float4, 256>) {
   var i = 0u32
   var sum = 0.0
   while (i < scene.count) {

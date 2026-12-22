@@ -3268,7 +3268,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       for q in d.params do
         for path in ← hostValuePaths q.pos (.ident q.pos q.name) (← resolveTy q.ty) do
           let (cn, e) := path
-          let ce ← elabExpr (.call q.pos (cn ++ "$ok") [.mk q.pos none e]) (some .bool)
+          let ce ← elabExpr (.call q.pos (cn ++ "$$ok") [.mk q.pos none e]) (some .bool)
           reqs := reqs ++ [{ pos := q.pos, clause := ce, boundary := true,
                              text := s!"{cn}$ok({exprText e})" }]
     for (rp, clause) in d.requires do
@@ -9975,7 +9975,7 @@ def reservedNames : List String :=
 
 /-- The checked constructor `C$new(v: T): C` of every value class with `requires`
 (SPEC-v3 §1.2): its `requires` are the class's, its body builds the record. Every way a `C`
-is built in the program (`C(e)`, `copy`) calls it. Also `C$ok(v: T): Bool`, the conjunction
+is built in the program (`C(e)`, `copy`) calls it. Also `C$$ok(v: T): Bool`, the conjunction
 of the clauses, which checks a `C` received from the host. -/
 def valueNews (prog : Syntax.Program) : Syntax.Program :=
   { prog with decls := prog.decls.flatMap fun d => match d with
@@ -9990,8 +9990,9 @@ def valueNews (prog : Syntax.Program) : Syntax.Program :=
                     params := [{ pos := f.pos, name := f.name, ty := f.ty }],
                     requires := dd.requires,
                     body := .expr (.call p dd.name [.mk p none (.ident p f.name)]) },
-            -- `C$ok(v)`: the invariant as a value, checked on values from the host
-            .func { pos := p, name := dd.name ++ "$ok", ret := some (.named p "Bool"),
+            -- `C$$ok(v)`: the invariant as a value, checked on values from the host. Two `$`:
+            -- `C$ok` is a method `ok` of `C`
+            .func { pos := p, name := dd.name ++ "$$ok", ret := some (.named p "Bool"),
                     params := [{ pos := f.pos, name := f.name, ty := f.ty }],
                     body := .expr (conj.getD (.boolLit p true)) }]
       else [d]

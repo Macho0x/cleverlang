@@ -1,0 +1,8 @@
+>>> f Even(4) 1
+5
+>>> f Even(5) 1
+trap: invalid value at a boundary
+>>> g 4
+5
+>>> g 5
+0

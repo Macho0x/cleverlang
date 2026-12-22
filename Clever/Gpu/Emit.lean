@@ -52,7 +52,7 @@ private def recordFields (m : Module) (t : Ty) : List Field :=
 def inputs (m : Module) (f : Func) : List Field :=
   f.params.flatMap fun a => match a.attr with
     | .plain => recordFields m a.ty
-    | .binding _ => []
+    | .binding _ | .specialize _ => []
     | _ => [a.toField]
 
 def outputs (m : Module) (f : Func) : List Field :=
@@ -95,6 +95,13 @@ private def construct (g : Target) (t : Ty) (args : List String) : String :=
   let braces := g == .metal && (t matches .record _)
   typeName g t ++ (if braces then "{" else "(") ++ ", ".intercalate args ++ (if braces then "}" else ")")
 
+/-- `text` in exactly one pair of parentheses; Metal's compiler warns about `((a == b))`. -/
+private def parenthesized (text : String) : String :=
+  let closes := (text.toList.foldl (fun (depth, early, i) c =>
+    let depth := if c == '(' then depth + 1 else if c == ')' then depth - 1 else depth
+    (depth, early || (depth == 0 && i + 1 < text.length), i + 1)) ((0 : Int), false, 0)).2.1
+  if text.startsWith "(" && text.endsWith ")" && !closes then text else s!"({text})"
+
 private def resourceName (f : Func) (n : String) := entryName f ++ "_" ++ varName n
 
 private def valueName (g : Target) (f : Func) (n : String) :=
@@ -111,7 +118,9 @@ private def call (g : Target) (n : String) (args : List String) : String :=
   match g, n, args with
   | .metal, "rayQueryTrace", _ => "cs_trace(" ++ ", ".intercalate args ++ ")"
   | .metal, "rayQueryTraceMasked", _ => "cs_trace_masked(" ++ ", ".intercalate args ++ ")"
+  | .metal, "rayQueryTraceAny", _ => "cs_trace_any(" ++ ", ".intercalate args ++ ")"
   | .metal, "rayQueryTraceMotion", _ => "cs_trace_motion(" ++ ", ".intercalate args ++ ")"
+  | .metal, "atomicAdd", _ => "cs_atomic_add(" ++ ", ".intercalate args ++ ")"
   | .metal, "workgroupBarrier", _ => "threadgroup_barrier(mem_flags::mem_threadgroup)"
   | .metal, "texSample", [tex, smp, uv] => s!"{tex}.sample({smp}, {uv})"
   | .metal, "texSampleLevel", [tex, smp, uv, lod] => s!"{tex}.sample({smp}, {uv}, level({lod}))"
@@ -230,7 +239,7 @@ private partial def statements (g : Target) (m : Module) (f : Func) (indent : St
         let val := outName f ++ (if g == .metal then "{" else "(") ++ ", ".intercalate args ++ (if g == .metal then "}" else ")")
         lines := lines.push s!"{indent}return {val};"
     | .branch c yes no =>
-      lines := lines.push s!"{indent}if ({e c}) \{"
+      lines := lines.push s!"{indent}if {parenthesized (e c)} \{"
       lines := lines ++ (statements g m f (indent ++ "  ") yes).toArray
       if !no.isEmpty then
         lines := lines.push (indent ++ "} else {")
@@ -293,6 +302,8 @@ private def emitFunc (g : Target) (m : Module) (f : Func) : String := Id.run do
         let space := if bindingKind a.ty == "buffer" then
           (if a.writable then "<storage, read_write>" else "<storage, read>") else ""
         globals := globals.push s!"@group(0) @binding({n}) var{space} {resourceName f a.name}: {typeName g a.ty};"
+    else if let .specialize n := a.attr then
+      prologue := prologue.push ("  " ++ decl g false (varName a.name) (typeName g a.ty) s!"cs_spec{n}")
     else
       let value := if a.attr == .plain then
           construct g a.ty ((recordFields m a.ty).map fun v => inputExpr g v.attr)
@@ -335,19 +346,28 @@ def emit (g : Target) (m : Module) : String := Id.run do
     parts := parts.push "#include <metal_raytracing>"
     -- Transforms need world-space data from the intersector. Masks keep the 8 bits Vulkan honors.
     let world := worldSpaceTag m
-    let tracer (name tags params call : String) :=
-      s!"inline auto {name}({params}) \{\n  using namespace metal::raytracing;\n  intersector<triangle_data, instancing{tags}{world}> tracer;\n  tracer.assume_geometry_type(geometry_type::triangle);\n  tracer.force_opacity(forced_opacity::opaque);\n  return tracer.intersect({call});\n}"
+    let tracer (name tags params call : String) (setup : String := "") :=
+      s!"inline auto {name}({params}) \{\n  using namespace metal::raytracing;\n  intersector<triangle_data, instancing{tags}{world}> tracer;\n  tracer.assume_geometry_type(geometry_type::triangle);\n  tracer.force_opacity(forced_opacity::opaque);\n{setup}  return tracer.intersect({call});\n}"
     if m.usesIntrinsic "rayQueryTrace" then
       parts := parts.push (tracer "cs_trace" "" "metal::raytracing::instance_acceleration_structure scene, float3 origin, float tmin, float3 direction, float tmax" "ray(origin, direction, tmin, tmax), scene, 0xffu")
     if m.usesIntrinsic "rayQueryTraceMasked" then
       parts := parts.push (tracer "cs_trace_masked" "" "metal::raytracing::instance_acceleration_structure scene, float3 origin, float3 direction, float tmin, float tmax, uint mask" "ray(origin, direction, tmin, tmax), scene, mask & 0xffu")
+    if m.usesIntrinsic "rayQueryTraceAny" then
+      parts := parts.push (tracer "cs_trace_any" "" "metal::raytracing::instance_acceleration_structure scene, float3 origin, float3 direction, float tmin, float tmax, uint mask" "ray(origin, direction, tmin, tmax), scene, mask & 0xffu" "  tracer.accept_any_intersection(true);\n")
     if m.usesIntrinsic "rayQueryTraceMotion" then
       parts := parts.push (tracer "cs_trace_motion" ", instance_motion" (typeName .metal (.accel true) ++ " scene, float3 origin, float3 direction, float tmin, float tmax, uint mask, float time") "ray(origin, direction, tmin, tmax), scene, mask & 0xffu, time")
     if m.usesIntrinsic "rayQueryBegin" then
       parts := parts.push "inline metal::raytracing::intersection_params cs_step_params() {\n  metal::raytracing::intersection_params params;\n  params.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n  return params;\n}"
+  if g == .metal && m.usesIntrinsic "atomicAdd" then
+    for space in ["device", "threadgroup"] do
+      parts := parts.push s!"inline uint cs_atomic_add({space} uint& place, uint value) \{\n  return metal::atomic_fetch_add_explicit(reinterpret_cast<{space} metal::atomic_uint*>(&place), value, metal::memory_order_relaxed);\n}"
   if g == .metal && m.usesTextureTable then
     parts := parts.push "struct cs_texture2d {\n  texture2d<float> handle;\n};"
   if g == .wgsl && m.funcs.any (·.intrinsics.contains "simdShuffle") then parts := parts.push "enable subgroups;"
+  for n in m.specializations do
+    parts := parts.push (if g == .metal then
+        s!"constant uint cs_host_spec{n} [[function_constant({n})]];\nconstant uint cs_spec{n} = is_function_constant_defined(cs_host_spec{n}) ? cs_host_spec{n} : {specializeDefault}u;"
+      else s!"@id({n}) override cs_spec{n}: u32 = {specializeDefault}u;")
   for r in m.records do
     let fields := r.fields.map fun a =>
       -- Metal float3 occupies a whole 16-byte slot. Give its WGSL field the same size.

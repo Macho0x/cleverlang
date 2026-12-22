@@ -3558,9 +3558,9 @@ partial def tySecret (env : Core.RecordEnv) (seen : List String := []) : Core.Ty
   | .tuple ts => ts.any (tySecret env seen)
   | _ => false
 
-/-- Does `r` have a generated value-class invariant checker `r$ok` (SPEC-v3 §1.2)? -/
+/-- Does `r` have a generated value-class invariant checker `r$$ok` (SPEC-v3 §1.2)? -/
 def vcOkFunc? (funcs : Std.HashMap String Core.Func) (r : String) : Option Core.Func :=
-  funcs[r ++ "$ok"]?
+  funcs[r ++ "$$ok"]?
 
 /-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.2, §1.3, §2.2)?
 Exhaustive over `Core.Ty`: validates every enum tag, every `Bool` byte, every `String` UTF-8

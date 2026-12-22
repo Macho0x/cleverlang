@@ -7,7 +7,7 @@ inductive Op where
   | MemoryModel | EntryPoint | ExecutionMode | Capability | TypeVoid
   | TypeBool | TypeInt | TypeFloat | TypeVector | TypeImage
   | TypeSampler | TypeSampledImage | TypeArray | TypeStruct | TypePointer
-  | TypeFunction | ConstantTrue | ConstantFalse | Constant | ConstantNull
+  | TypeFunction | ConstantTrue | ConstantFalse | Constant | ConstantNull | SpecConstant
   | Function | FunctionParameter | FunctionEnd | FunctionCall | Variable
   | Load | Store | AccessChain | Decorate | MemberDecorate
   | VectorShuffle | CompositeConstruct | CompositeExtract | SampledImage | ImageSampleImplicitLod
@@ -26,7 +26,7 @@ inductive Op where
   | RayQueryGetIntersectionInstanceIdKHR | RayQueryGetIntersectionPrimitiveIndexKHR | RayQueryGetIntersectionBarycentricsKHR
   | TypeMatrix | TypeRuntimeArray | VectorTimesMatrix | MatrixTimesVector | RayQueryTerminateKHR
   | RayQueryConfirmIntersectionKHR | RayQueryGetIntersectionInstanceCustomIndexKHR | RayQueryGetIntersectionFrontFaceKHR
-  | RayQueryGetIntersectionObjectToWorldKHR | RayQueryGetIntersectionWorldToObjectKHR
+  | RayQueryGetIntersectionObjectToWorldKHR | RayQueryGetIntersectionWorldToObjectKHR | AtomicIAdd
   deriving BEq, Inhabited
 
 def Op.code : Op → Nat
@@ -55,6 +55,7 @@ def Op.code : Op → Nat
   | .ConstantFalse => 42
   | .Constant => 43
   | .ConstantNull => 46
+  | .SpecConstant => 50
   | .Function => 54
   | .FunctionParameter => 55
   | .FunctionEnd => 56
@@ -124,6 +125,7 @@ def Op.code : Op → Nat
   | .Return => 253
   | .ReturnValue => 254
   | .GroupNonUniformShuffle => 345
+  | .AtomicIAdd => 234
   | .TypeRayQueryKHR => 4472
   | .RayQueryInitializeKHR => 4473
   | .RayQueryProceedKHR => 4477

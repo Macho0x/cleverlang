@@ -5,7 +5,7 @@ data Raster(@builtin(position) val point: Float4, @location(0) val face: U32)
   Raster(Float4(xy * 4.0 - Float2(1.0), 0.0, 1.0), index)
 }
 @fragment fun slopes(pixel: Raster, @binding(0) depth: DepthTexture2D,
-    @binding(1) tex: Texture2DF32, @binding(2) smp: Sampler): Float4 {
+  @binding(1) tex: Texture2DF32, @binding(2) smp: Sampler): Float4 {
   val uv = pixel.point.xy * 0.01
   val base = texLoad(tex, Int2(pixel.point.xy), 0i32)
   val z0 = texSample(depth, smp, uv)

@@ -13,6 +13,9 @@ def Stage.name : Stage → String
 
 inductive Attr where
   | plain | location (index : Nat) | builtin (name : String) | binding (index : Nat)
+  /-- A `U32` the host fixes when it builds the pipeline, so the driver compiles away what the
+  value rules out. Unset, every bit is one. -/
+  | specialize (index : Nat)
   deriving Repr, BEq, Inhabited
 
 inductive Scalar where
@@ -35,6 +38,9 @@ inductive Ty where
   /-- A buffer of host-chosen length (`Array<T>`), or a bindless table of texture handles. -/
   | runtimeArray (elem : Ty)
   deriving Repr, BEq, Inhabited
+
+/-- What an unset `@specialize` parameter reads as: every feature bit on. -/
+def specializeDefault : Nat := 0xffffffff
 
 def f32 := Ty.num .f32 1
 def u32 := Ty.num .u32 1
@@ -127,7 +133,7 @@ def Module.byteSize (m : Module) : Ty → Nat
 
 /-- Ray-query constructors. Each returns a `RayQuery` and is the only way to make one. -/
 def queryConstructors : List String :=
-  ["rayQueryTrace", "rayQueryTraceMasked", "rayQueryTraceMotion", "rayQueryBegin"]
+  ["rayQueryTrace", "rayQueryTraceMasked", "rayQueryTraceAny", "rayQueryTraceMotion", "rayQueryBegin"]
 
 def Ty.isAccel : Ty → Bool | .accel _ => true | _ => false
 def Ty.isQuery : Ty → Bool | .rayQuery _ => true | _ => false
@@ -152,5 +158,10 @@ def Func.lengthIndex (f : Func) (n : String) : Nat := f.unsized.findIdx (·.name
 
 def Module.usesTextureTable (m : Module) : Bool :=
   m.funcs.any fun f => f.params.any (·.ty matches .runtimeArray (.texture _))
+
+/-- The `@specialize` indices the module's entry points use; one constant each, shared by entries. -/
+def Module.specializations (m : Module) : List Nat :=
+  (m.funcs.flatMap fun f => f.params.filterMap fun a =>
+    match a.attr with | .specialize n => some n | _ => none).eraseDups
 
 end Clever.Gpu

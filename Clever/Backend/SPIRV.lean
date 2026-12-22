@@ -17,6 +17,7 @@ private abbrev storageBuffer := 12
 
 private abbrev blockDecoration := 2
 private abbrev arrayStrideDecoration := 6
+private abbrev specIdDecoration := 1
 private abbrev builtInDecoration := 11
 private abbrev flatDecoration := 14
 private abbrev nonWritableDecoration := 24
@@ -55,6 +56,8 @@ private structure Builder where
   /-- The entry point's element counts for `Array<T>` bindings, and the binding names in order. -/
   lengths : Option Value := none
   unsized : List String := []
+  /-- Specialization constants by index. -/
+  specs : List (Nat × Nat) := []
   /-- Images loaded from a texture table with a possibly divergent index. -/
   nonUniform : List Nat := []
   deriving Inhabited
@@ -230,7 +233,8 @@ private def traceRay (n : String) (args : List Value) : M Value := do
     | _, _ => throw "invalid ray query"
   let step := n == "rayQueryBegin"
   let q ← newVar (.rayQuery (if step then .step else .trace (n == "rayQueryTraceMotion"))) functionStorage
-  let flags ← constant u32 (if step then 0 else 1)
+  -- Opaque; `rayQueryTraceAny` also stops at the first hit (TerminateOnFirstHit).
+  let flags ← constant u32 (if step then 0 else if n == "rayQueryTraceAny" then 5 else 1)
   let mask ← match mask with | some v => pure v | none => constant u32 255
   inst .RayQueryInitializeKHR [q.id, scene.id, flags.id, mask.id, origin.id, tmin.id, dir.id, tmax.id]
   if step then return q
@@ -335,6 +339,17 @@ private partial def expression (e : Expr) (address : Bool := false) : M Value :=
       modify fun s => { s with nonUniform := v.id :: s.nonUniform }
       return v
     if address then return p else loadVal p
+  | .field a n false =>
+    -- A field of a record in a buffer is loaded alone, not taken out of a load of the record.
+    let v ← match a with
+      | .var _ | .index .. => expression a true
+      | _ => expression a
+    let .record rn := v.ty | throw "expected a record"
+    let fs := (← recordOf rn).fields
+    let i := fs.findIdx (·.name == n)
+    if v.storage == some storageBuffer then
+      loadVal (← access v fs[i]!.ty (← constant u32 i).id)
+    else result .CompositeExtract fs[i]!.ty [(← loadVal v).id, i]
   | .field a n sw =>
     let v ← expression a
     if sw then
@@ -365,6 +380,12 @@ private partial def expression (e : Expr) (address : Bool := false) : M Value :=
       mark merge
       result .Phi .bool [lhs.id, fromId, v.id, predId]
     else binary op lhs (← expression b)
+  | .call (.intrinsic "atomicAdd") [dest, x] =>
+    let p ← expression dest true
+    let v ← expression x
+    -- Relaxed; Device scope for buffers, Workgroup for @shared arrays.
+    let scope ← constant u32 (if p.storage == some storageBuffer then 1 else 2)
+    result .AtomicIAdd u32 [p.id, scope.id, (← constant u32 0).id, v.id]
   | .call fn xs =>
     let vs ← xs.mapM fun x => expression x
     match fn with
@@ -528,6 +549,7 @@ private def interface (f : Gpu.Func) : M (List Nat) := do
       let (id, v) ← resource p n
       bind p.name v
       ids := ids.push id
+    | .specialize n => bind p.name ⟨u32, (← get).specs.lookup n |>.getD 0, none⟩
     | .plain =>
       let .record n := p.ty | throw "expected stage input record"
       let vals ← (← recordOf n).fields.mapM fun field => loadVal (wires.lookup field.attr).get!
@@ -598,6 +620,13 @@ private def build (m : Gpu.Module) : M ByteArray := do
   -- Reserve ID 1 for GLSL.std.450, used for portable math instructions.
   discard fresh
   for r in m.records do discard <| typeId (.record r.name)
+  for n in m.specializations do
+    let ty ← typeId u32
+    let id ← fresh
+    modify fun s => { s with specs := (n, id) :: s.specs
+                             globals := s.globals ++ instruction .SpecConstant [ty, id, specializeDefault] }
+    decorate id specIdDecoration [n]
+    nameId id s!"cs_spec{n}"
   for f in m.funcs do function f
   let s ← get
   let mut words := #[0x07230203, 0x00010500, 0, s.next, 0] ++ instruction .Capability [1]
