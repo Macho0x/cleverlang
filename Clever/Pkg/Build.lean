@@ -1,6 +1,7 @@
 import Clever.Driver
 import Clever.Flow.Cache
 import Clever.Hash.Fast
+import Clever.Proof.Cache
 import Clever.Cli.Runtime
 import Clever.Cross
 
@@ -98,7 +99,10 @@ def Profile.compileFlags (p : Profile) (lto : Bool) : List String :=
 def cacheRoot : IO FilePath := do
   if let some c ← IO.getEnv "CLEVER_BUILD_CACHE" then
     if !c.isEmpty then return (c : FilePath)
-  if let some c ← IO.getEnv "CLEVER_CACHE" then return (c : FilePath) / "build"
+  -- (an empty value is an unset one: as a path it is the working directory, whose files may be
+  -- somebody else's)
+  if let some c ← IO.getEnv "CLEVER_CACHE" then
+    if !c.isEmpty then return (c : FilePath) / "build"
   let home := (← IO.getEnv "HOME").getD "."
   return (home : FilePath) / ".clever" / "build"
 
@@ -120,17 +124,62 @@ def fileStamp (p : FilePath) : IO String := do
   let md ← p.metadata
   return s!"{p}|{md.byteSize}|{md.modified.sec}|{md.modified.nsec}"
 
-/-- The content hash of the running compiler, remembered per (path, size, mtime). -/
+/-- The file at `p` as the file system knows it: device, inode, size, and the times of its last
+content and last *status* change. Writing a file, or renaming another over it, always changes
+the last, and no program can set it back (`touch` sets only the first): a digest remembered
+under this is not found again for other bytes, as one under path, size and modification time
+could be. `none` where the system's `stat` cannot be asked: then nothing is remembered. -/
+def fileIdentity (p : FilePath) : IO (Option String) := do
+  let args := if System.Platform.isOSX then #["-L", "-f", "%d %i %z %Fm %Fc", p.toString]
+    else #["-L", "-c", "%d %i %s %y %z", p.toString]
+  try
+    let r ← IO.Process.output { cmd := "/usr/bin/stat", args }
+    let t := r.stdout.trimAscii.toString
+    return if r.exitCode == 0 && !t.isEmpty then some s!"{p}|{t}" else none
+  catch _ => return none
+
+/-- `digest`, a function of the bytes of the file `p`, remembered in `root/tc` under `kind` and
+the file's identity (`fileIdentity`). `ok` recognizes a well-formed answer. -/
+def digestOnce (root : FilePath) (kind : String) (p : FilePath) (ok : String → Bool)
+    (digest : IO String) : IO String := do
+  let some ident ← fileIdentity p | digest
+  let f := root / "tc" / (kind ++ "-" ++ Hash.Fast.hexStr ident)
+  let kept ← try pure (← IO.FS.readFile f).trimAscii.toString catch _ => pure ""
+  if ok kept then return kept
+  let h ← digest
+  -- (only if the file is still the one that was asked about)
+  if (← fileIdentity p) == some ident then
+    try writeAtomic f h.toUTF8 catch _ => pure ()
+  return h
+
+def isHex (n : Nat) (s : String) : Bool :=
+  s.length == n && s.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+
+/-- The content hash of the running compiler (`digestOnce`). -/
 def compilerId (root : FilePath) : IO String := do
   let app ← IO.appPath
-  let stamp ← fileStamp app
-  let f := root / "tc" / ("clever-" ++ Hash.Fast.hexStr stamp)
-  if ← f.pathExists then
-    let s := (← IO.FS.readFile f).trimAscii.toString
-    if s.length == 32 then return s
-  let h := Hash.Fast.hexBytes (← IO.FS.readBinFile app)
-  try writeAtomic f h.toUTF8 catch _ => pure ()
-  return h
+  digestOnce root "clever2" app (isHex 32) do return ((← Proof.fileDigest app).take 32).toString
+
+/-- SHA-256 of a file's bytes, 64 hex digits: by the system's own tool, which uses the CPU's SHA
+instructions, else in Lean (`Proof.Sha256`, 30 times slower). -/
+def sha256File (p : FilePath) : IO String := do
+  let path := if p.isAbsolute then p.toString else "./" ++ p.toString
+  for (cmd, args) in [("/usr/bin/sha256sum", #[path]), ("/sbin/sha256sum", #[path]),
+      ("/usr/bin/openssl", #["dgst", "-sha256", "-r", path]),
+      ("/usr/bin/shasum", #["-a", "256", path])] do
+    unless ← (cmd : FilePath).pathExists do continue
+    try
+      let r ← IO.Process.output { cmd, args }
+      -- `HEX  NAME` (GNU puts a backslash first when it escapes the name)
+      let h := ((r.stdout.splitOn " ").headD "").trimAscii.toString
+      let h := if h.startsWith "\\" then (h.drop 1).toString else h
+      if r.exitCode == 0 && isHex 64 h then return h
+    catch _ => pure ()
+  return Proof.Sha256.hex (← IO.FS.readBinFile p)
+
+/-- `sha256File`, remembered (`digestOnce`): for the compiler and the C compiler in a lock. -/
+def sha256Once (root p : FilePath) : IO String :=
+  digestOnce root "sha256" p (isHex 64) (sha256File p)
 
 /-- `CLEVER_CC`, else `CC`, else `cc`. -/
 def ccCmd : IO String := do
@@ -146,24 +195,29 @@ def which (cmd : String) : IO (Option FilePath) := do
     if ← p.pathExists then return some p
   return none
 
-/-- The C compiler's identity (a hash of its path, size, mtime and `--version`) and whether it
-is clang (ThinLTO, `-fsanitize`), remembered per stamp: no process is started when the
-compiler has not changed. -/
-def ccInfo (root : FilePath) (cc : String) : IO (String × Bool) := do
-  let some bin ← which cc | throw (IO.userError s!"C compiler `{cc}` not found on PATH")
-  let stamp ← fileStamp bin
-  let f := root / "tc" / ("cc-" ++ Hash.Fast.hexStr (cc ++ "|" ++ stamp))
-  if ← f.pathExists then
-    match (← IO.FS.readFile f).splitOn "\n" with
-    | [id, c] => if id.length == 32 then return (id, c == "clang")
-    | _ => pure ()
-  let v ← IO.Process.output { cmd := cc, args := #["--version"] }
-  let id := Hash.Fast.hexStr (stamp ++ "\n" ++ v.stdout)
-  let clang := (v.stdout.splitOn "clang").length > 1
-  try writeAtomic f (id ++ "\n" ++ (if clang then "clang" else "other")).toUTF8 catch _ => pure ()
-  return (id, clang)
+/-- The answers of `ccInfo` in this process. -/
+initialize ccInfoMemo : IO.Ref (List (String × String × Bool)) ← IO.mkRef []
 
-def ccId (root : FilePath) (cc : String) : IO String := do return (← ccInfo root cc).1
+/-- The C compiler's identity and whether it is clang (ThinLTO, `-fsanitize`). The command on
+`PATH` may be a shim that stays the same when the compiler behind it changes (`/usr/bin/cc` on
+macOS, a wrapper script, ccache), so the compiler itself is asked, once per process: the
+identity is a hash of the command's path, size and time, what `--version` prints, and the size
+and time of the `clang` in the `InstalledDir` it names. Nothing is remembered on disk. -/
+def ccInfo (cc : String) : IO (String × Bool) := do
+  if let some r := (← ccInfoMemo.get).lookup cc then return r
+  let some bin ← which cc | throw (IO.userError s!"C compiler `{cc}` not found on PATH")
+  let v ← IO.Process.output { cmd := cc, args := #["--version"] }
+  let clang : Bool := (v.stdout.splitOn "clang").length > 1
+  let mut real := ""
+  for l in v.stdout.splitOn "\n" do
+    if l.startsWith "InstalledDir: " then
+      let p : FilePath := ((l.drop 14).toString.trimAscii.toString : FilePath) / "clang"
+      real ← try fileStamp p catch _ => pure ""
+  let r : String × Bool := (Hash.Fast.hexStr ((← fileStamp bin) ++ "\n" ++ v.stdout ++ "\n" ++ real), clang)
+  ccInfoMemo.modify ((cc, r) :: ·)
+  return r
+
+def ccId (cc : String) : IO String := do return (← ccInfo cc).1
 
 def cpuCount : IO Nat := do
   for (cmd, args) in [("sysctl", #["-n", "hw.ncpu"]), ("nproc", #[])] do
@@ -324,6 +378,13 @@ def ltoLinkFlags : IO (Option (List String)) := do
     return if o.exitCode == 0 then some ["-fuse-ld=lld"] else none
   catch _ => return none
 
+/-- The compiler and linker flags that leave unreachable code and data out of an executable for
+`os`. Mach-O objects are divided by symbol as they are; ELF ones need a section for each. -/
+def deadStrip (os : String) : List String × List String :=
+  if os == "darwin" then ([], ["-Wl,-dead_strip"])
+  else if os == "linux" then (["-ffunction-sections", "-fdata-sections"], ["-Wl,--gc-sections"])
+  else ([], [])
+
 /-- Build one program. Errors are `IO.userError` with the message to print. -/
 def build (rq : Request) : IO Result := do
   let t0 ← IO.monoNanosNow
@@ -334,14 +395,18 @@ def build (rq : Request) : IO Result := do
     | some pl => some <$> Cross.load pl root
     | none => pure none
   let cc ← match target with | some t => pure t.cc | none => ccCmd
-  let (ccid, clang) ← ccInfo root cc
+  -- (the C compiler answers while the compiler's own hash is looked up)
+  let ccT ← IO.asTask (ccInfo cc) .dedicated
+  let cid ← compilerId root
+  let (ccid, clang) ← IO.ofExcept (← IO.wait ccT)
   let ccid := match target with | some t => ccid ++ " " ++ t.id | none => ccid
   -- a target links with lld, which does LTO itself
   let ltoLink ← if rq.profile.lto && clang && rq.kind == .exe then
       (if target.isSome then pure (some []) else ltoLinkFlags) else pure none
   let lto := ltoLink.isSome
-  let cid ← compilerId root
-  let flags := rq.profile.compileFlags lto ++ (target.map (·.compileFlags)).getD []
+  let os := ((rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host).os
+  let (stripCc, stripLd) := if rq.kind == .exe && !rq.profile.debug then deadStrip os else ([], [])
+  let flags := rq.profile.compileFlags lto ++ stripCc ++ (target.map (·.compileFlags)).getD []
   let host := { rq.host with freestanding := rq.host.freestanding || rq.profile.freestanding }
   let opts := match rq.profile.tv with
     | some tv => { rq.opts with validate := tv != "off", tvStrict := tv == "strict", tvLog := tv == "log" }
@@ -498,7 +563,7 @@ def build (rq : Request) : IO Result := do
   let objPaths : List String := objs.toList.map fun (p : FilePath) => p.toString
   let linkPaths : List String := rq.links.map fun (p : FilePath) => p.toString
   let linkArgs : List String := match rq.kind with
-    | .exe => (target.map (·.linkPre)).getD [] ++ flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++
+    | .exe => (target.map (·.linkPre)).getD [] ++ flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++ stripLd ++
         ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++ (target.map (·.linkPost)).getD []
     | .object => ["-r", "-nostdlib"] ++ objPaths ++ ["-o", tmpOut.toString]
   let lr ← phase timing "link" <| IO.Process.output { cmd := cc, args := linkArgs.toArray }

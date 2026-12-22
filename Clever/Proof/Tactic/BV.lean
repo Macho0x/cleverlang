@@ -1,3 +1,4 @@
+import Std.Sync.Mutex
 import Clever.Toolchain
 import Clever.Kernel.Kernel
 import Clever.Kernel.FromCore
@@ -17,21 +18,29 @@ namespace Clever.Proof.Tactic
 
 open Clever.Kernel Std.Tactic.BVDecide Std.Sat
 
+/-- The solver `cadical` found, once per process (finding it runs `lean`). -/
+initialize cadicalMemo : IO.Ref (Option String) ← IO.mkRef none
+
 /-- The solver: `CLEVER_CADICAL`, else the toolchain's `bin/cadical`, else the `cadical` beside the Lean toolchain, else `cadical`
 on the `PATH`. -/
 def cadical : IO String := do
   if let some p ← IO.getEnv "CLEVER_CADICAL" then return p
-  -- an installed toolchain ships it in bin/
-  if let some r ← Toolchain.root then
-    let p := r / "bin" / "cadical"
-    if (← Toolchain.installed r) && (← p.pathExists) then return p.toString
-  try
-    let lean ← Toolchain.leanExe
-    let pre := (← IO.Process.output { cmd := lean, args := #["--print-prefix"] }).stdout.trimAscii.toString
-    let p : System.FilePath := pre ++ "/bin/cadical"
-    if !pre.isEmpty && (← p.pathExists) then return p.toString
-  catch _ => pure ()
-  return "cadical"
+  if let some p ← cadicalMemo.get then return p
+  let find : IO String := do
+    -- an installed toolchain ships it in bin/
+    if let some r ← Toolchain.root then
+      let p := r / "bin" / "cadical"
+      if (← Toolchain.installed r) && (← p.pathExists) then return p.toString
+    try
+      let lean ← Toolchain.leanExe
+      let pre := (← IO.Process.output { cmd := lean, args := #["--print-prefix"] }).stdout.trimAscii.toString
+      let p : System.FilePath := pre ++ "/bin/cadical"
+      if !pre.isEmpty && (← p.pathExists) then return p.toString
+    catch _ => pure ()
+    return "cadical"
+  let p ← find
+  cadicalMemo.set (some p)
+  return p
 
 /-! ## A size bound before bit-blasting
 
@@ -61,18 +70,62 @@ def gates {w : Nat} : BVExpr w → Nat
   | .un .clz _ | .un .cpop _ => 14 * w * w
   | _ => 1
 
-/-- The gates of `goal claim`, or `none` when the term itself has more than `bvMaxNodes` nodes. -/
-def goalGates? (claim : Tm .bool) : Option Nat :=
+/-- A claim translated once, for the size bound and the solver's formula alike. -/
+structure Translated where
+  gates : Nat
+  formula : BVLogicalExpr
+
+/-- The translation of `claim` (`formula` is `goal claim`, `translate_formula`), or `none` when the
+term itself has more than `bvMaxNodes` nodes. -/
+def translate? (claim : Tm .bool) : Option Translated :=
   if Tm.sizeUpTo bvMaxNodes claim > bvMaxNodes then none
-  else some ((Blast.claimBit claim {}).2.fold (fun n k => n + gates k.expr) 0)
+  else
+    let r := Blast.claimBit claim {}
+    some { gates := r.2.fold (fun n k => n + gates k.expr) 0
+           formula := .literal (.bin r.1.1 .eq (.const 0#1)) }
+
+theorem translate_formula {claim : Tm .bool} {t : Translated} (h : translate? claim = some t) :
+    t.formula = goal claim := by
+  unfold translate? at h
+  split at h
+  · cases h
+  · cases h; rfl
+
+/-- The gates of `goal claim`, or `none` when the term itself has more than `bvMaxNodes` nodes. -/
+def goalGates? (claim : Tm .bool) : Option Nat := (translate? claim).map (·.gates)
+
+/-- The translation of a claim, or the refusal of one too large for `bv`. -/
+def translate (claim : Tm .bool) : Except String Translated :=
+  match translate? claim with
+  | none => .error s!"too large for `bv`: a term of more than {bvMaxNodes} nodes; split the law into lemmas over smaller functions"
+  | some t =>
+    if t.gates ≤ bvMaxGates then .ok t
+    else .error s!"too large for `bv`: a circuit of about {t.gates} gates (at most {bvMaxGates}); split the law into lemmas over smaller functions"
 
 /-- The refusal of a claim too large for `bv`, or `none`. -/
 def tooLarge? (claim : Tm .bool) : Option String :=
-  match goalGates? claim with
-  | none => some s!"too large for `bv`: a term of more than {bvMaxNodes} nodes; split the law into lemmas over smaller functions"
-  | some n =>
-    if n ≤ bvMaxGates then none
-    else some s!"too large for `bv`: a circuit of about {n} gates (at most {bvMaxGates}); split the law into lemmas over smaller functions"
+  match translate claim with
+  | .ok _ => none
+  | .error m => some m
+
+/-! Laws are decided on several threads (`Proof.kernelEntries`). Their circuits are not all in
+memory together: the gates in flight stay below what one large law takes alone. -/
+
+/-- The gates that may be in flight at once; a larger circuit waits to be the only one. -/
+def bvGatesAtOnce : Nat := 2000000
+
+initialize gatesInFlight : Std.Mutex Nat ← Std.Mutex.new 0
+initialize gatesFreed : Std.Condvar ← Std.Condvar.new
+
+/-- Run `act`, which bit-blasts about `n` gates, when they fit beside those in flight. It must not
+be nested. -/
+def withGates {α : Type} (n : Nat) (act : IO α) : IO α := do
+  gatesInFlight.atomicallyOnce gatesFreed
+    (do let used ← get; return used == 0 || used + n ≤ bvGatesAtOnce)
+    (modify (· + n))
+  try act finally
+    gatesInFlight.atomically (modify (· - n))
+    gatesFreed.notifyAll
 
 /-- The walk of `claimHash`: nodes visited so far, at most `bvMaxNodes` (a larger term is
 refused by `tooLarge?` anyway). -/
@@ -117,9 +170,12 @@ where
     let ds := Nat.toDigits 16 x.toNat
     String.ofList (List.replicate (16 - ds.length) '0' ++ ds)
 
+/-- The CNF of a translated claim, in DIMACS. -/
+def dimacsOfFormula (f : BVLogicalExpr) : String :=
+  CNF.dimacs (AIG.toCNF f.bitblast.relabelNat)
+
 /-- The CNF the kernel will rebuild, in DIMACS. -/
-def dimacsOf (claim : Tm .bool) : String :=
-  CNF.dimacs (AIG.toCNF (goal claim).bitblast.relabelNat)
+def dimacsOf (claim : Tm .bool) : String := dimacsOfFormula (goal claim)
 
 /-- Outcome of the solver. -/
 inductive SolverResult where
@@ -129,43 +185,73 @@ inductive SolverResult where
   | timeout
   | error (msg : String)
 
-/-- Run the solver with a time limit (seconds). Passes `-t <timeout>` directly to cadical
+/-- Wait for `child` at most `timeout` seconds (then it is killed): its exit code. Most answers come
+in a few milliseconds, so it is asked often at first. -/
+def waitFor {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) (timeout : Nat) :
+    IO (Option UInt32) := do
+  let start ← IO.monoMsNow
+  let mut nap : UInt32 := 1
+  repeat
+    if let some c ← child.tryWait then return some c
+    if (← IO.monoMsNow) - start > timeout * 1000 then
+      child.kill
+      let _ ← child.wait
+      return none
+    IO.sleep nap
+    nap := min 5 (nap + 1)
+  return none
+
+/-- Run the solver on a translated claim with a time limit (seconds). Passes `-t <timeout>` directly to cadical
 so even if the parent process is killed (`SIGKILL`), the solver self-terminates cleanly and
 cannot run indefinitely writing LRAT files to disk. -/
-def solve (claim : Tm .bool) (timeout : Nat) : IO SolverResult := do
+def solveFormula (f : BVLogicalExpr) (timeout : Nat) : IO SolverResult := do
   let dir ← IO.FS.createTempDir
   let cnf := dir / "goal.cnf"
   let lrat := dir / "goal.lrat"
-  IO.FS.writeFile cnf (dimacsOf claim)
+  IO.FS.writeFile cnf (dimacsOfFormula f)
   let child ← IO.Process.spawn {
     cmd := ← cadical,
     args := #[cnf.toString, lrat.toString, "--lrat", "--binary=false", "--quiet", "--shrink=0",
       "--unsat", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
   try
-    let start ← IO.monoMsNow
-    let mut code : Option UInt32 := none
-    while code.isNone do
-      match ← child.tryWait with
-      | some c => code := some c
-      | none =>
-        if (← IO.monoMsNow) - start > timeout * 1000 then
-          child.kill
-          let _ ← child.wait
-          return .timeout
-        IO.sleep 5
+    let some code ← waitFor child timeout | return .timeout
     let out ← child.stdout.readToEnd
     if out.startsWith "s UNSATISFIABLE" then return SolverResult.cert (← IO.FS.readFile lrat)
     else if out.startsWith "s SATISFIABLE" then return .sat
-    else return .error s!"the SAT solver failed (exit {code.getD 0}): {(← child.stderr.readToEnd).take 300}"
+    else return .error s!"the SAT solver failed (exit {code}): {(← child.stderr.readToEnd).take 300}"
   finally
     try child.kill catch _ => pure ()
     try let _ ← child.wait catch _ => pure ()
     try IO.FS.removeDirAll dir catch _ => pure ()
 
+/-- `solveFormula` of a claim. -/
+def solve (claim : Tm .bool) (timeout : Nat) : IO SolverResult := solveFormula (goal claim) timeout
+
 /-- Turn Lean's panic messages off or on (`lean_set_panic_messages`, lean.h). -/
 @[extern c inline "(lean_set_panic_messages(#1), lean_io_result_mk_ok(lean_box(0)))"]
 opaque setPanicMessages (on : Bool) : IO Unit
+
+/-- How many checks want panic messages off now. The switch is the process's, not a thread's: they
+come on again when the last of them is done. -/
+initialize quietChecks : Std.Mutex Nat ← Std.Mutex.new 0
+
+/-- Run `act` with Lean's panic messages off. -/
+def quietly {α : Type} (act : IO α) : IO α := do
+  quietChecks.atomically do
+    if (← get) == 0 then setPanicMessages false
+    modify (· + 1)
+  try act finally
+    quietChecks.atomically do
+      modify (· - 1)
+      if (← get) == 0 then setPanicMessages true
+
+/-- `checkLaw` with Lean's panic messages off (`recheck`), and the verdict forced. -/
+def checkQuietly (lemmas : List (Tm .bool)) (claim : Tm .bool) (p : Clever.Kernel.Proof) :
+    IO (Except String Unit) := quietly do
+  match checkLaw lemmas claim p with
+  | .ok () => return .ok ()
+  | .error m => return .error m
 
 /-- Have the kernel check a certificate; returns the verdict and the kernel time (ms).
 
@@ -175,23 +261,9 @@ out-of-range default its soundness proof covers, so the verdict is still a rejec
 every such read prints a panic message with a symbolized backtrace: 60,000 of them took 190 s
 on a 13-node law. Panic messages are off for the duration of the check. -/
 def recheck (claim : Tm .bool) (cert : String) : IO (Except String Unit × Nat) := do
-  setPanicMessages false
   let t0 ← IO.monoMsNow
-  let res := checkLaw [] claim (.bv claim cert)
-  -- force the check before reading the clock
-  let ok := match res with | .ok () => true | .error _ => false
-  let t1 ← IO.monoMsNow
-  setPanicMessages true
-  return (if ok then res else res.mapError ("the kernel rejected the certificate: " ++ ·), t1 - t0)
-
-/-- `checkLaw` with Lean's panic messages off (`recheck`), and the verdict forced. -/
-def checkQuietly (lemmas : List (Tm .bool)) (claim : Tm .bool) (p : Clever.Kernel.Proof) :
-    IO (Except String Unit) := do
-  setPanicMessages false
-  let res := checkLaw lemmas claim p
-  let ok := match res with | .ok () => true | .error _ => false
-  setPanicMessages true
-  return if ok then .ok () else res
+  let res ← checkQuietly [] claim (.bv claim cert)
+  return (res.mapError ("the kernel rejected the certificate: " ++ ·), (← IO.monoMsNow) - t0)
 
 /-- The part of a textual LRAT refutation that its empty clause needs: the steps reached
 backwards through hints, renumbered without gaps (the kernel's checker numbers clauses by
@@ -259,22 +331,32 @@ time spent in the solver and in the kernel (ms), and the certificate the kernel 
 
 With `cached := some c` (a certificate an earlier run wrote) the kernel checks `c` first
 and the solver runs only if the kernel rejects it: the cache holds untrusted certificates,
-never verdicts, so a stale or corrupt entry costs a solver run and nothing else. -/
-def proveBV (claim : Tm .bool) (timeout : Nat) (cached : Option String := none) :
-    IO (Except String Unit × Nat × Nat × Option String) := do
-  if let some m := tooLarge? claim then return (.error m, 0, 0, none)
+never verdicts, so a stale or corrupt entry costs a solver run and nothing else.
+
+With `check := false` the solver's certificate is returned (trimmed) without asking the kernel:
+only for a caller that has the kernel check the proof it goes into, and asks again with
+`check := true` when that is refused. `note` is told the size of the circuit. -/
+def proveBV (claim : Tm .bool) (timeout : Nat) (cached : Option String := none)
+    (check : Bool := true) (note : Nat → IO Unit := fun _ => pure ()) : IO (Except String Unit × Nat × Nat × Option String) := do
+  let t ← match translate claim with
+    | .ok t => pure t
+    | .error m => return (.error m, 0, 0, none)
+  note t.gates
+  withGates t.gates do
   if let some c := cached then
     let (r, tk) ← recheck claim c
     if r.isOk then return (r, 0, tk, some c)
   let t0 ← IO.monoMsNow
-  let r ← solve claim timeout
+  let r ← solveFormula t.formula timeout
   let t1 ← IO.monoMsNow
   match r with
   | .timeout => return (.error s!"the SAT solver timed out after {timeout} s (the kernel was not asked)", t1 - t0, 0, none)
   | .sat => return (.error "false: the SAT solver found inputs for which the claim is false or traps", t1 - t0, 0, none)
   | .error m => return (.error m, t1 - t0, 0, none)
   | .cert c =>
-    if let some s := trimLrat c then
+    let short := trimLrat c
+    if !check then return (.ok (), t1 - t0, 0, some (short.getD c))
+    if let some s := short then
       let (res, tk) ← recheck claim s
       if res.isOk then return (res, t1 - t0, tk, some s)
     let (res, tk) ← recheck claim c
@@ -307,8 +389,10 @@ inductive Search where
   | error (msg : String)
 
 def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search := do
-  if let some m := tooLarge? claim then return .error m
-  let (entry, labels) := (goal claim).bitblast.relabelNat'
+  let t ← match translate claim with
+    | .ok t => pure t
+    | .error m => return .error m
+  let (entry, labels) := t.formula.bitblast.relabelNat'
   let dir ← IO.FS.createTempDir
   let cnf := dir / "goal.cnf"
   IO.FS.writeFile cnf (CNF.dimacs (AIG.toCNF entry))
@@ -319,18 +403,8 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search
     cmd := solver, args := #[cnf.toString, "--quiet", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
   let out ← try
-    let start ← IO.monoMsNow
-    let mut code : Option UInt32 := none
-    while code.isNone do
-      match ← child.tryWait with
-      | some c => code := some c
-      | none =>
-        if (← IO.monoMsNow) - start > timeout * 1000 then
-          child.kill
-          let _ ← child.wait
-          return .timeout
-        IO.sleep 5
-    pure (some (code.getD 0, ← child.stdout.readToEnd))
+    let some code ← waitFor child timeout | return .timeout
+    pure (some (code, ← child.stdout.readToEnd))
   finally
     try child.kill catch _ => pure ()
     try let _ ← child.wait catch _ => pure ()
@@ -338,7 +412,7 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search
   let some (exitCode, out) := out | return .timeout
   if out.startsWith "s UNSATISFIABLE" then
     -- the kernel-checked route gives the certificate
-    match ← solve claim timeout with
+    match ← solveFormula t.formula timeout with
     | .cert c => return .none c
     | .sat => return .error "the solver disagrees with itself"
     | .timeout => return .timeout

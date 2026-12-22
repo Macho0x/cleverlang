@@ -1565,106 +1565,151 @@ structure ProofStore where
   failed : String → List (String × Law) → Law → IO Bool := fun _ _ _ => pure false
   putFailed : String → List (String × Law) → Law → IO Unit := fun _ _ _ => pure ()
 
+/-- The functions `roots` reach through calls, themselves included; with a list's `$get`, its
+`$len`, which the lemma about reads in bounds names (`autoTotals`). -/
+def reachFns (cx : Cx) (roots : List Nat) : Std.HashSet Nat := Id.run do
+  let bodies := cx.S.fns.toArray
+  let mut seen : Std.HashSet Nat := {}
+  let mut todo := roots
+  while !todo.isEmpty do
+    let batch := todo
+    todo := []
+    for f in batch do
+      if seen.contains f then continue
+      seen := seen.insert f
+      let some fn := bodies[f]? | continue
+      todo := callees fn.body ++ todo
+      if ((cx.fnNames[f]?).getD "").startsWith "$get" then
+        if let .pair (.data d) _ := fn.arg then
+          if let some l := cx.fnNames.idxOf? s!"$len{d}" then todo := l :: todo
+  return seen
+
 /-- The totality lemmas the kernel accepts, for the functions of the signature (callees
-first; two rounds, so that a function may use the totality of one translated after it). -/
-def autoTotals (cx : Cx) (store : ProofStore := {}) : IO (List (String × Law)) := do
+first; two rounds, so that a function may use the totality of one translated after it), after
+`known`, lemmas found before. With `roots`, only for the functions those reach: a proof about them
+meets no other, and a signature holds every function of every law, most of them in laws that ask
+nothing of this kernel. -/
+def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) := none)
+    (known : List (String × Law) := []) : IO (List (String × Law)) := do
   -- no solver here: totality is structural (the bounds lemmas below use it)
   let bvSolver := cx.bv
   let cxm := { cx with steps := some (← IO.mkRef 0), stepLimit := 100000 }
   let cx := { cx with bv := fun _ => pure none }
-  let mut out : List (String × Law) := []
-  let mut done : List Nat := []
-  for round in [0, 1, 2] do
-    if round == 1 then
-      -- in bounds, an element read evaluates: `i < len(xs) → get(xs, i)` (by induction on `xs`,
-      -- the index generalized), then the same with the bound a hypothesis (`defP` uses it)
-      for (fn, f) in cx.S.fns.zipIdx do
-        let some nm := cx.fnNames[f]? | continue
-        if !nm.startsWith "$get" then continue
-        let .pair (.data d) (.bv 64) := fn.arg | continue
-        let some lenF := cx.fnNames.idxOf? s!"$len{d}" | continue
-        if lenF ≥ cx.S.fns.length then continue
-        let cond := Tm.op2 (.cmp .ult) (.var 1) (.call lenF (.var 0))
-        let dget := Tm.defined (.call f (.op2 .pair (.var 0) (.var 1)))
-        let L0 : Law := { tys := [.data d, .bv 64], claim := .ite cond dget .tt }
-        let g : G := { lemmas := out, tys := L0.tys, names := ["xs", "i"], hyps := [], claim := L0.claim }
-        let cxb := { cx with bv := bvSolver }
-        -- per constructor: on `Cons`, the index zero or not first
-        let byCase (g' : G) : EM Proof := do
-          if g'.tys.length ≤ 2 then return ← simp cxb [] g' 80
-          let z := Tm.eq (.var 1) (.bvLit 64 0)
-          -- the bound a hypothesis first, so that the induction hypothesis's premise follows
-          unfoldCall cxb g' lenF fun g1 => normTo g1 fun g1 => do
-            let .ite h c₀ (.lit (.bool true)) := g1.claim | throw "inbounds: not an implication"
-            let some ph := boolP cxb g1 h | throw "inbounds: the bound is not a Boolean"
-            let g2 := { g1 with hyps := g1.hyps ++ [h], claim := c₀ }
-            let pt ← simp cxb [] { g2 with hyps := g2.hyps ++ [z] } 80
-            let pf ← simp cxb [] { g2 with hyps := g2.hyps ++ [z.bnot] } 80
-            return .intro ph (.cases z .simpleDef pt pf)
-        let what := nm ++ ".inbounds0"
-        let kept ← match ← store.get what out L0 with
-          | some p => pure (if checkLaw cx.S (out.map (·.2)) L0 p then some p else none)
-          | none => pure none
-        if kept.isNone && (← store.failed what out L0) then continue
-        let r ← match kept with
-          | some p => pure (.ok p)
-          | none => (inductP cxb g 0 [1] true byCase).run
-        if let .error m := r then
-          if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"inbounds {nm}: {m}"
-          store.putFailed what out L0
-        if let .ok p := r then
-          let ok := kept.isSome || checkLaw cx.S (out.map (·.2)) L0 p
-          if !ok then
-            if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"inbounds {nm}: kernel rejected"
-          if ok then
-            if kept.isNone then store.put what out L0 p
-            out := out ++ [(nm ++ ".inbounds0", L0)]
-            let L1 : Law := { tys := L0.tys, hyps := [cond], claim := dget }
-            let p1 : Proof := .mp cond (.inst (out.length - 1) [.var 0, .var 1] [.simpleDef, .simpleDef] []) (.hyp 0)
-            if checkLaw cx.S (out.map (·.2)) L1 p1 then out := out ++ [(nm ++ ".inbounds", L1)]
-    for (fn, f) in (cx.S.fns.zipIdx).reverse do
-      if done.contains f then continue
-      let L := totalLaw f fn
-      let names := (List.range L.tys.length).map fun i => s!"a{i}"
-      let nm := (cx.fnNames[f]?).getD ""
-      let what := s!"{nm}.total"
-      let accept := (cx.fnNames[f]?).getD s!"f{f}" ++ ".total"
-      if let some p ← store.get what out L then
-        if checkLaw cx.S (out.map (·.2)) L p then
-          out := out ++ [(accept, L)]
-          done := f :: done
-          continue
-      -- (the last round is another search, with the solver)
-      let attempt := s!"{what}.{if round == 2 then 2 else 0}"
-      if ← store.failed attempt out L then continue
-      let mut proof ← autoProve cx out L names
-      -- a function of the program (not one the translation made) whose element reads are in
-      -- bounds by its tests: with the solver
-      if proof.isNone && round == 2 && !nm.contains '$' && (cx.measures.lookup f).isNone then
-        proof ← autoProve { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 } out L names
-      -- a measured function: induction on its measure, every parameter generalized
-      if proof.isNone then
-        if let some m := cx.measures.lookup f then
-          let g : G := { lemmas := out, tys := L.tys, names, hyps := [], claim := L.claim }
-          let cxm := { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 }
-          match ← (measureP cxm g m (List.range L.tys.length) (fun g' => simp cxm [] g' 80)).run with
-          | .ok p => proof := some p
-          | .error e => if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"total {f}: {e}"
-      if let some p := proof then
-        if checkLaw cx.S (out.map (·.2)) L p then
-          store.put what out L p
-          out := out ++ [(accept, L)]
-          done := f :: done
-      else store.putFailed attempt out L
+  let mut out : List (String × Law) := known
+  let has (out : List (String × Law)) (n : String) : Bool := out.any (·.1 == n)
+  let nameOf (f : Nat) : String := (cx.fnNames[f]?).getD s!"f{f}"
+  let mut done : List Nat := (List.range cx.S.fns.length).filter fun f => has known (nameOf f ++ ".total")
+  -- the other enums' functions a mutual induction for `f` takes along
+  let family (f d : Nat) : List (Nat × Nat) := Id.run do
+    let mut fam : List (Nat × Nat) := [(d, f)]
+    for (fn', f') in cx.S.fns.zipIdx do
+      if let .data d' := fn'.arg then
+        if f' != f && !fam.any (·.1 == d') then fam := fam ++ [(d', f')]
+    return fam
+  let mut wanted : Option (Std.HashSet Nat) := roots.map (reachFns cx)
+  let mut now := wanted
+  for pass in [0, 1] do
+   if pass == 1 then
+    -- what a mutual induction below takes along, and what that calls
+    let some w := wanted | break
+    let more := (cx.S.fns.zipIdx.filter fun (_, f) => w.contains f && !done.contains f).flatMap fun (fn, f) =>
+      match fn.arg with
+      | .data d => (family f d).map (·.2)
+      | _ => []
+    let new := (reachFns cx more).filter (!w.contains ·)
+    if new.isEmpty then break
+    wanted := some (new.fold (·.insert ·) w)
+    now := some new
+   let skip (f : Nat) : Bool := match now with | some w => !w.contains f | none => false
+   for round in [0, 1, 2] do
+     if round == 1 then
+       -- in bounds, an element read evaluates: `i < len(xs) → get(xs, i)` (by induction on `xs`,
+       -- the index generalized), then the same with the bound a hypothesis (`defP` uses it)
+       for (fn, f) in cx.S.fns.zipIdx do
+         let some nm := cx.fnNames[f]? | continue
+         if !nm.startsWith "$get" || skip f || has out (nm ++ ".inbounds0") then continue
+         let .pair (.data d) (.bv 64) := fn.arg | continue
+         let some lenF := cx.fnNames.idxOf? s!"$len{d}" | continue
+         if lenF ≥ cx.S.fns.length then continue
+         let cond := Tm.op2 (.cmp .ult) (.var 1) (.call lenF (.var 0))
+         let dget := Tm.defined (.call f (.op2 .pair (.var 0) (.var 1)))
+         let L0 : Law := { tys := [.data d, .bv 64], claim := .ite cond dget .tt }
+         let g : G := { lemmas := out, tys := L0.tys, names := ["xs", "i"], hyps := [], claim := L0.claim }
+         let cxb := { cx with bv := bvSolver }
+         -- per constructor: on `Cons`, the index zero or not first
+         let byCase (g' : G) : EM Proof := do
+           if g'.tys.length ≤ 2 then return ← simp cxb [] g' 80
+           let z := Tm.eq (.var 1) (.bvLit 64 0)
+           -- the bound a hypothesis first, so that the induction hypothesis's premise follows
+           unfoldCall cxb g' lenF fun g1 => normTo g1 fun g1 => do
+             let .ite h c₀ (.lit (.bool true)) := g1.claim | throw "inbounds: not an implication"
+             let some ph := boolP cxb g1 h | throw "inbounds: the bound is not a Boolean"
+             let g2 := { g1 with hyps := g1.hyps ++ [h], claim := c₀ }
+             let pt ← simp cxb [] { g2 with hyps := g2.hyps ++ [z] } 80
+             let pf ← simp cxb [] { g2 with hyps := g2.hyps ++ [z.bnot] } 80
+             return .intro ph (.cases z .simpleDef pt pf)
+         let what := nm ++ ".inbounds0"
+         let kept ← match ← store.get what out L0 with
+           | some p => pure (if checkLaw cx.S (out.map (·.2)) L0 p then some p else none)
+           | none => pure none
+         if kept.isNone && (← store.failed what out L0) then continue
+         let r ← match kept with
+           | some p => pure (.ok p)
+           | none => (inductP cxb g 0 [1] true byCase).run
+         if let .error m := r then
+           if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"inbounds {nm}: {m}"
+           store.putFailed what out L0
+         if let .ok p := r then
+           let ok := kept.isSome || checkLaw cx.S (out.map (·.2)) L0 p
+           if !ok then
+             if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"inbounds {nm}: kernel rejected"
+           if ok then
+             if kept.isNone then store.put what out L0 p
+             out := out ++ [(nm ++ ".inbounds0", L0)]
+             let L1 : Law := { tys := L0.tys, hyps := [cond], claim := dget }
+             let p1 : Proof := .mp cond (.inst (out.length - 1) [.var 0, .var 1] [.simpleDef, .simpleDef] []) (.hyp 0)
+             if checkLaw cx.S (out.map (·.2)) L1 p1 then out := out ++ [(nm ++ ".inbounds", L1)]
+     for (fn, f) in (cx.S.fns.zipIdx).reverse do
+       if done.contains f || skip f then continue
+       let L := totalLaw f fn
+       let names := (List.range L.tys.length).map fun i => s!"a{i}"
+       let nm := (cx.fnNames[f]?).getD ""
+       let what := s!"{nm}.total"
+       let accept := (cx.fnNames[f]?).getD s!"f{f}" ++ ".total"
+       if let some p ← store.get what out L then
+         if checkLaw cx.S (out.map (·.2)) L p then
+           out := out ++ [(accept, L)]
+           done := f :: done
+           continue
+       -- (the last round is another search, with the solver)
+       let attempt := s!"{what}.{if round == 2 then 2 else 0}"
+       if ← store.failed attempt out L then continue
+       let mut proof ← autoProve cx out L names
+       -- a function of the program (not one the translation made) whose element reads are in
+       -- bounds by its tests: with the solver
+       if proof.isNone && round == 2 && !nm.contains '$' && (cx.measures.lookup f).isNone then
+         proof ← autoProve { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 } out L names
+       -- a measured function: induction on its measure, every parameter generalized
+       if proof.isNone then
+         if let some m := cx.measures.lookup f then
+           let g : G := { lemmas := out, tys := L.tys, names, hyps := [], claim := L.claim }
+           let cxm := { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 }
+           match ← (measureP cxm g m (List.range L.tys.length) (fun g' => simp cxm [] g' 80)).run with
+           | .ok p => proof := some p
+           | .error e => if (← IO.getEnv "CLEVER_KERNEL_DEBUG").isSome then IO.eprintln s!"total {f}: {e}"
+       if let some p := proof then
+         if checkLaw cx.S (out.map (·.2)) L p then
+           store.put what out L p
+           out := out ++ [(accept, L)]
+           done := f :: done
+       else store.putFailed attempt out L
   -- functions of one enum argument that call each other through another enum (a tree and a
   -- forest): mutual induction, with the totality of one function of each other enum
   for (fn, f) in (cx.S.fns.zipIdx).reverse do
-    if done.contains f then continue
+    if done.contains f || (match wanted with | some w => !w.contains f | none => false) then continue
     let .data d := fn.arg | continue
-    let mut fam : List (Nat × Tm) := [(d, (totalLaw f fn).claim)]
-    for (fn', f') in cx.S.fns.zipIdx do
-      if let .data d' := fn'.arg then
-        if f' != f && !fam.any (·.1 == d') then fam := fam ++ [(d', (totalLaw f' fn').claim)]
+    let fam : List (Nat × Tm) := (family f d).filterMap fun (d', f') =>
+      (cx.S.fns[f']?).map fun fn' => (d', (totalLaw f' fn').claim)
     if fam.length < 2 then continue
     let L := totalLaw f fn
     let g : G := { lemmas := out, tys := L.tys, names := ["a0"], hyps := [], claim := L.claim }

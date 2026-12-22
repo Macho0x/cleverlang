@@ -27,8 +27,8 @@ Owner: `packages`.
         `export`s are exports. Fails when the trust surface of the dependencies differs from
         DIR/clever.lock (§8.4), printing each difference. Writes OUT/<name>.c (or .wasm.c)
         and compiles each `[link] objects` C file of the build's packages to
-        OUT/<package>-<stem>.o with $CLEVER_CC (else clang) and fixed flags, in the package's
-        directory; OUT defaults to DIR/build.
+        OUT/<package>-<stem>-<hash of its path>.o with $CLEVER_CC (else clang) and fixed flags,
+        in the package's directory (`compileObjects`); OUT defaults to DIR/build.
     clever lock [DIR] [--accept]
         compare the surface with clever.lock (exit 1 when they differ); with --accept write
         it. The only command that writes the lock.
@@ -56,17 +56,18 @@ open System (FilePath)
 open Clever.Pkg
 
 def usage : List String :=
-  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64]",
+  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64]",
    "clever test-pkg [DIR] [--dev|--release|--asan] [--jobs N] [--package NAME]   (= clever build --tests)",
    "clever lock [DIR] [--accept]",
    "clever fetch [DIR]",
    "clever update DEP --to PATH [--dir DIR] [--review] [--accept]"]
 
+/-- `sha256:<hex>` of a file, remembered while the file is the same one (`Build.sha256Once`). -/
 def hashFile (p : FilePath) : IO String := do
-  return "sha256:" ++ Proof.Sha256.hex (← IO.FS.readBinFile p)
+  return "sha256:" ++ (← Build.sha256Once (← Build.cacheRoot) p)
 
-/-- `CLEVER_CC`, else `clang` on `PATH`. -/
-def ccCmd : IO String := do return (← IO.getEnv "CLEVER_CC").getD "clang"
+/-- `CLEVER_CC` (when not empty), else `clang` on `PATH`. -/
+def ccCmd : IO String := do return ((← IO.getEnv "CLEVER_CC").filter (· != "")).getD "clang"
 
 /-- The binary a command name resolves to on `PATH`. -/
 def which (cmd : String) : IO (Option FilePath) := do
@@ -197,26 +198,125 @@ def cmdLock (dir : FilePath) (accept : Bool) : IO UInt32 := withErrors do
     for l in d do IO.println l
     return 1
 
-/-- Compile `[link]` objects with fixed flags, in the package directory (relative paths, so
-the object does not depend on where the package is). -/
-def compileObjects (out : FilePath) (pkgs : List PkgInfo) (target : Option Cross.Target := none) :
-    IO (List FilePath) := do
+/-- The object file of `o`, a `[link]` C file of package `pkg`: its stem, for people, and a hash
+of the package's name and the file's whole path in it, so that no two files share one. -/
+def objectName (pkg o : String) : String :=
+  let stem := (o : FilePath).fileStem.getD "object"
+  let h := (Hash.Fast.hexStr (pkg ++ "\x00" ++ o)).take 8
+  s!"{pkg.replace "." "_"}-{stem}-{h}.o"
+
+/-- The prerequisites in a make rule a C compiler wrote (`-MM`, `-MD`): `x.o: a.c b.h \\`. A
+backslash before a space or `#` keeps it in the name; `$$` is a dollar. -/
+def makeDeps (rule : String) : List String := Id.run do
+  let mut out : Array String := #[]
+  let mut cur := ""
+  let mut cs := rule.toList
+  while !cs.isEmpty do
+    match cs with
+    | '\\' :: '\n' :: rest | '\\' :: '\r' :: '\n' :: rest => cs := ' ' :: rest
+    | '\\' :: ' ' :: rest => cur := cur.push ' '; cs := rest
+    | '\\' :: '#' :: rest => cur := cur.push '#'; cs := rest
+    | '$' :: '$' :: rest => cur := cur.push '$'; cs := rest
+    | c :: rest =>
+      if c.isWhitespace then
+        unless cur.isEmpty do out := out.push cur
+        cur := ""
+      else cur := cur.push c
+      cs := rest
+    | [] => break
+  unless cur.isEmpty do out := out.push cur
+  -- the target ends with the first `:`
+  return match out.toList.span (!·.endsWith ":") with
+    | (_, _ :: deps) => deps
+    | (all, []) => all
+
+/-- What a C compiler reads on its own, with these flags: the directories it finds `<x.h>` in and
+the files it lists for an empty source (Apple's clang: the SDK's settings). -/
+def systemIncludes (cc : String) (flags : Array String) : IO (List String × List String) := do
+  let r ← IO.Process.output { cmd := cc, args := flags ++ #["-v", "-M", "-MT", "o", "-x", "c", "/dev/null"]
+                              env := #[("LC_ALL", some "C")] }
+  let real (f : String) : IO String := do
+    try pure (← IO.FS.realPath f).toString catch _ => pure f
+  let after := ((r.stderr.splitOn "#include <...> search starts here:").drop 1).headD ""
+  let list := (after.splitOn "End of search list.").headD ""
+  -- (`DIR (framework directory)` on macOS)
+  let dirs := ((list.splitOn "\n").map fun l => ((l.splitOn " (framework").headD "").trimAscii.toString).filter (· != "")
+  return (← dirs.mapM real, ← (makeDeps r.stdout).mapM real)
+
+/-- Every file read for the C file `o` of package `p` (`deps`, from the compiler itself, so that
+no way of writing an include escapes) must be one the package's content hash covers
+(`linkFiles`) or the system's: otherwise a dependency pinned by its hash could change the code it
+contributes. Files are compared by their real paths. -/
+def checkIncludes (p : PkgInfo) (o : String) (hashed deps : List String)
+    (system : List String × List String) : IO Unit := do
+  let real (f : String) : IO String := do
+    let q := if (f : FilePath).isAbsolute then (f : FilePath) else p.dir / f
+    try pure (← IO.FS.realPath q).toString catch _ => pure q.toString
+  let known ← hashed.mapM real
+  for d in deps do
+    let r ← real d
+    unless known.contains r || system.2.contains r || system.1.any (fun s => r.startsWith (s ++ "/")) do
+      throw (IO.userError s!"compiling {o} of package `{p.name}`: it includes `{d}`, which the package's content hash does not cover; include files of the package by name in quotes (`#include \"x.h\"`, not through a macro) and the system's headers as `<x.h>`")
+
+/-- Compile the `[link]` objects of `pkgs` into `out` with fixed flags, in the package directory
+(relative paths, so the object does not depend on where the package is). An object is taken from
+the build cache (`linkobj/`) when the C compiler, the flags and the package's C files are the
+same, and so are the system headers it read (by path, size and time). -/
+def compileObjects (out : FilePath) (pkgs : List PkgInfo) (target : Option Cross.Target := none)
+    (useCache : Bool := true) : IO (List FilePath) := do
+  if pkgs.all (·.manifest.objects.isEmpty) then return []
+  let root ← Build.cacheRoot
+  let cc ← match target with | some t => pure t.cc | none => ccCmd
+  let ccid := (← Build.ccId cc) ++ " " ++ ((target.map (·.id)).getD "")
+  let outAbs ← IO.FS.realPath out
+  let flags := (target.map (·.compileFlags.toArray)).getD #[] ++
+    #["-O2", "-std=c11", "-ffreestanding", "-fno-ident"]
   let mut made : List FilePath := []
+  let mut system : Option (List String × List String) := none
   for p in pkgs do
+    if p.manifest.objects.isEmpty then continue
+    let hashed ← linkFiles p.dir p.manifest
+    let mut texts := ""
+    for f in hashed do
+      texts := texts ++ f ++ " " ++ Hash.Fast.hexBytes (← IO.FS.readBinFile (p.dir / f)) ++ "\n"
     for o in p.manifest.objects do
-      let stem := (o : FilePath).fileStem.getD o
-      let outAbs ← IO.FS.realPath out
-      let obj := outAbs / (p.name.replace "." "_" ++ "-" ++ stem ++ ".o")
-      let cc ← match target with | some t => pure t.cc | none => ccCmd
-      let args := (target.map (·.compileFlags.toArray)).getD #[] ++
-        #["-O2", "-std=c11", "-ffreestanding", "-fno-ident", "-c", o, "-o", obj.toString]
-      let r ← IO.Process.output { cmd := cc, cwd := some p.dir, args }
-      if r.exitCode != 0 then
-        throw (IO.userError s!"compiling {o} of package `{p.name}`: {r.stderr}")
+      let obj := outAbs / objectName p.name o
+      let key := Hash.Fast.hexStr ("clever-linkobj v1\n" ++ ccid ++ "\n" ++
+        " ".intercalate flags.toList ++ "\n" ++ o ++ "\n" ++ texts)
+      let entry := Build.entryPath (root / "linkobj") key ".o"
+      let stamps := Build.entryPath (root / "linkobj") key ".d"
+      let fresh ← if !useCache then pure false else
+        try
+          if ← entry.pathExists then
+            (((← IO.FS.readFile stamps).splitOn "\n").filter (· != "")).allM fun l => do
+              return (← Build.fileStamp ((l.splitOn "|").headD "")) == l
+          else pure false
+        catch _ => pure false
+      if fresh then Build.copyFile entry obj false
+      else
+        if system.isNone then system := some (← systemIncludes cc flags)
+        IO.FS.withTempDir fun tmp => do
+          let (dep, new) := (tmp / "o.d", tmp / "o.o")
+          let r ← IO.Process.output { cmd := cc, cwd := some p.dir, args := flags ++
+            #["-MD", "-MT", "o", "-MF", dep.toString, "-c", o, "-o", new.toString] }
+          if r.exitCode != 0 then
+            throw (IO.userError s!"compiling {o} of package `{p.name}`: {r.stderr}")
+          let deps := makeDeps (← IO.FS.readFile dep)
+          checkIncludes p o hashed deps (system.getD ([], []))
+          Build.copyFile new obj false
+          if useCache then
+            try
+              -- the headers outside the package (its own files are in the key)
+              let lines ← (deps.filter fun (d : String) => (d : FilePath).isAbsolute).mapM
+                fun (d : String) => Build.fileStamp d
+              Build.writeAtomic stamps ("\n".intercalate lines).toUTF8
+              Build.copyFile new entry false
+            catch _ => pure ()
       made := made ++ [obj]
   return made
 
-def cmdBuild (dir : FilePath) (out : Option String) (target : String) : IO UInt32 := withErrors do
+def cmdBuild (dir : FilePath) (out : Option String) (target : String) (noCache : Bool := false) :
+    IO UInt32 := withErrors do
   let (new, m, pkgs, src) ← computeLock dir
   let some old ← readLock dir
     | throw (IO.userError s!"no {← display (lockPath dir)}: review the surface with `clever lock` and record it with `clever lock --accept`")
@@ -237,7 +337,7 @@ def cmdBuild (dir : FilePath) (out : Option String) (target : String) : IO UInt3
   | .ok c =>
     let f := outDir / (name ++ (if target == "c" then ".c" else ".wasm.c"))
     IO.FS.writeFile f c
-    let objs ← compileObjects outDir pkgs
+    let objs ← compileObjects outDir pkgs (useCache := !noCache)
     let more := if objs.isEmpty then "" else s!" and {objs.length} object(s)"
     IO.println s!"built {m.name.getD ""}: {← display f}{more}"
     return 0
@@ -274,23 +374,23 @@ def BuildOpts.legacy (o : BuildOpts) (m : Manifest) : Bool :=
 /-- The lock check of an executable build, remembered: the lock and budgets are a function
 of the package sources, the manifests, the lock file, the compiler and (with `[link]`
 objects) the C compiler, so the check is skipped when all of those are as they were when it
-last passed. -/
-def checkLockCached (dir : FilePath) (noCache requireLock : Bool) : IO Unit := do
+last passed. Returns the packages of the build. -/
+def checkLockCached (dir : FilePath) (noCache requireLock : Bool) : IO (List PkgInfo) := do
   let root ← Build.cacheRoot
   let (src, _, pkgs) ← loadPackage dir
   -- without the lock, only the capability budgets are checked, and only when some are declared
-  if !requireLock && !pkgs.any (·.manifest.deps.any (·.caps.isSome)) then return
+  if !requireLock && !pkgs.any (·.manifest.deps.any (·.caps.isSome)) then return pkgs
   let mut man := ""
   for p in pkgs do
     man := man ++ p.name ++ " " ++ (← IO.FS.readFile (p.dir / manifestFile)) ++ "\n"
-    for o in p.manifest.objects do
+    for o in ← linkFiles p.dir p.manifest do
       man := man ++ o ++ " " ++ Hash.Fast.hexBytes (← IO.FS.readBinFile (p.dir / o)) ++ "\n"
   let lockText ← if ← (lockPath dir).pathExists then IO.FS.readFile (lockPath dir) else pure ""
-  let cc ← if pkgs.any (!·.manifest.objects.isEmpty) then Build.ccId root (← ccCmd) else pure ""
+  let cc ← if pkgs.any (!·.manifest.objects.isEmpty) then Build.ccId (← ccCmd) else pure ""
   let key := Hash.Fast.hexStr (s!"clever-lock-ok v1 lock={requireLock}\n" ++ (← Build.compilerId root) ++ "\n" ++ cc ++ "\n" ++
     Hash.Fast.hexStr src ++ "\n" ++ Hash.Fast.hexStr man ++ "\n" ++ Hash.Fast.hexStr lockText)
   let marker := Build.entryPath (root / "lockok") key ""
-  if !noCache && (← marker.pathExists) then return
+  if !noCache && (← marker.pathExists) then return pkgs
   -- `computeLock` checks the capability budgets
   let (new, _, _, _) ← computeLock dir
   if requireLock then
@@ -301,6 +401,7 @@ def checkLockCached (dir : FilePath) (noCache requireLock : Bool) : IO Unit := d
       throw (IO.userError ("\n".intercalate d ++ s!"\nclever build: the trust surface differs from {← display (lockPath dir)}; review it and run `clever lock --accept`"))
   unless noCache do
     try Build.writeAtomic marker "ok".toUTF8 catch _ => pure ()
+  return pkgs
 
 /-- The profile of a build: built in, with the manifest's `[profile.NAME]` overrides. -/
 def profileFor (m : Manifest) (name : String) : IO Build.Profile := do
@@ -314,7 +415,7 @@ def profileFor (m : Manifest) (name : String) : IO Build.Profile := do
 `tests`, run them in parallel and report each. -/
 def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := do
   let name := m.name.getD "pkg"
-  checkLockCached dir o.noCache (!o.noLock)
+  let pkgs ← checkLockCached dir o.noCache (!o.noLock)
   let profName := o.profile.getD "dev"
   let prof ← profileFor m profName
   let hasClvr ← (dir / "main.clvr").pathExists
@@ -346,7 +447,7 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
   let outDir := match o.platform with | some pl => outDir / pl | none => outDir
   IO.FS.createDirAll outDir
   let outReal ← IO.FS.realPath outDir
-  let objects ← compileObjects outDir (← (do let (_, _, ps) ← loadPackage dir; pure ps)) target
+  let objects ← compileObjects outDir pkgs target (!o.noCache)
   let mut built : List (String × FilePath) := []
   for t in targets do
     let entry := dir / t.entry
@@ -401,7 +502,7 @@ def buildWasm (dir : FilePath) (out : Option String) : IO UInt32 := do
     let cfile := outDir / (name ++ ".wasm.c")
     IO.FS.writeFile cfile csrc
     let wasm := outDir / (name ++ ".wasm")
-    let args := Driver.wasmCFlags ++ Driver.wasmCExtraFlags csrc ++ Driver.wasmCOptFlags ++
+    let args := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ Driver.wasmCOptFlags ++
       ["-x", "c", cfile.toString, "-o", wasm.toString]
     let r ← IO.Process.output { cmd := cc, args := args.toArray }
     if r.exitCode != 0 then
@@ -439,13 +540,13 @@ partial def cmdBuildWith (dir : FilePath) (o : BuildOpts) : IO UInt32 := withErr
       if c != 0 then code := c
     if m.name.isSome && o.package.isNone then
       -- the workspace root is also a package
-      let c ← if o.legacy m then cmdBuild dir o.out (o.target.getD "c") else buildTargets dir m o
+      let c ← if o.legacy m then cmdBuild dir o.out (o.target.getD "c") o.noCache else buildTargets dir m o
       if c != 0 then code := c
     return code
   if o.target == some "wasm" then return ← buildWasm dir o.out
   if o.target.isSome && !["c", "wasm-c", "exe"].contains (o.target.getD "") then
     throw (IO.userError s!"clever build: unknown target {o.target.getD ""} (c, exe, wasm, wasm-c)")
-  if o.legacy m then return ← cmdBuild dir o.out (o.target.getD "c")
+  if o.legacy m then return ← cmdBuild dir o.out (o.target.getD "c") o.noCache
   buildTargets dir m o
 
 /-- Copy a package's manifest and sources into the store. -/
@@ -459,6 +560,30 @@ def storePackage (src : FilePath) (h : String) : IO FilePath := do
   unless got == h do throw (IO.userError s!"store entry {dst} has hash {got}, expected {h}")
   return dst
 
+/-- Clone `url` with git into a new directory, at `rev` when there is one. Both come from a
+manifest, perhaps a dependency's: neither may be read as an option of git's, and `rev` names a
+commit (a hash, a tag, or a branch of the remote), never a path. -/
+def gitFetch (dep url : String) (rev : Option String) : IO FilePath := do
+  let refuse (key v : String) : IO Unit := do
+    if v.startsWith "-" then
+      throw (IO.userError s!"dependency `{dep}`: {key} = \"{v}\" begins with `-`, which git would read as an option")
+    if v.trimAscii.isEmpty then throw (IO.userError s!"dependency `{dep}`: {key} is empty")
+  refuse "git" url
+  if let some r := rev then refuse "rev" r
+  let git (args : Array String) : IO IO.Process.Output := IO.Process.output { cmd := "git", args }
+  let tmp ← IO.FS.createTempDir
+  let c ← git #["clone", "--quiet", "--", url, tmp.toString]
+  if c.exitCode != 0 then throw (IO.userError s!"git clone {url}: {c.stderr}")
+  if let some rev := rev then
+    -- a branch of the remote other than its default one is only `origin/<rev>` in the clone
+    let mut r ← git #["-C", tmp.toString, "checkout", "--quiet", "--detach", rev ++ "^{commit}"]
+    if r.exitCode != 0 then
+      let r2 ← git #["-C", tmp.toString, "checkout", "--quiet", "--detach",
+        "refs/remotes/origin/" ++ rev ++ "^{commit}"]
+      if r2.exitCode == 0 then r := r2
+    if r.exitCode != 0 then throw (IO.userError s!"git checkout {rev}: {r.stderr}")
+  return tmp
+
 def cmdFetch (dir : FilePath) : IO UInt32 := withErrors do
   let m ← readManifest dir
   let mut queue : List (FilePath × Dep) := m.deps.map (dir, ·)
@@ -470,14 +595,7 @@ def cmdFetch (dir : FilePath) : IO UInt32 := withErrors do
     seen := seen ++ [d.name]
     let pdir ← match d.path, d.git with
       | some p, _ => pure (from_ / p)
-      | none, some url =>
-        let tmp ← IO.FS.createTempDir
-        let c ← IO.Process.output { cmd := "git", args := #["clone", "--quiet", url, tmp.toString] }
-        if c.exitCode != 0 then throw (IO.userError s!"git clone {url}: {c.stderr}")
-        if let some rev := d.rev then
-          let r ← IO.Process.output { cmd := "git", args := #["-C", tmp.toString, "checkout", "--quiet", rev] }
-          if r.exitCode != 0 then throw (IO.userError s!"git checkout {rev}: {r.stderr}")
-        pure tmp
+      | none, some url => gitFetch d.name url d.rev
       | none, none =>
         if d.url.isSome then throw (IO.userError s!"dependency `{d.name}`: a tarball `url` is fetched by clever-pkg: run `clever pkg fetch` (or `clever-pkg fetch`), then this command again")
         -- only a hash: it must already be in the store
