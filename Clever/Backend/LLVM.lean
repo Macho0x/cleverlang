@@ -1,3 +1,4 @@
+import Clever.Backend.LLVM.Abi
 import Clever.Backend.LLVM.Crypto
 import Clever.Backend.LLVM.Facts
 import Clever.Backend.LLVM.Borrow
@@ -7,6 +8,8 @@ import Clever.Backend.LLVM.Linux
 import Clever.Flow.Legalize
 import Clever.Flow.CallGraph
 import Clever.Flow.TailCall
+import Clever.Flow.Heap
+import Clever.Par
 
 /-!
 # Direct native Flow → LLVM IR
@@ -23,15 +26,16 @@ private def returnType (c : Context) (ds : List LocalId) : M String := do
   return resultTy (← ds.mapM fun d => do pure (← lookup c d).ty)
 
 private def wipe (c : Context) : M Unit := do
-  if c.secret then
+  if c.secret && c.zeroize then
     for (p, n) in ← getTheState (·.buffers) do fill p "0" (toString n) true
 
 private def target (c : Context) (name : String) : M String := do
   let some sym := c.names.get? name | throw s!"LLVM: unknown function {name}"
   return sym
 
-private def prototype (im : Import) : String :=
-  let params := im.params.map ty
+private def prototype (im : Import) (sig : Signature := {}) : String :=
+  let params := im.params.zipIdx.map fun (t, i) =>
+    (ty t ++ " " ++ extension (sig.params.getD i .unsigned) t).trimAsciiEnd.toString
   let types := match im.fixed with
     | none => params
     | some n => params.take n ++ ["..."]
@@ -39,15 +43,22 @@ private def prototype (im : Import) : String :=
 
 /-- The native variadic ABI promotes narrow trailing arguments to int.
 Flow retains signedness explicitly for just these parameters. -/
-private def varArgs (c : Context) (im : Import) (args : List Operand) : M (List String) := do
+private def varArgs (c : Context) (im : Import) (args : List Operand) (sig : Signature := {}) :
+    M (List String) := do
   let fixed := im.fixed.getD args.length
   args.zipIdx.mapM fun (a, i) => do
+    let t ← operandTy c a
     if i >= fixed then
-      if let .bv w ← operandTy c a then
+      if let .bv w := t then
         if w.bits < 32 then
           let op := if im.varSigned.getD (i-fixed) false then "sext" else "zext"
           return s!"i32 {← cast op (toString w) "i32" (← value c a)}"
-    typed c a
+    return s!"{ty t} {extension (sig.params.getD i .unsigned) t}{← value c a}"
+
+/-- The stack limit to hand to a recursive library function. -/
+private def stackLimitArg (c : Context) : M String := do
+  if let some x := c.limit then return x
+  bindVal "call i64 @clv.stack.limit()"
 
 private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : String)
     (args : List Operand) : M Unit := do
@@ -65,13 +76,24 @@ private def call (c : Context) (kind : CallKind) (ds : List LocalId) (name : Str
     let x ← privileged c name (← args.mapM (value c))
     if let [d] := ds then assign c d x
     return
-  let fn ← if kind == .direct then target c name else pure (symbol name)
+  let fn ← match kind with
+    | .direct => do
+      let fn ← target c name
+      -- inside a secret computation the caller's entry erases this frame too
+      let fn := if c.secret && c.tail.isEmpty then c.secretBodies.getD name fn else fn
+      pure (if c.hwCopy then c.leaves.getD name fn else fn)
+    | .extern =>
+      if c.bare then pure (symbol name)
+      else if c.variadic.contains name then pure ("@" ++ name) else pure (importSymbol name)
   let r ← returnType c ds
   let (sig, vs) ← match kind, c.variadic.get? name with
-    | .extern, some im => do pure (prototype im ++ " ", ← varArgs c im args)
+    | .extern, some (im, words) => do pure (prototype im ++ " ", ← varArgs c im args words)
     | _, _ => do pure ("", ← args.mapM (typed c))
+  let vs ← if kind == .direct && c.limited.contains name then
+      do pure (vs ++ ["i64 " ++ (← stackLimitArg c)]) else pure vs
   let cc := if kind == .direct then c.cc.getD name "" else ""
-  let instr := s!"call {cc}{r} {sig}{fn}({", ".intercalate vs})"
+  let after := if kind == .extern && !c.bare && c.variadic.contains name then " nobuiltin" else ""
+  let instr := s!"call {cc}{r} {sig}{fn}({", ".intercalate vs}){after}"
   if kind == .direct && c.tail.contains name then
     wipe c
     if ds.isEmpty then
@@ -109,7 +131,7 @@ private def primitive (c : Context) (ds : List LocalId) (p : Prim) (args : List 
     | .scalar s => scalar s xs
     | .vec v => vector c.arm v xs
     | .ct op => do pure [← secret op xs]
-    | .float op => do pure [← floating c.bare op xs]
+    | .float op => do pure [← floating op xs]
   if values.length != ds.length then throw s!"LLVM: result count for {p.name}"
   for (d,x) in ds.zip values do assign c d x
 
@@ -164,7 +186,7 @@ private def limbPair? (c : Context) (xs : List Inst) :
   none
 
 private def simple (c : Context) : Inst → M Unit
-  | .bin d op w a b => do assign c d (← binary op w (← value c a) (← value c b))
+  | .bin d op w a b => do assign c d (← binary op w (← value c a) (← value c b) c.arm c.secret)
   | .not d w a => do assign c d (← bindVal s!"xor {w} {← value c a}, -1")
   | .zext d s t a | .trunc d s t a => do assign c d (← resize s.bits t.bits (← value c a))
   | .sext d s t a => do assign c d (← cast "sext" (toString s) (toString t) (← value c a))
@@ -300,11 +322,17 @@ private def validName (s : String) : Bool :=
   !s.isEmpty && !s.toList.head!.isDigit &&
     s.toList.all fun ch => ch.isAlphanum || "_.$-".toList.contains ch
 
-private def external (c : Context) (f : Func) : Bool :=
+/-- The symbols the platform unit shows to the linker or to code LLVM generates. -/
+private def external (f : Func) : Bool :=
   match f.export_ with
   | none => false
-  | some n => !c.system || ["sysio_boot","sysio_worker","sysio_memcpy","sysio_memmove",
+  | some n => ["sysio_boot","sysio_worker","sysio_memcpy","sysio_memmove",
       "sysio_memset","sysio_memcmp","sysio_strlen","sysio_bzero"].contains n
+
+/-- Routines LLVM may synthesize from a loop. The body of an export with such a name must not
+be turned into a call of itself. -/
+private def synthesized : List String :=
+  ["memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero", "strlen", "wcslen", "memchr"]
 
 /-- A generic x86-64 target turns llvm.fma into an external libm call.
 Request FMA only for functions that actually use fused arithmetic. -/
@@ -315,7 +343,68 @@ private partial def usesFma (xs : List Inst) : Bool := xs.any fun
   | .switch _ _ arms d => arms.any (fun (_, b) => usesFma b) || usesFma d
   | _ => false
 
-private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
+private partial def directCalls (xs : List Inst) : List String := xs.flatMap fun
+  | .call .direct _ n _ => [n]
+  | .block _ b | .loop _ b => directCalls b
+  | .ite _ t e => directCalls t ++ directCalls e
+  | .switch _ _ arms d => arms.flatMap (fun (_, b) => directCalls b) ++ directCalls d
+  | _ => []
+
+private partial def foreignCalls (xs : List Inst) : List String := xs.flatMap fun
+  | .call .extern _ n _ => [n]
+  | .block _ b | .loop _ b => foreignCalls b
+  | .ite _ t e => foreignCalls t ++ foreignCalls e
+  | .switch _ _ arms d => arms.flatMap (fun (_, b) => foreignCalls b) ++ foreignCalls d
+  | _ => []
+
+/-- Does every return of `f` give storage that no other pointer reaches: an allocation made
+here (or by a function of `known`) whose address goes nowhere but the result? The shared
+empty block qualifies, since nothing ever writes it. -/
+private partial def returnsFresh (known : Std.HashSet String) (f : Func) : Bool := Id.run do
+  if f.results != [.ptr] then return false
+  let rec flat (xs : List Inst) : List Inst := xs.flatMap fun
+    | .block _ b | .loop _ b => flat b
+    | .ite c t e => .ite c [] [] :: (flat t ++ flat e)
+    | .switch c w arms d => .switch c w [] [] :: (arms.flatMap (fun (_, b) => flat b) ++ flat d)
+    | i => [i]
+  let is := flat f.body
+  let rets := is.filterMap fun | .ret [v] => some v | _ => none
+  let ids := rets.filterMap fun | .local i => some i | _ => none
+  if rets.isEmpty || ids.length != rets.length then return false
+  return ids.eraseDups.all fun x => !f.params.contains x && is.all fun i =>
+    let source := match i with
+      | .halloc .. | .hrealloc _ none _ => true
+      | .dataAddr _ n => n == Heap.emptySeg
+      | .call .direct _ n _ => known.contains n
+      | _ => false
+    let addressed := match i with
+      | .load _ _ a => a.index != some (.local x)
+      | .store _ a v => v != .local x && a.index != some (.local x)
+      | .ret _ => true
+      | _ => false
+    (!(writes [i]).contains x || source) &&
+      (!(reads [i]).contains x || addressed)
+
+/-- Facts from Core and the build which Flow does not carry. -/
+structure Options where
+  /-- By Flow name. -/
+  exports : Std.HashMap String Signature := {}
+  imports : Std.HashMap String Signature := {}
+  /-- Entries of secret computations and the bytes of stack to erase after each. -/
+  scrub : Std.HashMap String Nat := {}
+  zeroize : Bool := true
+  /-- Bytes a library keeps free below the stack limit of its recursive functions. -/
+  stackReserve : Nat := 262144
+
+private def libraryStackCheck (limit : String) (c : Context) : M Unit := do
+  let frame ← cast "ptrtoint" "ptr" "i64" (← intrinsic "frameaddress.p0" "ptr" [("i32","0")])
+  let ok ← bindVal s!"icmp uge i64 {frame}, {limit}"
+  terminate s!"br i1 {ok}, label %body, label %overflow{← weights false}"
+  label "overflow"
+  trap c.arm
+  label "body"
+
+private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M Unit := do
   let (f, tail) ← if f.musttail then
       match TailCall.normalize m f with
       | .ok g => pure (g, TailCall.group m f)
@@ -327,42 +416,95 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   let names := f.params.map fun i => s!"%a{i}"
   let info ← borrows c f
   let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
-  let params := ", ".intercalate info.params
-  let link := if external c f then (if c.bare then "hidden " else "") else "internal "
-  let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
+  let sym ← target c f.name
+  let cc := c.cc.getD f.name ""
+  let takesLimit := c.limited.contains f.name
+  let params := info.params ++ (if takesLimit then ["i64 %clv.sl"] else [])
+  let cpu := if c.darwin then " \"target-cpu\"=\"apple-m1\"" else ""
+  let shared := "nounwind" ++ cpu
+  let secretBody := c.secretBodies.get? f.name
+  let fresh := c.freshFns.contains f.name
+  let attr := if c.coldFns.contains f.name then "cold noinline"
+    else if f.noinline || fresh || secretBody.isSome then "noinline"
     else if f.alwaysInline then "alwaysinline" else ""
-  let attr := if c.exits then attr ++ " noreturn nounwind" else attr
+  let attr := attr ++ " " ++ shared ++ (if c.exits then " noreturn" else "")
   -- Darwin loop idiom recognition can otherwise introduce a libSystem
   -- pattern fill even though the checked module supplies the byte routines.
-  let attr := if c.system then attr ++ " \"no-builtins\""
+  let attr := if c.system || f.export_.any synthesized.contains then attr ++ " \"no-builtins\""
     else if c.darwin && c.bare then attr ++ " \"no-builtin-memset_pattern16\""
     else attr
-  let attr := if !c.arm && usesFma f.body then attr ++ " \"target-features\"=\"+fma\"" else attr
-  let native := c.crypto && !c.system && Crypto.supported f
-  if native then Crypto.leaf c.arm (← target c f.name) params f names
-  line s!"define {link}{c.cc.getD f.name ""}{resultTy f.results} {← target c f.name}({params}) {attr} \{"
-  line "entry:"
-  modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
-  if native then Crypto.dispatch (← target c f.name) f names
-  if c.crypto && !c.darwin && c.system && f.export_ == some "sysio_boot" then
-    emit s!"call void @clv.detect(ptr {names[0]!})"
-  if !(← runtimeBody c f names) then
-    for decl in info.declarations do emit decl
-    for l in f.locals do
-      if l.mutable then
-        emit s!"%slot{l.id} = alloca {ty l.ty}"
-        emit s!"store {ty l.ty} zeroinitializer, ptr %slot{l.id}"
-    for (p,v) in f.params.zip names do assign c p v
-    if c.guarded && c.bare then stackCheck c
-    instructions c f.body
-    unless ← getTheState (·.closed) do
-      if f.results.isEmpty then ret c [] else trap c.arm
-  line "}\n"
+  let attr := if c.system && f.export_ == some "sysio_alloc" then attr ++ " noinline" else attr
+  let fma := !c.arm && usesFma f.body
+  let own := if fresh || (c.system && f.export_ == some "sysio_alloc") then "noalias noundef nonnull " else ""
+  let group := if c.crypto && !c.system then Crypto.group? c.arm f else none
+  if let some g := group then
+    -- every Mac has these instructions: no copy, no test, and LLVM can inline the leaf
+    if c.darwin then return ← Crypto.leaf c.arm g sym (", ".intercalate params) shared f names
+    Crypto.leaf c.arm g (sym ++ ".hw") (", ".intercalate params) shared f names
+  -- Linux: a function that uses accelerated leaves is printed twice, so that the test for
+  -- the CPU runs once and the leaves are inlined into the copy which has their features.
+  let used := if c.leaves.isEmpty || group.isSome || c.guarded || f.musttail then [] else
+    let ns := (directCalls f.body).filter c.leaves.contains
+    Crypto.groups.filter fun g => m.funcs.any fun h =>
+      ns.contains h.name && ((Crypto.group? c.arm h).any (·.flag == g.flag))
+  let print (c : Context) (link sym cc : String) (features : List String) (enter : M Unit) : M Unit := do
+    let features := features ++ (if fma then ["+fma"] else [])
+    let attr := if features.isEmpty then attr
+      else attr ++ s!" \"target-features\"=\"{",".intercalate features}\""
+    line s!"define {link}{cc}{own}{resultTy f.results} {sym}({", ".intercalate params}) {attr} \{"
+    line "entry:"
+    modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
+    enter
+    if c.crypto && !c.darwin && c.system && f.export_ == some "sysio_boot" then
+      emit s!"call void @clv.detect(ptr {names[0]!})"
+    if !(← runtimeBody c f names) then
+      for decl in info.declarations do emit decl
+      for l in f.locals do
+        if l.mutable then
+          emit s!"%slot{l.id} = alloca {ty l.ty}"
+          emit s!"store {ty l.ty} zeroinitializer, ptr %slot{l.id}"
+      for (p,v) in f.params.zip names do assign c p v
+      let c ← if c.guarded && !c.bare then do
+          let limit ← if takesLimit then pure "%clv.sl" else stackLimitArg c
+          libraryStackCheck limit c
+          pure { c with limit := some limit }
+        else pure c
+      if c.guarded && c.bare then stackCheck c
+      instructions c f.body
+      unless ← getTheState (·.closed) do
+        if f.results.isEmpty then ret c [] else trap c.arm
+    line "}\n"
+  let link := if c.system && external f then "hidden " else "internal "
+  let body := secretBody.getD sym
+  if used.isEmpty then
+    print c link body cc [] <| match group with
+      | some g => Crypto.dispatch [g] (sym ++ ".hw") f names
+      | none => pure ()
+  else
+    print { c with hwCopy := true } "internal " (body ++ ".hw") "fastcc " (used.map (·.features c.arm)) (pure ())
+    print c link body cc [] (Crypto.dispatch used (body ++ ".hw") f names)
+  let passed := (f.paramTys.zip names).map (fun (t, x) => ty t ++ " " ++ x) ++
+    (if takesLimit then ["i64 %clv.sl"] else [])
+  if secretBody.isSome then
+    -- not inlined: the attribute that clears the registers belongs to this function
+    line s!"define internal {cc}{resultTy f.results} {sym}({", ".intercalate params}) noinline {shared} {clearRegisters} \{"
+    line "entry:"
+    modify fun s => { s with closed := false, next := 0 }
+    let instr := s!"notail call {cc}{resultTy f.results} {body}({", ".intercalate passed})"
+    let r ← if f.results.isEmpty then do emit instr; pure "" else bindVal instr
+    emit s!"notail call void @clv.stack.scrub(i64 {opts.scrub.getD f.name 4096})"
+    terminate (if f.results.isEmpty then "ret void" else s!"ret {resultTy f.results} {r}")
+    line "}\n"
+  if let some n := f.export_ then
+    if !c.system && (!c.bare || n == "clever_main") then
+      exportWrapper c n (if c.bare then "hidden " else "") sym cc (shared ++ " nobuiltin \"no-builtins\"")
+        f.paramTys f.results info.params names (opts.exports.getD f.name {})
+        (do if takesLimit then pure ["i64 " ++ (← stackLimitArg c)] else pure [])
 
 /-- Parallel thunks and the coroutine dispatcher escape through raw pointers.
 Their caller uses the platform ABI. cc 21 is preserve_nonecc, in numeric
-syntax so older assemblers can also read the module. An exported tail
-group needs the platform ABI throughout its cycle. -/
+syntax so older assemblers can also read the module. An export of the
+application is an internal body behind a wrapper with the platform ABI. -/
 private partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
   | .par n .. => [n]
   | .block _ b | .loop _ b => callbacks b
@@ -373,19 +515,22 @@ private partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
 private def conventions (m : Flow.Module) (arm system : Bool) :
     Std.HashMap String String × Std.HashSet String := Id.run do
   let cb := Std.HashSet.ofList ("clv$dispatch" :: m.funcs.flatMap (callbacks ·.body))
-  let abi (f : Func) := f.export_.isSome || cb.contains f.name
+  let abi (f : Func) := (system && f.export_.isSome) || cb.contains f.name
   let preserve := !m.funcs.any (fun f => (f.musttail || f.preserveNone) && abi f)
   let mut cc := {}
   let mut cold := {}
   for f in m.funcs do
-    let slow := f.cold || (system && ["die", "mapPages", "unmap"].contains f.name)
+    -- growing or copying a buffer is the rare arm of every push and write
+    let slow := f.cold || f.name == Heap.reserveFn ||
+      (system && ["die", "mapPages", "unmap"].contains f.name)
     if slow then cold := Std.HashSet.insert cold f.name
     let conv := if abi f then "" else if f.musttail || f.preserveNone then (if preserve then "cc 21 " else "")
       else if slow then coldCC arm else "fastcc "
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
-private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String) : M Unit := do
+private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String)
+    (opts : Options := {}) : M Unit := do
   let (cc,coldFns) := conventions m arm system
   let mut systemImports := {}
   if system && darwin then
@@ -395,11 +540,13 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
         systemImports := Std.HashMap.insert systemImports im.name abi
   let tag := if system then "os" else "app"
   let mut names := {}
+  let taken := Std.HashSet.ofList (m.funcs.filterMap (·.export_))
   for (f,i) in m.funcs.zipIdx do
     let sym ← match f.export_ with
       | some n => do
         unless validName n do throw s!"LLVM: invalid export {n}"
-        pure (symbol n)
+        let body := "clv_f_" ++ n
+        pure (if system then symbol n else if taken.contains body then s!"@{tag}.f{i}" else "@" ++ body)
       | none => pure s!"@{tag}.f{i}"
     names := Std.HashMap.insert names f.name sym
   let mut data := {}
@@ -408,18 +555,63 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
     line s!"{n} = private unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
     data := Std.HashMap.insert data d.name n
   let dataAlign := Std.HashMap.ofList (m.datas.map fun d => (d.name, max 1 d.align))
-  let recs := CallGraph.recursive m
+  -- the members of a `@musttail` cycle replace each other's frame
+  let tb := CallGraph.tailBounded m
+  let recs := ((CallGraph.recursive m).erase "clv$sched$run").filter (!tb.contains ·)
+  let thunks := Std.HashSet.ofList ("clv$dispatch" :: m.funcs.flatMap (callbacks ·.body))
+  let limited := if bare then {} else Std.HashSet.ofList (m.funcs.filterMap fun f =>
+    if recs.contains f.name && !f.musttail && !thunks.contains f.name then some f.name else none)
+  if !bare && m.funcs.any (recs.contains ·.name) then stackLimit arm darwin opts.stackReserve
   let secretFns := Std.HashSet.ofList m.secretFns
-  let variadic := Std.HashMap.ofList (m.imports.filterMap fun im =>
-    if !bare && im.fixed.isSome then some (im.name, im) else none)
+  let isSecret (n : String) := secretFns.contains n || secretFns.contains (n.splitOn "$").head!
+  let secretBodies := Std.HashMap.ofList (m.funcs.filterMap fun f =>
+    if opts.scrub.getD f.name 0 == 0 then none else some (f.name, names.getD f.name "" ++ ".secret"))
+  if !secretBodies.isEmpty then
+    declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
+    line scrubber
+  let leaves := if !crypto || system || darwin then {} else Std.HashMap.ofList (m.funcs.filterMap fun f =>
+    if Crypto.supported arm f then some (f.name, names.getD f.name "" ++ ".hw") else none)
+  let mut freshFns : Std.HashSet String := {}
+  if !system then
+    -- helpers call helpers: two rounds reach `clv_bytes_new` through `alloc`
+    for _ in [:2] do
+      freshFns := m.funcs.foldl (fun h f => if returnsFresh h f then h.insert f.name else h) freshFns
+  let mut hostVar := {}
+  if !bare then
+    let used := Std.HashSet.ofList (m.funcs.flatMap (foreignCalls ·.body))
+    for im in m.imports do
+      unless used.contains im.name do continue
+      unless validName im.name do throw s!"LLVM: unsupported import {im.name}"
+      let sig := opts.imports.getD im.name {}
+      if im.fixed.isSome then
+        unless im.results.length < 2 do throw s!"LLVM: variadic import {im.name} returns a tuple"
+        declare s!"declare {resultTy im.results} @{im.name}{prototype im sig} nobuiltin"
+        hostVar := Std.HashMap.insert hostVar im.name (im, sig)
+      else importShim { arm, darwin, system, names, data } im sig
+  let variadic := hostVar
+  -- Every function is printed by a task with a state of its own. Only alias scopes are
+  -- numbered across the module, so each task gets a range, by the same count on every run.
+  let mut next ← getTheState (·.nextScope)
+  let mut jobs := #[]
   for f in m.funcs do
+    jobs := jobs.push (f, next)
+    next := next + f.extents.length + 1
+  modify fun s => { s with nextScope := next }
+  let render (job : Func × Nat) : Except String (String × Std.HashSet String) := do
+    let (f, scope) := job
     let c : Context := {
       arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
-      exits := system && f.name == "die",
-      guarded := recs.contains f.name && f.name != "clv$sched$run",
-      secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
-    try function c m f
-    catch e => throw s!"in {f.name}: {e}"
+      limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize
+      exits := system && f.name == "die"
+      guarded := recs.contains f.name
+      secret := isSecret f.name }
+    match (function c m opts f).run { nextScope := scope } with
+    | .error e => throw s!"in {f.name}: {e}"
+    | .ok (_, st) =>
+      if st.nextScope > scope + f.extents.length + 1 then throw s!"in {f.name}: LLVM: alias scope count"
+      return ("\n".intercalate st.out.toList, st.decls)
+  for (text, decls) in ← Par.parMapE render jobs do
+    modify fun s => { s with out := s.out.push text, decls := decls.fold (·.insert ·) s.decls }
 
 structure Runtime where
   sandbox : Option (Bool × Bool) := none
@@ -431,15 +623,14 @@ structure Runtime where
 
 /-- Emit a single module. Without the platform runtime the result is relocatable
 library IR whose imports and heap operations are supplied by its embedder. -/
-def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none) (darwin := false) :
-    Except String String := do
+def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none) (darwin := false)
+    (opts : Options := {}) : Except String String := do
   let render : M Unit := do
+    line s!"target datalayout = \"{dataLayout arm darwin}\""
     line s!"target triple = \"{triple arm darwin}\""
-    let crypto := runtime.isSome && app.funcs.any Crypto.supported
-    if crypto then
-      -- Apple Silicon provides AES and PMULL. Only Linux has auxv.
-      if darwin then line "@clv.crypto = internal constant i1 true"
-      else Crypto.probe arm
+    -- Every Mac has the crypto instructions. A Linux executable asks its CPU at start.
+    let crypto := (runtime.isSome || darwin) && app.funcs.any (Crypto.supported arm)
+    if crypto && !darwin then Crypto.probe arm
     if let some rt := runtime then
       -- Rosetta rejects a non-page-aligned, entirely zero-file-size
       -- writable PT_LOAD. Keep one file-backed byte next to .bss.
@@ -454,13 +645,14 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       let some (_,main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
       entry arm darwin rt.args main.results rt.sandbox
     else
-      for im in app.imports do
-        unless validName im.name do throw s!"LLVM: unsupported import {im.name}"
-        declare s!"declare {resultTy im.results} @{im.name}{prototype im}"
-      for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
-                  "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
+      -- The embedder's heap traps when it is out of memory: it never returns null.
+      for sig in ["noalias noundef nonnull ptr @sysio_alloc(i64 noundef, i32 noundef) nounwind allocsize(0)",
+                  "noalias noundef nonnull ptr @sysio_resize(ptr noundef, i64 noundef) nounwind allocsize(1)",
+                  "void @sysio_free(ptr) nounwind",
+                  "i32 @sysio_enter() nounwind","void @sysio_leave(i32) nounwind",
+                  "void @sysio_parallel(i64, i64, i64) nounwind"] do
         declare ("declare " ++ sig)
-    unit app arm darwin false runtime.isSome false crypto []
+    unit app arm darwin false runtime.isSome false crypto [] opts
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

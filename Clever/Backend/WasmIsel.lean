@@ -854,10 +854,16 @@ def wblockBody (fl : Nat) : List Instr :=
      ([.gget 4, .num (.eqz .w32), .ite [.memSize, i32c 16, b32 .shl, .gset 4, .gget 4, .gset 5] [],
        i32c 1, .get 6, b32 .shl, .set 8,
        .gget 5, .gget 4, b32 .sub, .get 8, r32 .ltU,
-       .ite ([.get 8, .gget 5, .gget 4, b32 .sub, b32 .sub, i32c 65535, b32 .add, i32c 16,
-              b32 .shrU, .set 9] ++
-             trapIf [.get 9, .memGrow, i32c (2 ^ 32 - 1), r32 .eq] ++
-             [.gget 5, .get 9, i32c 16, b32 .shl, b32 .add, .gset 5]) [],
+       .ite (
+         -- the host has grown the memory since: those pages are its own, so the region starts
+         -- again behind them (what is left of the old one is given up)
+         [.gget 5, .memSize, i32c 16, b32 .shl, r32 .ne,
+          .ite [.memSize, i32c 16, b32 .shl, .gset 4, .gget 4, .gset 5] [],
+          .get 8, .gget 5, .gget 4, b32 .sub, b32 .sub, i32c 65535, b32 .add, i32c 16,
+          b32 .shrU, .set 9] ++
+         trapIf [.get 9, .memGrow, .tee 7, i32c (2 ^ 32 - 1), r32 .eq] ++
+         -- `memory.grow` answers with the old size: the new pages start there
+         [.get 7, .get 9, b32 .add, i32c 16, b32 .shl, .gset 5]) [],
        .gget 4, .set 7, .gget 4, .get 8, b32 .add, .gset 4])] ++
   [.get 7, i32c 16, b32 .add, .set 10,
    .get 3, i32c 16, r32 .gtU,

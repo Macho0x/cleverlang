@@ -28,45 +28,113 @@ structure Hit where
   decl : String
   deriving Repr, Inhabited
 
-/-- The identifiers of a Lean text; comments, strings and character literals are skipped. -/
-def leanIdents (text : String) : List String := Id.run do
-  let cs := text.toList.toArray
-  let mut out : Array String := #[]
-  let mut i := 0
+/-- Identifiers whose string argument is interpolated without a `!` in their name. -/
+def interpolating : List String :=
+  ["throwError", "throwErrorAt", "logInfo", "logInfoAt", "logWarning", "logWarningAt", "logError",
+   "logErrorAt", "throwUnsupportedSyntax", "println"]
+
+mutual
+/-- The identifiers from `i` on, added to `out`; with `inner` (the code of an interpolation),
+up to its closing brace. Returns the position after what it read. -/
+partial def leanCode (cs : Array Char) (start : Nat) (inner : Bool) (out0 : Array String) :
+    Nat × Array String := Id.run do
+  let mut out := out0
+  let mut i := start
+  let mut depth := 0
+  -- the identifier just before a string says whether `{..}` in it is code
+  let mut last := ""
   while i < cs.size do
     let c := cs[i]!
     if c == '-' && cs[i + 1]? == some '-' then
       while i < cs.size && cs[i]! != '\n' do i := i + 1
     else if c == '/' && cs[i + 1]? == some '-' then
-      let mut depth := 1
+      let mut nest := 1
       i := i + 2
-      while i < cs.size && depth > 0 do
+      while i < cs.size && nest > 0 do
         if cs[i]! == '-' && cs[i + 1]? == some '/' then
-          depth := depth - 1
+          nest := nest - 1
           i := i + 2
         else if cs[i]! == '/' && cs[i + 1]? == some '-' then
-          depth := depth + 1
+          nest := nest + 1
           i := i + 2
         else
           i := i + 1
+    else if c == '«' then
+      -- anything up to `»` is one name part, quotes and dashes included
+      let mut j := i + 1
+      while j < cs.size && cs[j]! != '»' do j := j + 1
+      last := String.ofList (cs.extract (i + 1) j).toList
+      out := out.push last
+      i := j + 1
     else if c == '\'' && cs[i + 1]? == some '\\' then
-      i := i + 3
+      -- `'\n'`, `'\''`, `'\x41'`, `'\u03b1'`: to the closing quote
+      let mut j := i + 3
+      while j < cs.size && j < i + 12 && cs[j]! != '\'' do j := j + 1
+      i := if cs[j]? == some '\'' then j + 1 else i + 3
+      last := ""
     else if c == '\'' && cs[i + 2]? == some '\'' then
       i := i + 3
+      last := ""
     else if c == '"' then
-      i := i + 1
-      while i < cs.size && cs[i]! != '"' do
-        if cs[i]! == '\\' then i := i + 1
-        i := i + 1
-      i := i + 1
-    else if c.isAlpha || c == '_' then
-      let mut j := i
-      while j < cs.size && (cs[j]!.isAlphanum || cs[j]! == '_' || cs[j]! == '\'' || cs[j]! == '!' || cs[j]! == '?') do
-        j := j + 1
-      out := out.push (String.ofList (cs.extract i j).toList)
+      let (j, more) := leanString cs (i + 1) (last.endsWith "!" || interpolating.contains last) out
       i := j
+      out := more
+      last := ""
+    else if c.isAlpha || c == '_' then
+      -- `r"..."` and `r#"..."#`: no escapes, closed by a quote and as many `#`
+      let mut h := i + 1
+      while cs[h]? == some '#' do h := h + 1
+      if c == 'r' && cs[h]? == some '"' then
+        let hashes := h - (i + 1)
+        i := h + 1
+        while i < cs.size && !(cs[i]! == '"' &&
+            (List.range hashes).all fun k => cs[i + 1 + k]? == some '#') do i := i + 1
+        i := i + 1 + hashes
+        last := ""
+      else
+        let mut j := i
+        while j < cs.size && (cs[j]!.isAlphanum || cs[j]! == '_' || cs[j]! == '\'' || cs[j]! == '!' || cs[j]! == '?') do
+          j := j + 1
+        last := String.ofList (cs.extract i j).toList
+        out := out.push last
+        i := j
+    else
+      if inner && c == '{' then depth := depth + 1
+      if inner && c == '}' then
+        if depth == 0 then return (i + 1, out)
+        depth := depth - 1
+      unless c.isWhitespace do last := ""
+      i := i + 1
+  return (i, out)
+
+/-- Past the string whose text starts at `start`. The code between the braces of an
+interpolated one is Lean like any other. -/
+partial def leanString (cs : Array Char) (start : Nat) (interpolated : Bool) (out0 : Array String) :
+    Nat × Array String := Id.run do
+  let mut out := out0
+  let mut i := start
+  while i < cs.size && cs[i]! != '"' do
+    if cs[i]! == '\\' then i := i + 2
+    else if interpolated && cs[i]! == '{' then
+      let (j, more) := leanCode cs (i + 1) true out
+      i := j
+      out := more
     else i := i + 1
-  return out.toList
+  return (i + 1, out)
+end
+
+/-- The identifiers of a Lean text (each part of a dotted name, and what `«..»` quotes);
+comments, strings and character literals are skipped, the code in interpolated ones is not. -/
+def leanIdents (text : String) : List String := (leanCode text.toList.toArray 0 false #[]).2.toList
+
+#guard (leanIdents "have «\"» : True := trivial; sorry -- \"").contains "sorry"
+#guard (leanIdents "exact r\"\\\"; sorry").contains "sorry"
+#guard (leanIdents "exact r#\"a\"b\\\"#; sorry").contains "sorry"
+#guard (leanIdents "exact s!\"x{f {sorry}} y\"").contains "sorry"
+#guard (leanIdents "f '\\\\' '\"' '\\x41' '\\\"'; sorry").contains "sorry"
+#guard (leanIdents "Foo.«sorry»").contains "sorry"
+#guard !(leanIdents "exact \"sorry {sorry}\" /- sorry /- -/ sorry -/ -- sorry").contains "sorry"
+#guard !(leanIdents "exact s!\"\\{sorry}\" r#\"\"sorry\"#").contains "sorry"
 
 /-- The words of one token: a Clever identifier or attribute, those of a string's `${..}`
 code, or of a proof's text (at the position of `proof`). -/

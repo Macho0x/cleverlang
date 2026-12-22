@@ -23,6 +23,25 @@ def symbol (name : String) : String :=
     "@" ++ (name.drop 6).toString
   | _ => "@" ++ name
 
+/-- What clang 23 prints for the target; `opt` infers the same when the line is absent. -/
+def dataLayout (arm darwin : Bool) : String :=
+  let common := "-p270:32:32-p271:32:32-p272:64:64"
+  if darwin then "e-m:o" ++ common ++ "-i64:64-i128:128-n32:64-S128-Fn32"
+  else if arm then "e-m:e" ++ common ++ "-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+  else "e-m:e" ++ common ++ "-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+/-- What Flow's types do not say about a word at the C boundary. -/
+inductive Word where
+  | unsigned | signed | float
+  deriving BEq, Inhabited, Repr
+
+/-- The words of an exported or imported function, in Flow order (a hidden result pointer
+and both words of a slice included). Missing entries are unsigned. -/
+structure Signature where
+  params  : List Word := []
+  results : List Word := []
+  deriving Inhabited, Repr
+
 structure Pointer where
   alignment : Nat := 1
   metadata : String := ""
@@ -44,7 +63,7 @@ structure Context where
   names : Std.HashMap String String
   data : Std.HashMap String String
   globals : List String := []
-  variadic : Std.HashMap String Import := {}
+  variadic : Std.HashMap String (Import × Signature) := {}
   locals : Std.HashMap LocalId Local := {}
   labels : List (String × String) := []
   tail : List String := []
@@ -52,6 +71,20 @@ structure Context where
   guarded : Bool := false
   secret : Bool := false
   bare : Bool := false
+  /-- Library functions that take their stack limit as a last parameter. -/
+  limited : Std.HashSet String := {}
+  /-- This function's own stack limit, when it has one. -/
+  limit : Option String := none
+  /-- Entries of secret computations: the body behind each erasing wrapper. -/
+  secretBodies : Std.HashMap String String := {}
+  /-- `--no-zeroize-secrets` clears it. -/
+  zeroize : Bool := true
+  /-- Printing the copy of a function for CPUs with the crypto instructions. -/
+  hwCopy : Bool := false
+  /-- Accelerated leaves which have a `.hw` symbol. -/
+  leaves : Std.HashMap String String := {}
+  /-- Functions whose result is storage no other pointer reaches. -/
+  freshFns : Std.HashSet String := {}
 
 structure State where
   out : Array String := #[]

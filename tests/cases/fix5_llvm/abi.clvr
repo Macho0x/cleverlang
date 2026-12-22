@@ -1,0 +1,41 @@
+// The C boundary of `clever c --llvm` library IR (host: abi_host.c).
+pure extern fun hostU8(x: U8): U32
+pure extern fun hostU16(x: U16): U32
+pure extern fun hostI8(x: I8): I32
+pure extern fun hostI16(x: I16): I32
+pure extern fun hostBool(x: Bool): U32
+pure extern fun retBool(x: U32): Bool
+pure extern fun retI8(x: I32): I8
+pure extern fun hostScale(x: F64): F64
+pure extern fun hostHalf(x: F32, k: U32): F32
+pure extern fun hostPair(a: U8, b: Bool): (U8, Bool)
+pure extern fun hostTriple(a: U64): (U64, U8, U64)
+
+export fun lsb(x: U32): Bool = (x & 1u32) == 1u32
+export fun bucket(x: U64): U8 = (x ^ (x >> 17)).truncU8()
+export fun low16(x: U32): U16 = x.truncU16()
+export fun truncS(x: I32): I8 = x.truncI8()
+export fun truncS16(x: I32): I16 = x.truncI16()
+export fun isMinus5(x: I8): Bool = x == -5i8
+export fun pickAt(x: U8): U32 { var t = [7u32; 256]; t[3u8] = 1u32; t[x] }
+export fun andBool(a: Bool, b: Bool): Bool = a && b
+
+export fun passU8(x: U32): U32 = hostU8(x.truncU8())
+export fun passU16(x: U32): U32 = hostU16(x.truncU16())
+export fun passI8(x: I32): I32 = hostI8(x.truncI8())
+export fun passI16(x: I32): I32 = hostI16(x.truncI16())
+export fun passBool(x: U32): U32 = hostBool(x > 100u32)
+export fun useRetBool(x: U32): U32 = if (retBool(x)) 7u32 else 9u32
+export fun negative(x: I32): Bool = retI8(x) < 0i8
+
+export fun scaled(x: U64): U64 = hostScale(x.toF64()).truncU64()
+export fun halved(x: U32): U64 = hostHalf(x.toF32(), 2u32).truncU64()
+
+export fun two(a: U64, b: U64): (U64, U64) = (a +% 1u64, b +% 2u64)
+export fun small(a: U8, b: U8): (U8, U8) = (a +% 1u8, b +% 2u8)
+export fun mixed(a: U32, b: U64): (U32, U64) = (a, b)
+export fun flagged(a: U32): (Bool, U16, Bool) = (a > 5u32, a.truncU16(), a < 5u32)
+export fun three(a: U64, b: U64): (U64, U64, U64) = (a, b, a +% b)
+export fun wide(a: U128): (Bool, U128) = (a > 9u128, a +% 1u128)
+export fun viaPair(a: U8): U32 { val (x, y) = hostPair(a, a > 9u8); if (y) x.toU32() else 0u32 }
+export fun viaTriple(a: U64): U64 { val (x, y, z) = hostTriple(a); x +% y.toU64() *% 1000u64 +% z *% 1000000u64 }
