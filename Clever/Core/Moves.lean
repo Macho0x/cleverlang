@@ -614,6 +614,11 @@ def checkProgram (prog : Program) : Except String Unit := do
         let direct := if body.any (heapWorkS (RecordEnv.isHeapTy prog.datas)) then
           some ((body.findSome? (heapWhatS prog.datas)).getD "a heap value") else none
         if let some what := parBad callees direct then parErr q what
+  let checkNonFunc (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
+    let ctx : Ctx := { where_, env := (RecordEnv.isHeapTy prog.datas),
+                       inst := false, datas := prog.datas }
+    ((expr pos e).run ctx).run' {}
+    Arenas.checkExpr prog.datas where_ pos e
   -- every function on its own, in parallel tasks (the first error in program order is the
   -- error, as one after the other)
   let checkFunc (f : Func) : Except String Unit := do
@@ -626,6 +631,10 @@ def checkProgram (prog : Program) : Except String Unit := do
       ((expr f.pos b).run ctx).run' {}
     -- the static rules of `arena { }` (SPEC-v3 §2.6)
     Arenas.checkFunc prog.datas f
+    for r in f.requires do
+      checkNonFunc s!"`requires` of `{f.name}`" r.pos r.clause
+    for e in f.ensures do
+      checkNonFunc s!"`ensures` of `{f.name}`" e.pos e.claim
   discard <| Par.parMapE checkFunc prog.funcs.toArray
   -- a heap value cannot be moved by a contract clause (Elab rejects it; checked again here)
   for f in prog.funcs do
@@ -634,5 +643,10 @@ def checkProgram (prog : Program) : Except String Unit := do
           | .var t _ .own => RecordEnv.isHeapTy prog.datas t
           | _ => false) false r.clause then
         throw (r.pos.errorAt s!"a `requires` clause of `{f.name}` moves a heap value")
+  -- laws and constant initializers follow the same move and arena rules as functions
+  for l in prog.laws do
+    checkNonFunc s!"law `{l.name}`" l.pos l.claim
+  for c in prog.consts do
+    checkNonFunc s!"constant `{c.name}`" c.pos c.init
 
 end Clever.Core.Moves

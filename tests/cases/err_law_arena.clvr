@@ -1,0 +1,5 @@
+// Regression: arena escape rules apply to law claims as well as functions.
+law badArena(): {
+  val b: Bytes = arena { Bytes() }
+  b.len == 0u64
+}

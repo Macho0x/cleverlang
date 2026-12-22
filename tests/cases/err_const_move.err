@@ -1,0 +1,1 @@
+`b` was moved at 12:3; write `b.share()` before the move to keep a second reference

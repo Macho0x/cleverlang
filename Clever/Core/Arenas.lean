@@ -196,12 +196,16 @@ end
 def hasArena (e : Expr) : Bool :=
   Core.foldExpr (fun b e => b || e matches .sliceOp _ _ .arena _ _ _) false e
 
+/-- Check one expression (function body, law claim, contract clause, or constant initializer). -/
+def checkExpr (env : RecordEnv) (where_ : String) (pos : Pos) (e : Expr) : Except String Unit :=
+  (expr pos e).run { where_, env }
+
 /-- Check one function. -/
 def checkFunc (env : RecordEnv) (f : Func) : Except String Unit := do
   let some b := f.body | pure ()
   -- a task may suspend inside the arena while another allocates into it
   if (f.isSuspend || f.eff.suspend) && hasArena b then
     throw (f.pos.errorAt s!"not implemented yet: `arena` in a `suspend` function (`{f.name}`; SPEC-v3 §2.6)")
-  (expr f.pos b).run { where_ := s!"function `{f.name}`", env }
+  checkExpr env s!"function `{f.name}`" f.pos b
 
 end Clever.Core.Arenas

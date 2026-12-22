@@ -1,0 +1,5 @@
+// Regression: laws must be move-checked just like ordinary functions.
+fun first(b: Bytes): U8 = b[0u64]
+fun peek(b: &Bytes): U8 = b[0u64]
+
+law byValueFirst(b: Bytes): b.len == 0u64 || first(b) == peek(b)
