@@ -1,0 +1,38 @@
+// Zeroed allocation stays zeroed: reused slab blocks, cached mappings, arena
+// chunks and tails exposed by a resize.
+@limits(heap = 64 MiB)
+fun dirty(n: U64): U64 {
+  var b = Bytes.zeros(n)
+  var bad = 0u64
+  for (i in 0u64 until n) { if (b[i] != 0u8) { bad = bad + 1u64 }; b[i] = 0xAAu8 }
+  bad
+}
+fun scoped(n: U64): U64 = arena {
+  var a = Bytes.zeros(n)
+  var bad = 0u64
+  for (i in 0u64 until n) { if (a[i] != 0u8) { bad = bad + 1u64 }; a[i] = 0xBBu8 }
+  // grows as the last block, then beside another one
+  var g = Bytes()
+  for (i in 0u64 until 3000u64) { g.push(0xCCu8) }
+  var h = Bytes.zeros(500u64)
+  for (i in 0u64 until 500u64) { if (h[i] != 0u8) { bad = bad + 1u64 }; h[i] = 0xDDu8 }
+  for (i in 0u64 until 3000u64) { g.push(0xEEu8) }
+  for (i in 0u64 until 3000u64) { if (g[i] != 0xCCu8 || g[i + 3000u64] != 0xEEu8) { bad = bad + 1u64 } }
+  bad
+}
+fun main(io: Io): U8 {
+  var bad = 0u64
+  for (r in 0u64 until 4u64) {
+    for (n in 1u64 until 200u64) { bad = bad + dirty(n) + dirty(n * 61u64) }
+    for (k in 13u64 until 22u64) { bad = bad + dirty(1u64 << k) + dirty((1u64 << k) + 5u64) }
+    for (k in 5u64 until 21u64) { bad = bad + scoped(1u64 << k) + scoped((1u64 << k) - 17u64) }
+  }
+  var c = Bytes.zeros(40000u64)
+  for (i in 0u64 until 40000u64) { c[i] = 0xBBu8 }
+  c.truncate(20000u64)
+  for (i in 0u64 until 20000u64) { c.push(0u8) }
+  for (i in 20000u64 until 40000u64) { if (c[i] != 0u8) { bad = bad + 1u64 } }
+  if (bad == 0u64) { io.out.println(b"zeroed ok"); return 0u8 }
+  io.out.printU64(bad)
+  1u8
+}

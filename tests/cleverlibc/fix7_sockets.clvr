@@ -1,0 +1,55 @@
+// RT-01: sockets make progress while an unrelated task computes for two seconds.
+suspend fun server(net: Net, l: U64) {
+  val c = net.acceptAsync(l)
+  var buf = Bytes.zeros(8u64)
+  while (true) {
+    val n = net.recvAsync(c, buf)
+    if (n == 0u64 || n == fsFail) { break }
+    net.sendAllAsync(c, buf.sub(0u64, n))
+  }
+  net.close(c)
+}
+suspend fun client(net: Net, clk: Clock, port: U64, worst: &Atomic<U64>, done: &Atomic<U64>, flag: &Atomic<U64>) {
+  val c = net.connectAsync(b"127.0.0.1", port)
+  var buf = Bytes.zeros(8u64)
+  var i = 0u64
+  while (i < 200u64) {
+    val a = clk.now()
+    net.sendAllAsync(c, b"ping")
+    net.recvAsync(c, buf)
+    val d = (clk.now() -% a) / 1000000u64
+    if (d > worst.load()) { worst.store(d) }
+    if (flag.load() == 0u64) { done.fetchAdd(1u64) }
+    i = i + 1u64
+  }
+  net.close(c)
+}
+suspend fun burn(clk: Clock, flag: &Atomic<U64>): U64 {
+  val t0 = clk.now()
+  var x = 1u64
+  while (clk.now() -% t0 < 2000000000u64) {
+    for (i in 0u64 until 100000u64) { x = x *% 6364136223846793005u64 +% i }
+  }
+  flag.store(1u64)
+  x
+}
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val (c1, c2) = clock.split()
+  var n0 = net
+  val l = n0.listenOn(b"127.0.0.1", 0u64)
+  val port = n0.port(l)
+  val (n1, n2) = n0.split()
+  val worst = Atomic<U64>(0u64)
+  val done = Atomic<U64>(0u64)
+  val flag = Atomic<U64>(0u64)
+  scope {
+    spawn { server(n1, l) }
+    spawn { client(n2, c1, port, worst, done, flag) }
+    spawn { burn(c2, flag) }
+  }
+  if (done.load() == 200u64) { out.println(b"sockets ok"); return 0u8 }
+  out.write(b"round trips finished during the computation: ")
+  out.printU64(done.load())
+  1u8
+}

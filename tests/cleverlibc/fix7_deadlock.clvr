@@ -1,0 +1,6 @@
+// RT-11: a runtime trap names its reason.
+suspend fun main(io: Io): U8 {
+  val ch = Channel<U64>(1u64)
+  io.out.printU64(ch.receive())
+  0u8
+}

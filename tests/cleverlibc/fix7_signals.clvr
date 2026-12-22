@@ -1,0 +1,14 @@
+// RT-12: trapSignals and stopped. The runner sends SIGTERM once it reads "ready".
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (net.trapSignals() != 0u64) { return 1u8 }
+  if (net.stopped() != 0u64) { return 2u8 }
+  val p = net.poller()
+  var events = Bytes.zeros(16u64)
+  out.println(b"ready")
+  val n = net.wait(p, events, 20000u64)
+  if (n != 0u64) { return 3u8 }
+  if (net.stopped() != 1u64) { return 4u8 }
+  out.println(b"stopped")
+  0u8
+}

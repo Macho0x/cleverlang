@@ -1,0 +1,25 @@
+// PR85-01: freed blocks kept for reuse never take the process past its limit.
+// The runner checks the peak resident size.
+@limits(heap = 20 MiB)
+fun main(io: Io): U8 {
+  var bad = 0u64
+  for (r in 0u64 until 3u64) {
+    for (k in 14u64 until 24u64) {
+      val n = (1u64 << k) - 64u64
+      var bs = Buf<Bytes>()
+      var left = 9000000u64
+      while (left > n) decreases (left) {
+        var b = Bytes.zeros(n)
+        for (i in 0u64 until n / 4096u64) {
+          if (b[i * 4096u64] != 0u8) { bad = bad + 1u64 }
+          b[i * 4096u64] = 0xAAu8
+        }
+        bs.push(b)
+        left = left - n
+      }
+    }
+  }
+  if (bad != 0u64) { return 1u8 }
+  io.out.println(b"heap cache ok")
+  0u8
+}

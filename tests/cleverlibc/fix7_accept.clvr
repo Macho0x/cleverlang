@@ -1,0 +1,24 @@
+// ST-01: running out of descriptors makes accept report "try again", not the
+// 0 of a closed listener. The runner sets a small descriptor limit.
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val l = net.listenOn(b"127.0.0.1", 0u64)
+  val port = net.port(l)
+  var held = Buf<U64>()
+  var fails = 0u64
+  for (i in 0u64 until 200u64) {
+    val c = net.connectStart(b"127.0.0.1", port)
+    if (c == 0u64) { fails = fails + 1u64; break }
+    held.push(c)
+    if (i < 8u64) { held.push(net.accept(l)) }
+  }
+  if (fails == 0u64) { return 1u8 }
+  val a = net.accept(l)
+  if (a != netAgain) { out.printU64(a); return 2u8 }
+  net.close(held[0u64])
+  net.close(held[1u64])
+  val b = net.accept(l)
+  if (b == 0u64 || b == netAgain) { return 3u8 }
+  out.println(b"accept ok")
+  0u8
+}

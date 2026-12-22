@@ -1,0 +1,39 @@
+// RT-01: timers fire while another task computes for two seconds.
+suspend fun burn(clk: Clock, flag: &Atomic<U64>): U64 {
+  val t0 = clk.now()
+  var x = 1u64
+  while (clk.now() -% t0 < 2000000000u64) {
+    for (i in 0u64 until 100000u64) { x = x *% 6364136223846793005u64 +% i }
+  }
+  flag.store(1u64)
+  x
+}
+
+suspend fun ticker(clk: Clock, worst: &Atomic<U64>, ticks: &Atomic<U64>, flag: &Atomic<U64>) {
+  var i = 0u64
+  while (i < 10u64) {
+    val a = clk.now()
+    clk.sleepMs(20u64)
+    val b = clk.now()
+    val d = (b -% a) / 1000000u64
+    if (d > worst.load()) { worst.store(d) }
+    if (flag.load() == 0u64) { ticks.fetchAdd(1u64) }
+    i = i + 1u64
+  }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val (c1, c2) = clock.split()
+  val worst = Atomic<U64>(0u64)
+  val ticks = Atomic<U64>(0u64)
+  val flag = Atomic<U64>(0u64)
+  scope {
+    spawn { ticker(c1, worst, ticks, flag) }
+    spawn { burn(c2, flag) }
+  }
+  if (ticks.load() == 10u64) { out.println(b"timers ok"); return 0u8 }
+  out.write(b"sleeps finished during the computation: ")
+  out.printU64(ticks.load())
+  1u8
+}
