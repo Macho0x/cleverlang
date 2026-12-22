@@ -2102,7 +2102,6 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
     (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
-  if darwin && host.sandbox then throw "cleverlibc --sandbox requires Linux Landlock"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
   let arm := platform.arch == "aarch64"
@@ -2154,8 +2153,11 @@ def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let mut init := ["static uint64_t sysabi_main(void) {"]
   if host.sandbox then
     let caps := Backend.Sandbox.capsOf m
-    init := init ++ [s!"  sysio_sandbox({if caps.fs then 1 else 0}, {if caps.net then 1 else 0});"]
-
+    let fs := if caps.fs then 1 else 0
+    let (a, b) := Backend.Sandbox.seatbeltParts caps
+    init := init ++ [if darwin then
+        s!"  sysio_sandbox((uint8_t *){Backend.Sandbox.cStr a}, {a.utf8ByteSize}, (uint8_t *){Backend.Sandbox.cStr b}, {b.utf8ByteSize}, {fs});"
+      else s!"  sysio_sandbox({fs}, {if caps.net then 1 else 0});"]
   let mut names := []
   for (bytes, k) in (← initialCapabilities core).zipIdx do
     let name := s!"clv_arg{k}"

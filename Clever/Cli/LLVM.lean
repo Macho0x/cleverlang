@@ -3,6 +3,7 @@ import Clever.Backend.LLVM
 import Clever.Backend.LLVM.CGU
 import Clever.Cli.Opts
 import Clever.Pkg.Build
+import Clever.Cross
 import Clever.Hash.Fast
 
 namespace Clever.Cli.LLVM
@@ -25,56 +26,73 @@ private def signature (f : Core.Func) (floats : Bool) : Signature :=
 /-- What the printer needs to know from Core and from the whole module. The erasure of
 nested allocations deeper than the C route's 64 KiB stops at 256 KiB, half of the smallest
 default thread stack. -/
-private def options (core : Core.Program) (m : Flow.Module) (o : Opts) : Options := Id.run do
+private def options (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts) : Options := Id.run do
   let mut exports := {}
   let mut imports := {}
   for f in core.funcs do
     if f.isExtern then
       unless Flow.Lower.isMmioExtern f do imports := Std.HashMap.insert imports f.name (signature f true)
     else if f.isExport then exports := Std.HashMap.insert exports f.name (signature f false)
-  let entries := (Backend.C.secretEntries m { o.host with dit := false } false).1
+  let entries := (Backend.C.secretEntries m { host with dit := false } false).1
   let scrub := entries.fold (init := {}) fun (h : Std.HashMap String Nat) n bytes =>
     match m.findFunc? n with
     | some f => if bytes == 0 then h else
         h.insert n (min 262144 (max bytes ((Backend.C.chainEstimate m f + 4095) / 4096 * 4096)))
     | none => h
-  { exports, imports, scrub, zeroize := o.host.zeroize
+  { exports, imports, scrub, zeroize := host.zeroize
     stackReserve := Backend.C.stackReserve m (Backend.C.stackGuarded m) }
 
-/-- Emit one or more LLVM IR modules (CGU shards when `o.exe` and shard count > 1). -/
-def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
-    (platform : Core.Platform) (proven : List (String × Nat × String)) (cores : Nat) :
-    Except String (Array String) := do
-  let core ← Driver.frontend src o.host.caps (platform := platform)
-  if o.exe then Driver.exeMainCheck core o.host.sandbox
-  let m ← Driver.toFlow core .c o.optimizes proven opts
-  if o.requireNoabort then Driver.checkNoAbortBuild core m
+/-- Why a program was not lowered. `unsupported` is this backend's own limit (a foreign
+function `cleverlibc` does not have, an `@sandbox(..)` policy): the C backend may still build
+the program. `source` is an error of the program, the same on every backend. -/
+inductive Failure where
+  | source (e : String)
+  | unsupported (e : String)
+
+def Failure.text : Failure → String
+  | .source e | .unsupported e => e
+
+/-- The IR modules of an executable: `core`'s `main(io: Io)`, its module `m` after the whole C
+pipeline (the native Flow target) and the `cleverlibc` runtime, in `cgu` codegen units, else as
+many as the program's size and `cores` allow. Every error is a limit of this backend. -/
+def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (cgu : Option Nat) (cores : Nat) : Except String (Array String) := do
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
-  let facts := options core app o
-  if !o.exe then return #[← emitLLVM app arm (darwin := darwin) (opts := facts)]
-  let (u,sm) ← Driver.linuxModules core m o.host platform (directLLVM := true)
+  let facts := options core app host
+  let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
   let args ← Driver.initialCapabilities core
-  let sandbox := if o.host.sandbox then
+  let sandbox := if host.sandbox then
       let caps := Backend.Sandbox.capsOf m
-      some (caps.fs, caps.net)
+      some { fs := caps.fs, net := caps.net, profile := Backend.Sandbox.seatbeltParts caps }
     else none
   let rt : Runtime := {
     sandbox, single := !u.sharedHeap
     flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
-  let numShards := match o.cgu with
+  let numShards := match cgu with
     | some n => max 1 n
     | none => CGU.autoShards app cores
   if numShards ≤ 1 then return #[← emitLLVM app arm (some rt) darwin facts]
   CGU.emitLLVMShards app arm (some rt) darwin facts numShards
 
-/-- The native Flow target historically named .c preserves all scalar and
-vector widths. No source printer or native C toolchain is involved here. -/
-def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
-    (platform : Core.Platform) (proven : List (String × Nat × String)) : Except String String := do
-  let shards ← compileShards src { o with cgu := some 1 } opts platform proven 1
-  return shards[0]!
+/-- Emit one or more LLVM IR modules (CGU shards when `o.exe` and shard count > 1). The native
+Flow target historically named `.c` preserves all scalar and vector widths: no source printer
+or native C toolchain is involved here. -/
+def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
+    (platform : Core.Platform) (proven : List (String × Nat × String)) (cores : Nat) :
+    Except Failure (Array String) := do
+  let (core, m) ← Except.mapError .source do
+    let core ← Driver.frontend src o.host.caps (platform := platform)
+    if o.exe then Driver.exeMainCheck core o.host.sandbox
+    let m ← Driver.toFlow core .c o.optimizes proven opts
+    if o.requireNoabort then Driver.checkNoAbortBuild core m
+    pure (core, m)
+  Except.mapError .unsupported do
+    if o.exe then return ← emitExe core m o.host platform o.cgu cores
+    let app := Backend.C.dropUnreachable m
+    return #[← emitLLVM app (platform.arch == "aarch64") (darwin := platform.os == "darwin")
+      (opts := options core app o.host)]
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
@@ -122,19 +140,74 @@ private def llvmMajor? (tool : String) : IO (Option Nat) := do
     return none
   catch _ => return none
 
+/-! ## The tools -/
+
+/-- The platforms this backend links executables for. The macOS linker and SDK are only on a Mac. -/
+def platforms : List String :=
+  Cross.platforms ++ (if Cross.hostPlatform == "darwin-arm64" then ["darwin-arm64"] else [])
+
+/-- The oldest LLVM that reads the IR (tests/llvm/compat.sh). -/
+def oldestLLVM : Nat := 18
+
+/-- `llvmMajor?` of the tool at `path`, remembered while the file is the same one. -/
+private def toolMajor (path : String) : IO Nat := do
+  let s ← Pkg.Build.digestOnce (← Pkg.Build.cacheRoot) "llvm-major" path (fun s => s.isNat) do
+    return toString ((← llvmMajor? path).getD 0)
+  return s.toNat?.getD 0
+
+/-- What keeps this backend from building an executable for `platform` here, if anything: asked
+before LLVM is chosen by default. An explicit `--llvm` builds, and fails on what is missing. -/
+def missing? (platform : String) : IO (Option String) := do
+  unless platforms.contains platform do return some s!"no LLVM backend for {platform}"
+  for tool in ["opt", "llc"] do
+    let some path ← locate tool | return some s!"LLVM's `{tool}` was not found"
+    let major ← toolMajor path
+    if major < oldestLLVM then
+      return some s!"{path} is {if major == 0 then "not a working LLVM" else s!"LLVM {major}"} (LLVM {oldestLLVM} or newer is needed)"
+  if platform == "darwin-arm64" then
+    unless ← (FilePath.mk "/usr/bin/ld").pathExists do return some "/usr/bin/ld was not found"
+    try discard appleSDK catch _ => return some "no macOS SDK was found"
+  else if (← locate "ld.lld").isNone then return some "LLVM's `ld.lld` was not found"
+  return none
+
+/-- How to optimize and link the modules. -/
+structure Level where
+  /-- `-O0` (one `llc` run, no `opt`) to `-O3`, `-Os`, `-Oz`. -/
+  opt : String := "-O2"
+  /-- ThinLTO across the codegen units, when a matching `lld` is installed. -/
+  lto : Bool := false
+  /-- Leave the symbol table out (Linux). -/
+  strip : Bool := false
+  deriving Repr
+
+/-- The level of `--dev`, `--release` and neither. -/
+def Level.ofProfile : Option String → Level
+  | some "dev" => { opt := "-O0" }
+  | some "release" => { opt := "-O3", lto := true, strip := true }
+  | _ => {}
+
+/-- The objects a build took from the cache and the ones it compiled. -/
+structure Units where
+  cached : Nat := 0
+  compiled : Nat := 0
+
+/-- The files of `--keep-ll` for the executable `out`, one per codegen unit. -/
+def llFile (out : String) (count i : Nat) : FilePath :=
+  if count == 1 then out ++ ".ll" else out ++ s!".cgu{i}.ll"
+
 /-- Position-independent object code for both platform ABIs, with parallel per-shard
-`opt`/`llc`, content-addressed shard object caching, `--dev` (`-O0`), and ThinLTO
+`opt`/`llc`, content-addressed shard object caching, `-O0` for `--dev`, and ThinLTO
 caching for `--release` multi-CGU builds. Never fall back to a compiler driver when
-an LLVM tool is missing. -/
-def buildShards (shards : Array String) (out : String) (platform : Core.Platform)
-    (keep : Bool) (profile : Option String) (jobs : Nat := 0) (useCache : Bool := true) :
-    IO UInt32 := do
-  try
+an LLVM tool is missing. `keep`: write each module to `llFile` of that name. -/
+def link (shards : Array String) (out : String) (platform : Core.Platform)
+    (keep : Option String) (cfg : Level) (jobs : Nat := 0) (useCache : Bool := true) :
+    IO Units := do
     let arm := platform.arch == "aarch64"
     let darwin := platform.os == "darwin"
-    let dev := profile == some "dev"
-    let release := profile == some "release"
-    let level := if dev then "-O0" else if release then "-O3" else "-O2"
+    let level := cfg.opt
+    let dev := level == "-O0"
+    -- (`llc` has no size levels)
+    let llcLevel := if level == "-Os" || level == "-Oz" then "-O2" else level
     let some opt ← locate "opt" | throw (IO.userError "opt required for LLVM builds")
     let some llc ← locate "llc" | throw (IO.userError "llc required for LLVM builds")
     let triple := Backend.LLVM.triple arm darwin
@@ -146,7 +219,7 @@ def buildShards (shards : Array String) (out : String) (platform : Core.Platform
     -- `lld` (`ld64.lld` on Darwin, `ld.lld` on Linux) is available so cross-shard inlining survives.
     let lldName := if darwin then "ld64.lld" else "ld.lld"
     let thinLtoLinker? : Option String ←
-      if release && shards.size > 1 then
+      if cfg.lto && !dev && shards.size > 1 then
         match ← locate lldName with
         | some lld =>
           let mOpt ← llvmMajor? opt
@@ -168,17 +241,16 @@ def buildShards (shards : Array String) (out : String) (platform : Core.Platform
       for i in [:shards.size] do
         let ir := shards[i]!
         let llPath : FilePath :=
-          if keep then
-            if shards.size == 1 then FilePath.mk (out ++ ".ll")
-            else FilePath.mk (out ++ s!".cgu{i}.ll")
-          else dir / s!"cgu{i}.ll"
+          match keep with
+          | some name => llFile name shards.size i
+          | none => dir / s!"cgu{i}.ll"
         let key := Hash.Fast.hexStr ("clever-llvm-obj v1\n" ++ toolStamp ++ "\n" ++ flagsKey ++ "\n" ++ Hash.Fast.hexStr ir)
         let ext := if useThinLto then ".bc" else ".o"
         let targetPath : FilePath :=
           if useCache then Pkg.Build.entryPath objDir key ext
           else dir / s!"cgu{i}{ext}"
         inputs := inputs.push targetPath.toString
-        if keep then IO.FS.writeFile llPath ir
+        if keep.isSome then IO.FS.writeFile llPath ir
         if useCache && (← targetPath.pathExists) then
           pure ()
         else
@@ -186,11 +258,11 @@ def buildShards (shards : Array String) (out : String) (platform : Core.Platform
       unless todo.isEmpty do
         let rs ← Pkg.Build.pool nJobs todo fun (i, ir, llPath, targetPath) => do
           try
-            unless keep do IO.FS.writeFile llPath ir
+            unless keep.isSome do IO.FS.writeFile llPath ir
             if let some d := targetPath.parent then IO.FS.createDirAll d
             let tmpOut : FilePath := targetPath.toString ++ (← Pkg.Build.tmpSuffix)
             if useThinLto then
-              run opt (#["-O3", "--thinlto-bc"] ++ cpu ++ #[llPath.toString, "-o", tmpOut.toString])
+              run opt (#[level, "--thinlto-bc"] ++ cpu ++ #[llPath.toString, "-o", tmpOut.toString])
             else if dev then
               -- At -O0, invoke llc directly on the textual IR to avoid an extra opt pass.
               run llc (#["-O0", "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
@@ -198,7 +270,7 @@ def buildShards (shards : Array String) (out : String) (platform : Core.Platform
             else
               let bc := (dir / s!"cgu{i}.bc").toString
               run opt (#[level] ++ cpu ++ #[llPath.toString, "-o", bc])
-              run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
+              run llc (#[llcLevel, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
                 "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[bc, "-o", tmpOut.toString])
             IO.FS.rename tmpOut targetPath
             return Except.ok ()
@@ -221,14 +293,39 @@ def buildShards (shards : Array String) (out : String) (platform : Core.Platform
           (if useThinLto && arm then #["-mllvm", "-mattr=-outline-atomics"] else #[])
         run linker (#["--gc-sections", "-static", "-pie", "--no-dynamic-linker", "-z", "noexecstack",
           "-z", "relro", "-z", "now", "-e", "_start"] ++ ltoArgs ++
-          (if release then #["-s"] else #[]) ++ inputs ++ #["-o", out])
-      return 0
+          (if cfg.strip then #["-s"] else #[]) ++ inputs ++ #["-o", out])
+      return { cached := shards.size - todo.size, compiled := todo.size }
+
+/-- `link` for `clever c F --exe`: the exit code, with any error printed. -/
+def buildShards (shards : Array String) (out : String) (platform : Core.Platform)
+    (keep : Bool) (profile : Option String) (jobs : Nat := 0) (useCache : Bool := true) :
+    IO UInt32 := do
+  try
+    discard <| link shards out platform (if keep then some out else none) (.ofProfile profile) jobs useCache
+    return 0
   catch e =>
     IO.eprintln s!"clever LLVM: {e}"
     return 2
 
-/-- Single-module convenience wrapper around `buildShards`. -/
-def build (ir out : String) (platform : Core.Platform) (keep release : Bool) : IO UInt32 :=
-  buildShards #[ir] out platform keep (if release then some "release" else none)
+/-- This backend for `Pkg.Build` (`clever build`): its identity in the whole-build key is what
+`link` reads of the machine, the tools and the SDK. `forced`: an explicit `--llvm`. -/
+def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : String) :
+    IO Pkg.Build.Native := do
+  let stamp (tool : String) : IO String := do
+    let some path ← locate tool | return s!"no {tool}"
+    try Pkg.Build.fileStamp path catch _ => return path
+  let darwin := platform == "darwin-arm64"
+  let system ← if darwin then do
+      let (sdk, version) ← try appleSDK catch _ => pure ("", "")
+      pure s!"{← stamp "ld64.lld"} {← try Pkg.Build.fileStamp "/usr/bin/ld" catch _ => pure ""} {sdk} {version}"
+    else stamp "ld.lld"
+  let cores ← Pkg.Build.cpuCount
+  return {
+    id := s!"llvm v1 {platform} {reprStr cfg} cgu={cgu}/{cores}\n{← stamp "opt"}\n{← stamp "llc"}\n{system}"
+    forced, keep
+    emit := fun core m host pf => emitExe core m host pf cgu cores
+    link := fun shards out pf ll jobs useCache => do
+      let u ← link shards out.toString pf ll cfg jobs useCache
+      return (u.cached, u.compiled) }
 
 end Clever.Cli.LLVM

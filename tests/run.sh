@@ -452,6 +452,10 @@ tests/prove_scope/run.sh
 inputs: tests/keep_c/ tests/stack/exe.clvr tests/io/mapfile.clvr Main.lean Clever/Cli/Opts.lean
 tests/keep_c/run.sh
 
+@@ native executables: direct LLVM and cleverlibc by default, C where asked for or needed
+inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
+tests/cases/w4_llvm_default.sh | tail -n 1
+
 @@ pinned performance expectations: static trap sites, check counts (SPEC-v2 §7.5)
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
 python3 tools/perf_expect.py --kinds static,count

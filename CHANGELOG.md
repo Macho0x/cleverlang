@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Native executables
+
+- **Direct LLVM is the default.** `clever c F --exe`, `clever build` and `clever test-pkg` build executables with direct LLVM and cleverlibc on macOS (Apple silicon) and Linux (ARM64 and x86-64). `--via-c` or `--backend c` selects the C route.
+- **C where it is needed.** `--link` and `[link]` objects, `--asan`, `-g`, `--keep-c`, `--split-units`, `--single-tu`, `--caps=host`, `--trap=return`, `--heap=host`, `--dit`, `--check-elisions`, `--count-checks`, `--trust-report`, `--freestanding`, `@sandbox(..)` policies, and a machine without LLVM 18 or newer still build through C. With `--llvm` (or `--backend llvm`) they are errors.
+- **`clever build` with LLVM** has `--llvm`, `--cgu N` and `--keep-ll`, the up-to-date check, and a cache of shard objects.
+- **`--sandbox` on macOS** works with direct LLVM: the Seatbelt profile is installed before `main`.
+- **Differences from an executable built through C:** a failed run-time check ends with the same status but prints no `trap:` line, and `CLEVER_NET` (the network oracle) exits 126 before a socket is opened.
+- **cleverlibc:** `Net.peerAddr` writes IPv6 addresses in the short form (`[::1]`), as the C runtime does, and a failed sandbox setup says so before exit 70.
+
+---
+
 ## [0.4.1] — 2026-12-22
 
 CleverLang 0.4.1 brings native Vulkan SPIR-V codegen, inline hardware ray tracing and kernel specialization for Metal 4 and Vulkan 1.3, unsuffixed integer-to-float literal inference, and translation-validation/runtime fixes from PR #84.

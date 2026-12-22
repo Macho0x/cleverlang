@@ -173,8 +173,9 @@ def withReport (argv : List String) (k : List String → IO UInt32) : IO UInt32 
     | IO.eprintln "clever: --trust-report needs a path"; return 2
   let route ← match (parseOpts rest).1.head? with
     | some "c" =>
-      if (parseOpts rest).2.llvm then
-        IO.eprintln "clever c --llvm: the trust report covers only c and wasm-c"
+      let o := (parseOpts rest).2
+      if o.forcesLLVM then
+        IO.eprintln s!"clever c {o.llvmFlag}: the trust report covers only c and wasm-c; use --backend c (or --via-c)"
         return 2
       pure Route.c
     | some "wasm" =>
@@ -183,7 +184,9 @@ def withReport (argv : List String) (k : List String → IO UInt32) : IO UInt32 
         return 2
       pure Route.wasmC
     | _ => IO.eprintln "clever: --trust-report is an option of `clever c` and `clever wasm`"; return 2
-  let code ← k rest
+  -- the report is about C: an executable is built through it
+  let viaC := let o := (parseOpts rest).2; route == .c && o.exe && !o.natir
+  let code ← k (if viaC then "--via-c" :: rest else rest)
   if code != 0 then return code
   let (pos, c) := parseOpts rest
   let some f := (pos.drop 1).head?
@@ -216,7 +219,7 @@ def cCodeSize (cfile : String) : IO (Except String Nat) := do
 
 /-- `@budget(code = ..)` (SPEC-v3 §6.7): after `clever c -o F.c` or `clever wasm -o F.wasm`
 (`k`, the compile), measure the code (the wasm code section; for C the object `$CC -O3 -c`
-makes) and fail when it exceeds the program's budget. Programs without `@budget` are not
+makes; for `--exe` the executable) and fail when it exceeds the program's budget. Programs without `@budget` are not
 measured. -/
 def checkBudget (argv : List String) (k : List String → IO UInt32) : IO UInt32 := do
   let code ← k argv
@@ -234,14 +237,13 @@ def checkBudget (argv : List String) (k : List String → IO UInt32) : IO UInt32
       match wasmCodeSize (← IO.FS.readBinFile out) with
       | some n => pure (Except.ok n)
       | none => pure (.error "no code section in the wasm module")
-    else if o.llvm then
-      if !o.exe then pure (.error "LLVM code budgets require --exe")
-      else pure (.ok (← IO.FS.readBinFile out).size)
+    else if o.exe then pure (.ok (← IO.FS.readBinFile out).size)
+    else if o.llvm then pure (.error "LLVM code budgets require --exe")
     else cCodeSize out
   match size with
   | .error e => IO.eprintln s!"clever: @budget: {e}"; return 2
   | .ok n =>
-    let what := if wasm then "wasm code section" else if o.llvm then "LLVM executable" else "C object text"
+    let what := if wasm then "wasm code section" else if o.exe then "executable" else "C object text"
     if n > budget then
       IO.eprintln s!"clever: code size {n} B ({what}) exceeds the budget of {budget} B (@budget, SPEC-v3 §6.7)"
       return 1

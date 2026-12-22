@@ -10,7 +10,7 @@
 #  3. two [link] files of one name are two objects;
 #  4. a git dependency's `git` and `rev` are never git options;
 #  5. CLEVER_CACHE="" is an unset one;
-#  6. the C compiler behind an unchanged command is noticed;
+#  6. the C compiler behind an unchanged command is noticed (`clever build --via-c`);
 #  7. the language server answers what is not a message, and goes on;
 #  8. `clever run F main` with a plain and with an io main; `@budget` in a comment is none;
 #  9. --wasm-features; a lock's compiler hash is the SHA-256 of the file;
@@ -100,7 +100,7 @@ printf '[package]\nname = "w"\n' > "$T/empty/w/clever.toml"
 # 6
 printf '#!/bin/sh\nexec sh "%s/real.sh" "$@"\n' "$T" > "$T/shim"; chmod +x "$T/shim"
 real() { printf 'if [ "$1" = --version ]; then echo "clang version %s"; exit 0; fi\necho ran-%s >> "%s/log"\nexec cc "$@"\n' "$1" "$1" "$T" > "$T/real.sh"; }
-shimmed() { (cd "$T/empty" && CLEVER_CC=$T/shim "$C" build w -o s --target exe --no-lock 2>&1); }
+shimmed() { (cd "$T/empty" && CLEVER_CC=$T/shim "$C" build w -o s --target exe --no-lock --via-c 2>&1); }
 real 1.0; : > "$T/log"; shimmed > /dev/null; real 2.0; : > "$T/log"; out=$(shimmed)
 want "a new compiler behind the same command compiles again" "ran-2.0" "$(cat "$T/log")"
 want "and then it is up to date" "up to date" "$(shimmed)"

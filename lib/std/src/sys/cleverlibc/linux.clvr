@@ -144,7 +144,7 @@ unsafe fun allowPath(rs: U64, fd: U64, rights: U64) {
   val rule = tls(384)
   putWord(rule, 0, rights)
   put32(rule, 8, fd)
-  if (kernel(445, rs, 1, addr(rule), 0, 0, 0) != 0) { die(70) }
+  if (kernel(445, rs, 1, addr(rule), 0, 0, 0) != 0) { sandboxFailed() }
 }
 
 unsafe fun filterOp(i: U64, insn: U64, arg: U64) {
@@ -200,26 +200,26 @@ unsafe fun installFilter(net: Bool) {
   val prog = tls(384)
   putWord(prog, 0, 43)
   putWord(prog, 8, addr(tls(4096)))
-  if (k3(nr(167, 157), 22, 2, addr(prog)) != 0) { die(70) }
+  if (k3(nr(167, 157), 22, 2, addr(prog)) != 0) { sandboxFailed() }
 }
 
 unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
   val abi = k3(444, 0, 0, 1)
-  if (failed(abi) || abi == 0) { die(70) }
+  if (failed(abi) || abi == 0) { sandboxFailed() }
   val mask = if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
   val attr = tls(352)
   putWord(attr, 0, mask)
   putWord(attr, 8, if (net == 0) 3u64 else 0u64)
   val rs = k3(444, addr(attr), if (abi >= 4) 16u64 else 8u64, 0)
-  if (failed(rs)) { die(70) }
+  if (failed(rs)) { sandboxFailed() }
   val path = tls(1536)
   if (fs != 0) {
     val root = rootFd()
     putWord(path, 0, 47)
-    if (failed(root) || statAt(cwd, path, 0) != 0) { die(70) }
+    if (failed(root) || statAt(cwd, path, 0) != 0) { sandboxRootFailed() }
     val ino = wordAt(tls(1024), 32)
     val dev = wordAt(tls(1024), 136)
-    if (!statFd(root) || (ino == wordAt(tls(1024), 32) && dev == wordAt(tls(1024), 136))) { die(70) }
+    if (!statFd(root) || (ino == wordAt(tls(1024), 32) && dev == wordAt(tls(1024), 136))) { sandboxFailed() }
     allowPath(rs, root, mask -% 1)
   }
   if (net != 0) {
@@ -229,13 +229,13 @@ unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
       if (!failed(fd)) { allowPath(rs, fd, 4); closeFd(fd) }
     }
   }
-  if (k3(nr(167, 157), 38, 1, 0) != 0 || k3(446, rs, 0, 0) != 0) { die(70) }
+  if (k3(nr(167, 157), 38, 1, 0) != 0 || k3(446, rs, 0, 0) != 0) { sandboxFailed() }
   closeFd(rs)
   // The root directory itself must be unreadable even when Fs has a
   // grant beneath it. Check the kernel decision before entering user code.
   putWord(path, 0, 47)
   val denied = openAt(cwd, path, 0x80000)
-  if (denied != 0xfffffffffffffff3 && denied != sysFail) { die(70) }
+  if (denied != 0xfffffffffffffff3 && denied != sysFail) { sandboxFailed() }
   installFilter(net != 0)
 }
 

@@ -26,7 +26,9 @@ n=0
 fail() { echo "io sys: $*"; exit 1; }
 "$CLEVER" c tests/io/sysfs.clvr --exe -o "$OUT/sysfs"
 "$CLEVER" wasm tests/io/sysfs.clvr -o "$OUT/sysfs.wasm"
+"$CLEVER" c tests/io/sysfs.clvr --exe --via-c -o "$OUT/sysfs.c"
 "$CLEVER" c tests/io/sysnet.clvr --exe -o "$OUT/sysnet"
+"$CLEVER" c tests/io/sysnet.clvr --exe --via-c -o "$OUT/sysnet.c"  # its host has the network oracle
 "$CLEVER" wasm tests/io/sysnet.clvr -o "$OUT/sysnet.wasm"
 python3 - > "$OUT/fs.tree" <<'PY'
 import zlib
@@ -40,7 +42,7 @@ lines = b"".join(b"line number %d\n" % i for i in range(5))
 for name, data in [("journal.log", log), ("journal.ptr", ptr), ("lines.txt", lines), ("moved.bin", b"abcdWX!")]:
     print(name, data.hex())
 PY
-for h in interp interp2 native wasm; do
+for h in interp interp2 native native-c wasm; do
   d=$OUT/fs.$h
   mkdir -p "$d/root"
   set +e
@@ -48,8 +50,9 @@ for h in interp interp2 native wasm; do
     interp|interp2)
       "$CLEVER" run tests/io/sysfs.clvr main --root "$d/root" --clock $T0 --env SYSIO_NAME=clever \
         < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
-    native)
-      CLEVER_ROOT="$d/root" CLEVER_CLOCK=$T0 SYSIO_NAME=clever "$OUT/sysfs" < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
+    native|native-c)
+      exe=$OUT/sysfs; [ $h = native-c ] && exe=$OUT/sysfs.c
+      CLEVER_ROOT="$d/root" CLEVER_CLOCK=$T0 SYSIO_NAME=clever "$exe" < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
     wasm)
       CLEVER_ROOT="$d/root" CLEVER_CLOCK=$T0 SYSIO_NAME=clever "$NODE" tests/io/main.mjs "$OUT/sysfs.wasm" \
         < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
@@ -88,7 +91,7 @@ for h in interp interp2 native wasm; do
     interp|interp2)
       "$CLEVER" run tests/io/sysnet.clvr main --net $S/net.net -- server 7000 0.0.0.0 \
         < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
-    native) CLEVER_NET=$PWD/$S/net.net "$OUT/sysnet" server 7000 0.0.0.0 < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
+    native) CLEVER_NET=$PWD/$S/net.net "$OUT/sysnet.c" server 7000 0.0.0.0 < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
     wasm) CLEVER_NET=$PWD/$S/net.net "$NODE" tests/io/main.mjs "$OUT/sysnet.wasm" server 7000 0.0.0.0 \
       < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
   esac
@@ -129,4 +132,4 @@ for addr in 127.0.0.1 ::1; do
     || { cat "$OUT"/s.* "$OUT"/c.*; fail "TCP on $addr differs"; }
   tcp=$((tcp + 1))
 done
-echo "io sys: $n runs agree (interp twice, native, wasm: files, log, clock, env, stdin, exit status, network oracle); TCP on loopback: $tcp address families"
+echo "io sys: $n runs agree (interp twice, native by LLVM and through C, wasm: files, log, clock, env, stdin, exit status, network oracle); TCP on loopback: $tcp address families"

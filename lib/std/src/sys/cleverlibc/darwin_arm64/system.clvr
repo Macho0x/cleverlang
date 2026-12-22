@@ -29,6 +29,8 @@ unsafe fun sysio_lock(p: RawPtr) { sysabi_darwin_os_unfair_lock_lock(p) }
 unsafe fun sysio_unlock(p: RawPtr) { sysabi_darwin_os_unfair_lock_unlock(p) }
 unsafe fun tryLock(p: RawPtr): Bool = sysabi_darwin_os_unfair_lock_trylock(p) & 1 != 0
 unsafe fun sysabi_cpus(): U64 {
+  val known = wordAt(sysabi_process(), 96)
+  if (known != 0) { return known }
   val p = tls(512)
   putWord(p, 0, 0x76697463612e7768)
   putWord(p, 8, 0x75706365)
@@ -70,6 +72,34 @@ unsafe fun sysio_boot(argc: U64, argv: U64, env: U64): U64 {
   sysio_flush()
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   code
+}
+
+extern fun sysabi_darwin_sandbox_init(profile: RawPtr, flags: U64, err: RawPtr): U32
+
+// `--sandbox`: the Seatbelt profile of Backend/Sandbox.lean, in two parts around the real
+// path of the Fs root (all of it in the first without Fs). Before the profile holds, read what
+// it denies later: the CPU count (a sysctl) and the root's descriptor, opened by the path as
+// given, which may be a symlink.
+unsafe partial fun sysio_sandbox(a: RawPtr, an: U64, b: RawPtr, bn: U64, fs: U64) {
+  putWord(sysabi_process(), 96, sysabi_cpus())
+  val p = mapPages(16384)
+  sysio_memcpy(p, a, an)
+  var n = an
+  if (fs != 0) {
+    val root = rootFd()
+    // F_GETPATH writes at most MAXPATHLEN, 1024 bytes.
+    if (failed(root) || sysabi_darwin_fcntl(root, 50, addr(p) +% n) != 0) { sandboxRootFailed() }
+    while (byteAt(p, n) != 0) {
+      // A quote or a backslash would end or change the profile's string.
+      if (byteAt(p, n) == 34 || byteAt(p, n) == 92) { sandboxRootFailed() }
+      n = n +% 1
+    }
+    sysio_memcpy(offset(p, n), b, bn)
+    n = n +% bn
+  }
+  putByte(p, n, 0)
+  if (sysabi_darwin_sandbox_init(p, 0, tls(512)) != 0) { sandboxFailed() }
+  unmap(p, 16384)
 }
 
 extern fun sysabi_darwin___error(): RawPtr

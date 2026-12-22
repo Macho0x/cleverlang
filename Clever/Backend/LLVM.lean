@@ -642,7 +642,7 @@ def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (global
     modify fun s => { s with out := s.out.push text, decls := decls.fold (·.insert ·) s.decls }
 
 structure Runtime where
-  sandbox : Option (Bool × Bool) := none
+  sandbox : Option Sandbox := none
 
   single : Bool := false
   flow : Flow.Module

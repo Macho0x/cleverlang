@@ -5,7 +5,16 @@ unsafe fun netOp(net: RawPtr) {
   advance(net, 8, 1)
   flushAside()
 }
-unsafe fun socketFd(udp: Bool, ip: U64): U64 = k3(nr(198, 41), if (ip == ip6) 10u64 else 2u64, if (udp) 0x80002u64 else 0x80001u64, 0)
+// CLEVER_NET=FILE asks for the network oracle (SPEC-v3 §4.4), which only the C host has. A run
+// meant to be simulated must not reach the real network: end before the first socket.
+unsafe fun realNet() {
+  val p = setting(0x4e5f524556454c43, 0x5445, 10)
+  if (sysabi_present(p) && byteAt(p, 0) != 0) { trapExit(126, 0x4c43203a70617274, 0x54454e5f52455645, 0x2d20736465656e20, 0xa632d6169762d, 31) }
+}
+unsafe fun socketFd(udp: Bool, ip: U64): U64 {
+  realNet()
+  k3(nr(198, 41), if (ip == ip6) 10u64 else 2u64, if (udp) 0x80002u64 else 0x80001u64, 0)
+}
 unsafe fun sockOpt(fd: U64, level: U64, option: U64, x: U64): U64 {
   put32(tls(1408), 0, x)
   kernel(nr(208, 54), fd, level, option, addr(tls(1408)), 4, 0)
@@ -245,6 +254,7 @@ unsafe partial fun userWait(ep: U64, count: U64, ms: U64): U64 {
   0
 }
 unsafe fun clever_net_poller(net: RawPtr): U64 {
+  realNet()
   netOp(net)
   newSocket(epollNew(), 9, false)
 }
@@ -411,47 +421,66 @@ unsafe partial fun clever_net_udp_send_to(net: RawPtr, h: U64, host: RawPtr, len
   val ip = resolve(host, len)
   if (ip == sysFail) sysFail else socketData(fd, src, n, true, addr(endpoint(ip, port)), addrSize(ip))
 }
+unsafe fun textChar(dst: RawPtr, cap: U64, at: U64, c: U64): U64 {
+  if (at < cap) { putByte(dst, at, c) }
+  at +% 1
+}
+unsafe fun dottedText(dst: RawPtr, cap: U64, start: U64, p: RawPtr, from: U64): U64 {
+  var at = start
+  for (i in 0u64 until 4u64) {
+    if (i != 0) { at = textChar(dst, cap, at, 46) }
+    at = decimalText(dst, cap, at, byteAt(p, from +% i))
+  }
+  at
+}
+unsafe fun decimalText(dst: RawPtr, cap: U64, start: U64, x: U64): U64 {
+  var at = start
+  var div = 10000u64
+  for (j in 0u64 until 5u64) {
+    if (x >= div || div == 1) { at = textChar(dst, cap, at, 48u64 +% x / div % 10) }
+    div = div / 10
+  }
+  at
+}
+// The peer's address and port. An IPv6 address reads as inet_ntop writes it (the C host's
+// text): `::` for the first longest run of two or more zero groups, and a dotted tail for an
+// IPv4-mapped or -compatible one (every IPv4 peer of a dual-stack listener).
 unsafe fun peerText(dst: RawPtr, cap: U64): U64 {
   val peer = tls(1344)
   var at = 0u64
-  val six = get16(peer, 0) == 10
-  if (six) {
-    if (cap > 0) { putByte(dst, 0, 91) }
-    at = 1
+  if (get16(peer, 0) == 10) {
+    var from = 8u64
+    var len = 1u64
+    var run = 0u64
     for (i in 0u64 until 8u64) {
-      if (i != 0) {
-        if (at < cap) { putByte(dst, at, 58) }
-        at = at +% 1
-      }
-      val group = readBE(peer, 8u64 +% i *% 2)
-      for (j in 0u64 until 4u64) {
-        val shift = 12u64 -% j *% 4
-        val v = (group >> shift) & 15
-        if (group >> shift != 0 || shift == 0) {
-          if (at < cap) { putByte(dst, at, v +% (if (v < 10) 48u64 else 87u64)) }
-          at = at +% 1
+      run = if (readBE(peer, 8u64 +% i *% 2) == 0) run +% 1 else 0u64
+      if (run > len) { len = run; from = i +% 1 -% run }
+    }
+    val dotted = from == 0 && (len == 6 || (len == 5 && readBE(peer, 18) == 0xffff))
+    at = textChar(dst, cap, at, 91)
+    for (i in 0u64 until (if (dotted) 6u64 else 8u64)) {
+      if (i >= from && i < from +% len) {
+        if (i == from) { at = textChar(dst, cap, at, 58) }
+      } else {
+        if (i != 0) { at = textChar(dst, cap, at, 58) }
+        val group = readBE(peer, 8u64 +% i *% 2)
+        for (j in 0u64 until 4u64) {
+          val shift = 12u64 -% j *% 4
+          val v = (group >> shift) & 15
+          if (group >> shift != 0 || shift == 0) {
+            at = textChar(dst, cap, at, v +% (if (v < 10) 48u64 else 87u64))
+          }
         }
       }
     }
-    if (at < cap) { putByte(dst, at, 93) }
-    at = at +% 1
+    if (dotted || (from < 8 && from +% len == 8)) { at = textChar(dst, cap, at, 58) }
+    if (dotted) { at = dottedText(dst, cap, at, peer, 20) }
+    at = textChar(dst, cap, at, 93)
+  } else {
+    at = dottedText(dst, cap, at, peer, 4)
   }
-  for (i in (if (six) 4u64 else 0u64) until 5u64) {
-    val x = if (i == 4) readBE(peer, 2) else byteAt(peer, i +% 4)
-    if (i != 0) {
-      if (at < cap) { putByte(dst, at, if (i == 4) 58u64 else 46u64) }
-      at = at +% 1
-    }
-    var div = 10000u64
-    for (j in 0u64 until 5u64) {
-      if (x >= div || div == 1) {
-        if (at < cap) { putByte(dst, at, 48u64 +% x / div % 10) }
-        at = at +% 1
-      }
-      div = div / 10
-    }
-  }
-  at
+  at = textChar(dst, cap, at, 58)
+  decimalText(dst, cap, at, readBE(peer, 2))
 }
 unsafe partial fun clever_net_udp_recv_from(net: RawPtr, h: U64, buf: RawPtr, n: U64, dst: RawPtr, cap: U64): U64 {
   netOp(net)
@@ -510,6 +539,7 @@ unsafe partial fun clever_net_send2(net: RawPtr, h: U64, a: RawPtr, n: U64, b: R
 }
 
 unsafe fun clever_net_pair(net: RawPtr): U64 {
+  realNet()
   netOp(net)
   val p = tls(1408)
   if (kernel(nr(199, 53), 1, 0x80001, 0, addr(p), 0, 0) != 0) { return 0 }

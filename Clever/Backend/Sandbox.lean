@@ -131,6 +131,20 @@ where
     "(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/etc/services\") " ++
     "(literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))"
 
+/-- The Seatbelt profile for `cleverlibc` (`sysio_sandbox` of its Darwin module): the text
+before and after the real path of the `Fs` root, which the executable asks the kernel for when
+it starts. Without `Fs` the first part is all of it. -/
+def seatbeltParts (c : Caps) : String × String :=
+  let flat := (seatbeltProfile c).replace "\n" ""
+  match flat.splitOn "ROOT" with
+  | [a, b] => (a, b)
+  | _ => (flat, "")
+
+#guard (seatbeltParts { net := true }).2 == ""
+#guard let (a, b) := seatbeltParts { fs := true, net := true }
+  a.endsWith "(allow file-read* file-write* (subpath \"" && b.startsWith "\"))(allow network*)" &&
+    a.utf8ByteSize + b.utf8ByteSize + 1024 < 16384
+
 /-- A C string literal of `s` (the profile rules contain only `"` and printable ASCII). -/
 def cStr (s : String) : String := "\"" ++ (s.replace "\\" "\\\\").replace "\"" "\\\"" ++ "\""
 

@@ -13,7 +13,8 @@ Owner: `packages`. `clever build` (executables, tests, `--target exe`) and `clev
 `$CLEVER_BUILD_CACHE`, else `$CLEVER_CACHE/build`, else `~/.clever/build` (`~/.clever/store`
 stays the store of fetched packages):
 
-1. **Whole build** (`out/<key>/`): the key covers the compiler binary, the C compiler, the
+1. **Whole build** (`out/<key>/`): the key covers the compiler binary, the C compiler (or the
+   LLVM tools, `Native.id`), the
    profile and its flags, the target, every source file of the build (the combined source),
    the lock, the options, the proofs used and the extra C files linked. A hit copies the
    artifact to the output and stops: no front end, no optimizer, no C compiler. The artifact is
@@ -26,6 +27,10 @@ stays the store of fetched packages):
 3. **Objects** (`obj/`): per split C unit (`Backend.C.emitCSplitWith`), the object file,
    keyed by the unit's text, the shared header, the C compiler's identity and the flags.
    Missing objects are compiled in parallel, `--jobs N` at a time (default: the CPU count).
+
+An executable is made by direct LLVM and `cleverlibc` when the request says so (`Request.native`,
+the default of `clever build`): caches 1 and 2 are the same, and the objects of the codegen units
+are in `llvm-obj/` or `llvm-lto/` (`Cli.LLVM.link`).
 
 Every entry is written to a temporary name and renamed into place, so an interrupted build
 leaves no partial entry. `--no-cache` reads and writes none of them.
@@ -265,6 +270,21 @@ inductive Kind where
   | object
   deriving BEq, Repr, Inhabited
 
+/-- A backend that makes the executable without a C compiler (`Cli.LLVM.native`; it is above
+this module, so a request carries its functions). -/
+structure Native where
+  /-- The tools and settings, for the whole-build key. -/
+  id : String
+  /-- Asked for by name (`--llvm`): what it cannot build is an error, not a build through C. -/
+  forced : Bool := false
+  /-- `--keep-ll`: keep the modules beside the executable. -/
+  keep : Bool := false
+  /-- The modules of the program. An error is a limit of the backend, not of the program. -/
+  emit : Core.Program → Flow.Module → Backend.C.HostOpts → Core.Platform → Except String (Array String)
+  /-- Compile and link modules into a file, keeping them under a name if one is given, with so
+  many jobs and the caches or not: the objects cached and compiled. -/
+  link : Array String → FilePath → Core.Platform → Option String → Nat → Bool → IO (Nat × Nat)
+
 structure Request where
   /-- The artifact's name (for messages). -/
   name : String
@@ -287,6 +307,8 @@ structure Request where
   quiet : Bool := false
   /-- `--platform`: build for that machine (`Cross`); none is this machine. -/
   platform : Option String := none
+  /-- Direct LLVM instead of C and the C compiler. -/
+  native : Option Native := none
 
 structure Result where
   out : FilePath
@@ -474,18 +496,21 @@ def deadStrip (os : String) : List String × List String :=
   else if os == "linux" then (["-ffunction-sections", "-fdata-sections"], ["-Wl,--gc-sections"])
   else ([], [])
 
-/-- Build one program. Errors are `IO.userError` with the message to print. -/
-def build (rq : Request) : IO Result := do
+/-- One program by one backend: the result, or why `rq.native`, not asked for by name, cannot
+build it. -/
+private def buildBy (rq : Request) : IO (Except String Result) := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
   -- `--platform`: clang and the target pack of `Cross`, whose identity joins the C compiler's
   let target ← match rq.platform with
-    | some pl => some <$> Cross.load pl root
+    | some pl => if rq.native.isSome then pure none else some <$> Cross.load pl root
     | none => pure none
   let cc ← match target with | some t => pure t.cc | none => ccCmd
   -- (the C compiler answers while the compiler's own hash is looked up)
-  let ccT ← IO.asTask (ccInfo cc) .dedicated
+  let ccT ← IO.asTask (match rq.native with
+    | some n => pure (n.id, false)
+    | none => ccInfo cc) .dedicated
   let cid ← compilerId root
   let (ccid, clang) ← IO.ofExcept (← IO.wait ccT)
   let ccid := match target with | some t => ccid ++ " " ++ t.id | none => ccid
@@ -521,16 +546,23 @@ def build (rq : Request) : IO Result := do
   let hit (entry : FilePath) : IO Result := do
     phase timing "copy artifact" <| copyFile entry rq.out (rq.kind == .exe)
     return { out := rq.out, wholeHit := true, ms := ← elapsedMs t0 }
+  -- a program `rq.native` left to C: why, remembered in the entry its artifact would have
+  let toC (key : String) : FilePath := entryDir key / "c"
+  let leftToC? (key : String) : IO (Option String) := do
+    if rq.native.all (·.forced) then return none
+    try return some (← IO.FS.readFile (toC key)) catch _ => return none
   -- this very source: its artifact, or the name of the entry (`same`) that has it
   let wholeKey ← phase timing "whole-build key" <| IO.lazyPure fun _ => keyFor "" (Hash.Fast.hexStr rq.src)
   let mut wholeEntry := entryDir wholeKey / artifactName
   let sameFile := entryDir wholeKey / "same"
-  if rq.useCache then
-    if ← wholeEntry.pathExists then return ← hit wholeEntry
+  let keepLL := rq.native.any (·.keep)
+  if rq.useCache && !keepLL then
+    if let some why ← leftToC? wholeKey then return .error why
+    if ← wholeEntry.pathExists then return .ok (← hit wholeEntry)
     let key ← try pure (← IO.FS.readFile sameFile).trimAscii.toString catch _ => pure ""
     if isHex wholeKey.length key then
       let entry := entryDir key / artifactName
-      if ← entry.pathExists then return ← hit entry
+      if ← entry.pathExists then return .ok (← hit entry)
   -- a source that says the same (`tokenHash?`). Not where positions reach the artifact or its
   -- debug information, nor where the C of the units is asked for (a hit makes none)
   let dump := !((← IO.getEnv "CLEVER_BUILD_DUMP").getD "").isEmpty
@@ -539,9 +571,11 @@ def build (rq : Request) : IO Result := do
     sameKey ← phase timing "token key" <| IO.lazyPure fun _ => (tokenHash? rq.src).map (keyFor "tokens ")
     if let some key := sameKey then
       wholeEntry := entryDir key / artifactName
-      if !dump && (← wholeEntry.pathExists) then
+      if !keepLL then
+        if let some why ← leftToC? key then return .error why
+      if !dump && !keepLL && (← wholeEntry.pathExists) then
         try writeAtomic sameFile key.toUTF8 catch _ => pure ()
-        return ← hit wholeEntry
+        return .ok (← hit wholeEntry)
   -- 2. front end, Lower, the optimizer through the Flow cache, the rest of the pipeline
   let fail {α} (e : String) : IO α := throw (IO.userError e)
   -- the front end: the steps of `Driver.frontend`. The checks after `ParOutline` change
@@ -619,12 +653,43 @@ def build (rq : Request) : IO Result := do
     match Driver.checkFreestandingBuild core m with
     | .ok _ => pure ()
     | .error e => fail e
+  let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
+  let jobs ← if rq.jobs == 0 then cpuCount else pure rq.jobs
+  -- keep the finished executable, and remember its entry under this very source
+  let store : IO Unit := do
+    if rq.useCache then
+      try
+        copyFile rq.out wholeEntry (rq.kind == .exe)
+        if let some key := sameKey then writeAtomic sameFile key.toUTF8
+      catch _ => pure ()
+  if let some nb := rq.native then
+    match ← phase timing "emit LLVM" (IO.lazyPure fun _ => nb.emit core m host platform) with
+    | .error e =>
+      if nb.forced then fail e
+      if rq.useCache then
+        for key in wholeKey :: sameKey.toList do
+          try writeAtomic (toC key) e.toUTF8 catch _ => pure ()
+      return .error e
+    | .ok shards =>
+      if let some d ← IO.getEnv "CLEVER_BUILD_DUMP" then
+        if !d.isEmpty then
+          IO.FS.createDirAll d
+          for (ir, i) in shards.zipIdx do IO.FS.writeFile ((d : FilePath) / s!"cgu{i}.ll") ir
+      -- linked under its own name (the macOS linker signs the name into the file), then moved
+      let (cached, compiled) ← IO.FS.withTempDir fun dir => do
+        let made := dir / artifactName
+        let ll := if nb.keep then some rq.out.toString else none
+        let r ← phase timing "opt, llc, link" <| nb.link shards made platform ll jobs rq.useCache
+        copyFile made rq.out true
+        pure r
+      store
+      return .ok { out := rq.out, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
+                   flow := fst, ms := ← elapsedMs t0 }
   let entry ← if rq.kind == .exe then
       match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none) with
       | .ok l => pure l
       | .error e => fail e
     else pure []
-  let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   let runtime ← if rq.kind == .exe then
       match Driver.ioRuntimeC platform with
       | .ok c => pure c
@@ -674,7 +739,6 @@ def build (rq : Request) : IO Result := do
       IO.FS.createDirAll d
       IO.FS.writeFile ((d : FilePath) / "shared.h") shared
       for (stem, text) in units do IO.FS.writeFile ((d : FilePath) / (stem ++ ".c")) text
-  let jobs ← if rq.jobs == 0 then cpuCount else pure rq.jobs
   let rs ← phase timing s!"cc ({todo.size} units)" <| pool jobs todo fun (stem, text, o) => compileUnit cc flags work stem text o
   for r in rs do
     if let .error e := r then fail e
@@ -699,12 +763,21 @@ def build (rq : Request) : IO Result := do
       try IO.FS.removeFile tmpOut catch _ => pure ()
       fail s!"--freestanding: the object of {rq.name} has undefined symbols: {", ".intercalate (undef.map (·.trimAscii.toString))}"
   IO.FS.rename tmpOut rq.out
-  if rq.useCache then
-    try
-      copyFile rq.out wholeEntry (rq.kind == .exe)
-      if let some key := sameKey then writeAtomic sameFile key.toUTF8
-    catch _ => pure ()
-  return { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
-           flow := fst, ms := ← elapsedMs t0, singleTU }
+  store
+  return .ok { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
+               flow := fst, ms := ← elapsedMs t0, singleTU }
+
+/-- Say that a build went through C although LLVM is the default, and why. -/
+def noteC (what why : String) : IO Unit :=
+  IO.eprintln s!"clever: note: {what} is built through C: {why}"
+
+/-- Build one program. Errors are `IO.userError` with the message to print. What `rq.native`
+cannot build is built through C, unless it was asked for by name. -/
+def build (rq : Request) : IO Result := do
+  match ← buildBy rq with
+  | .ok r => return r
+  | .error why =>
+    noteC rq.name why
+    IO.ofExcept (← buildBy { rq with native := none })
 
 end Clever.Pkg.Build

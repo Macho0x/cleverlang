@@ -3,6 +3,7 @@ import Clever.Pkg.Load
 import Clever.Pkg.Lock
 import Clever.Proof.Prove
 import Clever.Cli.Core
+import Clever.Cli.LLVM
 import Clever.Pkg.Build
 
 /-!
@@ -12,16 +13,21 @@ Owner: `packages`.
 
     clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--dev|--release|--asan|--freestanding]
                  [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests]
-                 [--platform linux-x86_64|linux-arm64]
+                 [--platform linux-x86_64|linux-arm64|darwin-arm64]
+                 [--llvm | --backend llvm] [--cgu N] [--keep-ll] | [--via-c | --backend c]
         a workspace (`[workspace] members`): every member, or the one `--package` names.
         A package with `[[bin]]` targets, a profile flag or `--target exe`: each executable,
-        built by `Pkg.Build` (split C units compiled in parallel, `--jobs N` at a time; the
-        whole-build, Flow and object caches, `--no-cache` to bypass them; `--single-tu` for
-        one C unit), into OUT/<bin>; the lock is checked first (`--no-lock` skips the lock
+        built by `Pkg.Build` (by direct LLVM and `cleverlibc`, in parallel codegen units,
+        `--cgu N` of them, `--jobs N` at a time; the whole-build, Flow and object caches,
+        `--no-cache` to bypass them; `--keep-ll` keeps the IR beside the executable), into
+        OUT/<bin>. `--via-c` builds through C and the C compiler (split units; `--single-tu`
+        for one), and so, unless `--llvm` is given, does what only C has: `[link]` objects,
+        --asan, --freestanding, --dit, --single-tu, a profile with `debug`, a program with
+        foreign functions or an `@sandbox(..)` policy, a machine without LLVM; the lock is checked first (`--no-lock` skips the lock
         but never the `caps` budgets). `--tests` (or `clever test-pkg`) builds every
         `[[test]]` and runs them in parallel, printing PASS/FAIL. `--target wasm` links the
         package's wasm32 C with clang. `--platform P` builds the executables for another
-        machine (`Cross`: static, from the toolchain's target pack and LLVM) into OUT/P/.
+        machine into OUT/P/ (through C: static, from the toolchain's target pack, `Cross`).
         Otherwise, as before:
         build the package in DIR (default `.`): every file is a root and every file's
         `export`s are exports. Fails when the trust surface of the dependencies differs from
@@ -56,8 +62,9 @@ open System (FilePath)
 open Clever.Pkg
 
 def usage : List String :=
-  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64]",
-   "clever test-pkg [DIR] [--dev|--release|--asan] [--jobs N] [--package NAME]   (= clever build --tests)",
+  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64|darwin-arm64] [--llvm|--backend llvm] [--cgu N] [--keep-ll] [--via-c|--backend c]",
+   "    executables are built by direct LLVM and cleverlibc; --via-c (--backend c) builds through C, as do [link] objects, --asan, --freestanding, --dit, --single-tu, foreign functions and @sandbox(..)",
+   "clever test-pkg [DIR] [--dev|--release|--asan] [--jobs N] [--package NAME] [--via-c|--backend c]   (= clever build --tests)",
    "clever lock [DIR] [--accept]",
    "clever fetch [DIR]",
    "clever update DEP --to PATH [--dir DIR] [--review] [--accept]"]
@@ -365,11 +372,25 @@ structure BuildOpts where
   sandbox : Bool := false
   /-- `--platform P`: the executables are for that machine (`Cross`), into OUT/P/. -/
   platform : Option String := none
+  /-- `--llvm`, `--backend llvm`: direct LLVM, the default, and no other. -/
+  llvm : Bool := false
+  /-- `--via-c`, `--backend c`: through C and the C compiler. -/
+  viaC : Bool := false
+  /-- `--keep-ll`: keep the LLVM IR beside each executable. -/
+  keepLL : Bool := false
+  /-- `--cgu N`: the number of LLVM codegen units. -/
+  cgu : Option Nat := none
+
+/-- The option that asks for LLVM, if one does (`Opts.forcesLLVM`). -/
+def BuildOpts.llvmFlag? (o : BuildOpts) : Option String :=
+  if o.llvm then some "--llvm" else if o.keepLL then some "--keep-ll"
+  else if o.cgu.isSome then some "--cgu" else none
 
 /-- Is this the legacy `clever build` (one C file of the package, SPEC-v3 §8.3)? -/
 def BuildOpts.legacy (o : BuildOpts) (m : Manifest) : Bool :=
   o.target == some "c" || o.target == some "wasm-c" ||
-    (o.target.isNone && o.profile.isNone && m.bins.isEmpty && !o.tests && o.platform.isNone)
+    (o.target.isNone && o.profile.isNone && m.bins.isEmpty && !o.tests && o.platform.isNone &&
+      o.llvmFlag?.isNone)
 
 /-- The lock check of an executable build, remembered: the lock and budgets are a function
 of the package sources, the manifests, the lock file, the compiler and (with `[link]`
@@ -411,6 +432,31 @@ def profileFor (m : Manifest) (name : String) : IO Build.Profile := do
   | .ok p => return p
   | .error e => throw (IO.userError e)
 
+/-- The LLVM backend for the executables of a package (`Cli.LLVM.native`), or none when they are
+built through C: by `--via-c`, for what only C has, or (said once) without LLVM installed. -/
+def nativeFor (m : Manifest) (o : BuildOpts) (prof : Build.Profile) (hasObjects : Bool) :
+    IO (Option Build.Native) := do
+  if o.viaC then return none
+  let on (b : Bool) (n : String) := if b then [n] else []
+  let needsC := on hasObjects "[link] objects" ++ on (prof.name == "asan") "--asan" ++
+    on prof.freestanding "--freestanding" ++ on o.dit "--dit" ++ on o.singleTU "--single-tu" ++
+    on (prof.debug && prof.name != "asan") s!"[profile.{prof.name}] debug"
+  if let some flag := o.llvmFlag? then
+    unless needsC.isEmpty do throw (IO.userError ((Cli.llvmConflict flag needsC).drop "clever: ".length).toString)
+  unless needsC.isEmpty do return none
+  let platform := o.platform.getD Cross.hostPlatform
+  if o.llvmFlag?.isNone then
+    if let some why ← Cli.LLVM.missing? platform then
+      Build.noteC s!"package `{m.name.getD "pkg"}`" why
+      return none
+  else unless Cli.LLVM.platforms.contains platform do
+    throw (IO.userError s!"--platform {platform}: LLVM builds executables for {", ".intercalate Cli.LLVM.platforms} here")
+  -- a level the manifest sets holds; `dev` is `-O0` here, where the C backend takes `-O1`
+  let given := ((m.profiles.lookup prof.name).getD []).any (·.1 == "opt-level")
+  let level : Cli.LLVM.Level := if prof.name == "dev" && !given then .ofProfile (some "dev")
+    else { opt := prof.opt, lto := prof.lto, strip := prof.name == "release" }
+  some <$> Cli.LLVM.native level o.cgu o.llvmFlag?.isSome o.keepLL platform
+
 /-- Build the executables (or, with `tests`, the tests) of the package in `dir`; with
 `tests`, run them in parallel and report each. -/
 def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := do
@@ -442,7 +488,11 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
       if o.tests then throw (IO.userError s!"--platform {pl}: tests run on this machine; build them natively, or copy OUT/{pl}/<test> there")
       if prof.name == "asan" || prof.freestanding then
         throw (IO.userError s!"--platform {pl}: not with the {prof.name} profile")
-      some <$> Cross.load pl (← Build.cacheRoot)
+      pure (some pl)
+  let native ← nativeFor m o prof (pkgs.any (!·.manifest.objects.isEmpty))
+  let target ← match target with
+    | some pl => if native.isSome then pure none else some <$> Cross.load pl (← Build.cacheRoot)
+    | none => pure none
   let outDir : FilePath := (o.out.map (· : String → FilePath)).getD (dir / "build")
   let outDir := match o.platform with | some pl => outDir / pl | none => outDir
   IO.FS.createDirAll outDir
@@ -466,7 +516,7 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
       opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit,
                               sandbox := !isObj && (o.sandbox || t.sandbox) },
       links := if isObj then [] else objects,
-      extraKey := s!"clever build {name} {t.name} {t.entry}", platform := o.platform }
+      extraKey := s!"clever build {name} {t.name} {t.entry}", platform := o.platform, native }
     let r ← try Build.build rq catch e =>
       throw (IO.userError (Driver.formatError (← display entry) (Pkg.relocate src (toString e))))
     IO.println (r.summary t.name prof.name (← display out))
@@ -703,14 +753,32 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
   let (dit, rest) := flag "--dit" rest
   let (sbx, rest) := flag "--sandbox" rest
   let (platform, rest) := Cli.Core.takeOpt "--platform" rest
+  let (llvm, rest) := flag "--llvm" rest
+  let (viaC, rest) := flag "--via-c" rest
+  let (keepLL, rest) := flag "--keep-ll" rest
+  let rest := rest.flatMap fun a =>
+    if a.startsWith "--backend=" then ["--backend", (a.drop 10).toString]
+    else if a.startsWith "--cgu=" then ["--cgu", (a.drop 6).toString] else [a]
+  let (backend, rest) := Cli.Core.takeOpt "--backend" rest
+  let (cgu, rest) := Cli.Core.takeOpt "--cgu" rest
+  let (llvm, viaC) := (llvm || backend == some "llvm", viaC || backend == some "c")
   let profs := (if dev then ["dev"] else []) ++ (if rel then ["release"] else []) ++
     (if asan then ["asan"] else []) ++ (if fs then ["freestanding"] else [])
   if profs.length > 1 then some (do IO.eprintln "clever build: give one of --dev, --release, --asan, --freestanding"; return 2) else
   if platform.isSome && (t.isSome && t != some "exe") then
     some (do IO.eprintln s!"clever build: --platform builds executables (--target exe), not --target {t.getD ""}"; return 2) else
+  if backend.any (!["llvm", "c"].contains ·) then
+    some (do IO.eprintln s!"clever build: --backend {backend.getD ""}: expected llvm or c"; return 2) else
+  if cgu.any fun n => (n.toNat?.getD 0) == 0 then
+    some (do IO.eprintln "clever build: --cgu takes a positive number"; return 2) else
+  if viaC && (llvm || keepLL || cgu.isSome) then
+    some (do IO.eprintln s!"clever build: choose one backend (--via-c or {if llvm then "--llvm" else if keepLL then "--keep-ll" else "--cgu"})"; return 2) else
+  if (llvm || keepLL || cgu.isSome) && (t.isSome && t != some "exe") then
+    some (do IO.eprintln s!"clever build: the LLVM backend builds executables (--target exe), not --target {t.getD ""}"; return 2) else
   let o : BuildOpts := { out, target := t, profile := profs.head?, jobs := (jobs.bind (·.toNat?)).getD 0,
                          package := pkg, all, noLock, noCache, singleTU := single, tests := tests || tst,
-                         zeroize := !noZ, dit, sandbox := sbx, platform }
+                         zeroize := !noZ, dit, sandbox := sbx, platform, llvm, viaC, keepLL,
+                         cgu := cgu.bind (·.toNat?) }
   match rest with
   | [] => some (cmdBuildWith "." o)
   | [d] => some (cmdBuildWith d o)

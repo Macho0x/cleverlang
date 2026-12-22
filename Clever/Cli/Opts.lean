@@ -18,7 +18,8 @@ structure Opts where
   calls : Option String := none
   /-- Run `Flow.Optimize` for the C, wasm and WGSL paths (`--no-opt` clears it). -/
   optimize : Bool := true
-  /-- `clever wasm` through wasm32 C and clang (`--via-c`, the default route). -/
+  /-- `--via-c`, `--backend c`: `clever c F --exe` through C and `$CC`, not direct LLVM;
+  `clever wasm` through wasm32 C and clang (its default route). -/
   viaC : Bool := false
   /-- `clever wasm --direct`: Clever's own Wasm 2.0 emitter, no clang. -/
   direct : Bool := false
@@ -97,10 +98,17 @@ structure Opts where
   profile : Option String := none
   /-- `--platform P` (with `--exe`): build the executable for another machine (`Cross`). -/
   platform : Option String := none
+  /-- `--cleverlibc`: the runtime written in Clever. Direct LLVM has no other; with `--via-c`
+  it takes the place of `runtime/clever_io.c`. -/
   cleverlibc : Bool := false
+  /-- `--llvm`, `--backend llvm`: direct LLVM. The default of `--exe`, but asked for by name it
+  never gives way to C (`Opts.forcesLLVM`). -/
   llvm : Bool := false
+  /-- `--keep-ll` (with `--exe`): keep the LLVM IR beside the executable. -/
   keepLL : Bool := false
-  /-- `--cgu N` (with `--llvm --exe`): number of parallel LLVM codegen units (`none` = auto). -/
+  /-- `--backend X` for an X that is none. -/
+  badBackend : Option String := none
+  /-- `--cgu N` (with `--exe`): number of parallel LLVM codegen units (`none` = auto). -/
   cgu : Option Nat := none
   /-- `--print-sandbox` (with `--exe`): print the capabilities the build can exercise and the
   kernel sandbox `--sandbox` derives from them, instead of building. -/
@@ -152,7 +160,10 @@ where
     | "--dev" :: rest, pos, o => go rest pos { o with profile := some "dev" }
     | "--release" :: rest, pos, o => go rest pos { o with profile := some "release" }
     | "--asan" :: rest, pos, o => go rest pos { o with profile := some "asan" }
-    | "--llvm" :: rest, pos, o | "--backend" :: "llvm" :: rest, pos, o => go rest pos { o with llvm := true }
+    | "--llvm" :: rest, pos, o | "--backend" :: "llvm" :: rest, pos, o
+    | "--backend=llvm" :: rest, pos, o => go rest pos { o with llvm := true }
+    | "--backend" :: "c" :: rest, pos, o | "--backend=c" :: rest, pos, o => go rest pos { o with viaC := true }
+    | "--backend" :: b :: rest, pos, o => go rest pos { o with badBackend := some b }
     | "--keep-ll" :: rest, pos, o => go rest pos { o with keepLL := true }
     | "--cgu" :: n :: rest, pos, o => go rest pos { o with cgu := Driver.parseNat? n }
     | "--cleverlibc" :: rest, pos, o => go rest pos { o with cleverlibc := true }
@@ -173,9 +184,35 @@ where
     | a :: rest, pos, o =>
       if a.startsWith "--interp=" then go rest pos { o with interp := some (a.drop 9).toString }
       else if a.startsWith "--tv=" then go rest pos { o with tv := some (a.drop 5).toString }
+      else if a.startsWith "--backend=" then go rest pos { o with badBackend := some (a.drop 10).toString }
       else if a.startsWith "--cgu=" then go rest pos { o with cgu := Driver.parseNat? (a.drop 6).toString }
       else go rest (pos ++ [a]) o
     | [], pos, o => (pos, o)
+
+/-! ## The backend of a native executable
+
+`clever c F --exe` and `clever build` make an executable by direct LLVM and `cleverlibc`.
+`--via-c` (`--backend c`) takes C and the C compiler instead, and so does an option only that
+route has (`Opts.needsC`), unless LLVM was asked for by name: then the two are an error. -/
+
+/-- Is LLVM asked for by name, or by an option only it has? -/
+def Opts.forcesLLVM (o : Opts) : Bool := o.llvm || o.keepLL || o.cgu.isSome
+
+/-- The options given that direct LLVM and `cleverlibc` do not have. -/
+def Opts.needsC (o : Opts) : List String :=
+  let on (b : Bool) (n : String) := if b then [n] else []
+  on (!o.links.isEmpty) "--link" ++ on (o.profile == some "asan") "--asan" ++ on o.debug "-g" ++
+  on o.keepC "--keep-c" ++ on o.splitUnits "--split-units" ++ on o.host.caps "--caps=host" ++
+  on o.host.trapReturn "--trap=return" ++ on o.host.heapHost "--heap=host" ++ on o.host.dit "--dit" ++
+  on o.checkElisions "--check-elisions" ++ on o.countChecks "--count-checks"
+
+/-- LLVM by name (`flag`) with options that need C. -/
+def llvmConflict (flag : String) (needsC : List String) : String :=
+  s!"clever: {flag} is of the LLVM backend, which does not support {", ".intercalate needsC}; use --backend c (or --via-c) instead"
+
+/-- The option that asks for LLVM, for messages. -/
+def Opts.llvmFlag (o : Opts) : String :=
+  if o.llvm then "--llvm" else if o.keepLL then "--keep-ll" else "--cgu"
 
 /-- The modes of `--tv` (SPEC-v3 §6.12). -/
 def tvModes : List String := ["off", "on", "strict", "log"]

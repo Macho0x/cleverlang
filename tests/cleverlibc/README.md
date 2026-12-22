@@ -23,8 +23,13 @@ filesystem access beneath `CLEVER_ROOT` (default working directory) only
 when Fs is reachable. A Net program can also read the resolver files.
 Without Net, the filter denies Internet sockets. Sandbox setup exits 70
 on failure, including an unavailable Landlock ABI or a grant for the
-filesystem root. Annotated sandbox policies and external links remain
-unsupported with `--cleverlibc`.
+filesystem root. On macOS the same capabilities make a Seatbelt profile,
+installed before the program. Annotated sandbox policies and external links
+remain unsupported with `--cleverlibc`: such a program is built with the C
+runtime.
+
+`CLEVER_NET=FILE`, the network oracle, exists only in the C runtime. A
+cleverlibc program started with it exits 126 before it opens a socket.
 
 ## Verification
 

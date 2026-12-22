@@ -233,17 +233,30 @@ def stackCheck (c : Context) : M Unit := do
   trap c.arm
   label "body"
 
+/-- `--sandbox`: what the entry passes to `sysio_sandbox`, the capabilities granted (Linux) and
+the Seatbelt profile around the `Fs` root's path (Darwin, `Backend.Sandbox.seatbeltParts`). -/
+structure Sandbox where
+  fs : Bool
+  net : Bool
+  profile : String × String := ("", "")
+
 /-- Precomputed byte images for the initial Io and capability records. -/
 def entry (arm darwin : Bool) (args : List (Array UInt8)) (results : List VTy)
-    (sandbox : Option (Bool × Bool)) : M Unit := do
+    (sandbox : Option Sandbox) : M Unit := do
   line (if darwin then Darwin.entry else start arm)
   for (bs, i) in args.zipIdx do
     line s!"@cap{i} = internal global [{bs.size} x i8] {byteString bs}, align 16"
+  let profile := match sandbox with
+    | some s => if darwin then [s.profile.1.toUTF8, s.profile.2.toUTF8] else []
+    | none => []
+  for (bs, i) in profile.zipIdx do
+    line s!"@clv.seatbelt{i} = internal constant [{bs.size} x i8] {byteString bs.data}"
   line "define internal i64 @sysabi_main() {"
-  if let some (fs, net) := sandbox then
-    if darwin then throw "cleverlibc --sandbox requires Linux Landlock"
-    emit s!"call void @sysio_sandbox(i64 {if fs then 1 else 0}, i64 {if net then 1 else 0})"
-
+  if let some s := sandbox then
+    let flag (b : Bool) := if b then "i64 1" else "i64 0"
+    let args := (profile.zipIdx.flatMap fun (bs, i) => [s!"ptr @clv.seatbelt{i}", s!"i64 {bs.size}"]) ++
+      [flag s.fs] ++ (if darwin then [] else [flag s.net])
+    emit s!"call void @sysio_sandbox({", ".intercalate args})"
   let actual := ", ".intercalate (args.zipIdx.map fun (_, i) => s!"ptr @cap{i}")
   let call := s!"call {resultTy results} @clever_main({actual})"
   match results with
