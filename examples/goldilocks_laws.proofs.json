@@ -1,0 +1,12 @@
+{ "version": 1, "lean": "4.34.0", "source": "examples/goldilocks_laws.clvr", "source_sha256": "sha256:ee058beb73f96f5d8361826fc4ab0bcaf7baf474564f8ecac962cf5448b19dbb",
+  "laws": [
+    { "name": "canon_lt", "kind": "law", "key": "sha256:1c54870228a9804327cc1face659b31ea96d0a863fb2aa076a64976348b24906", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "canon_idem", "kind": "law", "key": "sha256:f8514e98cfb6431e6d2b94bdd8cf73423e042ba708032d7f603b6d4c21a67532", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "mulHi_spec", "kind": "law", "key": "sha256:fc7ba1ec38d5dbebbfea2159756ff8f941447350824c95b3a60e0eba99028724", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "add_spec", "kind": "law", "key": "sha256:48cd784bf2ed5a210e8c2d49a50febfd252d0e1652d17af22050e892be3772ef", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "add_lt", "kind": "law", "key": "sha256:a33daeba6784befcc870b17047e5380f3990f2c46dc10ca29414d24c40cf8bae", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "sub_spec", "kind": "law", "key": "sha256:373ec5d4b9b7f602a96ae344de6ce5a89dcdc13d6f6685f5b211fcc4dbd77a9d", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "sub_lt", "kind": "law", "key": "sha256:926ac0fb6b6f293856fedf3cb3e481ac6c82283ef5f78cae58967801e16079b5", "status": "proven (clever kernel)", "message": "bv" },
+    { "name": "reduce128_spec", "kind": "law", "key": "sha256:112c36e7bb315f9b5415d4f396cd63129eb5941ebff3c00839f0ff0eab80cc30", "status": "proven", "axioms": ["propext", "Classical.choice", "Quot.sound"], "native": false },
+    { "name": "mul_spec", "kind": "law", "key": "sha256:6af8aee8896498c19b00b19e14d1a501fe22cc780b93ca648222f5bcaaec63d5", "status": "proven", "axioms": ["propext", "Classical.choice", "Quot.sound"], "native": false },
+    { "name": "mul_lt", "kind": "law", "key": "sha256:03c6933357e2035119e2cb2fdd62c73e084e08ef8b112a27397c5f99a68ba6d7", "status": "proven (clever kernel)", "message": "bv" } ] }

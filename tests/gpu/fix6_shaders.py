@@ -93,13 +93,15 @@ STAGES = """data V(@builtin(position) val p: Float4)
   texSample(tex, smp, v.p.xy)
 }
 """
-# a record that is laid out in a storage buffer and plain in workgroup memory
-SHARED = """data P(val a: Float3, val b: F32)
+# a record laid out in a storage buffer and plain in Function memory, plus a @shared array in Workgroup memory
+SHARED = """@gpu data P(val a: Float3, val b: F32)
 @compute @workgroup_size(4) fun main(@builtin(local_invocation_index) l: U32, @binding(0) d: &mut Array<P, 4>) {
-  @shared var s: Array<P, 4>
-  s[l] = d[l]
+  @shared var s: Array<Float4, 4>
+  var p: P = d[l]
+  s[l] = Float4(p.a.x, p.a.y, p.a.z, p.b)
   workgroupBarrier()
-  d[l] = s[3u32 -% l]
+  val q = s[3u32 -% l]
+  d[l] = P(Float3(q.x, q.y, q.z), q.w)
 }
 """
 LOCATION = """data V(@builtin(position) val p: Float4)

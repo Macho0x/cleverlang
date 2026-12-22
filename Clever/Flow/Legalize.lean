@@ -1494,10 +1494,29 @@ private def HostSt.checkBool (s : HostSt) (x : LocalId) (name text : String) :
   ([.bin bad .ugt .w32 (.local x) (.imm .w32 1), .ite (.local bad) [.trap .boundary k] []],
    { s with sites := s.sites.push { reason := .boundary, text } })
 
+/-- Collect locals directly checked as `Bool` (`ugt x 1` followed by `trap .boundary`) so widening
+`bv 8` extern results for `boolResultBytes` does not mask away high bits before the `> 1` trap,
+even after `$checked` wrappers are inlined into callers. -/
+private partial def collectBoolChecked (is : List Inst) : Std.HashSet LocalId := Id.run do
+  let mut s : Std.HashSet LocalId := {}
+  let arr := is.toArray
+  for idx in [0:arr.size] do
+    match arr[idx]! with
+    | .bin bad .ugt .w32 (.local x) (.imm .w32 1) =>
+      if let some (.ite (.local bad') [.trap .boundary _] []) := arr[idx + 1]? then
+        if bad' == bad then s := s.insert x
+    | .ite _ t e => s := (collectBoolChecked t).fold (·.insert ·) ((collectBoolChecked e).fold (·.insert ·) s)
+    | .block _ b | .loop _ b => s := (collectBoolChecked b).fold (·.insert ·) s
+    | .switch _ _ as d =>
+      for (_, b) in as do s := (collectBoolChecked b).fold (·.insert ·) s
+      s := (collectBoolChecked d).fold (·.insert ·) s
+    | _ => pure ()
+  return s
+
 /-- Check and mask the narrow results of every call of an `extern` import (`fixes`: the
 positions by import): a masked result is written to a new temp first. -/
 private partial def rwExtResults (fixes : Std.HashMap String (Array (Nat × HostFix)))
-    (is : List Inst) : StateM HostSt (List Inst) := do
+    (boolChecked : Std.HashSet LocalId) (is : List Inst) : StateM HostSt (List Inst) := do
   let mut out : Array Inst := #[]
   for i in is do
     match i with
@@ -1515,17 +1534,19 @@ private partial def rwExtResults (fixes : Std.HashMap String (Array (Nat × Host
             set s
             post := post ++ c
           | .mask m =>
+            if m == W.w8.mask && boolChecked.contains d then
+              continue
             let (raw, s) := (← get).temp "ext_raw"
             set s
             ds := ds.set! k raw
             post := post ++ [.bin d .and .w32 (.local raw) (.imm .w32 m)]
         out := (out.push (.call .extern ds.toList callee args)) ++ post.toArray
-    | .ite c t e => out := out.push (.ite c (← rwExtResults fixes t) (← rwExtResults fixes e))
-    | .block l b => out := out.push (.block l (← rwExtResults fixes b))
-    | .loop l b => out := out.push (.loop l (← rwExtResults fixes b))
+    | .ite c t e => out := out.push (.ite c (← rwExtResults fixes boolChecked t) (← rwExtResults fixes boolChecked e))
+    | .block l b => out := out.push (.block l (← rwExtResults fixes boolChecked b))
+    | .loop l b => out := out.push (.loop l (← rwExtResults fixes boolChecked b))
     | .switch c w as d =>
-      let as ← as.mapM fun (ks, b) => do pure (ks, ← rwExtResults fixes b)
-      out := out.push (.switch c w as (← rwExtResults fixes d))
+      let as ← as.mapM fun (ks, b) => do pure (ks, ← rwExtResults fixes boolChecked b)
+      out := out.push (.switch c w as (← rwExtResults fixes boolChecked d))
     | _ => out := out.push i
   return out.toList
 
@@ -1583,7 +1604,8 @@ def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Except S
         st := st'
         raws := raws.insert p raw
         entry := entry.push (.bin p .and .w32 (.local raw) (.imm .w32 m))
-    let (body, st') := if fixes.isEmpty then (f.body, st) else (rwExtResults fixes f.body).run st
+    let boolChecked := collectBoolChecked f.body
+    let (body, st') := if fixes.isEmpty then (f.body, st) else (rwExtResults fixes boolChecked f.body).run st
     sites := st'.sites
     let host (x : LocalId) : LocalId := raws.getD x x
     fs := fs.push { f with
