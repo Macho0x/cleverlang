@@ -20,11 +20,11 @@ unsafe fun conflicts(mapping: Bool): Bool {
 
 unsafe partial fun publishFile(fd: U64, mode: U64, view: U64): U64 {
   if (mode == 0) { return track(fd, 1, view) }
-  sysio_lock(team(160))
+  sysio_lock(team(tMapping))
   var h = 0u64
   if (conflicts(false) || (mode == 1 && k3(nr(46, 77), fd, 0, 0) != 0)) { closeFd(fd) }
   else { h = track(fd, mode +% 1, view) }
-  sysio_unlock(team(160))
+  sysio_unlock(team(tMapping))
   h
 }
 
@@ -36,12 +36,12 @@ unsafe partial fun clever_fs_map_open(fs: RawPtr, p: RawPtr, n: U64): U64 {
   advance(fs, 16, 1)
   val fd = confined(viewFd(fs), p, n, noFollow() | 2048)
   if (failed(fd)) { return if (fd == missing) sysAgain else sysFail }
-  sysio_lock(team(160))
-  if (!statFd(fd) || statKind() != 1) { sysio_unlock(team(160)); closeFd(fd); return sysFail }
+  sysio_lock(team(tMapping))
+  if (!statFd(fd) || statKind() != 1) { sysio_unlock(team(tMapping)); closeFd(fd); return sysFail }
   val len = wordAt(tls(1024), statx_bytes)
-  if (len > sysMax || conflicts(true)) { sysio_unlock(team(160)); closeFd(fd); return sysFail }
+  if (len > sysMax || conflicts(true)) { sysio_unlock(team(tMapping)); closeFd(fd); return sysFail }
   val id = track(fd, 11, len)
-  sysio_unlock(team(160))
+  sysio_unlock(team(tMapping))
   if (id == 0) { return sysFail }
   val base = kernel(nr(222, 9), 0, len +% 65536, 3, 34, sysFail, 0)
   var block = 0u64
@@ -86,8 +86,8 @@ unsafe partial fun clever_fs_map_close(fs: RawPtr, id: U64): U64 {
   if (len > sysMax) { return sysFail }
   val block = wordAt(slot(id -% 1), 24)
   if (block != 0) { unmap(ptr(block -% 65504), len +% 65536) }
-  sysio_lock(team(160))
+  sysio_lock(team(tMapping))
   val r = dropFd(id -% 1, 11)
-  sysio_unlock(team(160))
+  sysio_unlock(team(tMapping))
   r
 }

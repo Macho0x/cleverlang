@@ -1,0 +1,6 @@
+// The signal entry point of a program without guarded machine code. It runs
+// on whichever thread the kernel interrupted, so it touches one atomic word
+// and nothing else: no TLS, no lock, no allocation.
+unsafe fun sysio_jit_signal(signo: U32, info: RawPtr, uc: RawPtr) {
+  sysabi_store(stopFlag(), 1, relaxed)
+}

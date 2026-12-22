@@ -21,16 +21,26 @@ unsafe fun noSigPipe(fd: U64) {
   sysabi_darwin_setsockopt(fd, 65535, 0x1022, addr(tls(1408)), 4)
 }
 unsafe fun sendFileSignals() {}
-// When all workers are idle, kevent sleeps until the first deadline.
-// A nested blocking socket call can also be asleep in poll on this kqueue:
-// in that case maintain one one-shot filter to wake it on an earlier timer.
-unsafe fun armFirst(deadline: U64) {
-  val now = sysabi_clock(false)
-  val ns = if (deadline > now) deadline -% now else 1u64
-  if (change(wordAt(team(128), 0), 0, 0xfff9, 17, 4, ns) != 0) { die(126) }
+// The reactor is a kqueue. A user event (EVFILT_USER, ident 0) interrupts it.
+unsafe fun openReactor(): Bool {
+  val kq = result32(sysabi_darwin_kqueue())
+  if (failed(kq)) { return false }
+  setState(tReactor, kq)
+  // EV_ADD | EV_CLEAR
+  if (change(kq, 0, 0xfff6, 33, 0, 0) != 0) { closeFd(kq); return false }
+  true
 }
-// The kqueue vanishes with its one-shot timer filter.
-unsafe fun releaseTimer() {}
+unsafe fun closeReactor() { closeFd(state(tReactor)) }
+// NOTE_TRIGGER
+unsafe fun pokeReactor() { change(state(tReactor), 0, 0xfff6, 0, 0x1000000, 0) }
+// A kqueue is itself readable while an event is pending in it, and this one
+// is never read.
+unsafe fun newHalt(): U64 {
+  val kq = result32(sysabi_darwin_kqueue())
+  if (!failed(kq) && change(kq, 0, 0xfff6, 1, 0, 0) != 0) { closeFd(kq); return sysFail }
+  kq
+}
+unsafe fun tripHalt(kq: U64) { change(kq, 0, 0xfff6, 0, 0x1000000, 0) }
 
 unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
   val ts = tls(1480)
@@ -41,40 +51,28 @@ unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
 unsafe fun pollEvents(kq: U64, count: U64, ms: U64): U64 =
   pollNanos(kq, count, if (ms == sysFail) sysFail else ms *% 1000000)
 unsafe fun armSocket(fd: U64, mask: U64): Bool {
-  val ep = wordAt(team(128), 0)
+  val ep = state(tReactor)
   if (mask & 1 != 0 && change(ep, fd, 65535, 17, 0, 0) != 0) { return false }
   if (mask & 4 != 0 && change(ep, fd, 65534, 17, 0, 0) != 0) { return false }
   true
 }
-unsafe partial fun drainEvents(ms: U64) {
-  var ns = ms
-  val timers = wordAt(team(728), 0)
-  if (wordAt(team(744), 0) == 1) {
-    if (timers != 0) { armFirst(wordAt(getPtr(team(712), 0), 0)) }
-    putWord(team(744), 0, 2)
-  }
-  if (timers != 0 && wordAt(team(744), 0) == 0) {
-    val deadline = wordAt(getPtr(team(712), 0), 0)
-    val now = sysabi_clock(false)
-    if (deadline <= now) { expireTimers(); ns = 0 }
-    else if (ms == sysFail) { ns = deadline -% now }
-    if (wordAt(team(136), 0) == wordAt(team(728), 0) && ns == 0) { return }
-  }
-  val n = pollNanos(wordAt(team(128), 0), 256, ns)
-  if (n == 0 && ns != 0 && ns != sysFail) { expireTimers() }
-  if (n == interrupted) { return }
-  if (n > 256) { die(126) }
+// How many events arrived within ns (sysFail: no limit), none when interrupted.
+unsafe fun reactorWait(ns: U64): U64 {
+  val n = pollNanos(state(tReactor), 256, ns)
+  if (n == interrupted) { return 0 }
+  if (n > 256) { schedulerFailure() }
+  n
+}
+unsafe partial fun reactorEvents(n: U64) {
   for (i in 0u64 until n) {
     val ev = tls(196608u64 +% i *% 32)
     val kind = get16(ev, 8)
-    val id = wordAt(ev, 0)
-    if (kind == 0xfff9) { expireTimers() }
-    else { socketReady(id, if (kind == 65535) 1u64 else 4u64) }
+    if (kind != 0xfff6) { socketReady(wordAt(ev, 0), if (kind == 65535) 1u64 else 4u64) }
   }
 }
 extern fun sysabi_darwin_poll(fds: RawPtr, n: U32, ms: U32): U32
-unsafe fun waitEither(fds: RawPtr, ms: U64): U64 =
-  result32(sysabi_darwin_poll(fds, 2u32, ms.truncU32()))
+unsafe fun pollFds(fds: RawPtr, n: U64, ms: U64): U64 =
+  result32(sysabi_darwin_poll(fds, n.truncU32(), ms.truncU32()))
 unsafe fun watchFd(kq: U64, fd: U64, mask: U64, udata: U64): U64 {
   for (i in 0u64 until 2u64) {
     val on = mask & (1u64 << (i *% 2)) != 0
@@ -113,6 +111,9 @@ unsafe fun sockaddrIn(p: U64) {
     putByte(ptr(p), 1, 0)
   }
 }
+// Linux MSG_NOSIGNAL 0x4000 and MSG_DONTWAIT 0x40. Darwin honours DONTWAIT for
+// receives only; MSG_NBIO (0x20000) makes a single call of either kind return.
+fun messageFlags(f: U64): U64 = ((f & 0x4000) << 5) | ((f & 64) << 11)
 unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 {
   if (id == 20) { return result32(sysabi_darwin_kqueue()) }
   if (id == 21) { return watchFd(a, c, get32(ptr(d), 0), wordAt(ptr(d), epoll_event_data)) }
@@ -145,10 +146,10 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   }
   if (id == 206) {
     sockaddrOut(e, f)
-    return result64(sysabi_darwin_sendto(a, b, c, 0x80000, e, f))
+    return result64(sysabi_darwin_sendto(a, b, c, messageFlags(d), e, f))
   }
   if (id == 207) {
-    val r = result64(sysabi_darwin_recvfrom(a, b, c, 0, e, f))
+    val r = result64(sysabi_darwin_recvfrom(a, b, c, messageFlags(d), e, f))
     if (!failed(r)) { sockaddrIn(e) }
     return r
   }
@@ -158,7 +159,7 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   }
   if (id == 209) { return result32(sysabi_darwin_getsockopt(a, 65535, 0x1007, d, e)) }
   if (id == 210) { return result32(sysabi_darwin_shutdown(a, b)) }
-  if (id == 211) { return result64(sysabi_darwin_sendmsg(a, b, 0x80000)) }
+  if (id == 211) { return result64(sysabi_darwin_sendmsg(a, b, messageFlags(c))) }
   if (id == 71) {
     if (d == 0) { return 0 }
     val len = tls(1416)

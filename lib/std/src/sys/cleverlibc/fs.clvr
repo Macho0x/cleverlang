@@ -4,6 +4,7 @@ fun dirFlags(): U64 = nr(0x8c000, 0xb0000)
 const interrupted: U64 = 0xfffffffffffffffc
 const missing: U64 = 0xfffffffffffffffe
 const wouldBlock: U64 = 0xfffffffffffffff5
+const connectionAborted: U64 = 0xffffffffffffff99
 
 unsafe fun closeFd(fd: U64): U64 = k3(nr(57, 3), fd, 0, 0)
 unsafe fun openAt(fd: U64, path: RawPtr, flags: U64): U64 =
@@ -41,13 +42,13 @@ unsafe fun track(fd: U64, kind: U64, view: U64): U64 {
   fd +% 1
 }
 
-// Socket handles carry the descriptor's generation: (gen << 32) | (fd + 1).
+// Socket and directory handles carry the descriptor's generation: (gen << 32) | (fd + 1).
 // A handle that outlived its close never names the socket that reuses the
 // descriptor: every operation, wait and close resolves it here first.
 // Net.pair packs two handles in one word, so it hands out the compact form
 // ((gen & 0x3ff) << 22) | (fd + 1), checked on the low 10 bits. Both forms
 // keep fd + 1 in the low 22 bits, which is how async waits name the fd.
-unsafe fun trackSocket(fd: U64, kind: U64): U64 {
+unsafe fun trackHandle(fd: U64, kind: U64): U64 {
   val h = track(fd, kind, 0)
   if (h == 0) 0u64 else h | (wordAt(slot(fd), 16) << 32)
 }
@@ -89,14 +90,16 @@ unsafe partial fun rootFd(): U64 {
 unsafe partial fun viewFd(fs: RawPtr): U64 {
   val h = wordAt(fs, 0)
   if (h == 0) { return rootFd() }
-  val fd = h -% 1
-  if (kindOf(fd) == 5) fd else sysFail
+  // Directory views carry a generation like sockets: a view released by its
+  // other half never names the directory that reuses the descriptor.
+  handleFd(h, 5, 5)
 }
 
 // Validate each component before any syscall. No embedded zero, empty,
 // absolute, dot or parent component may reach openat.
 unsafe fun pathCopy(p: RawPtr, n: U64, single: Bool, dst: RawPtr): Bool {
-  if (n == 0 || n >= 4096) { return false }
+  // A single component goes to a buffer of 256 bytes.
+  if (n == 0 || n >= (if (single) 256u64 else 4096u64)) { return false }
   var start = 0u64
   for (i in 0u64 until n +% 1) {
     val b = if (i == n) 47u64 else byteAt(p, i)
@@ -196,10 +199,13 @@ unsafe fun clever_fs_close(fs: RawPtr, h: U64): U64 {
 }
 unsafe partial fun clever_fs_open_dir(fs: RawPtr, p: RawPtr, n: U64): U64 {
   advance(fs, 16, 1)
-  val h = track(openDir(fs, p, n), 5, wordAt(fs, 0))
+  val h = trackHandle(openDir(fs, p, n), 5)
   if (h == 0) sysFail else h
 }
-unsafe fun clever_fs_close_dir(fs: RawPtr): U64 = dropFd(wordAt(fs, 0) -% 1, 5)
+unsafe fun clever_fs_close_dir(fs: RawPtr): U64 {
+  val fd = handleFd(wordAt(fs, 0), 5, 5)
+  if (fd == sysFail) sysFail else dropFd(fd, 5)
+}
 // Size queries alone may follow a final relative link. Revalidate each
 // target under the pinned parent and bound traversal of cyclic links.
 unsafe partial fun metadata(fs: RawPtr, p: RawPtr, n: U64, op: U64): U64 {
