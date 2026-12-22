@@ -1,0 +1,45 @@
+// Unsuffixed integer literals (including unary `-`) take an expected float type
+// (`F32`, `F64`, `FastF32`), while integer loops and contexts continue inferring integers.
+
+data V3(val x: F32, val y: F32, val z: F32)
+data Camera(val lens: F32)
+
+fun v3(x: F32, y: F32, z: F32): V3 = V3(x, y, z)
+
+export fun vecLit(): (F32, F32, F32) {
+  val v = v3(0, -1, 1.5)
+  (v.x, v.y, v.z)
+}
+
+export fun cameraLens(): (F32, F32) {
+  val c = Camera(lens = 56)
+  var lens: F32 = 35
+  lens = 56
+  (c.lens, lens)
+}
+
+export fun typedVals(): (F32, F64, F32, F64) {
+  val x: F32 = -5
+  val y: F64 = 42
+  val nz32: F32 = -0
+  val nz64: F64 = -0
+  (x, y, nz32, nz64)
+}
+
+export fun fastLits(a: F32): F32 {
+  val x: FastF32 = a.fast()
+  val p: FastF32 = 3
+  val n: FastF32 = -5
+  (x * 2 + p + n).exact()
+}
+
+export fun binOps(a: F32): (F32, F32, Bool) =
+  (a * 2, 2 * a + -1, a > 0)
+
+export fun intLoop(): U64 {
+  var acc = 0u64
+  for (i in 0 until 10) {
+    acc = acc + i
+  }
+  acc
+}

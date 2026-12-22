@@ -3676,6 +3676,11 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
 
 partial def elabIntLit (p : Pos) (v : Nat) (suf : Option Syntax.IntSuffix) (exp : Option Ty) :
     ElabM Expr := do
+  if suf.isNone then
+    if let some (.float w fast) := exp then
+      checkNoConsensus p "a float literal"
+      let l : Expr := .lit (.float w false) (Clever.SoftFloat.ofDecimal (floatFmt w) false v 0)
+      return if fast then .prim (.float w fast) (.float (.relabel (Prim.wOf w))) [l] else l
   let t ← match suf with
     | some s =>
       expectTy p exp (suffixTy s)
@@ -3851,8 +3856,14 @@ partial def elabUnary (p : Pos) (op : Syntax.UnOp) (a : Syntax.Expr) (exp : Opti
     if let some e ← elabOperator? p "unaryMinus" [a] exp then return e
   match op with
   | .neg =>
-    -- `-5`, `-1i64`, `-0x80i8`: a negative literal of a signed type (SPEC-v2 §2.1)
+    -- `-5`, `-1i64`, `-0x80i8`: a negative literal of a signed type (SPEC-v2 §2.1),
+    -- or an unsuffixed negative integer literal where a float type is expected
     if let .intLit q v suf := a then
+      if suf.isNone then
+        if let some (.float w fast) := exp then
+          checkNoConsensus p "a float literal"
+          let l : Expr := .lit (.float w false) (Clever.SoftFloat.ofDecimal (floatFmt w) true v 0)
+          return if fast then .prim (.float w fast) (.float (.relabel (Prim.wOf w))) [l] else l
       let t? : Option Ty := match suf, exp with
         | some s, _ => if s.signed then some (suffixTy s) else none
         | none, some (.sint w) => some (.sint w)
