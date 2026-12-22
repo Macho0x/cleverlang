@@ -1,0 +1,62 @@
+// PERF-CMP-12: `prune` removes a dead chain of any length at once, and nothing that is read,
+// traps, or feeds a later iteration.
+import std.*
+
+@inline(always)
+fun mix(x: U64): U64 = (x ^ (x >> 7)) *% 11400714819323198485u64
+
+// twelve dead definitions, each read only by the next
+export fun chain(x: U64): U64 {
+  val a = mix(x)
+  val b = mix(a)
+  val c = mix(b)
+  val d = mix(c)
+  val e = mix(d)
+  val f = mix(e)
+  val g = mix(f)
+  val h = mix(g)
+  val i = mix(h)
+  val j = mix(i)
+  val k = mix(j)
+  val dead = mix(k)
+  x +% 1u64
+}
+
+// the same chain, read at its end or in its middle
+export fun live(x: U64, mid: Bool): U64 {
+  val a = mix(x)
+  val b = mix(a)
+  val c = mix(b)
+  val d = mix(c)
+  val e = mix(d)
+  val f = mix(e)
+  if (mid) { c } else { f }
+}
+
+// a dead value whose computation may trap keeps the trap
+export fun deadTrap(x: U64, y: U64): U64 {
+  val q = x / y
+  val r = q + x
+  7u64
+}
+
+// `d` is read only by itself; `t` crosses iterations; `last` is read after the loop
+export fun carried(n: U64): U64 {
+  var d = 1u64
+  var t = 1u64
+  var last = 0u64
+  for (i in 0u64 until n) {
+    d = d *% 3u64
+    val u = t
+    t = t *% 5u64 +% i
+    last = u
+  }
+  last ^ t
+}
+
+export fun arms(x: U64, c: Bool): U64 {
+  var v = mix(x)
+  var w = mix(v)
+  if (c) { v = x; w = mix(w) } else { w = v }
+  v
+}

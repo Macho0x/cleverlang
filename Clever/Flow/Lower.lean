@@ -307,6 +307,12 @@ structure St where
   vcFields : Std.HashMap String Operand := {}
   /-- The `Buf` places whose block is unique or empty here (copy-on-write facts). -/
   cowFacts : List CowKey := []
+  /-- The `Buf` variables whose length is known here (`val b = Buf<T>.zeros(n)`: `n`), each
+  with an operand that never changes (PERF-CG-12). Kept by `lenScope` alone, statement by
+  statement, and used by `assumeStableLen`. -/
+  lenFacts : List (String × Operand) := []
+  /-- The length of the last block `zeros(n)` allocated, for `lenScope`. -/
+  lastZeros : Option Operand := none
 
 abbrev M := ReaderT Ctx (StateT St (Except String))
 
@@ -903,19 +909,22 @@ def lenOf (h : Operand) : M Operand := do
   modify fun s => { s with loadBounds := s.loadBounds.push (d, Heap.maxCap) }
   pure (.local d)
 
-/-- After a load `len` of the length of `Buf` place `p`: inside a loop that keeps the
+/-- After a load `len` of the length of `Buf` place `p`: the length `p` was allocated with,
+when nothing can have changed it since (`St.lenFacts`); else, inside a loop that keeps the
 length of `p` (`Ctx.stableLens`), the length is the one loaded at the loop's entry. -/
 def assumeStableLen (p : Core.Place) (len : Operand) : M Unit := do
   let .var _ n _ := p | return
   unless (← read).assumes do return
-  let some b := (← read).stableLens.lookup n | return
+  let known := (← get).lenFacts.lookup n
+  let some b := known <|> (← read).stableLens.lookup n | return
   if b == len then return
   -- ghost code (SPEC-v2 §1.3): read by the fact engines, deleted before code is emitted
   let lbl ← newLabel "ghost$len"
   let (_, code) ← collect do
     let d ← fresh (.bv .w1) "samelen"
     emit (.bin d .eq .w64 len b)
-    emit (.assume (.local d) s!"ghost: `{n}.len` unchanged in the loop")
+    emit (.assume (.local d) (if known.isSome then s!"ghost: `{n}.len` is the length of its `zeros`"
+      else s!"ghost: `{n}.len` unchanged in the loop"))
   emit (.block lbl code)
 
 /-- The `Buf` places whose chunks the loop `ParOutline` leaves for `par for (i, c in
@@ -940,6 +949,8 @@ def parRegion (count : Operand) (idxName : String) (body0 : Operand → M Unit) 
   let body (i : Operand) : M Unit := withReader ({ · with brk := none }) (body0 i)
   let s0 ← get
   let outer := s0.locals.size
+  -- (a length named inside would be captured into the region's context)
+  modify fun s => { s with lenFacts := [] }
   let lo ← fresh (.bv .w64) "lo"
   let hi ← fresh (.bv .w64) "hi"
   let i ← fresh (.bv .w64) idxName true
@@ -962,7 +973,7 @@ def parRegion (count : Operand) (idxName : String) (body0 : Operand → M Unit) 
     | .ok t => pure t
     | .error e => throw e
   set { s1 with locals := s1.locals.extract 0 outer, prologue := s0.prologue, vars := s0.vars
-                varSlots := s0.varSlots, dataPtrs := s0.dataPtrs
+                varSlots := s0.varSlots, dataPtrs := s0.dataPtrs, lenFacts := s0.lenFacts
                 thunks := s1.thunks.push t.func }
   let ctx ← fresh .ptr "parctx"
   modify fun s => { s with prologue := s.prologue.push (.alloca ctx t.size 16) }
@@ -1048,6 +1059,24 @@ def stableBufs (s : Core.Stmt) : List (String × Ty × Core.BorrowMode) := Id.ru
     if sc.changed.contains n || sc.binds.contains n || out.any (·.1 == n) then continue
     out := out ++ [(n, t, m)]
   return out
+
+/-- Lower the statement `s` (by `k`) keeping `St.lenFacts`. A fact on a variable that `s` may
+resize, reassign, pass as `&mut` or bind again, at any depth (the scan of `stableBufs`), is
+forgotten before `s` is lowered, so none is used after the change, whatever order `s` runs in
+and however often. What statements inside `s` learnt ends with `s` (their variables do), and
+`b`, bound by `s` itself to `zeros(n)`, has length `n` from here on. -/
+def lenScope (s : Core.Stmt) (k : M Unit) : M Unit := do
+  let facts := (← get).lenFacts
+  let facts := if facts.isEmpty then [] else
+    let sc := Core.foldStmt lenScanE (lenScanStmts {} [s]) s
+    if sc.raw then [] else
+      facts.filter fun (n, _) => !sc.changed.contains n && !sc.binds.contains n
+  modify fun st => { st with lenFacts := facts, lastZeros := none }
+  k
+  let made : List (String × Operand) := match s, (← get).lastZeros with
+    | .let _ n ty _ (.sliceOp _ _ .bufZeros [] _ _), some len => if ty.isBuf then [(n, len)] else []
+    | _, _ => []
+  modify fun st => { st with lenFacts := made ++ facts, lastZeros := none }
 
 /-! ### Copy-on-write facts (the optimized pipeline, SPEC-v3 §2.13)
 
@@ -2465,7 +2494,11 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
     some <$> allocH k (.imm .w64 0) (← elemOf ty)
   | .bufZeros, [], [n] =>
     let k ← need (← scalar n)
-    some <$> allocH k k (← elemOf ty)
+    -- the length as a fact (`lenScope`): a value no later assignment of a `var` changes
+    let len ← if (← read).cowOn && !(← get).ghost then some <$> stabilize k else pure none
+    let h ← allocH k k (← elemOf ty)
+    modify fun s => { s with lastZeros := len }
+    pure (some h)
   | .bufShare, [p], [] =>
     let h ← cellHandle (← cellOf p)
     emit (.call .direct [] Heap.shareFn [h])
@@ -3359,7 +3392,7 @@ partial def stmt (s : Core.Stmt) : M Unit := do
       emit (.block lab body)
     else atSite s.pos text (stmt1 s)
   if !(← read).cowOn then return ← lower
-  cowScope (cowS (← cowLookM) {} s) lower
+  cowScope (cowS (← cowLookM) {} s) (lenScope s lower)
   -- `var b = Buf<T>()`, `withCapacity(n)`, `zeros(n)`: a new block (or the empty one)
   if let .let _ n ty _ (.sliceOp _ _ op [] _ _) := s then
     if ty.isBuf && (op matches .bufNew | .bufWithCap | .bufZeros) then
@@ -3398,6 +3431,8 @@ partial def stableBounds (s : Core.Stmt) : M (List (String × Operand)) := do
   for (n, t, m) in stableBufs s do
     let some (.mem _) := (← get).vars[n]? | continue
     if (← read).stableLens.any (·.1 == n) then continue
+    -- (the length it was allocated with is a better bound: `lenScope`)
+    if (← get).lenFacts.any (·.1 == n) then continue
     -- ghost code, like the `assume`s that use it (`assumeStableLen`)
     let lbl ← newLabel "ghost$len"
     let wasGhost := (← get).ghost

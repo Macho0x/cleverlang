@@ -1,0 +1,42 @@
+>>> chain 0
+1
+>>> chain 5
+6
+>>> chain 18446744073709551615
+0
+>>> live 0 true
+0
+>>> live 0 false
+0
+>>> live 5 true
+11178436299619278360
+>>> live 5 false
+5493729821348194575
+>>> live 18446744073709551615 true
+16904991277056000000
+>>> live 18446744073709551615 false
+16482925763318775808
+>>> deadTrap 5 2
+7
+>>> deadTrap 5 0
+trap: division by zero
+>>> deadTrap 0 0
+trap: division by zero
+>>> carried 0
+1
+>>> carried 1
+4
+>>> carried 2
+31
+>>> carried 9
+1703684
+>>> carried 30
+2162325128836888879
+>>> arms 0 true
+0
+>>> arms 0 false
+0
+>>> arms 5 true
+5
+>>> arms 5 false
+1663341875487337577

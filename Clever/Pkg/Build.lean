@@ -16,7 +16,10 @@ stays the store of fetched packages):
 1. **Whole build** (`out/<key>/`): the key covers the compiler binary, the C compiler, the
    profile and its flags, the target, every source file of the build (the combined source),
    the lock, the options, the proofs used and the extra C files linked. A hit copies the
-   artifact to the output and stops: no front end, no optimizer, no C compiler.
+   artifact to the output and stops: no front end, no optimizer, no C compiler. The artifact is
+   kept under a key that covers the source by its tokens (`tokenHash?`), so an edit of comments
+   or spacing hits too; the key of the exact source names that entry (`same`), so a build with
+   no edit at all does not even lex.
 2. **Flow functions** (`flow/`): per function, the optimized Flow of
    `Optimize.optimizeFunc`, keyed by the function, everything it may inline or ask about,
    the options and the compiler (`Clever/Flow/Cache.lean`).
@@ -297,6 +300,86 @@ structure Result where
   singleTU : Bool := false
   deriving Inhabited
 
+/-! ## The source as the parser reads it -/
+
+/-- Append the bytes of a token without its position. The constructors that carry nothing are
+listed, so that a new one that does cannot be forgotten here. -/
+def pushTok (b : ByteArray) (t : Syntax.Tok) : ByteArray :=
+  let nat (b : ByteArray) (n : Nat) : ByteArray := (b ++ (toString n).toUTF8).push 0
+  let str (b : ByteArray) (s : String) : ByteArray :=
+    let u := s.toUTF8
+    nat b u.size ++ u
+  let b := nat b t.ctorIdx
+  match t with
+  | .ident n => str b n
+  | .intLit _ _ text | .floatLit _ _ _ text => str b text
+  | .kw k => str b k.toString
+  | .proofText text => str b text
+  | .attr n none => (str b n).push 0
+  | .attr n (some a) => str ((str b n).push 1) a
+  | .bytesLit bs => bs.foldl nat (nat b bs.length)
+  | .strLit texts codes =>
+    let b := texts.foldl (fun b bs => bs.foldl nat (nat b bs.length)) (nat b texts.length)
+    -- (the line and column of each piece of code are positions too)
+    codes.foldl (fun b (c, _, _) => str b c) (nat b codes.length)
+  | .lparen | .rparen | .lbrace | .rbrace | .lbracket | .rbracket
+  | .comma | .colon | .semi | .dot | .arrow | .assign
+  | .plus | .minus | .star | .slash | .percent | .plusWrap | .minusWrap | .starWrap
+  | .amp | .pipe | .caret | .tilde | .shl | .shr
+  | .eqEq | .bangEq | .lt | .le | .gt | .ge | .andAnd | .orOr | .bang
+  | .question | .questionDot | .elvis
+  | .plusEq | .minusEq | .starEq | .slashEq | .percentEq
+  | .plusWrapEq | .minusWrapEq | .starWrapEq
+  | .ampEq | .pipeEq | .caretEq | .shlEq | .shrEq
+  | .newline | .eof => b
+
+/-- A hash of what `src` says, the same for two sources that differ only in comments, spacing
+and blank lines (PERF-BLD-09): the tokens of each file, without positions, and what the marker
+lines of a combined source say of it (`Pkg.segments`; they are comments to the lexer, and name
+the package, the module and the dependencies). Line breaks at either end of a file, which a
+comment there adds, separate nothing and are left out. `none` when a file does not lex: the
+front end reports that. -/
+def tokenHash? (src : String) : Option String :=
+  let (segs, mode) := if Pkg.isCombined src then Pkg.segments src
+    else ([{ path := "", pkg := "", deps := [], start := 0, text := src, isEntry := true }], "")
+  let one (s : Pkg.Seg) : Option String :=
+    match Syntax.Lexer.tokenize s.text with
+    | .error _ => none
+    | .ok toks =>
+      let first := if (toks[0]?).any (·.tok == .newline) then 1 else 0
+      -- (the last token is `eof`, after at most one line break)
+      let last := toks.size - 1
+      let last := if last > first && (toks[last - 1]?).any (·.tok == .newline) then last - 1 else last
+      some (Hash.Fast.hexBytes (toks.foldl (fun b t => pushTok b t.tok)
+        (reprStr { s with text := "", start := 0 }).toUTF8 first last))
+  let hs := Par.parMap one segs.toArray
+  if hs.any (·.isNone) then none else
+    some (Hash.Fast.hexStr ("\n".intercalate (mode :: hs.toList.filterMap id)))
+
+-- comments, spacing and blank lines are not in the hash
+#guard tokenHash? "package p\n\nfun f(x: U64): U64 = x +% 1u64\n" ==
+  tokenHash? "// a\n/* b\n */ package p // c\n\n\n// d\nfun  f( x:U64 ) : U64 = x /* e */ +% 1u64\n// g"
+#guard (tokenHash? "fun f(): U64 = 1u64").isSome
+-- everything a token says is: names, literals and their suffixes, text, the code in a template
+#guard tokenHash? "fun f(): U64 = 1u64" != tokenHash? "fun g(): U64 = 1u64"
+#guard tokenHash? "fun f(): U64 = 1u64" != tokenHash? "fun f(): U64 = 2u64"
+#guard tokenHash? "val a = 1u8" != tokenHash? "val a = 1u16"
+#guard tokenHash? "val a = \"x // y\"" != tokenHash? "val a = \"x // z\""
+#guard tokenHash? "val a = \"${b}\"" != tokenHash? "val a = \"${c}\""
+#guard tokenHash? "val a = \"${b}\"" == tokenHash? "\n  val a =   \"${b}\""
+#guard tokenHash? "@align(64) f" != tokenHash? "@align(32) f"
+#guard tokenHash? "law a(): p\n  proof by simp" != tokenHash? "law a(): p\n  proof by omega"
+-- so is a line break that is not at an end (it may end a statement), and the package of a file
+#guard tokenHash? "f\n-1" != tokenHash? "f -1"
+#guard
+  let src (pkg text : String) := "a\n" ++ Pkg.fileMarker pkg [] "l.clvr" ++ "\n" ++ text ++ "\n" ++
+    Pkg.entryMarker "e" [pkg] "file" "m.clvr" ++ "\n"
+  tokenHash? (src "p" "b") == tokenHash? (src "p" "// c\nb") &&
+    tokenHash? (src "p" "b") != tokenHash? (src "q" "b") &&
+    tokenHash? (src "p" "b") != tokenHash? (src "p" "c") &&
+    (tokenHash? (src "p" "b")).isSome
+#guard tokenHash? "val a = \"open" == none
+
 def Result.summary (r : Result) (name profile : String) (shown : String) : String :=
   let secs := s!"{r.ms / 1000}.{(r.ms % 1000) / 100}{(r.ms % 100) / 10}s"
   if r.wholeHit then s!"built {name} ({profile}, up to date) in {secs} -> {shown}"
@@ -428,15 +511,37 @@ def build (rq : Request) : IO Result := do
   let mut linkKey := ""
   for l in rq.links do
     linkKey := linkKey ++ l.toString ++ " " ++ Hash.Fast.hexBytes (← IO.FS.readBinFile l) ++ "\n"
-  let wholeKey ← phase timing "whole-build key" <| IO.lazyPure fun _ => Hash.Fast.hexStr ("clever-build v1\n" ++ cid ++ "\n" ++ ccid ++ "\n" ++
+  -- the key for a source hashed as `h`, `how` saying what `h` covers
+  let keyFor (how h : String) : String := Hash.Fast.hexStr ("clever-build v1\n" ++ cid ++ "\n" ++ ccid ++ "\n" ++
     reprStr rq.profile ++ s!"\nlto={lto} kind={reprStr rq.kind} split={rq.split}/{rq.maxFnsPerUnit} opt={rq.optimize}\n" ++
     Flow.Cache.optionsText opts ++ s!"\ncaps={host.caps} fs={host.freestanding} z={host.zeroize} dit={host.dit} sb={host.sandbox}\n" ++ reprStr rq.proven ++ "\n" ++
-    linkKey ++ rq.extraKey ++ "\n" ++ Hash.Fast.hexStr rq.src)
+    linkKey ++ rq.extraKey ++ "\n" ++ how ++ h)
   let artifactName := (rq.out.fileName.getD "out")
-  let wholeEntry := root / "out" / (wholeKey.take 2).toString / wholeKey / artifactName
-  if rq.useCache && (← wholeEntry.pathExists) then
-    phase timing "copy artifact" <| copyFile wholeEntry rq.out (rq.kind == .exe)
+  let entryDir (key : String) : FilePath := root / "out" / (key.take 2).toString / key
+  let hit (entry : FilePath) : IO Result := do
+    phase timing "copy artifact" <| copyFile entry rq.out (rq.kind == .exe)
     return { out := rq.out, wholeHit := true, ms := ← elapsedMs t0 }
+  -- this very source: its artifact, or the name of the entry (`same`) that has it
+  let wholeKey ← phase timing "whole-build key" <| IO.lazyPure fun _ => keyFor "" (Hash.Fast.hexStr rq.src)
+  let mut wholeEntry := entryDir wholeKey / artifactName
+  let sameFile := entryDir wholeKey / "same"
+  if rq.useCache then
+    if ← wholeEntry.pathExists then return ← hit wholeEntry
+    let key ← try pure (← IO.FS.readFile sameFile).trimAscii.toString catch _ => pure ""
+    if isHex wholeKey.length key then
+      let entry := entryDir key / artifactName
+      if ← entry.pathExists then return ← hit entry
+  -- a source that says the same (`tokenHash?`). Not where positions reach the artifact or its
+  -- debug information, nor where the C of the units is asked for (a hit makes none)
+  let dump := !((← IO.getEnv "CLEVER_BUILD_DUMP").getD "").isEmpty
+  let mut sameKey : Option String := none
+  if rq.useCache && !rq.profile.debug && !opts.debugLines then
+    sameKey ← phase timing "token key" <| IO.lazyPure fun _ => (tokenHash? rq.src).map (keyFor "tokens ")
+    if let some key := sameKey then
+      wholeEntry := entryDir key / artifactName
+      if !dump && (← wholeEntry.pathExists) then
+        try writeAtomic sameFile key.toUTF8 catch _ => pure ()
+        return ← hit wholeEntry
   -- 2. front end, Lower, the optimizer through the Flow cache, the rest of the pipeline
   let fail {α} (e : String) : IO α := throw (IO.userError e)
   -- the front end: the steps of `Driver.frontend`. The checks after `ParOutline` change
@@ -483,7 +588,11 @@ def build (rq : Request) : IO Result := do
     | .error e => failLate e
   let flowDir := root / "flow"
   let (m, fst) ← if lw.enabled then do
-      let prep ← phase timing "flow keys" (IO.lazyPure fun _ => Flow.Cache.prepare lw.module lw.wasmLike lw.opts cid)
+      let prep ← phase timing "flow keys" (IO.lazyPure fun _ =>
+        -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),
+        -- and their Flow alone does not say which they are
+        let secret := "\n".intercalate lw.module.secretFns
+        Flow.Cache.prepare lw.module lw.wasmLike lw.opts (cid ++ " secret " ++ Hash.Fast.hexStr secret))
       let hits ← phase timing "flow cache read" do
         if rq.useCache then readFlowHits flowDir prep.keys (← cpuCount) else pure {}
       -- `CLEVER_FLOW_SEQUENTIAL=1`: optimize the misses one after the other (to compare)
@@ -591,7 +700,10 @@ def build (rq : Request) : IO Result := do
       fail s!"--freestanding: the object of {rq.name} has undefined symbols: {", ".intercalate (undef.map (·.trimAscii.toString))}"
   IO.FS.rename tmpOut rq.out
   if rq.useCache then
-    try copyFile rq.out wholeEntry (rq.kind == .exe) catch _ => pure ()
+    try
+      copyFile rq.out wholeEntry (rq.kind == .exe)
+      if let some key := sameKey then writeAtomic sameFile key.toUTF8
+    catch _ => pure ()
   return { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
            flow := fst, ms := ← elapsedMs t0, singleTU }
 
