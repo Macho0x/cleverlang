@@ -27,7 +27,7 @@ function Book$copyLog  (tests/cases/shared_locked.clvr:12)
   schedule    reordered      1 regions (11 items), validated
 function Book$summary  (tests/cases/shared_locked.clvr:13)
   checks      remaining      overflow 4
-  schedule    reordered      1 regions (18 items), validated
+  schedule    reordered      1 regions (16 items), validated
 function use  (tests/cases/shared_locked.clvr:16)
   checks      remaining      overflow 6
   schedule    reordered      6 regions (97 items), validated

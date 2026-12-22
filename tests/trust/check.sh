@@ -30,17 +30,98 @@ golden() {  # golden <name> <file produced>
     echo "trust report differs from $want:"; head -n 40 "$OUT/$1.diff"; bad=1
   fi
 }
-n=0
-# the lib/crypto builds are independent: run them in parallel, then compare in order
-build() {  # build <c|wasm> <src>
-  local name; name=$(basename "$2" .clvr)
-  "$CLEVER" "$1" "$2" -o "$OUT/$name.$1" --trust-report "$OUT/$name.$1.txt" --no-env \
-    > "$OUT/$name.$1.log" 2>&1 || { echo "clever $1 $2 failed (log: $OUT/$name.$1.log)"; return 1; }
-}
-export -f build
+
 JOBS=${CLEVER_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
-for src in lib/crypto/src/*/*.clvr; do printf '%s\0%s\0' c "$src" wasm "$src"; done \
-  | CLEVER="$CLEVER" OUT="$OUT" xargs -0 -n 2 -P"$JOBS" bash -c 'build "$0" "$1"' || bad=1
+R=tests/trust/reach
+PROVE_SRCS=(examples/goldilocks_contracts.clvr tests/cases/eff_stf.clvr examples/u128.clvr)
+CASE_SRCS=(tests/cases/poly_generic_fun.clvr tests/cases/eff_extern_models.clvr tests/cases/adt_result.clvr
+  tests/cases/shared_locked.clvr tests/cases/shared_atomic.clvr)
+
+# Prepare lemmas.lean up front so `lake env lean` runs alongside the compiler jobs.
+if [[ $update == 0 ]]; then
+  { echo "import Clever.Flow.LegalizeProofs"
+    grep -o 'some "Legalize.Proofs\.[A-Za-z0-9_]*"' Clever/Trust/Legalize.lean | sort -u \
+      | sed -E 's/some "(.*)"/#check @Clever.Flow.\1/'; } > "$OUT/lemmas.lean"
+fi
+
+# Dispatch every independent build/prove/trust/check job into one parallel pool.
+run_job() {
+  local kind=$1 a=${2:-} b=${3:-}
+  case "$kind" in
+    crypto)
+      local name; name=$(basename "$b" .clvr)
+      "$CLEVER" "$a" "$b" -o "$OUT/$name.$a" --trust-report "$OUT/$name.$a.txt" --no-env \
+        > "$OUT/$name.$a.log" 2>&1 || { echo "clever $a $b failed (log: $OUT/$name.$a.log)"; return 1; }
+      ;;
+    prove_trust)
+      local name; name=$(basename "$a" .clvr)
+      "$CLEVER" prove "$a" -o "$OUT/$name.proofs.json" --cache "$OUT/cache-$name" > "$OUT/$name.prove.log" 2>&1 \
+        || { echo "clever prove $a failed (log: $OUT/$name.prove.log)"; return 1; }
+      "$CLEVER" trust "$a" --use-proofs "$OUT/$name.proofs.json" --no-env > "$OUT/$name.trust.txt"
+      sed -i.bak "s#$OUT/#OUT/#g" "$OUT/$name.trust.txt"
+      "$CLEVER" trust "$a" --use-proofs "$OUT/$name.proofs.json" --no-env --json --target wasm > "$OUT/$name.trust.json"
+      sed -i.bak "s#$OUT/#OUT/#g" "$OUT/$name.trust.json"
+      ;;
+    case_trust)
+      local name; name=$(basename "$a" .clvr)
+      "$CLEVER" trust "$a" --no-env > "$OUT/$name.trust.txt"
+      ;;
+    reach)
+      local name; name=$(basename "$b" .clvr)
+      if [[ "$a" == json ]]; then
+        "$CLEVER" trust "$b" --no-env --json > "$OUT/$name.trust.json"
+      else
+        "$CLEVER" trust "$b" --no-env > "$OUT/$name.trust.txt"
+      fi
+      ;;
+    env)
+      "$CLEVER" wasm lib/crypto/src/hash/sha256.clvr -o "$OUT/env.wasm" --trust-report "$OUT/env.txt" 2> "$OUT/env.log"
+      ;;
+    lemmas)
+      lake env lean "$OUT/lemmas.lean" > "$OUT/lemmas.log" 2>&1 \
+        || { echo "a lemma named by Clever/Trust/Legalize.lean does not exist:"; cat "$OUT/lemmas.log"; return 1; }
+      ;;
+    budget)
+      local t=$a
+      set +e
+      "$CLEVER" "$t" tests/trust/budget/small.clvr -o "$OUT/budget_small.$t" > /dev/null 2> "$OUT/budget_small.$t.log"
+      echo $? > "$OUT/budget_small.$t.rc"
+      "$CLEVER" "$t" tests/trust/budget/ample.clvr -o "$OUT/budget_ample.$t" > /dev/null 2> "$OUT/budget_ample.$t.log"
+      echo $? > "$OUT/budget_ample.$t.rc"
+      set -e
+      ;;
+    hash)
+      CLEVER="$CLEVER" tests/trust/hash/check.sh > "$OUT/hash.log" 2>&1
+      ;;
+  esac
+}
+export -f run_job
+
+{
+  # Dispatch largest crypto builds first (LPT) so slow wasm/c builds start at t=0.
+  for src in $(wc -c lib/crypto/src/*/*.clvr | grep -v ' total$' | sort -rn | awk '{print $2}'); do
+    printf '%s\0%s\0%s\0' crypto wasm "$src"
+    printf '%s\0%s\0%s\0' crypto c "$src"
+  done
+  for src in "${PROVE_SRCS[@]}"; do
+    printf '%s\0%s\0%s\0' prove_trust "$src" -
+  done
+  for src in "${CASE_SRCS[@]}"; do
+    printf '%s\0%s\0%s\0' case_trust "$src" -
+  done
+  if [[ $update == 0 ]]; then
+    printf '%s\0%s\0%s\0' reach txt "$R/std_monoid.clvr"
+    printf '%s\0%s\0%s\0' reach txt "$R/std_base64.clvr"
+    printf '%s\0%s\0%s\0' reach json "$R/own_decls.clvr"
+    printf '%s\0%s\0%s\0' env - -
+    printf '%s\0%s\0%s\0' lemmas - -
+    printf '%s\0%s\0%s\0' budget c -
+    printf '%s\0%s\0%s\0' budget wasm -
+    printf '%s\0%s\0%s\0' hash - -
+  fi
+} | CLEVER="$CLEVER" OUT="$OUT" xargs -0 -n 3 -P"$JOBS" bash -c 'run_job "$0" "$1" "$2"' || bad=1
+
+n=0
 for src in lib/crypto/src/*/*.clvr; do
   name=$(basename "$src" .clvr)
   for t in c wasm; do
@@ -48,26 +129,15 @@ for src in lib/crypto/src/*/*.clvr; do
     n=$((n + 1))
   done
 done
-for src in examples/goldilocks_contracts.clvr tests/cases/eff_stf.clvr examples/u128.clvr; do
+for src in "${PROVE_SRCS[@]}"; do
   name=$(basename "$src" .clvr)
-  "$CLEVER" prove "$src" -o "$OUT/$name.proofs.json" --cache "$OUT/cache" > "$OUT/$name.prove.log" 2>&1 \
-    || { echo "clever prove $src failed (log: $OUT/$name.prove.log)"; bad=1; continue; }
-  "$CLEVER" trust "$src" --use-proofs "$OUT/$name.proofs.json" --no-env > "$OUT/$name.trust.txt"
-  # the manifest path is in the report; make it independent of $OUT
-  sed -i.bak "s#$OUT/#OUT/#g" "$OUT/$name.trust.txt"
-  golden "$name.trust.txt" "$OUT/$name.trust.txt"
-  "$CLEVER" trust "$src" --use-proofs "$OUT/$name.proofs.json" --no-env --json --target wasm > "$OUT/$name.trust.json"
-  sed -i.bak "s#$OUT/#OUT/#g" "$OUT/$name.trust.json"
-  golden "$name.trust.json" "$OUT/$name.trust.json"
+  [[ -f $OUT/$name.trust.txt ]] && golden "$name.trust.txt" "$OUT/$name.trust.txt"
+  [[ -f $OUT/$name.trust.json ]] && golden "$name.trust.json" "$OUT/$name.trust.json"
   n=$((n + 2))
 done
-# programs without laws to prove: Mono instances (poly), externs with models (effects), the
-# assumed lock and atomics of shared state (SPEC-v3 §10.12)
-for src in tests/cases/poly_generic_fun.clvr tests/cases/eff_extern_models.clvr tests/cases/adt_result.clvr \
-    tests/cases/shared_locked.clvr tests/cases/shared_atomic.clvr; do
+for src in "${CASE_SRCS[@]}"; do
   name=$(basename "$src" .clvr)
-  "$CLEVER" trust "$src" --no-env > "$OUT/$name.trust.txt"
-  golden "$name.trust.txt" "$OUT/$name.trust.txt"
+  [[ -f $OUT/$name.trust.txt ]] && golden "$name.trust.txt" "$OUT/$name.trust.txt"
   n=$((n + 1))
 done
 [[ $update == 1 ]] && { echo "updated $n golden reports"; exit 0; }
@@ -77,15 +147,10 @@ for name in shared_locked shared_atomic; do
 done
 echo "golden trust reports: $n compared"
 
-# what the build uses (SPEC-v3 §6.1): a std import adds no rows for std code the program does
-# not reach, and a function block names the file that declares the function
-# (no goldens: the Flow rows of these reports count all of std, which other changes move)
-R=tests/trust/reach
-"$CLEVER" trust $R/std_monoid.clvr --no-env > "$OUT/std_monoid.trust.txt"
+# what the build uses (SPEC-v3 §6.1)
 if grep -Eq "^assumed|^ +(laws|extern contracts|capability refinements) |^function " "$OUT/std_monoid.trust.txt"; then
   echo "std_monoid: the report lists std code the program does not use:"; cat "$OUT/std_monoid.trust.txt"; bad=1
 fi
-"$CLEVER" trust $R/std_base64.clvr --no-env > "$OUT/std_base64.trust.txt"
 for want in "function base64Encode  (lib/std/src/base64/base64.clvr:" "function strIsUtf8  (Clever/Prelude/text.clvr:"; do
   grep -Fq "$want" "$OUT/std_base64.trust.txt" || { echo "std_base64: no '$want' in its trust report"; bad=1; }
 done
@@ -94,7 +159,6 @@ if grep -Eq "^function .*\($R/std_base64.clvr:" "$OUT/std_base64.trust.txt" \
   echo "std_base64: std functions labelled with the program's file, or unused externs listed:"
   grep -E "^function|extern|capab" "$OUT/std_base64.trust.txt"; bad=1
 fi
-"$CLEVER" trust $R/own_decls.clvr --no-env --json > "$OUT/own_decls.trust.json"
 for law in 'Eq.reflexive<P>' 'Eq.lawful<P>' 'Size.nonneg<P>' 'helper_half' 'helper.ensures.0'; do
   grep -Fq "\"name\": \"$law\"" "$OUT/own_decls.trust.json" \
     || { echo "own_decls: law $law missing from its trust report"; bad=1; }
@@ -106,7 +170,6 @@ done
 echo "reachability: std_monoid lists no std code, std_base64 names std's and the prelude's files, own_decls keeps the program's own laws and blocks"
 
 # environment rows
-"$CLEVER" wasm lib/crypto/src/hash/sha256.clvr -o "$OUT/env.wasm" --trust-report "$OUT/env.txt" 2> "$OUT/env.log"
 want_size=$(python3 tests/trust/wasm_code_size.py "$OUT/env.wasm")
 grep -q "^size  *wasm code section  *$want_size B$" "$OUT/env.txt" \
   || { echo "size row: expected $want_size B (tests/trust/wasm_code_size.py)"; grep '^size' "$OUT/env.txt" || true; bad=1; }
@@ -118,24 +181,12 @@ grep -q "clang/LLVM .*sha256:[0-9a-f]\{64\}" "$OUT/env.txt" \
   || { echo "clang/LLVM row without an identity"; bad=1; }
 echo "environment rows: size, compiler and clang identities checked"
 
-# every named lemma exists (and is a theorem of the audited namespace)
-{ echo "import Clever.Flow.LegalizeProofs"
-  grep -o 'some "Legalize.Proofs\.[A-Za-z0-9_]*"' Clever/Trust/Legalize.lean | sort -u \
-    | sed -E 's/some "(.*)"/#check @Clever.Flow.\1/'; } > "$OUT/lemmas.lean"
-lake env lean "$OUT/lemmas.lean" > "$OUT/lemmas.log" 2>&1 \
-  || { echo "a lemma named by Clever/Trust/Legalize.lean does not exist:"; cat "$OUT/lemmas.log"; bad=1; }
 echo "legalization lemmas: $(grep -c '^#check' "$OUT/lemmas.lean") names resolved"
 
-# @budget (SPEC-v3 §6.7): over budget fails, within budget passes, on c and wasm; the
-# measured wasm size is the code section tests/trust/wasm_code_size.py reads
+# @budget (SPEC-v3 §6.7)
 for t in c wasm; do
-  ext=$t; [[ $t == wasm ]] && ext=wasm
-  set +e
-  "$CLEVER" $t tests/trust/budget/small.clvr -o "$OUT/budget_small.$ext" > /dev/null 2> "$OUT/budget_small.$t.log"
-  c1=$?
-  "$CLEVER" $t tests/trust/budget/ample.clvr -o "$OUT/budget_ample.$ext" > /dev/null 2> "$OUT/budget_ample.$t.log"
-  c2=$?
-  set -e
+  c1=$(cat "$OUT/budget_small.$t.rc")
+  c2=$(cat "$OUT/budget_ample.$t.rc")
   [[ $c1 == 1 ]] && grep -q "exceeds the budget of 16 B" "$OUT/budget_small.$t.log" \
     || { echo "@budget on $t: an over-budget build must fail (exit $c1)"; cat "$OUT/budget_small.$t.log"; bad=1; }
   [[ $c2 == 0 ]] || { echo "@budget on $t: a build within budget must pass (exit $c2)"; cat "$OUT/budget_ample.$t.log"; bad=1; }
@@ -145,5 +196,5 @@ grep -q "^code size $want_size B (wasm code section)" "$OUT/budget_ample.wasm.lo
   || { echo "@budget: measured wasm size differs from $want_size B"; bad=1; }
 echo "budget: enforced on c and wasm"
 
-tests/trust/hash/check.sh || bad=1
+cat "$OUT/hash.log"
 exit $bad

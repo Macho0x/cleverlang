@@ -9,16 +9,23 @@ export LC_ALL=C
 cd "$(dirname "$0")"
 CLEVER=${CLEVER:-../../../.lake/build/bin/clever}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-"$CLEVER" hash base.clvr > "$tmp/base"
 # the reformatted variant is kept as fmt.clv.txt: every .clvr in the repository must be
 # formatted (tests/fmt/run.sh), and this one deliberately is not
 cp fmt.clv.txt "$tmp/fmt.clvr"
+
+# Compute every variant's hash table once, in parallel.
+JOBS=${CLEVER_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
+variants=(base fmt rename reorder lit_const lit_area requires lit_rec generic spec_ensures)
+printf '%s\0' "${variants[@]}" | CLEVER="$CLEVER" TMP_DIR="$tmp" xargs -0 -n 1 -P"$JOBS" bash -c '
+  v=$1
+  src="$v.clvr"; [[ -f $src ]] || src="$TMP_DIR/$v.clvr"
+  "$CLEVER" hash "$src" > "$TMP_DIR/$v"
+' _
+
 fail=0
 # changed <variant> <code|spec>: the names whose code (field 2) or spec (field 4) hash differs
 changed() {
   local f=$2
-  local src="$1.clvr"; [[ -f $src ]] || src="$tmp/$1.clvr"
-  "$CLEVER" hash "$src" > "$tmp/$1"
   # (options before the files: BSD join, on macOS, takes no options after them)
   join -a1 -a2 <(awk -v f="$f" '{print $1, $f}' "$tmp/base" | sort) \
        <(awk -v f="$f" '{print $1, $f}' "$tmp/$1" | sort) \
