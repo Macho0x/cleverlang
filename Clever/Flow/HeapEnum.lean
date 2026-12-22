@@ -14,18 +14,24 @@ module):
   is dropped (`clv$buf$drop`), each nested heap enum released in place, and each boxed field
   handed to `clv$cell$rel`, which decrements the cell's count or, when it reaches 0, pushes
   the cell on the worklist `wl`.
-* `clv$cells$drain(wl)` pops cells until the worklist is empty: each cell's contents are
-  released (their own cells pushed), then the cell is freed. So dropping a recursive value
-  never recurses: the real stack stays constant whatever the depth (a chain of 10^6 cells
-  included), and no allocation happens during a drop (§2.4: the order of the `hfree`s is
-  not observable).
+* A `Buf` whose elements hold more than plain handles (`Tables.listed`) is released like a
+  cell: `clv$cell$rel` decrements its block's count or pushes the block, and
+  `clv$helems$i(h, wl)` releases the elements when the block is popped. (The elements of any
+  other heap `Buf`, e.g. `Buf<Bytes>`, are dropped in place: nothing nests below them.)
+* `clv$cells$drain(wl)` pops blocks until the worklist is empty: each one's contents are
+  released (their own cells and `Buf` blocks pushed), then the block is freed. So dropping a
+  recursive value never recurses: the real stack stays constant whatever the depth (a chain
+  of 10^6 cells or nested `Buf`s included), and no allocation happens during a drop (§2.4:
+  the order of the `hfree`s is not observable).
 * `clv$hdrop$i(a)` = release into a fresh worklist, then drain it.
 * `clv$hshare$i(a)` increments the count of every handle and cell of the value at `a`
   (`clv$buf$share`, which is the same on every block: all blocks share the 32-byte header).
 
-The worklist `wl` is a 16-byte stack block `{head : ptr, n : U64}`; a pushed cell's `flags`
-word (offset 24) holds the next cell and its `cap` word (offset 16, unused in cells) the
-number of its content type in `cellTys`, so the worklist needs no memory of its own.
+The worklist `wl` is a 16-byte stack block `{head : ptr, n : U64}`; a pushed block's `flags`
+word (offset 24) holds the next block and its `cap` word (offset 16: unused in cells, and
+no longer needed in a `Buf` block without references) the number of its content type: a
+position in `cells`, or past those one in `listed`. So the worklist needs no memory of its
+own.
 -/
 
 namespace Clever.Flow.HeapEnum
@@ -36,6 +42,7 @@ open Clever.Flow.Heap
 def relName (i : Nat) : String := s!"clv$hrel${i}"
 def shareName (i : Nat) : String := s!"clv$hshare${i}"
 def dropName (i : Nat) : String := s!"clv$hdrop${i}"
+def elemsName (i : Nat) : String := s!"clv$helems${i}"
 def cellRelFn : String := "clv$cell$rel"
 def drainFn : String := "clv$cells$drain"
 
@@ -96,6 +103,20 @@ structure Tables where
 def Tables.idx (tb : Tables) (t : Ty) : Nat := (tb.heap.idxOf? t).getD 0
 def Tables.cellId (tb : Tables) (t : Ty) : Nat := (tb.cells.idxOf? t).getD 0
 
+/-- Does an element of the heap `Buf` type `t` hold anything but plain handles (a cell, a heap
+enum, a `Buf` of heap elements)? Dropping such an element can reach further blocks, so the
+`Buf` goes on the worklist. -/
+def Tables.viaList (tb : Tables) (t : Ty) : Bool :=
+  match t with
+  | .buf e => tb.env.isHeapBuf t && (tb.env.dropItems e).any fun | .handle _ => false | _ => true
+  | _ => false
+
+/-- The `Buf` types whose blocks go on the worklist, in order. -/
+def Tables.listed (tb : Tables) : List Ty := tb.heap.filter tb.viaList
+
+/-- The worklist number of the `Buf` type `t` (after those of the cell types). -/
+def Tables.bufId (tb : Tables) (t : Ty) : Nat := tb.cells.length + (tb.listed.idxOf? t).getD 0
+
 /-- Run `k` on the drop items of the value of type `t` at `a`: per variant for an enum (a
 tag test each), all of them for any other type. -/
 def onItems (tb : Tables) (t : Ty) (a : Operand) (k : DropItem → BM Unit) : BM Unit := do
@@ -120,7 +141,9 @@ def onItems (tb : Tables) (t : Ty) (a : Operand) (k : DropItem → BM Unit) : BM
 def relItem (tb : Tables) (a wl : Operand) : DropItem → BM Unit
   | .handle o => do emit (.call .direct [] dropFn [← ldp a o])
   | .cell o ct => do emit (.call .direct [] cellRelFn [← ldp a o, wl, i64 (tb.cellId ct)])
-  | .enm o et => do emit (.call .direct [] (relName (tb.idx et)) [← addrOf a o, wl])
+  | .enm o et => do
+    if tb.viaList et then emit (.call .direct [] cellRelFn [← ldp a o, wl, i64 (tb.bufId et)])
+    else emit (.call .direct [] (relName (tb.idx et)) [← addrOf a o, wl])
 
 /-- A second reference to one drop item of the value at `a`. -/
 def shareItem (tb : Tables) (a : Operand) : DropItem → BM Unit
@@ -151,7 +174,8 @@ def bufElem (tb : Tables) (t : Ty) : Ty × Nat :=
 def relFunc (tb : Tables) (t : Ty) : Func :=
   mkFunc (relName (tb.idx t)) [("a", .ptr), ("wl", .ptr)] [] fun
     | [a, wl] =>
-      if tb.env.isHeapBuf t then do
+      if tb.viaList t then relItem tb a wl (.enm 0 t)
+      else if tb.env.isHeapBuf t then do
         -- the handle at `a`: its last reference releases every element, then the block
         let (e, esz) := bufElem tb t
         let h ← ldp a 0
@@ -166,6 +190,15 @@ def relFunc (tb : Tables) (t : Ty) : Func :=
         let dec ← collect do st h offRc (← bin .sub .w64 rc (i64 1))
         emit (.ite one last dec)
       else onItems tb t a (relItem tb a wl)
+    | _ => pure ()
+
+/-- `clv$helems$i(h, wl)`: release every element of the block `h` of the `Buf` type `i`, whose
+last reference is gone, into the worklist (the block itself is the caller's to free). -/
+def elemsFunc (tb : Tables) (t : Ty) : Func :=
+  mkFunc (elemsName (tb.idx t)) [("h", .ptr), ("wl", .ptr)] [] fun
+    | [h, wl] => do
+      let (e, esz) := bufElem tb t
+      forElems h (i64 0) (← ld h offLen "len") esz fun ea => onItems tb e ea (relItem tb ea wl)
     | _ => pure ()
 
 def shareFunc (tb : Tables) (t : Ty) : Func :=
@@ -210,9 +243,9 @@ def dropFunc' (tb : Tables) (t : Ty) : Func :=
       emit (.call .direct [] drainFn [.local wl])
     | _ => pure ()
 
-/-- `clv$cell$rel(c, wl, id)`: one reference to the cell `c` (content type number `id`) is
-gone: nothing for an immortal cell, else the count drops by one, and a cell whose count
-reaches 0 is pushed on the worklist. -/
+/-- `clv$cell$rel(c, wl, id)`: one reference to the block `c`, a cell or a `Buf` (content type
+number `id`), is gone: nothing for an immortal block, else the count drops by one, and a
+block whose count reaches 0 is pushed on the worklist. -/
 def cellRelFunc : Func :=
   mkFunc cellRelFn [("c", .ptr), ("wl", .ptr), ("id", .bv .w64)] [] fun
     | [c, wl, id] => do
@@ -234,7 +267,7 @@ def cellRelFunc : Func :=
       emit (.ite one push dec)
     | _ => pure ()
 
-/-- `clv$cells$drain(wl)`: release and free every cell on the worklist (and those their
+/-- `clv$cells$drain(wl)`: release and free every block on the worklist (and those their
 contents push), one at a time. -/
 def drainFunc (tb : Tables) : Func :=
   mkFunc drainFn [("wl", .ptr)] [] fun
@@ -252,16 +285,19 @@ def drainFunc (tb : Tables) : Func :=
           emit (.store .w64 { base := wl } h)
         emit (.ite nz pop [])
         let id ← ld c offCap "id"
-        let data ← addrOf c offData
-        let rec chain : List (Ty × Nat) → BM (List Inst)
+        let data ← if tb.cells.isEmpty then pure c else addrOf c offData
+        -- what releases the contents of each kind of block: a cell's value, a `Buf`'s elements
+        let kinds : List Inst :=
+          tb.cells.map (fun ct => .call .direct [] (relName (tb.idx ct)) [data, wl]) ++
+            tb.listed.map fun bt => .call .direct [] (elemsName (tb.idx bt)) [c, wl]
+        let rec chain : List (Inst × Nat) → BM (List Inst)
           | [] => pure []
-          | [(ct, _)] => collect (emit (.call .direct [] (relName (tb.idx ct)) [data, wl]))
-          | (ct, k) :: rest => do
+          | [(rel, _)] => pure [rel]
+          | (rel, k) :: rest => do
             let isK ← bin .eq .w64 id (i64 k)
-            let here ← collect (emit (.call .direct [] (relName (tb.idx ct)) [data, wl]))
             let other ← chain rest
-            pure [.ite isK here other]
-        (← chain (tb.cells.zipIdx)).forM emit
+            pure [.ite isK [rel] other]
+        (← chain kinds.zipIdx).forM emit
         emit (.hfree c)
         emit (.br "drain")
       emit (.block "drain_end" [.loop "drain" body])
@@ -307,7 +343,8 @@ def nilDatas (tb : Tables) : List DataSeg :=
 /-- Every function of this module for the types of `tb`. -/
 def funcs (tb : Tables) : List Func :=
   tb.heap.flatMap (fun t => [relFunc tb t, shareFunc tb t, dropFunc' tb t] ++
-      (if tb.env.isHeapBuf t then [eshareFunc tb t, edropFunc tb t] else [])) ++
+      (if tb.env.isHeapBuf t then [eshareFunc tb t, edropFunc tb t] else []) ++
+      (if tb.viaList t then [elemsFunc tb t] else [])) ++
     [cellRelFunc, drainFunc tb]
 
 end Clever.Flow.HeapEnum

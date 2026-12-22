@@ -1,0 +1,14 @@
+>>> tup 0 1
+1
+>>> tup 3 1
+6008
+>>> tup 10 1
+56024
+>>> tup 6 2
+12008
+>>> tup 3 0
+trap: recursion measure did not decrease
+>>> scalar 3 1
+6
+>>> scalar 3 0
+trap: recursion measure did not decrease

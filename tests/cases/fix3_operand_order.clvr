@@ -1,0 +1,27 @@
+// The operands of an atomic operation and of a raw store are read left to right: a later
+// operand that writes a variable does not change the value an earlier one read.
+fun setTo(x: &mut U64, v: U64): U64 { x = v; 5u64 }
+
+export fun cas(z: U64): U64 {
+  val a = Atomic<U64>(1u64 + z)
+  var x = 1u64 + z
+  val ok = a.compareAndSwap(x, { x = 100u64; 5u64 })
+  (if (ok) 1000u64 else 0u64) + a.load() + x * 10000u64
+}
+export fun casCall(z: U64): U64 {
+  val a = Atomic<U64>(1u64 + z)
+  var x = 1u64 + z
+  val ok = a.compareAndSwap(x, setTo(x, 100u64))
+  (if (ok) 1000u64 else 0u64) + a.load() + x * 10000u64
+}
+// stores 5 at offset 0 of a 16-byte block, whatever the value's evaluation does to `x`
+export fun rawStore(z: U64): U64 = unsafe {
+  val (p, perm) = alloc(16u64)
+  store<U64>(p, 0u64, 1u64, perm)
+  store<U64>(p, 8u64, 2u64, perm)
+  var x = 0u64
+  store<U64>(p, x, setTo(x, 8u64 + z), perm)
+  val r = load<U64>(p, 0u64, perm) * 1000u64 + load<U64>(p, 8u64, perm)
+  free(p, perm)
+  r
+}

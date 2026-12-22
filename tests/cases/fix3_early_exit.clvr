@@ -1,0 +1,170 @@
+// An owned heap operand waiting for a later operand that leaves the expression early (`?`,
+// `return`, `break`) is dropped by that exit. Every loop below runs far more often than the
+// heap limit allows if one block leaks per pass, and the interpreter reports any block that
+// is still live at the end of a call.
+@limits(heap = 64 KiB)
+
+fun mk(n: U64): Bytes { var b = Bytes(); b.resize(n, 7u8); b }
+fun bad(i: U64): Result<U64, U8> = if (i % 4u64 != 3u64) Err(3u8) else Ok(i)
+
+data R(val a: Bytes, val n: U64)
+data P(val x: R, val b: Bytes, val y: R)
+enum T { Leaf, Node(val l: T, val b: Bytes, val r: T) }
+
+fun two(a: Bytes, n: U64): U64 = a.len + n
+fun three(a: Bytes, b: Bytes, n: U64): U64 = a.len * 10000u64 + b.len * 100u64 + n
+fun lent(a: &Bytes, n: U64): U64 = a.len + n
+fun takeR(r: R, n: U64): U64 = r.a.len + r.n + n
+fun lentR(r: &R, n: U64): U64 = r.a.len + r.n + n
+fun sizeT(t: &T): U64 = when (t) {
+  is T.Leaf -> 0u64
+  is T.Node -> t.b.len
+}
+
+fun val1(i: U64): Result<U64, U8> { val r = two(mk(1000u64), bad(i)?); Ok(r) }
+fun val2(i: U64): Result<U64, U8> { val r = three(mk(10u64), mk(20u64), bad(i)?); Ok(r) }
+fun lend1(i: U64): Result<U64, U8> { val r = lent(mk(1000u64), bad(i)?); Ok(r) }
+fun recArg(i: U64): Result<U64, U8> { val r = takeR(R(mk(1000u64), 1u64), bad(i)?); Ok(r) }
+fun recLent(i: U64): Result<U64, U8> { val r = lentR(R(mk(1000u64), 1u64), bad(i)?); Ok(r) }
+fun recLit(i: U64): Result<U64, U8> { val r = R(mk(1000u64), bad(i)?); Ok(r.a.len + r.n) }
+fun recDeep(i: U64): Result<U64, U8> {
+  val p = P(R(mk(10u64), 1u64), mk(20u64), R(mk(30u64), bad(i)?))
+  Ok(p.x.a.len + p.b.len + p.y.a.len + p.y.n)
+}
+fun payload(i: U64): Result<R, U8> { Ok(R(mk(1000u64), bad(i)?)) }
+fun tree(i: U64): Result<U64, U8> {
+  val t = T.Node(
+    T.Node(T.Leaf, mk(5u64), T.Leaf),
+    mk(1000u64),
+    { val k = bad(i)?; T.Node(T.Leaf, mk(k % 9u64), T.Leaf) }
+  )
+  Ok(sizeT(t))
+}
+fun arr(i: U64): Result<U64, U8> {
+  val a = [mk(100u64), mk(200u64), { val k = bad(i)?; mk(k % 9u64) }]
+  Ok(a[0].len + a[1].len)
+}
+fun share1(b: &Buf<U8>, i: U64): Result<U64, U8> { val r = two(b.share(), bad(i)?); Ok(r) }
+fun moved(i: U64): Result<U64, U8> { val b = mk(100u64); val r = two(b, bad(i)?); Ok(r) }
+fun push1(i: U64): Result<U64, U8> { var v = Buf<R>(); v.push(R(mk(100u64), bad(i)?)); Ok(v.len) }
+fun mapSet(i: U64): Result<U64, U8> { var m = Map<Bytes, U64>(); m.set(
+  mk(100u64),
+  bad(i)?
+); Ok(1u64) }
+
+// the exit returns a value of the same type, built where the abandoned one was being built
+fun sameSlot(i: U64): R = R(mk(100u64), { if (i % 2u64 == 0u64) { return R(mk(50u64), 7u64) }; i })
+fun sameDeep(i: U64): P =
+  P(
+    R(mk(1u64), 1u64),
+    mk(2u64),
+    { if (i % 2u64 == 0u64) { return P(
+      R(mk(4u64), 4u64),
+      mk(5u64),
+      R(mk(6u64), 6u64)
+    ) }; R(mk(3u64), i) }
+  )
+
+// further operands: a tuple's, a view of a temporary, an element place whose index exits after
+// the pushed value was made, nested calls, a lent enum, a null exit, an assignment, `==`
+enum M { None, One(val b: Bytes, val n: U64) }
+fun view(a: &Slice<U8>, n: U64): U64 = a.len + n
+fun m2(a: &M, n: U64): U64 = n
+fun opt(i: U64): U64? = if (i % 4u64 != 3u64) null else i
+fun tup(i: U64): Result<U64, U8> { val (b, n) = (mk(9u64), bad(i)?); Ok(b.len + n) }
+fun vw(i: U64): Result<U64, U8> { val r = view(mk(9u64), bad(i)?); Ok(r) }
+fun idx(i: U64): Result<U64, U8> {
+  var w = Buf<Buf<Bytes>>(); w.push(Buf<Bytes>()); w.push(Buf<Bytes>())
+  w[bad(i)? % 2u64].push(mk(8u64))
+  Ok(w[1].len)
+}
+fun setEl(i: U64): Result<U64, U8> {
+  var w = Buf<Bytes>(); w.push(mk(3u64)); w.push(mk(4u64))
+  w[bad(i)? % 2u64] = mk(8u64)
+  Ok(w[1].len)
+}
+fun nest(i: U64): Result<U64, U8> { val r = two(
+  mk(5u64),
+  two(mk(6u64), two(mk(7u64), bad(i)?))
+); Ok(r) }
+fun enumLent(i: U64): Result<U64, U8> { val r = m2(M.One(mk(5u64), 1u64), bad(i)?); Ok(r) }
+fun orec(i: U64): R? { val r = R(mk(5u64), opt(i)?); r }
+fun asg(i: U64): Result<U64, U8> { var r = R(mk(5u64), 1u64); r = R(
+  mk(6u64),
+  bad(i)?
+); Ok(r.a.len) }
+fun cmp(i: U64): Result<Bool, U8> { val r = mk(5u64) == mk({ val k = bad(i)?; k % 9u64 }); Ok(r) }
+
+fun n(r: Result<U64, U8>): U64 = when (r) {
+  is Ok -> r.value
+  is Err -> 1000000u64
+}
+
+export fun vals(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) { s += n(val1(i)) + n(val2(i)) + n(lend1(i)) }
+  s
+}
+export fun recs(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) { s += n(recArg(i)) + n(recLent(i)) + n(recLit(i)) + n(recDeep(i)) }
+  s
+}
+export fun enums(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) {
+    s += n(tree(i))
+    if (payload(i).isErr()) { s += 1u64 }
+  }
+  s
+}
+export fun arrays(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) { s += n(arr(i)) }
+  s
+}
+export fun shares(iters: U64): U64 {
+  val b = mk(10u64)
+  var s = 0u64
+  for (i in 0u64 until iters) { s += n(share1(b, i)) + n(moved(i)) }
+  s + b.len
+}
+export fun stores(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) { s += n(push1(i)) + n(mapSet(i)) }
+  s
+}
+export fun slots(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) {
+    val r = sameSlot(i)
+    val p = sameDeep(i)
+    s += r.a.len * 1000u64 + r.n + p.x.a.len + p.b.len + p.y.a.len + p.y.n
+  }
+  s
+}
+export fun breaks(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) {
+    for (j in 0u64 until 3u64) { s += two(mk(1000u64), if (j == 1u64) { break } else { 1u64 }) }
+    for (j in 0u64 until i % 5u64) {
+      val r = R(mk(500u64), if (j == 2u64) { break } else { j })
+      s += r.n
+    }
+    // this `break` leaves only the loop inside the operand
+    s += two(
+      mk(100u64),
+      { var k = 0u64; for (j in 0u64 until 9u64) { if (j == 4u64) { break }; k += j }; k }
+    )
+  }
+  s
+}
+export fun shapes(iters: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until iters) {
+    s += n(tup(i)) + n(vw(i)) + n(idx(i)) + n(setEl(i)) + n(nest(i)) + n(enumLent(i)) + n(asg(i))
+    if (orec(i) == null) { s += 1u64 }
+    if (cmp(i).isErr()) { s += 1u64 }
+  }
+  s
+}
