@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import Clever.Util.Json
 import Clever.Backend.LeanModel
 import Clever.Proof.Sha256
 
@@ -136,12 +136,12 @@ def manifestText (leanVersion source : String) (es : List Entry) (srcHash : Stri
 def fieldOf (line field : String) : Option String :=
   let s := line.trimAscii.toString
   let s := if s.endsWith "," then (s.dropEnd 1).toString else s
-  match Lean.Json.parse s with
+  match Clever.Util.Json.parse s with
   | .ok j => (j.getObjValAs? String field).toOption
   | .error _ => none
 
 /-- Decode one manifest entry from a parsed JSON object. -/
-def entryOfJson (j : Lean.Json) : Option Entry := do
+def entryOfJson (j : Clever.Util.Json) : Option Entry := do
   let name ← (j.getObjValAs? String "name").toOption
   let key ← (j.getObjValAs? String "key").toOption
   let status ← (j.getObjValAs? String "status").toOption
@@ -154,14 +154,14 @@ def entryOfJson (j : Lean.Json) : Option Entry := do
   pure { name, kind, function, key, status, axioms, message }
 
 /-- `(lean version, source_sha256, entries)` of a manifest written by `manifestText`, parsed
-with `Lean.Json.parse` so escaped quotes or malformed JSON cannot truncate or spoof fields. -/
+with `Clever.Util.Json.parse` so escaped quotes or malformed JSON cannot truncate or spoof fields. -/
 def parseManifestFull (text : String) : String × String × List Entry :=
-  match Lean.Json.parse text with
+  match Clever.Util.Json.parse text with
   | .error _ => ("", "", [])
   | .ok j =>
     let lean := ((j.getObjValAs? String "lean").toOption).getD ""
     let srcHash := ((j.getObjValAs? String "source_sha256").toOption).getD ""
-    let entries := match (j.getObjValAs? (Array Lean.Json) "laws").toOption with
+    let entries := match (j.getObjValAs? (Array Clever.Util.Json) "laws").toOption with
       | some arr => arr.toList.filterMap entryOfJson
       | none => []
     (lean, srcHash, entries)

@@ -1,5 +1,5 @@
 import Clever.Toolchain
-import Lean.Data.Json
+import Clever.Util.Json
 import Clever.Proof.Key
 
 /-!
@@ -196,23 +196,23 @@ private def Verdict.sum (v : Verdict) (kind key : String) : String :=
   keyOf (["clever-cache-entry-v1", kind, key, toString v.entries.length] ++
     v.entries.flatMap entryFields ++ v.lines)
 
-private def entryJson (e : Entry) : Lean.Json :=
+private def entryJson (e : Entry) : Clever.Util.Json :=
   .mkObj [("name", .str e.name), ("kind", .str e.kind),
     ("function", match e.function with | some f => .str f | none => .null),
     ("key", .str e.key), ("status", .str e.status),
     ("axioms", .arr (e.axioms.map .str).toArray), ("message", .str e.message)]
 
 private def Verdict.json (v : Verdict) (kind key : String) : String :=
-  Lean.Json.compress (.mkObj [("cache", 1), ("kind", .str kind), ("key", .str key),
+  Clever.Util.Json.compress (.mkObj [("cache", 1), ("kind", .str kind), ("key", .str key),
     ("entries", .arr (v.entries.map entryJson).toArray),
     ("lines", .arr (v.lines.map .str).toArray),
     ("sum", .str (v.sum kind key))]) ++ "\n"
 
 private def Verdict.parse (text kind key : String) : Option Verdict := do
-  let j ← (Lean.Json.parse text).toOption
+  let j ← (Clever.Util.Json.parse text).toOption
   let str (f : String) : Option String := (j.getObjValAs? String f).toOption
   guard (str "kind" == some kind && str "key" == some key)
-  let es ← (j.getObjValAs? (Array Lean.Json) "entries").toOption
+  let es ← (j.getObjValAs? (Array Clever.Util.Json) "entries").toOption
   let es ← es.toList.mapM entryOfJson
   let ls ← (j.getObjValAs? (Array String) "lines").toOption
   let v : Verdict := { entries := es, lines := ls.toList }

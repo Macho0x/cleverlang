@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import Clever.Util.Json
 import Clever.Backend.LLVM
 import Clever.Cli.Opts
 
@@ -90,7 +90,7 @@ private def appleSDK : IO (String × String) := do
     let root := FilePath.mk path
     if !path.isEmpty && (← (root / "usr/lib/libSystem.tbd").pathExists) then
       let info ← IO.FS.readFile (root / "SDKSettings.json")
-      if let .ok json := Lean.Json.parse info then
+      if let .ok json := Clever.Util.Json.parse info then
         if let .ok v := json.getObjValAs? String "Version" then return (path,v)
   throw (IO.userError "set SDKROOT to a macOS SDK with libSystem.tbd")
 
