@@ -1,0 +1,3 @@
+# errors: 2
+5:11: `Buf<NonZero>.zeros(n)`: an element holds a value class with a `requires` invariant
+9:11: `Buf<Wrap>.zeros(n)`: an element holds a value class with a `requires` invariant

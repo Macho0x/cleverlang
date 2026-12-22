@@ -1,0 +1,10 @@
+value class NonZero(val v: U64) requires v != 0u64
+fun <T> mk(n: U64): Buf<T> = Buf<T>.zeros(n)
+export fun ok(): U64 {
+  val b = mk<U64>(4u64)
+  b.len
+}
+export fun f(): U64 {
+  val b = mk<NonZero>(4u64)
+  b.len
+}

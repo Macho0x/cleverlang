@@ -1,0 +1,5 @@
+unsafe fun danger(x: U64): U64 = x + 1u64
+export fun f(): U64 {
+  val g: (U64) -> U64 = danger
+  g(5u64)
+}

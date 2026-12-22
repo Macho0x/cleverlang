@@ -1,0 +1,20 @@
+// Two views of one root with operands that do things to other variables still work.
+fun g(x: &Slice<U64>, y: &mut Slice<U64>, n: U64): U64 {
+  y[0u64] = 5u64
+  x[0u64] + n
+}
+export fun f(i: U64): U64 {
+  var b = Buf<U64>.zeros(8u64)
+  b[1u64] = 7u64
+  var k = i
+  val r = g(b.sub({ k = k + 1u64
+    k }, 2u64), b.sub({ k = k + 3u64
+    k }, 2u64), k)
+  r * 100u64 + b[4u64] * 10u64 + k
+}
+export fun viewCopy(i: U64): U64 {
+  var b = Buf<U64>.zeros(8u64)
+  b[1u64] = 7u64
+  b.sub(4u64, 2u64).copyFrom(b.sub(i, 2u64))
+  b[4u64] * 10u64 + b[5u64]
+}

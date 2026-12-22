@@ -510,10 +510,11 @@ def RecordEnv.slot : BaseIO (Option (IO.Ref (Array RecordEnv.Cached))) := do
 /-- Put `c` first in `arr` (dropping the least recently used beyond `slotSize`). -/
 def RecordEnv.touch (arr : Array RecordEnv.Cached) (i? : Option Nat) (c : RecordEnv.Cached) :
     Array RecordEnv.Cached :=
-  let rest := match i? with
-    | some i => arr.eraseIdxIfInBounds i
-    | none => arr
-  (#[c] ++ rest).extract 0 RecordEnv.slotSize
+  match i? with
+  -- already first (nearly every query: a pass asks about one list many times): in place
+  | some 0 => arr.setIfInBounds 0 c
+  | some i => (#[c] ++ arr.eraseIdxIfInBounds i).extract 0 RecordEnv.slotSize
+  | none => (#[c] ++ arr).extract 0 RecordEnv.slotSize
 
 /-- `RecordEnv.find?` as compiled: equal to `List.find?` (the index keeps the first
 definition of each name). A program's passes look in the same list thousands of times; a

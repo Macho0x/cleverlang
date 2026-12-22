@@ -1,0 +1,4 @@
+// Two lambdas of one function and one inside another have different names.
+fun ap(f: (U64) -> U64, x: U64): U64 = f(x)
+export fun f(x: U64): U64 = ap({ a -> a + 1u64 }, ap({ a -> a * 2u64 }, x))
+export fun g(x: U64): U64 = ap({ a -> ap({ b -> b + a }, 3u64) }, x)

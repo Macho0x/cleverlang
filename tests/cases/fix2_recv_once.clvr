@@ -1,0 +1,82 @@
+// An index of a receiver is evaluated once, whatever the operation reads through it.
+data R(val b: Bytes, val n: U64, val s: String)
+fun next(c: &mut U64): U64 {
+  c = c + 1u64
+  (c - 1u64) % 2u64
+}
+fun mk(x: U8): Bytes {
+  var b = Bytes()
+  b.push(x)
+  b.push(x)
+  b.push(x)
+  b.push(x)
+  b
+}
+export fun eq(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  val o = mk(1u8)
+  var c = 0u64
+  val x = rs[next(c)].b == o
+  c * 10u64 + (if (x) 1u64 else 0u64)
+}
+export fun cmp(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  val o = mk(1u8)
+  var c = 0u64
+  val x = rs[next(c)].b.compareTo(o)
+  c * 10u64 + (if (x == 0i32) 1u64 else 0u64)
+}
+export fun get32(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var c = 0u64
+  val x = rs[next(c)].b.getLe32(0u64)
+  c * 10u64
+}
+export fun cprange(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var c = 0u64
+  val x = rs[next(c)].b.copyRange(0u64, 2u64)
+  c * 10u64
+}
+export fun str(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var c = 0u64
+  val x = rs[next(c)].s == "a"
+  c * 10u64
+}
+export fun compound(): U64 {
+  var a = [0u64, 0u64]
+  var c = 0u64
+  a[next(c)] += 5u64
+  c * 100u64 + a[0u64] * 10u64 + a[1u64]
+}
+export fun compound2(): U64 {
+  var a = [[0u64, 0u64], [0u64, 0u64]]
+  var c = 0u64
+  a[next(c)][next(c)] += 5u64
+  c
+}
+export fun popmix(): U64 {
+  var rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var c = 0u64
+  val x = rs[next(c)].b.pop() ?: 99u8
+  c * 1000000u64 + x.toU64() * 10000u64 + rs[0u64].b.len * 100u64 + rs[1u64].b.len
+}
+export fun strCmp(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var c = 0u64
+  val x = rs[next(c)].s.compareTo(rs[next(c)].s)
+  c * 10u64 + (if (x < 0i32) 1u64 else 0u64)
+}
+export fun both(): U64 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var c = 0u64
+  val x = rs[next(c)].b == rs[next(c)].b
+  c * 10u64 + (if (x) 1u64 else 0u64)
+}
+export fun later(): U8 {
+  val rs = [R(mk(1u8), 0u64, "a"), R(mk(2u8), 0u64, "b")]
+  var i = 0u64
+  rs[i].b.get({ i = 1u64
+    0u64 }) ?: 0u8
+}

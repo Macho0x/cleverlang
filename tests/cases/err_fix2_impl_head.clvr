@@ -1,0 +1,8 @@
+// `impl Tag for Box<U8>` is not one for `Box<U16>`.
+data Box<T>(val v: T)
+trait Tag { fun tag(&this): U64
+  fun dflt(&this): U64 = 7u64 }
+impl Tag for Box<U8> { fun tag(&this): U64 = 8u64
+  fun dflt(&this): U64 = 8u64 }
+fun <T: Tag> show(x: &T): U64 = x.dflt()
+export fun f(): U64 = show(Box(1u16))

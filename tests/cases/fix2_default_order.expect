@@ -1,0 +1,24 @@
+>>> omitted 0
+130
+>>> explicit 0
+130
+>>> omitted 1
+230
+>>> explicit 1
+230
+>>> omitted 2
+trap: index out of bounds
+>>> explicit 2
+trap: index out of bounds
+>>> generic 0
+130
+>>> generic 1
+230
+>>> template 0
+230
+>>> template 1
+330
+>>> named 0
+230
+>>> named 1
+trap: index out of bounds

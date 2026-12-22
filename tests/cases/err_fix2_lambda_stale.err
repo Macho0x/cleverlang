@@ -1,0 +1,2 @@
+# errors: 1
+7:3: `n` is changed by the function argument `f` of `both` and read by `g` in the same call
