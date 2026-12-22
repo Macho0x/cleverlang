@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.4.1] — 2026-12-22
+
+CleverLang 0.4.1 brings native Vulkan SPIR-V codegen, inline hardware ray tracing and kernel specialization for Metal 4 and Vulkan 1.3, unsuffixed integer-to-float literal inference, and translation-validation/runtime fixes from PR #84.
+
+### GPU, Hardware Ray Tracing & SPIR-V (#86)
+
+- **Native Vulkan SPIR-V backend (`clever spirv`) & shader stages:** compiles graphics and workgroup shader stages to Metal, WGSL, and native Vulkan SPIR-V 1.5 with reflection manifests (`--emit-reflection`).
+- **Inline hardware ray queries & specialization:** lowers masked, motion, and step hardware ray queries, `@constant` captures, bindless tables, and function-constant kernel specialization — verified on Apple Silicon Metal 4 and NVIDIA L4 Vulkan RT cores.
+
+### Language & Soundness (#84, #86)
+
+- **Unsuffixed integer-to-float literal inference:** unsuffixed integer literals (including unary `-`) now elaborate cleanly when `F32`, `F64`, or `FastF32` is expected (`v3(0, -1, 1.5)`, `lens = 56`), while suffixed integer literals (`56u32`, `56i64`) remain strictly rejected.
+- **`value class` method fixes:** fixed method name clash for methods named `ok` on `value class` types.
+- **Validation & runtime fixes (#84):** folds unary ops on path-pinned singleton ranges in `Validate`, keeps `while`-condition and measure heap temps inside `withHeapScope`, and adds a Linux standalone-clang fallback in `runtime/driver_stdin.c`.
+
+---
+
 ## [0.4.0] — 2026-12-20
 
 CleverLang 0.4 brings a direct LLVM native backend (hardened Linux static PIE and macOS Apple silicon Mach-O with zero C runtime), the NatIR native backend and in-process ARM64 JIT, `@preserve_none` and total `@musttail` recursion, a `Jit` capability class, and pure-CleverLang `cleverio` concurrency/socket hardening — while retaining every `0.3.2` and `0.3.3` soundness and boundary-validation fix.
