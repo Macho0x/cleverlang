@@ -1,0 +1,10 @@
+>>> index 3
+1
+>>> index 255
+7
+>>> word 65535
+65535
+>>> negative -1
+true
+>>> negative 1
+false

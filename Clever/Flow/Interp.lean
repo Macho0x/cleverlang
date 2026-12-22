@@ -1,5 +1,6 @@
 import Clever.Core.Core
 import Clever.Flow.IR
+import Std.Data.HashSet
 
 /-!
 # Clever.Flow.Interp — reference semantics of Flow
@@ -2243,26 +2244,52 @@ partial def callF (P : Prog) (fi : Nat) (args : Array RV) (M : Mem) (sp fuel dep
   | sig => ⟨sig, #[], r.M, sp, r.fuel⟩
 end
 
+/-! ## Constant folding of primitives -/
+
+/-- The largest repeat count with which `foldsPrim` evaluates a primitive at compile time. -/
+def foldRepeatMax : Nat := 4096
+
+/-- May the compiler evaluate `p` on the constants `args` (`Prim.eval`)? Not when a constant says
+how often to repeat: `sqrNModPM256` with a count of `2^63 - 1` would never end. The optimizer
+and its validator ask this, so that both fold the same calls. -/
+def foldsPrim (p : Prim) (args : List PVal) : Bool :=
+  match p, args with
+  | .scalar (.limb .sqrNModPM256), [_, _, _, _, _, .bv _ count] => count ≤ foldRepeatMax
+  | _, _ => true
+
 /-! ## Entry points -/
 
-/-- Check and compile a module whose data segments are placed above `mem`. Returns the
-compiled program, its initial memory and stack pointer. -/
-def compileModule (cfg : Config) (m : Module) (mem : ByteArray) :
-    Except String (Prog × ByteArray × Nat) := do
+/-- A module checked and compiled once, for any number of calls whose caller buffers take at most
+`base` bytes (`callPrepared`): the data segments sit at the same addresses in all of them. -/
+structure Prepared where
+  prog : Prog
+  /-- The bytes the caller's buffers may take. -/
+  base : Nat
+  /-- The memory from `base` to the stack: padding and the data segments. -/
+  image : ByteArray
+  sp   : Nat
+
+/-- Check and compile `m`, its data segments placed above `base` bytes for the caller. -/
+def prepare (cfg : Config) (m : Module) (base : Nat) : Except String Prepared := do
   let funcs := m.funcs.toArray
   let imports := m.imports.toArray
-  for h : i in [0:funcs.size] do
-    if (funcs.extract 0 i).any (·.name == funcs[i].name) then
-      throw s!"Interp: ill-formed Flow: duplicate function `{funcs[i].name}`"
-  let (M, addrs, roLo, roHi) := placeDatas mem m.datas
+  let mut names : Std.HashSet String := {}
+  for f in funcs do
+    if names.contains f.name then
+      throw s!"Interp: ill-formed Flow: duplicate function `{f.name}`"
+    names := names.insert f.name
+  let (M, addrs, roLo, roHi) := placeDatas (zeroBytes base) m.datas
   let cfuncs ← funcs.mapM (compileFunc funcs imports addrs)
   let sp := Core.alignUp roHi 16
-  let M := Id.run do
-    let mut M := M
-    for _ in [M.size:sp] do M := M.push 0
-    M
-  pure ({ funcs := cfuncs, imports, host := cfg.host, world := cfg.world, roLo, roHi, maxDepth := cfg.maxDepth,
-          fuel0 := cfg.fuel, heapLimit := m.limits.heap, dataAddrs := addrs }, M, sp)
+  pure { prog := { funcs := cfuncs, imports, host := cfg.host, world := cfg.world, roLo, roHi,
+                   maxDepth := cfg.maxDepth, fuel0 := cfg.fuel, heapLimit := m.limits.heap,
+                   dataAddrs := addrs },
+         base, image := M.extract base M.size ++ zeroBytes (sp - M.size), sp }
+
+/-- The initial memory of a call with the caller's buffers `mem` (at most `base` bytes; the
+rest up to `base` is zero). -/
+def Prepared.memory (P : Prepared) (mem : ByteArray) : ByteArray :=
+  (if mem.size < P.base then mem ++ zeroBytes (P.base - mem.size) else mem) ++ P.image
 
 /-- Full result of `callFuncWith`. -/
 structure CallResult where
@@ -2274,10 +2301,15 @@ structure CallResult where
   /-- The whole memory at the end of the call: flat part and heap (SPEC-v3 §2.4). -/
   final   : Mem := default
 
-/-- `callFunc` with an explicit configuration (fuel, host functions, depth limit). -/
-def callFuncWith (cfg : Config) (m : Module) (fn : String) (args : List Val) (mem : ByteArray)
+/-- Call `fn` of a prepared module (`callFuncWith`). The configuration's host, world and depth
+limit are those it was prepared with. -/
+def callPrepared (P : Prepared) (fuel : Nat) (fn : String) (args : List Val) (mem : ByteArray)
     (heap : Heap := {}) (cells : List Nat := []) : Except String CallResult := do
-  let (P, M, sp) ← compileModule cfg m mem
+  if mem.size > P.base then
+    throw s!"Interp: internal error: {mem.size} bytes of buffers, prepared for {P.base}"
+  let M := P.memory mem
+  let sp := P.sp
+  let P := { P.prog with fuel0 := fuel }
   -- `emptyMarker`, as an argument or in one of the 8-byte `cells` of `mem` (a heap value
   -- lent by `&`/`&mut`), stands for the shared empty block `clv$empty` (SPEC-v3 §2.4),
   -- whose address is known only now
@@ -2295,13 +2327,19 @@ def callFuncWith (cfg : Config) (m : Module) (fn : String) (args : List Val) (me
     throw s!"Interp: `{fn}` takes {f.paramTys.size} arguments, got {args.length}"
   for (a, t) in args.zip f.paramTys.toList do
     unless a.hasTy t do throw s!"Interp: argument {a} of `{fn}` does not have type {t}"
-  let r := callF P fi (args.map RV.ofVal).toArray { b := M, h := heap } sp cfg.fuel 0
+  let r := callF P fi (args.map RV.ofVal).toArray { b := M, h := heap } sp fuel 0
   let outcome ← match r.sig with
     | .ret vals => pure (.returned ((f.results.toList.zip vals.toList).map fun (t, v) => v.toVal t))
     | .trap reason => pure (.trapped reason)
     | .err msg => throw msg
     | _ => throw "Interp: internal error: bad call result"
-  pure { outcome, mem := r.M.b.extract 0 mem.size, steps := cfg.fuel - r.fuel, final := r.M }
+  pure { outcome, mem := r.M.b.extract 0 mem.size, steps := fuel - r.fuel, final := r.M }
+
+/-- `callFunc` with an explicit configuration (fuel, host functions, depth limit). It checks and
+compiles the whole module: for many calls, `prepare` it once. -/
+def callFuncWith (cfg : Config) (m : Module) (fn : String) (args : List Val) (mem : ByteArray)
+    (heap : Heap := {}) (cells : List Nat := []) : Except String CallResult := do
+  callPrepared (← prepare cfg m mem.size) cfg.fuel fn args mem heap cells
 
 /-- Run `fn` of module `m` on raw Flow arguments, with `mem` as the initial memory contents
 (`mem` holds caller-allocated buffers that pointer arguments refer to; data segments and the

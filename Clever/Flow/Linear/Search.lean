@@ -56,17 +56,37 @@ def pushRow (rows : Array Row) (r : Row) : Array Row × Nat :=
     (rows, rows.size - 1)
   else (rows, i)
 
-/-- Fourier–Motzkin over `hyps`. -/
-partial def search (hyps : Array LFact) (lim : Limits := {}) : Outcome := Id.run do
+/-- The rows a search has met. -/
+structure Seen where
+  /-- Drop a row when one with the same terms and a constant at least as large (`lin ≤ 0`: a
+  stronger fact) was met; otherwise only exact duplicates. -/
+  dominance : Bool
+  exact : Std.HashSet Lin := {}
+  /-- The largest constant met for each linear part. -/
+  best  : Std.HashMap (List (Nat × Int)) Int := {}
+
+/-- Does `l` add nothing to the rows met? -/
+def Seen.covers (s : Seen) (l : Lin) : Bool :=
+  if s.dominance then (s.best.get? l.terms).any (· ≥ l.const) else s.exact.contains l
+
+def Seen.insert (s : Seen) (l : Lin) : Seen :=
+  if s.dominance then { s with best := s.best.insert l.terms l.const }
+  else { s with exact := s.exact.insert l }
+
+/-- Fourier–Motzkin over `hyps`. With `dominance`, a row is dropped when a stronger one with the
+same terms exists. The search divides rows and rounds, so dropping rows changes which atoms
+are eliminated first and can lose a proof that only integers give (`refute` tries again). -/
+partial def search (hyps : Array LFact) (lim : Limits := {}) (dominance : Bool := true) :
+    Outcome := Id.run do
   let mut rows : Array Row := #[]
   let mut active : Array Nat := #[]
-  let mut seen : Std.HashSet Lin := {}
+  let mut seen : Seen := { dominance }
   for h : k in [0:hyps.size] do
     let (rs, i) := pushRow rows { lin := hyps[k].lin, d := .hyp k }
     rows := rs
     let l := rows[i]!.lin
     if isContra l then return .refuted rows i
-    if isTrivial l || seen.contains l then continue
+    if isTrivial l || seen.covers l then continue
     seen := seen.insert l
     active := active.push i
   for _ in [0:lim.elim] do
@@ -104,7 +124,7 @@ partial def search (hyps : Array LFact) (lim : Limits := {}) : Outcome := Id.run
         let l := rows[i]!.lin
         if isContra l then return .refuted rows i
         if rows.size > lim.rows then return .unknown true
-        if isTrivial l || seen.contains l then continue
+        if isTrivial l || seen.covers l then continue
         seen := seen.insert l
         next := next.push i
     active := next
@@ -135,11 +155,23 @@ def extractCert (rows : Array Row) (last : Nat) : Cert := Id.run do
       cert := cert.push st
   return cert.toList
 
+/-- The search `refute` runs: with dominance and, when that ends without a contradiction, once
+more without it on few rows. The first is far smaller on the queries that have no proof (which
+used to fill the row limit); the second finds the rare proofs it loses. The first one looked at
+everything, so the second running out of its few rows is no lack of budget. -/
+def searchBoth (hyps : Array LFact) (lim : Limits := {}) : Outcome :=
+  match search hyps lim with
+  | .unknown false =>
+    match search hyps { lim with rows := min lim.rows 256 } (dominance := false) with
+    | .unknown _ => .unknown false
+    | r => r
+  | r => r
+
 /-- Refute `hyps`: a checked certificate (`some (cert, number of hypotheses it uses)`), or
 `none`. A certificate the checker rejects is an internal error (`Except.error`). -/
 def refute (hyps : Array LFact) (lim : Limits := {}) :
     Except String (Option (Cert × Nat)) ⊕ Bool :=
-  match search hyps lim with
+  match searchBoth hyps lim with
   | .unknown budget => .inr budget
   | .refuted rows last =>
     let cert := extractCert rows last

@@ -1605,45 +1605,63 @@ def translateModule (P : Prog) (m : Module) (entry : Nat) : Array FFunc :=
       tys
     translate cf tys calleeParams P.imports
 
+/-- A prepared module (`Interp.prepare`) with the functions one entry reaches translated for the
+fast machine. -/
+structure PreparedFn where
+  prep  : Prepared
+  /-- The entry's number. -/
+  entry : Nat
+  fs    : Array FFunc
+
+/-- Translate what `fn` reaches; `none` if `m` (which `P` was prepared from) has no such
+function. -/
+def prepareFn (P : Prepared) (m : Module) (fn : String) : Option PreparedFn := do
+  let fi ← P.prog.funcs.findIdx? (·.name == fn)
+  pure { prep := P, entry := fi, fs := translateModule P.prog m fi }
+
+/-- `Interp.callPrepared` on the fast machine; `none` when it gives up. -/
+def callPreparedFn (F : PreparedFn) (fuel : Nat) (args : List Val) (mem : ByteArray)
+    (heap : Heap) (cells : List Nat) : Option CallResult := do
+  let P := { F.prep.prog with fuel0 := fuel }
+  let sp := F.prep.sp
+  guard (mem.size ≤ F.prep.base && fuel < 2 ^ 63 && sp < 2 ^ 40)
+  let empty := (P.dataAddrs.lookup "clv$empty").getD 0
+  let args := args.map fun
+    | .ptr a => if a == emptyMarker then .ptr empty else .ptr a
+    | v => v
+  let M := cells.foldl (fun M c =>
+    if leRead M c 8 == UInt64.ofNat emptyMarker then leWrite M c 8 (UInt64.ofNat empty)
+    else M) (F.prep.memory mem)
+  let f ← P.funcs[F.entry]?
+  guard (args.length == f.paramTys.size && (args.zip f.paramTys.toList).all fun (a, t) => a.hasTy t)
+  let g ← F.fs[F.entry]?
+  let C : Ctx := { P, fs := F.fs }
+  -- the arguments into the first window
+  let R := growR (ByteArray.mk (Array.replicate 4096 0)) g.size
+  let V := growV #[] g.vsize
+  let (R, V) ← setRVs R V 0 0 g.params (args.map RV.ofVal).toArray
+  let R := initSlots R 0 g.init
+  match go C #[] F.entry g 0 0 0 R V M heap {} sp.toUInt64 fuel.toUInt64 with
+  | .bail => none
+  | .done vals B H X left =>
+    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
+    let outcome := Outcome.returned ((f.results.toList.zip vals.toList).map fun (t, v) => v.toVal t)
+    pure { outcome, mem := B.extract 0 mem.size, steps := fuel - left.toNat, final }
+  | .trap r B H X left =>
+    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
+    pure { outcome := .trapped r, mem := B.extract 0 mem.size, steps := fuel - left.toNat, final }
+
 /-- `Interp.callFuncWith` on the fast machine: the same result, computed by the reference
 whenever the fast machine gives up. -/
 def callFuncWith (cfg : Config) (m : Module) (fn : String) (args : List Val) (mem : ByteArray)
     (heap : Heap := {}) (cells : List Nat := []) (strict : Bool := false) :
     Except String CallResult := do
-  let spec := fun (_ : Unit) =>
+  let P ← prepare cfg m mem.size
+  match (prepareFn P m fn).bind (callPreparedFn · cfg.fuel args mem heap cells) with
+  | some r => pure r
+  | none =>
     if strict then throw "InterpFast: the fast interpreter gave up (--interp=fast-only)"
-    else Interp.callFuncWith cfg m fn args mem heap cells
-  let (P, M, sp) ← compileModule cfg m mem
-  let empty := (P.dataAddrs.lookup "clv$empty").getD 0
-  let args' := args.map fun
-    | .ptr a => if a == emptyMarker then .ptr empty else .ptr a
-    | v => v
-  let M := cells.foldl (fun M c =>
-    if leRead M c 8 == UInt64.ofNat emptyMarker then leWrite M c 8 (UInt64.ofNat empty)
-    else M) M
-  let some fi := P.funcs.findIdx? (·.name == fn) | spec ()
-  let f := P.funcs[fi]!
-  unless args'.length == f.paramTys.size do return ← spec ()
-  for (a, t) in args'.zip f.paramTys.toList do
-    unless a.hasTy t do return ← spec ()
-  if cfg.fuel ≥ 2 ^ 63 || sp ≥ 2 ^ 40 then return ← spec ()
-  let fs := translateModule P m fi
-  let some g := fs[fi]? | spec ()
-  let C : Ctx := { P, fs }
-  -- the arguments into the first window
-  let R := growR (ByteArray.mk (Array.replicate 4096 0)) g.size
-  let V := growV #[] g.vsize
-  let some (R, V) := setRVs R V 0 0 g.params (args'.map RV.ofVal).toArray | spec ()
-  let R := initSlots R 0 g.init
-  match go C #[] fi g 0 0 0 R V M heap {} sp.toUInt64 cfg.fuel.toUInt64 with
-  | .bail => spec ()
-  | .done vals B H X fuel =>
-    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
-    let outcome := Outcome.returned ((f.results.toList.zip vals.toList).map fun (t, v) => v.toVal t)
-    pure { outcome, mem := B.extract 0 mem.size, steps := cfg.fuel - fuel.toNat, final }
-  | .trap r B H X fuel =>
-    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
-    pure { outcome := .trapped r, mem := B.extract 0 mem.size, steps := cfg.fuel - fuel.toNat, final }
+    else callPrepared P cfg.fuel fn args mem heap cells
 
 /-! ## Engines -/
 

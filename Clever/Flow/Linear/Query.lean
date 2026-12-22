@@ -90,6 +90,29 @@ inductive BoolDef where
   | or  (a b : Lin)
   deriving Repr, Inhabited
 
+/-- An atom in a `CandKey`, named so that a later walk of the same code gives it the same
+name although atoms are numbered anew. -/
+inductive KeyAtom where
+  /-- An atom by number (for one made before the outermost loop: walks keep those). -/
+  | atom (x : Nat)
+  /-- The value of slot `x` at the head of loop `l`. -/
+  | head (l : String) (x : LocalId)
+  /-- The `k`-th other atom of the fact. -/
+  | other (k : Nat)
+  deriving BEq, Hashable
+
+/-- A candidate invariant of a loop, across the walks of that loop (`Env.failedInv`). -/
+structure CandKey where
+  label : String
+  /-- The template: 0 for an entry fact (T1), else the slot and which bound of it (T2). -/
+  tag   : Nat
+  /-- The number of atoms at the loop, when `lin` names one that is only stable while that
+  is the same; else 0. -/
+  size  : Nat
+  terms : List (KeyAtom × Int)
+  const : Int
+  deriving BEq, Hashable
+
 structure Env where
   widths  : Array Nat := #[]
   kinds   : Array AKind := #[]
@@ -115,6 +138,12 @@ structure Env where
   /-- Measure probes (SPEC-v2 §5.3), by block label: whether every query of the probe
   succeeded, and the largest certificate. -/
   probes  : Std.HashMap String (Bool × Nat) := {}
+  /-- The loop head atoms: atom ↦ (loop label, slot). -/
+  headAtoms : Std.HashMap Nat (String × LocalId) := {}
+  /-- Candidate invariants that failed in an earlier walk of their loop. A loop is walked
+  again only because an enclosing loop dropped candidates, so with fewer facts than before:
+  what failed then is not tried again (`loopStep`). Kept when a walk is undone. -/
+  failedInv : Std.HashSet CandKey := {}
   deriving Inhabited
 
 structure Ctx where
@@ -134,6 +163,9 @@ structure Ctx where
   traceSites : List Nat := []
   /-- Inside the measure probe with this label (SPEC-v2 §5.3). -/
   probe : Option String := none
+  /-- Inside a loop: the number of atoms at the outermost one's head. Those below it keep
+  their numbers in every walk of its body. -/
+  loopBase : Option Nat := none
 
 abbrev WM := ReaderT Ctx (StateM Env)
 
@@ -156,7 +188,9 @@ def taintOf (l : Lin) : WM UInt8 := do
   pure (l.atoms.foldl (fun t x => t ||| (e.taints[x]?.getD 0)) 0)
 
 /-- The atom for `op(args)` at width `w`: the same atom for the same operation on equal
-forms (hash-consing). -/
+forms (hash-consing). `op` must name everything the result depends on besides `w` and the
+forms: a conversion names its source width, since equal forms may come from operands of
+different widths. -/
 def termAtom (op : String) (w : Nat) (args : List Lin) (k : AKind)
     (ax : Nat → List LFact := fun _ => []) : WM Nat := do
   let key : TermKey := { op, w, args }
@@ -184,7 +218,13 @@ def opLinOr (s : S) (o : Operand) (w : Nat) : WM Lin := do
   | some l => pure l
   | none => pure (Lin.atom (← newAtom w .opaque))
 
-def maxOf (w : Nat) : Int := (2 ^ w : Nat) - 1
+/-- `2^w - 1`; literals for the widths of Flow, so that no bignum power is taken per call. -/
+def maxOf (w : Nat) : Int := match w with
+  | 64 => 18446744073709551615
+  | 1 => 1 | 8 => 255 | 16 => 65535 | 32 => 4294967295
+  | w => (2 ^ w : Nat) - 1
+
+#guard [1, 8, 16, 32, 64, 128, 7, 0].all fun w => maxOf w == ((2 ^ w : Nat) : Int) - 1
 
 def rangeAxioms (e : Env) (x : Nat) : List LFact :=
   [LFact.le (Lin.ofInt 0) (Lin.atom x), LFact.le (Lin.atom x) (Lin.ofInt (maxOf (e.widths[x]?.getD 64)))]
@@ -857,11 +897,13 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
   | .zext d fw _ a => pure ([i], ← define s d (← opLinOr s a fw.bits) fw.bits)
   | .sext d fw tw a =>
     let la ← opLinOr s a fw.bits
-    pure ([i], ← setTerm s d "sext" tw.bits [la] .opaque)
+    -- the source width is part of the operation: `sext 8→32 x` and `sext 16→32 (zext 8→16 x)`
+    -- have the same operand form (`zext` is transparent) and differ for `x ≥ 0x80`
+    pure ([i], ← setTerm s d s!"sext{fw.bits}" tw.bits [la] .opaque)
   | .trunc d fw tw a =>
     let la ← opLinOr s a fw.bits
     if ← provedLe s la (maxOf tw.bits) then pure ([i], ← define s d la tw.bits)
-    else pure ([i], ← setTerm s d "trunc" tw.bits [la] .wrap)
+    else pure ([i], ← setTerm s d s!"trunc{fw.bits}" tw.bits [la] .wrap)
   | .mov d a =>
     match ← widthOf d with
     | some w => pure ([i], { s with cur := s.cur.insert d (← opLinOr s a w) })
@@ -1013,7 +1055,10 @@ partial def guard (i : Inst) (c : Operand) (trapWhen : Bool) (r : TrapReason) (k
     modify fun e => { e with kept := e.kept.insert k kp }
     pure ([i], ← passGuard s c trapWhen)
 
-/-- A loop (§1.5): head atoms, candidate invariants, Houdini. -/
+/-- A loop (§1.5): head atoms, candidate invariants, Houdini. Every walk of the body walks the
+loops inside it, so trying the candidates of an inner loop again on each walk of an outer one
+would cost a factor per nesting level: `Env.failedInv` remembers those that failed, and an
+inner loop settles on its second walk at once. -/
 partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) := do
   let ws := ((← (writesOf b).filterM isSlot)).eraseDups
   let mut heads : List (LocalId × Nat) := []
@@ -1024,19 +1069,21 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
       | some v => taintOf v
       | none => pure 0
     let h ← newAtom w .head (taint := t)
+    modify fun e => { e with headAtoms := e.headAtoms.insert h (l, x) }
     heads := heads ++ [(x, h)]
     curH := curH.insert x (Lin.atom h)
   let entryOf (x : LocalId) : Option Lin := s.cur.get? x
   let headOf (x : LocalId) : Option Nat := (heads.find? (·.1 == x)).map (·.2)
+  -- the candidates, each with its template (`CandKey.tag`)
+  let mut cands : List (Nat × LFact) := []
   -- T1: entry facts about the entry atom of a written slot, restated at the head
-  let mut cands : List LFact := []
   let entryAtoms : List (Nat × Nat) := heads.filterMap fun (x, h) =>
     (entryOf x).bind fun e => e.isAtom?.map (·, h)
   if !entryAtoms.isEmpty then
     let com := common s.paths
     let t1 := com.filter fun f => f.atoms.any fun a => entryAtoms.any (·.1 == a)
     cands := cands ++ (t1.take 16).map fun f =>
-      f.subst fun a => (entryAtoms.find? (·.1 == a)).map fun (_, h) => Lin.atom h
+      (0, f.subst fun a => (entryAtoms.find? (·.1 == a)).map fun (_, h) => Lin.atom h)
   -- T2: counters
   let nested := writesInLoops b
   let defs := addDefs b
@@ -1046,58 +1093,94 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
     let some ex := entryOf x | continue
     let some k := incrStep? defs x b | continue
     let hx := Lin.atom h
-    cands := cands ++ [LFact.le ex hx]
+    let tag (j : Nat) : Nat := 4 * x + j + 1
+    cands := cands ++ [(tag 0, LFact.le ex hx)]
     if let some (i, hiOp) := counter then
       if i == x then
         -- the counter does not pass its bound
         if let some hl := opLin s hiOp then
-          if !(hl.atoms.any fun a => heads.any (·.2 == a)) then cands := cands ++ [LFact.le hx hl]
+          if !(hl.atoms.any fun a => heads.any (·.2 == a)) then
+            cands := cands ++ [(tag 1, LFact.le hx hl)]
       else if let (some hi, some ei) := (headOf i, entryOf i) then
         let some (lo, hiN) := incrCount defs x k b | continue
         let steps := (Lin.atom hi - ei).scale k
-        if hiN ≤ 1 then cands := cands ++ [LFact.le hx (ex + steps)]
+        if hiN ≤ 1 then cands := cands ++ [(tag 2, LFact.le hx (ex + steps))]
         -- at most `hiN` increments a pass (a body that handles several elements a pass, each
         -- bumping the counter at most once): `x ≤ entry + hiN k (i - entry_i)`
-        else if hiN ≤ 8 then cands := cands ++ [LFact.le hx (ex + steps.scale hiN)]
-        if lo ≥ 1 then cands := cands ++ [LFact.le (ex + steps) hx]
+        else if hiN ≤ 8 then cands := cands ++ [(tag 2, LFact.le hx (ex + steps.scale hiN))]
+        if lo ≥ 1 then cands := cands ++ [(tag 3, LFact.le (ex + steps) hx)]
+  cands := (cands.foldl (fun (acc, seen) (c : Nat × LFact) =>
+    if seen.contains c.2 then (acc, seen) else (acc.push c, seen.insert c.2))
+    ((#[] : Array (Nat × LFact)), ({} : Std.HashSet LFact))).1.toList
+  -- what the candidate is called in every walk of this loop
+  let env ← get
+  let base := (← read).loopBase.getD env.widths.size
+  let keyOf (c : Nat × LFact) : CandKey := Id.run do
+    let mut others : List Nat := []
+    let mut terms : List (KeyAtom × Int) := []
+    for (a, k) in c.2.lin.terms do
+      let ka ← match env.headAtoms.get? a with
+        | some (l, x) => pure (KeyAtom.head l x)
+        | none =>
+          if a < base then pure (.atom a)
+          else do
+            others := others ++ [a]
+            -- a counter template has one candidate per slot, whatever its atoms are called; an
+            -- entry fact is told apart by them
+            pure (if c.1 == 0 then .atom a else .other (others.length - 1))
+      terms := (ka, k) :: terms
+    return { label := l, tag := c.1, terms, const := c.2.lin.const,
+             size := if c.1 == 0 && !others.isEmpty then env.widths.size else 0 }
+  cands := cands.filter fun c => !env.failedInv.contains (keyOf c)
+  let forgetCands (cs : List (Nat × LFact)) : WM Unit :=
+    modify fun e => { e with failedInv := cs.foldl (fun m c => m.insert (keyOf c)) e.failedInv }
   -- initiation
   let σe : Nat → Option Lin := fun a => (heads.find? (·.2 == a)).bind fun (x, _) => entryOf x
-  cands ← cands.eraseDups.filterM fun f => implies s (f.subst σe)
+  let mut kept : Array (Nat × LFact) := #[]
+  for c in cands do
+    if ← implies s (c.2.subst σe) then kept := kept.push c else forgetCands [c]
+  cands := kept.toList
   -- Houdini. The first round is a real walk; if a candidate fails, later rounds are dry
   -- (guards passed without queries) and the stable set gets one more, real, walk.
   let mut round := 0
   let snapshot ← get
+  -- the state before the loop again, but for the queries spent and the failures learnt
+  let undo : WM Unit := modify fun e =>
+    { snapshot with queries := e.queries, failedInv := e.failedInv }
   let outerDry := (← read).dry
+  let inLoop (dry : Bool) (c : Ctx) : Ctx := { c with dry, loopBase := some base }
   repeat
-    let sH : S := { s with cur := curH, paths := s.paths.map (cands ++ ·) }
+    let facts := cands.map (·.2)
+    let sH : S := { s with cur := curH, paths := s.paths.map (facts ++ ·) }
     modify fun e => { e with exits := e.exits.erase l }
     let dry := outerDry || round > 0
-    let (b', sEnd) ← withReader (fun c => { c with dry }) (walk b sH)
+    let (b', sEnd) ← withReader (inLoop dry) (walk b sH)
     let backs := ((← get).exits.get? l).getD []
     modify fun e => { e with exits := e.exits.erase l }
-    let mut failed : List LFact := []
-    for f in cands do
+    let mut failed : List (Nat × LFact) := []
+    for c in cands do
       for be in backs do
         let σ : Nat → Option Lin := fun a =>
           (heads.find? (·.2 == a)).bind fun (x, _) => be.cur.get? x
-        unless ← implies be (f.subst σ) do
-          failed := f :: failed
+        unless ← implies be (c.2.subst σ) do
+          failed := c :: failed
           break
     if failed.isEmpty then
       if dry == outerDry then
         return ([.loop l b'], sEnd)
       -- the candidates are stable: the real walk, from the state before the loop
-      let q := (← get).queries
-      set { snapshot with queries := q }
+      undo
       modify fun e => { e with exits := e.exits.erase l }
-      let (b', sEnd) ← walk b { s with cur := curH, paths := s.paths.map (cands ++ ·) }
+      let (b', sEnd) ← withReader (inLoop outerDry) (walk b sH)
       modify fun e => { e with exits := e.exits.erase l }
       return ([.loop l b'], sEnd)
     round := round + 1
     -- start over from the state before the loop (log, exits, kept reasons)
-    let q := (← get).queries
-    set { snapshot with queries := q }
-    cands := if round ≥ 4 then [] else cands.filter (!failed.contains ·)
+    undo
+    -- at the last round every candidate is given up
+    let lost := if round ≥ 4 then cands else failed
+    forgetCands lost
+    cands := cands.filter (!lost.contains ·)
   return ([.loop l b], s)
 
 end

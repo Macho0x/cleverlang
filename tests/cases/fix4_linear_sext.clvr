@@ -1,0 +1,38 @@
+// The linear engine numbered `sext` without its source width: `sext 8 -> 32` and
+// `sext 16 -> 32` of the same bits became one value, and the checks below were removed as
+// proven although they fail for x >= 0x80 (a wrapped result, a wild read, a wild write).
+
+export fun diff(x: U8): U32 {
+  val a = x.truncI8().toI32().truncU32()
+  val b = x.toU16().truncI16().toI32().truncU32()
+  b - a
+}
+
+export fun load(x: U8): U64 {
+  val t = [1u64; 256]
+  val a = x.truncI8().toI32().truncU32()
+  val b = x.toU16().truncI16().toI32().truncU32()
+  if (b < 256u32) { t[a] } else { 7u64 }
+}
+
+export fun store(x: U8, v: U64): U64 {
+  var t = [1u64; 256]
+  val a = x.truncI8().toI32().truncU32()
+  val b = x.toU16().truncI16().toI32().truncU32()
+  if (b < 256u32) { t[a] = v }
+  t[0u32] +% t[255u32]
+}
+
+// the same with 16 and 32 bits into 64
+export fun wide(x: U16): U64 {
+  val a = x.truncI16().toI64().truncU64()
+  val b = x.toU32().truncI32().toI64().truncU64()
+  b - a
+}
+
+// truncations of one value from different widths are equal: this check may go, and holds
+export fun narrow(x: U32): U8 {
+  val a = x.truncU8()
+  val b = x.toU64().truncU8()
+  b - a
+}

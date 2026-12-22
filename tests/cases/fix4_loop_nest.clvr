@@ -1,0 +1,48 @@
+// Loop nests whose counters have invariants that fail: the linear engine used to try every
+// inner loop's candidates again on each walk of the loops around it, about three times the
+// work per level.
+
+export partial fun nest(lo: U32, n: U32): U64 {
+  var x = 0u64
+  var a = lo
+  while (a != n) {
+    var b = lo
+    while (b != n) {
+      var c = lo
+      while (c != n) {
+        var d = lo
+        while (d != n) {
+          var e = lo
+          while (e != n) {
+            var f = lo
+            while (f != n) {
+              x = x *% 31u64 +% (a ^ b ^ c ^ d ^ e ^ f).toU64()
+              f = f +% 1u32
+            }
+            e = e +% 1u32
+          }
+          d = d +% 1u32
+        }
+        c = c +% 1u32
+      }
+      b = b +% 1u32
+    }
+    a = a +% 1u32
+  }
+  x
+}
+
+// checks that inner invariants prove, and one that must stay (`last` runs past `t`)
+export fun table(last: U32): U32 {
+  val t = [1u32, 2u32, 3u32, 4u32]
+  var s = 0u32
+  for (i in 0u32 until 4u32) {
+    var k = 0u32
+    for (j in 0u32 until 4u32) {
+      if (j < i) { k = k + 1u32 }
+      s = s +% t[k] *% t[j]
+    }
+    if (i == 3u32) { s = s +% t[last +% k] }
+  }
+  s
+}

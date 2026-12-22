@@ -1,5 +1,6 @@
 import Clever.Par
 import Clever.Flow.ValidateRules
+import Clever.Flow.Linear.Search
 import Std.Data.TreeMap
 import Std.Data.HashMap
 import Std.Data.HashSet
@@ -36,7 +37,9 @@ whatever locals hold them (value numbering). Constants fold with the interpreter
   only; otherwise both sides must branch on the same condition term, and each arm is
   checked with the condition as a path fact. A guard the linear engine removed (by a
   certificate its proven checker accepted, SPEC-v2 §1.6) is skipped on the input side, and
-  both sides learn that it does not fire before the output side runs on past it.
+  both sides learn that it does not fire before the output side runs on past it. The validator
+  tries to show it from its own terms too (`Recheck`); the verdict names the removals for
+  which it could not and relies on the engine (`Verdict.linAssumed`).
 * Joins (after an `ite`, at the end of a `block`) give each mutable local and memory state
   that differs between paths a `phi` node of the join and of the incoming terms, so the two
   sides agree exactly when they agree on every path.
@@ -212,6 +215,9 @@ structure St where
   trail : Array String := #[]
   /-- `loadState` results: (state, offset, bits) ↦ value. A state term never changes. -/
   loads : Std.HashMap (Nat × Nat × Nat) Nat := {}
+  /-- The guards the linear engine removed that the walk passed: site ↦ did the validator show
+  by itself, every time it passed one, that the guard cannot fire (`Recheck`)? -/
+  linear : Std.HashMap Nat Bool := {}
 
 abbrev M := ReaderT Cfg (ExceptT String (StateM St))
 
@@ -716,6 +722,185 @@ def isLocal : Inst → Bool
   | .fillBytes .. | .memcpy .. | .copyBytes .. | .prim .. => true
   | _ => false
 
+/-! ### The linear engine's removals, checked again
+
+The engine removes a guard by a certificate over *its* atoms. The proven checker shows that the
+certificate's premises contradict each other, not that the premises describe the program: two
+values wrongly given one atom make a valid certificate for a live check. So the validator
+derives the contradiction again from its own term graph, which shares no value numbering with
+the engine: linear forms over term ids, the order facts, intervals and conditions of the path.
+Only the search and the proven certificate checker are common to both.
+
+It knows less than the engine (no loop invariants, a join keeps an interval and not its paths),
+so a removal it cannot derive is no error: it is recorded (`St.linear`), and the verdict says
+how many removals rest on the engine's reading of the program (`Verdict.linAssumed`). Nothing
+here is part of the soundness theorem, which rules the removed guards out by hypothesis. -/
+
+namespace Recheck
+
+open Linear (Lin LFact)
+
+/-- The interval of term `t` on this path. -/
+def rng (st : Store) (s : Side) (t : Nat) : Rng :=
+  match s.rng.get? t with
+  | some r => r
+  | none => st.srng[t]?.getD anyRng
+
+def immAt? (st : Store) (t : Nat) : Option Nat := match st.nodes[t]? with
+  | some (.imm n) => some n
+  | _ => none
+
+/-- Term `t` as a linear form over terms, where the intervals and order facts of the path show
+that its operations are exact; otherwise itself. -/
+def form (st : Store) (s : Side) : Nat → Nat → Lin
+  | 0, t => Lin.atom t
+  | fuel + 1, t =>
+    let hi (x : Nat) : Nat := (rng st s x).hi
+    match st.nodes[t]? with
+    | some (.imm n) => Lin.ofInt n
+    | some (.bin .add w a b) =>
+      if hi a + hi b ≤ w.mask then form st s fuel a + form st s fuel b else Lin.atom t
+    | some (.bin .sub _ a b) =>
+      if hi b ≤ (rng st s a).lo || decideCmp s .ule b a == some true then
+        form st s fuel a - form st s fuel b
+      else Lin.atom t
+    | some (.bin .mul w a b) =>
+      match immAt? st a, immAt? st b with
+      | some k, _ => if hi b * k ≤ w.mask then (form st s fuel b).scale k else Lin.atom t
+      | _, some k => if hi a * k ≤ w.mask then (form st s fuel a).scale k else Lin.atom t
+      | _, _ => Lin.atom t
+    | some (.bin .shl w a b) =>
+      match immAt? st b with
+      | some k => if k < w.bits && hi a * 2 ^ k ≤ w.mask then (form st s fuel a).scale (2 ^ k : Nat)
+          else Lin.atom t
+      | none => Lin.atom t
+    | some (.un 1 _ _ a) => form st s fuel a
+    | some (.un 2 _ tw a) => if hi a ≤ tw.mask then form st s fuel a else Lin.atom t
+    | _ => Lin.atom t
+
+def formFuel : Nat := 64
+
+/-- What the operation of atom `t` says about it and its operands. -/
+def defFacts (st : Store) (s : Side) (t : Nat) : List LFact :=
+  let x := Lin.atom t
+  let f := form st s formFuel
+  match st.nodes[t]? with
+  | some (.bin op w a b) => match op, immAt? st b with
+    | .lshr, some k =>
+      if k < w.bits then
+        let p : Nat := 2 ^ k
+        [LFact.le (x.scale p) (f a), LFact.le (f a) ((x.scale p).addConst (p - 1))]
+      else []
+    | .udiv, some k =>
+      if k > 0 then [LFact.le (x.scale k) (f a), LFact.le (f a) ((x.scale k).addConst (k - 1))]
+      else []
+    | .urem, some k =>
+      if k > 0 then [LFact.le x (Lin.ofInt (k - 1)), LFact.le x (f a)] else []
+    | .and, _ => [LFact.le x (f a), LFact.le x (f b)]
+    | .or, _ => [LFact.le (f a) x, LFact.le (f b) x]
+    | _, _ => []
+  | _ => []
+
+/-- The ways in which condition `c` can be `truth`: each a list of facts, all of them together
+covering every case. `fuel` bounds the structure looked into; past it a case says nothing. -/
+def cases (st : Store) (s : Side) : Nat → Nat → Bool → List (List LFact)
+  | 0, _, _ => [[]]
+  | fuel + 1, c, truth =>
+    let self : List LFact := if truth then [LFact.le (Lin.ofInt 1) (Lin.atom c)]
+      else [LFact.le (Lin.atom c) (Lin.ofInt 0)]
+    let f := form st s formFuel
+    let both (xs ys : List (List LFact)) := xs.flatMap fun x => ys.map (x ++ ·)
+    match st.nodes[c]? with
+    | some (.imm n) => if (n != 0) == truth then [[]] else []
+    | some (.un 0 .w1 .w1 a) => cases st s fuel a (!truth)
+    | some (.bin .and .w1 a b) =>
+      if truth then both (cases st s fuel a true) (cases st s fuel b true)
+      else cases st s fuel a false ++ cases st s fuel b false
+    | some (.bin .or .w1 a b) =>
+      if truth then cases st s fuel a true ++ cases st s fuel b true
+      else both (cases st s fuel a false) (cases st s fuel b false)
+    | some (.bin op _ a b) => match cmpRel op truth with
+      | some (.ne, _) => [[LFact.lt (f a) (f b)], [LFact.lt (f b) (f a)]]
+      | some _ => match Linear.cmpFacts op (f a) (f b) truth with
+        | some fs => [fs]
+        | none => [self]
+      | none => [self]
+    | _ => [self]
+
+/-- The most facts of a path a check looks at, and the most it takes. -/
+def scanMax : Nat := 512
+def takeMax : Nat := 48
+
+/-- The facts of the path: its order facts and what its conditions say, if in one way only. -/
+def pathFacts (st : Store) (s : Side) : Array LFact := Id.run do
+  let f := form st s formFuel
+  let mut out : Array LFact := #[]
+  for (a, rs) in s.rel do
+    for (r, b) in rs do
+      if out.size ≥ scanMax then return out
+      match r with
+      | .lt => out := out.push (LFact.lt (f a) (f b))
+      | .le => out := out.push (LFact.le (f a) (f b))
+      | .eq => out := (out.push (LFact.le (f a) (f b))).push (LFact.le (f b) (f a))
+      | .ne => pure ()
+  for (c, t) in s.truth do
+    if out.size ≥ scanMax then return out
+    if let some (.bin op .w1 _ _) := st.nodes[c]? then
+      if op == .and || op == .or then
+        if let [fs] := cases st s 8 c t then out := out ++ fs.toArray
+  return out
+
+/-- Do the facts `goal` contradict the path? The path facts connected to them, the definitions and
+the intervals of the terms met, refuted by a checked certificate. -/
+def refuted (st : Store) (s : Side) (path : Array LFact) (goal : List LFact) : Bool := Id.run do
+  let mut atoms : Std.HashSet Nat := {}
+  let mut facts : Array LFact := goal.toArray
+  let mut pending : Array Nat := (goal.flatMap LFact.atoms).toArray
+  let mut taken : Array Bool := Array.replicate path.size false
+  let mut n := 0
+  for _ in [0:4] do
+    while !pending.isEmpty do
+      let x := pending.back!
+      pending := pending.pop
+      if atoms.contains x then continue
+      atoms := atoms.insert x
+      let r := rng st s x
+      facts := (facts.push (LFact.le (Lin.ofInt r.lo) (Lin.atom x))).push
+        (LFact.le (Lin.atom x) (Lin.ofInt r.hi))
+      for d in defFacts st s x do
+        facts := facts.push d
+        pending := pending ++ d.atoms.toArray
+    for h : i in [0:path.size] do
+      if n ≥ takeMax then break
+      if !taken[i]! && path[i].atoms.any atoms.contains then
+        taken := taken.set! i true
+        n := n + 1
+        facts := facts.push path[i]
+        pending := pending ++ path[i].atoms.toArray
+    if pending.all atoms.contains then break
+  return match Linear.refute facts { rows := 256 } with
+    | .inl (.ok (some _)) => true
+    | _ => false
+
+/-- Can condition `c` not be true on this path? -/
+def neverTrue (st : Store) (s : Side) (c : Nat) : Bool :=
+  let path := pathFacts st s
+  let cs := cases st s 8 c true
+  cs.length ≤ 8 && cs.all (refuted st s path)
+
+end Recheck
+
+/-- Both sides pass the guard at site `k`, removed by the linear engine, whose condition is `c`
+(printed `shown`): for the diagnostics, and whether the validator can show itself that `c` is
+false (`Recheck`). `s` is the input's side before it learns that. -/
+def noteRemoved (k : Nat) (s : Side) (c : Nat) (shown : String) : M Unit :=
+  modify fun st =>
+    let msg := s!"guard #{k} removed by the linear engine: {shown} is false"
+    { st with
+      trail := (if st.trail.size ≥ 10 then st.trail.extract 1 10 else st.trail).push msg
+      linear := if st.linear.get? k == some false then st.linear
+        else st.linear.insert k (Recheck.neverTrue st.store s c) }
+
 /-- One instruction that is not a synchronisation point (`isLocal`), on one side. -/
 def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
   let mut s := s
@@ -872,7 +1057,7 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
         | none => allConst := false
       | none => allConst := false
     let folded : Option (List Nat) :=
-      if !allConst then none else
+      if !allConst || !Interp.foldsPrim p consts then none else
       let rs := p.eval consts
       if rs.length != ds.length then none else
       rs.mapM fun | .bv _ n => some n | .vec .. => none
@@ -1179,10 +1364,10 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
   -- an input term would otherwise meet an output term the output built without it)
   if let some (k, c) ← removedGuard? ia then
     let ca ← use 0 a c
-    a ← assumeCond a ca false
-    b ← assumeCond b ca false
-    note s!"guard #{k} removed by the linear engine: {← showTerm 3 ca} is false"
-    return ← walk fuel xs' ys a b
+    let a2 ← assumeCond a ca false
+    let b2 ← assumeCond b ca false
+    noteRemoved k a ca (← showTerm 3 ca)
+    return ← walk fuel xs' ys a2 b2
   let (ib, ys', b') ← advance 1 ys b
   b := b'
   match ia, ib with
@@ -2266,8 +2451,16 @@ structure Hints where
   shadowHeads : List (String × LocalId) := []
   deriving Inhabited
 
-/-- Does `g` refine `f`? `.ok n`: yes, after `n` steps; `.error why`: not shown. -/
-def checkFunc (f g : Func) (h : Hints := {}) : Except String Nat := do
+/-- What an accepting run of the validator reports. -/
+structure Checked where
+  steps  : Nat
+  /-- `St.linear` at the end. -/
+  linear : Std.HashMap Nat Bool := {}
+  deriving Inhabited
+
+/-- Does `g` refine `f`? `.ok r`: yes, after `r.steps` steps, if the guards the linear engine
+removed never fire (`r.linear`: which of them were shown again); `.error why`: not shown. -/
+def checkFunc (f g : Func) (h : Hints := {}) : Except String Checked := do
   let f ← match h.module with
     | some m => expandInlined m f h.inlAlways h.inlBody
     | none => pure f
@@ -2303,14 +2496,17 @@ def checkFunc (f g : Func) (h : Hints := {}) : Except String Nat := do
       unless ea.world == eb.world do throw "memory differs at the end"
     | none => pure ()
   match ((act.run cfg).run).run {} with
-  | (.ok _, st) => return st.steps
+  | (.ok _, st) => return { steps := st.steps, linear := st.linear }
   | (.error e, st) => throw (e ++ String.join (st.trail.toList.map ("\n    after " ++ ·)))
-/-- The validator's verdict on one function: `ok` (the output refines the input), or the
-reason it could not show it. -/
+
+/-- The validator's verdict on one function: `ok` (the output refines the input, given that the
+guards of `linAssumed` never fire), or the reason it could not show it. -/
 structure Verdict where
   func  : String
   /-- The passes after inlining were validated. -/
   ok    : Bool
+  /-- Why not; for an accepted function, what the verdict rests on besides the validator
+  (`linearNote`), if anything. -/
   why   : String := ""
   /-- Inlining was validated too (the input is the function before inlining). -/
   inlining : Bool := false
@@ -2322,7 +2518,17 @@ structure Verdict where
   /-- `SwitchFold` changed the function before the validator's input was taken: that rewrite
   is tested, not validated. -/
   switchFold : Bool := false
+  /-- The guards the linear engine removed that the validator showed again from its own terms
+  (`Recheck`), and those it did not: for these it relies on the engine's walk over the program. -/
+  linRechecked : List Nat := []
+  linAssumed   : List Nat := []
   deriving Inhabited
+
+/-- `Verdict.why` of an accepted function with removals the validator did not show again. -/
+def linearNote (rechecked assumed : List Nat) : String :=
+  if assumed.isEmpty then "" else
+    s!"assumed: {assumed.length} of {assumed.length + rechecked.length} linear removals rest on \
+      the linear engine's walk (certificate checked, premises not re-derived)"
 
 /-- The verdict on `g`, the optimizer's output, given `f0`, the function before inlining,
 and `f`, the function after it. The passes after inlining are checked symbolically from
@@ -2337,7 +2543,11 @@ def verdict (f0 f g : Func) (h : Hints := {}) (keep : Bool := false) : Verdict :
     | none => (false, "no log")
   let h' := { h with module := none, inlAlways := [], inlBody := [] }
   match checkFunc f g h' with
-  | .ok n => { func := f.name, ok := true, inlining, inlWhy, steps := n }
+  | .ok r =>
+    let known (k : Nat) : Bool := r.linear.get? k == some true
+    let (linRechecked, linAssumed) := h.linSites.eraseDups.partition known
+    { func := f.name, ok := true, why := linearNote linRechecked linAssumed, inlining, inlWhy,
+      steps := r.steps, linRechecked, linAssumed }
   | .error e => { func := f.name, ok := false, why := e, inlining, inlWhy,
                   pair := if keep then some (f, g) else none }
 
