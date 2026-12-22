@@ -141,14 +141,15 @@ unsafe fun darwinStat(fd: U64, name: U64, flags: U64, dst: RawPtr): U64 {
   0
 }
 
-// Request name and vnode type. Each packed record has at least 36
-// bytes of metadata, so its normalized dirent always fits in the refill.
+// Request name and vnode type for normalized dirent listings (`clever_fs_entry`).
+// Each packed record has at least 36 bytes of metadata, so its normalized dirent
+// always fits in the refill.
 unsafe fun directoryBatch(fd: U64, dst: RawPtr, cap: U64): U64 {
   val attrs = sysio_memset(tls(2400), 0, 24)
   put32(attrs, 0, 5)
   put32(attrs, 4, 0x80000009)
   val raw = tls(196608)
-  val count = result32(sysabi_darwin_getattrlistbulk(fd, attrs, raw, cap, 1))
+  val count = result32(sysabi_darwin_getattrlistbulk(fd, attrs, raw, cap, 3))
   if (failed(count)) { return count }
   var used = 0u64
   var at = 0u64
@@ -171,6 +172,125 @@ unsafe fun directoryBatch(fd: U64, dst: RawPtr, cap: U64): U64 {
     at = at +% stride
   }
   used
+}
+
+// Fast Darwin directory scan: fetch name, type, dev, inode, mtime, nlink, size and
+// allocated blocks directly from getattrlistbulk, eliminating per-entry fstatat calls.
+unsafe partial fun scanBatchFast(fd: U64, buf: RawPtr, room: U64, full: Bool, detail: Bool, eof: Bool): U64 {
+  val attrs = sysio_memset(tls(2400), 0, 24)
+  put32(attrs, 0, 5)
+  var common = 0x80000009u64
+  var fileAttr = 0u64
+  var opts = 3u64
+  if (full) {
+    common = common | 0x02000002u64 | (if (detail) 0x400u64 else 0u64)
+    fileAttr = 5u64 | (if (!eof) 2u64 else 512u64)
+    opts = 0x203u64
+  } else if (detail) {
+    fileAttr = 512u64
+  }
+  put32(attrs, 4, common)
+  put32(attrs, 16, fileAttr)
+  val raw = tls(196608)
+  val cap = smaller(65536, room)
+  val header = if (full) 43u64 else 11u64
+  while (true) {
+    var count = interrupted
+    while (count == interrupted) {
+      count = result32(sysabi_darwin_getattrlistbulk(fd, attrs, raw, cap, opts))
+    }
+    if (failed(count)) { return sysFail }
+    if (count == 0) { return if (eof) eofBit else 0u64 }
+    var at = 0u64
+    var used = 0u64
+    for (i in 0u64 until count) {
+      if (cap -% at < 32) { return sysFail }
+      val rec = offset(raw, at)
+      val stride = get32(rec, 0)
+      if (stride < 32 || stride > cap -% at) { return sysFail }
+      at = at +% stride
+      val retCmn = get32(rec, 4)
+      val retFile = get32(rec, 16)
+      val start = 24u64 +% get32(rec, 24)
+      val nameBytes = get32(rec, 28)
+      if (retCmn & 1 == 0 || start < 32 || start > stride || nameBytes < 2 || nameBytes > stride -% start) {
+        return sysFail
+      }
+      val n = nameBytes -% 1
+      val name = offset(rec, start)
+      if (byteAt(name, n) != 0) { return sysFail }
+      val dot = byteAt(name, 0) == 46 && (n == 1 || (n == 2 && byteAt(name, 1) == 46))
+      if (!dot) {
+        var k = 32u64
+        var dev = 0u64
+        var kind = 4u64
+        var time = 0u64
+        var ino = 0u64
+        var links = 1u64
+        var size = 0u64
+        var blocks = 0u64
+        if (retCmn & 2 != 0) {
+          if (k +% 4 > start) { return sysFail }
+          dev = get32(rec, k)
+          k = k +% 4
+        }
+        if (retCmn & 8 != 0) {
+          if (k +% 4 > start) { return sysFail }
+          val v = get32(rec, k)
+          kind = if (v == 1 || v == 2) v else if (v == 5) 3u64 else 4u64
+          k = k +% 4
+        }
+        if (retCmn & 1024 != 0) {
+          if (k +% 16 > start) { return sysFail }
+          time = wordAt(rec, k) *% 1000000000 +% wordAt(rec, k +% 8)
+          k = k +% 16
+        }
+        if (retCmn & 0x02000000 != 0) {
+          if (k +% 8 > start) { return sysFail }
+          ino = wordAt(rec, k)
+          k = k +% 8
+        }
+        if (retFile & 1 != 0) {
+          if (k +% 4 > start) { return sysFail }
+          links = get32(rec, k)
+          k = k +% 4
+        }
+        if (retFile & 2 != 0) {
+          if (k +% 8 > start) { return sysFail }
+          size = wordAt(rec, k)
+          k = k +% 8
+        }
+        if (retFile & 4 != 0) {
+          if (k +% 8 > start) { return sysFail }
+          blocks = wordAt(rec, k)
+          k = k +% 8
+        }
+        if (retFile & 512 != 0) {
+          if (k +% 8 > start) { return sysFail }
+          size = wordAt(rec, k)
+        }
+        if (n +% header > room -% used) { return sysFail }
+        val dst = offset(buf, used)
+        putByte(dst, 0, kind)
+        putByte(dst, 1, n)
+        putByte(dst, 2, n >> 8)
+        if (full) {
+          put32(dst, 3, links)
+          put32(dst, 7, dev)
+          putWord(dst, 11, blocks)
+          putWord(dst, 19, if (kind != 2) size else 0u64)
+          putWord(dst, 27, ino)
+          putWord(dst, 35, if (detail) time else 0u64)
+        } else {
+          putWord(dst, 3, if (kind == 1 && detail) size else 0u64)
+        }
+        sysio_memcpy(offset(dst, header), name, n)
+        used = used +% header +% n
+      }
+    }
+    if (used != 0) { return used }
+  }
+  sysFail
 }
 
 // The shared runtime uses arm64 operation IDs as its internal vocabulary.

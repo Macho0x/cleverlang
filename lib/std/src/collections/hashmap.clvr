@@ -57,10 +57,14 @@ const SLOT_BITS: U64 = 0x8888888888888888u64
 const GROUP_LO_BITS: U64 = 0x0808080808080808u64
 // `groupProbe`'s EMPTY bits: 4k + 2 for slot k
 const PROBE_EMPTY_BITS: U64 = 0x4444444444444444u64
+// `groupProbeInsert`'s FREE (EMPTY or DELETED) bits: 4k + 1 for slot k
+const PROBE_FREE_BITS: U64 = 0x2222222222222222u64
 // "no slot"
 const HT_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
-// `findOrFree`'s mark of a free slot
+// `findOrFree`'s mark of a free slot, and whether that slot (or a matched slot's group) is EMPTY
 const HT_FREE: U64 = 0x8000000000000000u64
+const HT_EMPTY: U64 = 0x4000000000000000u64
+const HT_SLOT_MASK: U64 = 0x3FFFFFFFFFFFFFFFu64
 
 // ---- word-level pieces: each a function of its own, with its laws at the end -----------------
 
@@ -142,6 +146,17 @@ fun groupProbe(c: &Bytes, off: U64, tag: U64): U64 {
     (groupMask(matchEmpty(lo), matchEmpty(hi)) >> 1)
 }
 
+// One read of a group for an insertion probe: `tag` matches (bit 4k + 3), EMPTY (bit 4k + 2),
+// and FREE = EMPTY or DELETED (bit 4k + 1) from a single 16-byte group load.
+@native(groupProbeInsertV)
+fun groupProbeInsert(c: &Bytes, off: U64, tag: U64): U64 {
+  val lo = c.loadLe64(off)
+  val hi = c.loadLe64(off + 8u64)
+  groupMask(matchByte(lo, tag), matchByte(hi, tag)) |
+    (groupMask(matchEmpty(lo), matchEmpty(hi)) >> 1) |
+    (groupMask(matchEmptyOrDeleted(lo), matchEmptyOrDeleted(hi)) >> 2)
+}
+
 // the EMPTY slots
 @native(groupMatchEmptyV)
 fun groupMatchEmpty(c: &Bytes, off: U64): U64 =
@@ -171,6 +186,18 @@ fun groupProbeV(c: &Bytes, off: U64, tag: U64): U64 {
   val e = Vec<U64, 2>.from(v.eq(Vec<U8, 16>.splat(0xFFu8)))
   val w =
     (t & Vec<U64, 2>(GROUP_LO_BITS, HI_BITS)) | (e & Vec<U64, 2>(GROUP_LO_BITS >> 1, HI_BITS >> 1))
+  w.lane(0) | w.lane(1)
+}
+
+fun groupProbeInsertV(c: &Bytes, off: U64, tag: U64): U64 {
+  val v = Vec<U8, 16>.loadLe(c, off)
+  val t = Vec<U64, 2>.from(v.eq(Vec<U8, 16>.splat(tag.truncU8())))
+  val e = Vec<U64, 2>.from(v.eq(Vec<U8, 16>.splat(0xFFu8)))
+  val f = Vec<U64, 2>.from(v.ltS(Vec<U8, 16>.splat(0u8)))
+  val w =
+    (t & Vec<U64, 2>(GROUP_LO_BITS, HI_BITS)) |
+    (e & Vec<U64, 2>(GROUP_LO_BITS >> 1, HI_BITS >> 1)) |
+    (f & Vec<U64, 2>(GROUP_LO_BITS >> 2, HI_BITS >> 2))
   w.lane(0) | w.lane(1)
 }
 
@@ -272,6 +299,46 @@ inline fun <K: Hash + Eq, V> HashMap<K, V>.findSlot(&this, k: &K, h: U64): U64 {
   this.findSlotMore(k, g, tag)
 }
 
+// Continue probing for removal, also recording whether the matching slot's group has an EMPTY
+// slot (in `HT_EMPTY`) so `remove` does not reload the group to decide between EMPTY and DELETED.
+fun <K: Eq, V> HashMap<K, V>.findSlotForRemoveMore(&this, k: &K, first: U64, tag: U64): U64 {
+  val groups = this.groups()
+  var g = first
+  for (step in 1u64 until groups) {
+    g = probeNext(g, step, groups)
+    val p = groupProbe(this.ctrl, g << 4, tag)
+    val s = this.findInGroup(k, g, p & SLOT_BITS)
+    if (s != HT_NONE) {
+      return if (p & PROBE_EMPTY_BITS != 0u64) { s | HT_EMPTY } else { s }
+    }
+    if (p & PROBE_EMPTY_BITS != 0u64) { return HT_NONE }
+  }
+  HT_NONE
+}
+
+// The slot holding `k` (with `HT_EMPTY` set when its group has an EMPTY slot), or HT_NONE.
+inline fun <K: Hash + Eq, V> HashMap<K, V>.findSlotForRemove(&this, k: &K, h: U64): U64 {
+  val groups = this.groups()
+  if (groups == 0u64) { return HT_NONE }
+  val g = hashGroup(h, groups)
+  val tag = hashTag(h)
+  val p = groupProbe(this.ctrl, g << 4, tag)
+  val s = this.findInGroup(k, g, p & SLOT_BITS)
+  if (s != HT_NONE) {
+    return if (p & PROBE_EMPTY_BITS != 0u64) { s | HT_EMPTY } else { s }
+  }
+  if (p & PROBE_EMPTY_BITS != 0u64) { return HT_NONE }
+  this.findSlotForRemoveMore(k, g, tag)
+}
+
+// First free slot of group `g` from `groupProbeInsert`'s result `p`, with `HT_EMPTY` set when
+// that slot is EMPTY (bit 4k + 2 set beside bit 4k + 1 of the lowest free slot).
+inline fun firstFreeInProbe(g: U64, p: U64, f: U64): U64 {
+  val low = f & (0u64 -% f)
+  val slot = (g << 4) +% lowestSlot(f)
+  if (((low << 1) & p) != 0u64) { slot | HT_EMPTY } else { slot }
+}
+
 // Continue probing for insertion, remembering the earliest free slot across all groups
 // seen so far. A tombstone can be reused only after ruling out a later match for the key.
 fun <K: Eq, V> HashMap<K, V>.findOrFreeMore(
@@ -286,12 +353,12 @@ fun <K: Eq, V> HashMap<K, V>.findOrFreeMore(
   var free = firstFree
   for (step in 1u64 until groups) {
     g = probeNext(g, step, groups)
-    val p = groupProbe(this.ctrl, g << 4, tag)
+    val p = groupProbeInsert(this.ctrl, g << 4, tag)
     val s = this.findInGroup(k, g, p & SLOT_BITS)
     if (s != HT_NONE) { return s }
     if (free == HT_NONE) {
-      val e = groupMatchFree(this.ctrl, g << 4)
-      if (e != 0u64) { free = (g << 4) +% lowestSlot(e) }
+      val f = p & PROBE_FREE_BITS
+      if (f != 0u64) { free = firstFreeInProbe(g, p, f) }
     }
     if (p & PROBE_EMPTY_BITS != 0u64) { return HT_FREE | free }
   }
@@ -299,19 +366,20 @@ fun <K: Eq, V> HashMap<K, V>.findOrFreeMore(
 }
 
 // One probe for an insertion: the slot holding `k`, or else HT_FREE | the first EMPTY or
-// DELETED slot of the probe sequence. The table has at least one group.
+// DELETED slot of the probe sequence (with `HT_EMPTY` set when that slot is EMPTY). The table
+// has at least one group. Loads each control group once.
 inline fun <K: Hash + Eq, V> HashMap<K, V>.findOrFree(&this, k: &K, h: U64): U64 {
   val g = hashGroup(h, this.groups())
   val tag = hashTag(h)
-  val p = groupProbe(this.ctrl, g << 4, tag)
+  val p = groupProbeInsert(this.ctrl, g << 4, tag)
   val s = this.findInGroup(k, g, p & SLOT_BITS)
   if (s != HT_NONE) { return s }
+  val f = p & PROBE_FREE_BITS
   // an EMPTY slot: the first free slot is the first EMPTY or DELETED one of this group
   if (p & PROBE_EMPTY_BITS != 0u64) {
-    return HT_FREE | ((g << 4) +% lowestSlot(groupMatchFree(this.ctrl, g << 4)))
+    return HT_FREE | firstFreeInProbe(g, p, f)
   }
-  val e = groupMatchFree(this.ctrl, g << 4)
-  val free = if (e == 0u64) { HT_NONE } else { (g << 4) +% lowestSlot(e) }
+  val free = if (f == 0u64) { HT_NONE } else { firstFreeInProbe(g, p, f) }
   this.findOrFreeMore(k, g, tag, free)
 }
 
@@ -428,16 +496,15 @@ fun <K: Hash, V> HashMap<K, V>.insertNew(&mut this, k: K, v: V, h: U64) {
 
 // Replace the value of the full slot `s`.
 inline fun <K, V> HashMap<K, V>.setValue(&mut this, s: U64, v: V) {
-  val k = this.ents[s].k
-  this.ents[s] = HEntry(k, v)
+  this.ents[s].v = v
 }
 
-// Insert a key known to be absent into the free slot `f` its probe found (`findOrFree`),
-// unless the table must grow first (an EMPTY slot and no growth left): then the slot is found
-// again in the grown table.
-inline fun <K: Hash, V> HashMap<K, V>.insertFree(&mut this, f: U64, k: K, v: V, h: U64) {
-  val p = ctrlPos(f)
-  if (this.ctrl[p] == 0xFFu8) {
+// Insert a key known to be absent into the free slot `sf` its probe found (`findOrFree`, with
+// `HT_EMPTY` set when that slot is EMPTY), unless the table must grow first (an EMPTY slot and
+// no growth left): then the slot is found again in the grown table.
+inline fun <K: Hash, V> HashMap<K, V>.insertFree(&mut this, sf: U64, k: K, v: V, h: U64) {
+  val f = sf & HT_SLOT_MASK
+  if (sf & HT_EMPTY != 0u64) {
     val gl = this.growth
     if (gl == 0u64) {
       this.insertGrow(k, v, h)
@@ -447,15 +514,16 @@ inline fun <K: Hash, V> HashMap<K, V>.insertFree(&mut this, f: U64, k: K, v: V, 
   } else {
     this = this.copy(tombs = this.tombs -% 1u64)
   }
-  this.ctrl[p] = hashTag(h).truncU8()
+  this.ctrl[ctrlPos(f)] = hashTag(h).truncU8()
   if (this.ents.len == 0u64) { this.fillSlots(f, k, v) } else { this.ents[f] = HEntry(k, v) }
 }
 
-// `insertFree` when the table is full: grow, then insert (out of line).
-fun <K: Hash, V> HashMap<K, V>.insertGrow(&mut this, k: K, v: V, h: U64) {
+// `insertFree` when the table is full: grow, then insert (out of line). Returns the written slot.
+fun <K: Hash, V> HashMap<K, V>.insertGrow(&mut this, k: K, v: V, h: U64): U64 {
   this.makeRoom()
   val s = this.freeSlot(h)
   this.putAt(s, this.ctrlAt(s), hashTag(h), k, v)
+  s
 }
 
 // Insert or replace: the value `k` had, or null.
@@ -499,21 +567,27 @@ fun <K: Hash + Eq, V> HashMap<K, V>.contains(&this, k: &K): Bool =
 // EMPTY (no probe sequence passes such a group), any other a tombstone; then the table may
 // shrink (`shrinkAfterRemove`).
 fun <K: Hash + Eq, V> HashMap<K, V>.remove(&mut this, k: &K): V? {
-  val s = this.findSlot(k, this.hashKey(k))
-  if (s == HT_NONE) { return null }
+  val se = this.findSlotForRemove(k, this.hashKey(k))
+  if (se == HT_NONE) { return null }
+  val s = se & HT_SLOT_MASK
   val old = this.ents[s].v
-  this.eraseAt(s)
+  this.eraseAtKnown(s, se & HT_EMPTY != 0u64)
   if (this.sparse()) { this.shrinkAfterRemove() }
   old
+}
+
+// Free the full slot `s` when whether its group has an EMPTY slot is already known.
+inline fun <K, V> HashMap<K, V>.eraseAtKnown(&mut this, s: U64, empty: Bool) {
+  this.ctrl[ctrlPos(s)] = if (empty) { 0xFFu8 } else { 0x80u8 }
+  val e = empty.toU64()
+  this = this.copy(growth = this.growth +% e, tombs = this.tombs +% (1u64 - e))
 }
 
 // Free the full slot `s`. Which counter grows depends on the table's contents, so both move,
 // by `e` and 1 - `e`, instead of under a branch that would often be mispredicted.
 fun <K, V> HashMap<K, V>.eraseAt(&mut this, s: U64) {
   val empty = groupMatchEmpty(this.ctrl, (s >> 4) << 4) != 0u64
-  this.ctrl[ctrlPos(s)] = if (empty) { 0xFFu8 } else { 0x80u8 }
-  val e = empty.toU64()
-  this = this.copy(growth = this.growth +% e, tombs = this.tombs +% (1u64 - e))
+  this.eraseAtKnown(s, empty)
 }
 
 // After a removal: is the table less than 1/16 full (fewer items than groups of 16 slots,
@@ -551,17 +625,37 @@ fun <K: Hash + Eq, V> HashMap<K, V>.update(&mut this, k: &K, f: (&mut V) -> Unit
 // The value of `k`, inserting `v` first when `k` is absent.
 fun <K: Hash + Eq, V> HashMap<K, V>.getOrInsert(&mut this, k: K, v: V): V {
   val h = this.hashKey(k)
-  val s = this.findSlot(k, h)
-  if (s != HT_NONE) { return this.ents[s].v }
-  this.insertNew(k, v, h)
-  this.ents[this.findSlot(k, h)].v
+  if (this.ctrl.len == 0u64) {
+    val s = this.insertGrow(k, v, h)
+    return this.ents[s].v
+  }
+  val s = this.findOrFree(k, h)
+  if (s < HT_FREE) { return this.ents[s].v }
+  val sf = s ^ HT_FREE
+  val f = sf & HT_SLOT_MASK
+  if (sf & HT_EMPTY != 0u64) {
+    val gl = this.growth
+    if (gl == 0u64) {
+      val grown = this.insertGrow(k, v, h)
+      return this.ents[grown].v
+    }
+    this = this.copy(growth = gl -% 1u64)
+  } else {
+    this = this.copy(tombs = this.tombs -% 1u64)
+  }
+  this.ctrl[ctrlPos(f)] = hashTag(h).truncU8()
+  if (this.ents.len == 0u64) { this.fillSlots(f, k, v) } else { this.ents[f] = HEntry(k, v) }
+  this.ents[f].v
 }
 
 // Remove every item, keeping the table (and dropping the keys and values).
 fun <K, V> HashMap<K, V>.clear(&mut this) {
   if (this.ctrl.len == 0u64) { return }
   val groups = this.groups()
-  for (w in 0u64 until 2u64 * groups) { this.ctrl.storeLe64(w << 3, ALL_EMPTY) }
+  for (g, chunk in this.ctrl.sub(0u64, groups << 4).chunksExact(16)) {
+    chunk.storeLe64(0u64, ALL_EMPTY)
+    chunk.storeLe64(8u64, ALL_EMPTY)
+  }
   this = this.copy(growth = 14u64 * groups, tombs = 0u64)
   this.ents.clear()
 }
@@ -633,6 +727,8 @@ fun <K, V> HashMap<K, V>.valueList(&this): Buf<V> {
 // `Hash` for this); the next removal shrinks it if it is sparse.
 fun <K, V> HashMap<K, V>.retain(&mut this, keep: (&K, &V) -> Bool) {
   val n = this.slotCount()
+  if (n == 0u64) { return }
+  this.ctrl.makeUnique()
   var s = this.nextFull(0u64)
   while (s < n) decreases (n - s) {
     if (!keep(this.ents[s].k, this.ents[s].v)) { this.eraseAt(s) }
@@ -705,6 +801,8 @@ fun <K> HashSet<K>.toBuf(&this): Buf<K> = this.m.keyList()
 
 fun <K> HashSet<K>.retain(&mut this, keep: (&K) -> Bool) {
   val n = this.m.slotCount()
+  if (n == 0u64) { return }
+  this.m.ctrl.makeUnique()
   var s = this.m.nextFull(0u64)
   while (s < n) decreases (n - s) {
     if (!keep(this.m.ents[s].k)) { this.m.eraseAt(s) }
@@ -1120,6 +1218,7 @@ fun groupNativeAsRef(seed: U64, t: U8): Bool {
   for (g in 0u64 until 2u64) {
     val off = g << 4
     ok = ok && groupProbeV(c, off, tag) == groupProbe(c, off, tag) &&
+      groupProbeInsertV(c, off, tag) == groupProbeInsert(c, off, tag) &&
       groupMatchEmptyV(c, off) == groupMatchEmpty(c, off) &&
       groupMatchFreeV(c, off) == groupMatchFree(c, off) &&
       groupMatchFullV(c, off) == groupMatchFull(c, off)

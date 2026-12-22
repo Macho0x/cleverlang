@@ -1,0 +1,125 @@
+// Wave-2 cleverlibc runtime regressions (non-suspend main):
+// - PERF-RT-25: overlapping 16/8/4/2-byte memcpy/memmove/memset tails across sizes 0..97
+// - PERF-RT-23: Darwin getattrlistbulk full/slim metadata + O(N) sorted fs.entry(k) + invalidation
+// - PERF-RT-14: top-level par for chunk counting, contiguous ranges & 8-slot wrap-around
+import std.io.*
+
+fun checkBytesOps(): Bool {
+  // Test memcpy/memset/memmove across all sizes 0..97 (odd, even, sub-16, multi-16)
+  for (n in 0u64 until 98u64) {
+    var a = Bytes.zeros(n)
+    for (i in 0u64 until n) { a[i] = ((i * 29u64 + n * 7u64 + 3u64) & 255u64).truncU8() }
+    var b = Bytes()
+    b.resize(n, 0x5au8)
+    for (i in 0u64 until n) { if (b[i] != 0x5au8) { return false } }
+    b.sub(0u64, n).copyFrom(a.sub(0u64, n))
+    if (b != a) { return false }
+    // Also test unaligned source/dest offsets 1..15
+    var padded = Bytes.zeros(n + 16u64)
+    val off = (n % 15u64) + 1u64
+    padded.sub(off, n).copyFrom(a.sub(0u64, n))
+    if (padded.sub(off, n).toBuf() != a) { return false }
+    // And slice-to-buffer copy (exercises memmove path)
+    var c = padded.sub(off, n).toBuf()
+    if (c != a) { return false }
+  }
+  true
+}
+
+fun pad3(k: U64): Bytes {
+  var name = Bytes()
+  name.push(102u8) // 'f'
+  name.push(48u8 + ((k / 100u64) % 10u64).truncU8())
+  name.push(48u8 + ((k / 10u64) % 10u64).truncU8())
+  name.push(48u8 + (k % 10u64).truncU8())
+  name
+}
+
+partial fun checkScanAndEntries(fs: &mut Fs): Bool {
+  if (fs.mkdir(b"scandir") != 0u64) { return false }
+  // Create 120 files in reverse order to test O(N log N) sort + O(1) cached entry(k)
+  for (i in 0u64 until 120u64) {
+    val k = 119u64 - i
+    var path = Bytes()
+    path.append(b"scandir/")
+    path.append(pad3(k))
+    val fd = fs.open(path, 1u64)
+    if (fd == 0u64) { return false }
+    val payload = Bytes.zeros(k + 1u64)
+    if (fs.write(fd, payload) != k + 1u64) { return false }
+    if (fs.close(fd) != 0u64) { return false }
+  }
+  // Verify full scan metadata (getattrlistbulk on Darwin)
+  val sh = fs.scanOpen(0u64, b"scandir")
+  if (sh >> 63 != 0u64) { return false }
+  var sbuf = Bytes.zeros(16384u64)
+  var seen = 0u64
+  var sizeSum = 0u64
+  while (true) {
+    val r = fs.scanReadFull(sh, sbuf, 1u64)
+    if (r >> 63 != 0u64) { return false }
+    val end = r & 0x1fffffffffffffffu64
+    var at = 0u64
+    while (at < end) {
+      val kind = sbuf[at]
+      val nlen = sbuf[at + 1u64].toU64() | (sbuf[at + 2u64].toU64() << 8)
+      val sz = sbuf.loadLe64(at + 19u64)
+      val ino = sbuf.loadLe64(at + 27u64)
+      val mtime = sbuf.loadLe64(at + 35u64)
+      if (kind != 1u8 || nlen != 4u64 || ino == 0u64 || mtime == 0u64) { return false }
+      sizeSum = sizeSum + sz
+      seen = seen + 1u64
+      at = at + 43u64 + nlen
+    }
+    if (r & 0x4000000000000000u64 != 0u64) { break }
+  }
+  if (fs.scanClose(sh) != 0u64) { return false }
+  // Sum of 1..120 = 7260
+  if (seen != 120u64 || sizeSum != 7260u64) { return false }
+  // Verify sorted fs.entry(k) sequentially AND random-access
+  var nameBuf = Bytes.zeros(32u64)
+  for (k in 0u64 until 120u64) {
+    val l = fs.entry(b"scandir", k, nameBuf)
+    if (l != 4u64 || nameBuf.sub(0u64, 4u64).toBuf() != pad3(k)) { return false }
+  }
+  // Random-access reverse check (hits O(1) cache!)
+  for (i in 0u64 until 20u64) {
+    val k = 119u64 - i * 5u64
+    val l = fs.entry(b"scandir", k, nameBuf)
+    if (l != 4u64 || nameBuf.sub(0u64, 4u64).toBuf() != pad3(k)) { return false }
+  }
+  // Out-of-range k fails cleanly
+  if (fs.entry(b"scandir", 120u64, nameBuf) != fsFail) { return false }
+  // Mutate directory (add "aaa") and verify cache invalidates!
+  val fd2 = fs.open(b"scandir/aaa", 1u64)
+  if (fd2 == 0u64 || fs.close(fd2) != 0u64) { return false }
+  val l0 = fs.entry(b"scandir", 0u64, nameBuf)
+  if (l0 != 3u64 || nameBuf.sub(0u64, 3u64).toBuf() != b"aaa") { return false }
+  val l1 = fs.entry(b"scandir", 1u64, nameBuf)
+  l1 == 4u64 && nameBuf.sub(0u64, 4u64).toBuf() == b"f000"
+}
+
+fun checkTopLevelParFor(): Bool {
+  // 40 back-to-back top-level par for loops (wraps the 8-slot ring 5x)
+  val sizes: Array<U64, 8> = [1u64, 3u64, 4u64, 15u64, 64u64, 513u64, 4096u64, 16384u64]
+  for (round in 0u64 until 40u64) {
+    val n = sizes[round & 7u64]
+    var buf = Buf<U64>.zeros(n)
+    val salt = round + 1u64
+    par for (i, x in buf.elements()) { x = (i + 1u64) * salt }
+    var sum = 0u64
+    for (x in buf) { sum = sum + x }
+    val want = (n * (n + 1u64) / 2u64) * salt
+    if (sum != want) { return false }
+  }
+  true
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (!checkBytesOps()) { out.println(b"FAIL bytes"); return 1u8 }
+  if (!checkScanAndEntries(fs)) { out.println(b"FAIL scan"); return 2u8 }
+  if (!checkTopLevelParFor()) { out.println(b"FAIL par"); return 3u8 }
+  out.println(b"w2_rt_runtime ok")
+  0u8
+}
