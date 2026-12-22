@@ -173,15 +173,71 @@ private def metalQuery (k : QueryKind) (n q : String) : Option String :=
   | _, "rayQueryWorldToObject" => some s!"{q}.world_to_object_transform"
   | _, _ => none
 
+/-- The value a read of an empty unsized binding yields. -/
+private def zeroValue (t : Ty) : String :=
+  match t with
+  | .unit => "void()"
+  | .bool => "false"
+  | .record _ => typeName .metal t ++ "{}"
+  | _ => typeName .metal t ++ "(0)"
+
 private def isTable (f : Func) (n : String) : Bool :=
   f.params.any fun a => a.name == n && (a.ty matches .runtimeArray (.texture _))
 
-private partial def expression (g : Target) (f : Func) : Expr → String
+/-- What WGSL calls a const-expression, as this printer writes it. The validator evaluates one and
+rejects an overflow, an infinity or a NaN, which are ordinary values everywhere else. -/
+private partial def isConst : Expr → Bool
+  | .literal .. => true
+  | .unary _ a | .field a _ _ => isConst a
+  | .binary op l r => ["==", "!=", "<", "<=", ">", ">=", "&&", "||"].contains op && isConst l && isConst r
+  | .call (.construct _) args => args.all isConst
+  | _ => false
+
+/-- `e` with its first number passed through a function, which is not a const-expression. -/
+private partial def runtimeValue : Expr → Expr
+  | e@(.literal _ (.num s _) _) => .call (.intrinsic (match s with | .f32 => "cs_f32" | .u32 => "cs_u32" | .i32 => "cs_i32")) [e]
+  | .unary op a => .unary op (runtimeValue a)
+  | .field a n sw => .field (runtimeValue a) n sw
+  | .binary op l r => .binary op (runtimeValue l) r
+  | .call fn (a :: rest) => .call fn (runtimeValue a :: rest)
+  | e => e
+
+/-- An operation WGSL would evaluate at compile time, computed at run time instead. -/
+private def runtimeOp : Expr → Expr
+  | e@(.binary op l r) => if !isConst e && isConst l && isConst r then .binary op (runtimeValue l) r else e
+  | .call (.intrinsic n) args =>
+    if ["cs_f32", "cs_u32", "cs_i32"].contains n || args.isEmpty then .call (.intrinsic n) args
+    else if args.all isConst then .call (.intrinsic n) (args.map runtimeValue)
+    else match n, args with
+      -- Constant bounds in the wrong order are an error even when the value is not constant.
+      | "clamp", [x, lo, hi] => if inOrder lo hi then .call (.intrinsic n) args else .call (.intrinsic n) [x, runtimeValue lo, hi]
+      | "smoothstep", [lo, hi, x] => if inOrder lo hi then .call (.intrinsic n) args else .call (.intrinsic n) [runtimeValue lo, hi, x]
+      | _, _ => .call (.intrinsic n) args
+  | e@(.call (.construct (.num s n)) [a]) =>
+    -- A constant that changes its scalar type must be in range.
+    if isConst a && scalar a != some s then .call (.construct (.num s n)) [runtimeValue a] else e
+  | e => e
+where
+  inOrder : Expr → Expr → Bool
+    | .literal _ _ a, .literal _ _ b => a < b
+    | lo, hi => !(isConst lo && isConst hi)
+  scalar : Expr → Option Scalar
+    | .literal _ (.num t _) _ | .call (.construct (.num t _)) _ => some t
+    | .unary _ a | .field a _ _ => scalar a
+    | _ => none
+
+private partial def expression (g : Target) (f : Func) (source : Expr) : String :=
+  match if g == .wgsl then runtimeOp source else source with
   | .literal s _ _ => s
   | .var n => valueName g f n
   | .call (.intrinsic "$lastIndex") [.var n] =>
     if g == .metal then s!"(cs_lengths[{f.lengthIndex n}] - 1u)"
     else s!"(arrayLength(&{valueName g f n}) - 1u)"
+  | .call (.intrinsic "$nonEmpty") [.var n] => s!"(cs_lengths[{f.lengthIndex n}] != 0u)"
+  | .guarded n t e =>
+    -- WebGPU binds at least one element of an unsized buffer.
+    if g == .metal then s!"(cs_lengths[{f.lengthIndex n}] == 0u ? {zeroValue t} : {expression g f e})"
+    else expression g f e
   | .index (.var n) i =>
     let base := s!"{valueName g f n}[{expression g f i}]"
     if g == .metal && isTable f n then base ++ ".handle" else base
@@ -238,6 +294,12 @@ private partial def statements (g : Target) (m : Module) (f : Func) (indent : St
         let args := (outputs m f).map fun a => if f.result matches .record _ then "cs_result." ++ fieldName a.name else "cs_result"
         let val := outName f ++ (if g == .metal then "{" else "(") ++ ", ".intercalate args ++ (if g == .metal then "}" else ")")
         lines := lines.push s!"{indent}return {val};"
+    | .branch (.call (.intrinsic "$nonEmpty") xs) yes _ =>
+      if g == .wgsl then lines := lines ++ (statements g m f indent yes).toArray
+      else
+        lines := lines.push s!"{indent}if {parenthesized (e (.call (.intrinsic "$nonEmpty") xs))} \{"
+        lines := lines ++ (statements g m f (indent ++ "  ") yes).toArray
+        lines := lines.push (indent ++ "}")
     | .branch c yes no =>
       lines := lines.push s!"{indent}if {parenthesized (e c)} \{"
       lines := lines ++ (statements g m f (indent ++ "  ") yes).toArray
@@ -310,7 +372,7 @@ private def emitFunc (g : Target) (m : Module) (f : Func) : String := Id.run do
         else inputExpr g a.attr
       prologue := prologue.push ("  " ++ decl g false (varName a.name) (typeName g a.ty) value)
   if f.stage != .helper && !f.unsized.isEmpty then
-    if g == .metal then params := params.push s!"constant uint* cs_lengths [[buffer({f.lengthsBinding})]]"
+    if g == .metal then params := params.push s!"constant uint* cs_lengths [[buffer({m.lengthsBinding})]]"
   if !f.sharedVars.isEmpty then
     let lane := slot (.builtin "local_invocation_index")
     if g == .metal && !(ins.any (·.attr == .builtin "local_invocation_index")) then
@@ -368,13 +430,17 @@ def emit (g : Target) (m : Module) : String := Id.run do
     parts := parts.push (if g == .metal then
         s!"constant uint cs_host_spec{n} [[function_constant({n})]];\nconstant uint cs_spec{n} = is_function_constant_defined(cs_host_spec{n}) ? cs_host_spec{n} : {specializeDefault}u;"
       else s!"@id({n}) override cs_spec{n}: u32 = {specializeDefault}u;")
+  let bodies := "\n\n".intercalate (m.funcs.map (emitFunc g m))
+  if g == .wgsl then
+    for t in ["f32", "u32", "i32"] do
+      if bodies.contains s!"cs_{t}(" then parts := parts.push s!"fn cs_{t}(x: {t}) -> {t} \{ return x; }"
   for r in m.records do
     let fields := r.fields.map fun a =>
       -- Metal float3 occupies a whole 16-byte slot. Give its WGSL field the same size.
       let pad := if g == .wgsl && (a.ty matches .num _ 3) then "@size(16) " else ""
       pad ++ typed g (fieldName a.name) (typeName g a.ty)
     parts := parts.push (structDecl g (recName r.name) fields)
-  for f in m.funcs do parts := parts.push (emitFunc g m f)
+  parts := parts.push bodies
   return "\n\n".intercalate parts.toList ++ "\n"
 
 end Clever.Gpu

@@ -1,0 +1,140 @@
+// `clever cuda` codegen (tests/gpu/fix6_cuda.py runs the printed kernels without a GPU).
+
+// A Montgomery step: `q` reads the low limb between the two carry chains of one multiply row,
+// so the row cannot be a single `asm`.
+fun row(a0: U64, a1: U64, b: U64, t0: U64, t1: U64, t2: U64, inv: U64): (U64, U64, U64, U64) {
+  val (s0, c0) = addCarry(t0, a0 *% b, false)
+  val (s1, c1) = addCarry(t1, a1 *% b, c0)
+  val (s2, c2) = addCarry(t2, mulHi(a1, b), c1)
+  val q = s0 *% inv
+  val (u1, d0) = addCarry(s1, mulHi(a0, b), false)
+  val (u2, d1) = addCarry(s2, 0u64, d0)
+  (s0, u1, u2, q)
+}
+export fun mont(out: &mut Slice<U64>, x: &Slice<U64>) {
+  par(gpu) for (i, o in out.chunksExact(4)) {
+    val (r0, r1, r2, q) = row(x[0], x[1], x[2] +% i, x[3], x[4], x[5], x[6])
+    o[0] = r0
+    o[1] = r1
+    o[2] = r2
+    o[3] = q
+  }
+}
+
+// Two callers of one helper in a kernel with a warp per index: a chunk, which lane 0 alone
+// writes, and an array of each lane's own. `mix` is too large to inline.
+fun mix(p: &mut Array<U32, 8>, x: U32) {
+  p[0] = (p[1] ^ (x +% 13u32)) *% 7u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 7932u32)) *% 2654442u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 15851u32)) *% 5308877u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 23770u32)) *% 7963312u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 31689u32)) *% 10617747u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 39608u32)) *% 13272182u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 47527u32)) *% 15926617u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 55446u32)) *% 18581052u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 63365u32)) *% 21235487u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 71284u32)) *% 23889922u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 79203u32)) *% 26544357u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 87122u32)) *% 29198792u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 95041u32)) *% 31853227u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 102960u32)) *% 34507662u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 110879u32)) *% 37162097u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 118798u32)) *% 39816532u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 126717u32)) *% 42470967u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 134636u32)) *% 45125402u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 142555u32)) *% 47779837u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 150474u32)) *% 50434272u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 158393u32)) *% 53088707u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 166312u32)) *% 55743142u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 174231u32)) *% 58397577u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 182150u32)) *% 61052012u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 190069u32)) *% 63706447u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 197988u32)) *% 66360882u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 205907u32)) *% 69015317u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 213826u32)) *% 71669752u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 221745u32)) *% 74324187u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 229664u32)) *% 76978622u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 237583u32)) *% 79633057u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 245502u32)) *% 82287492u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 253421u32)) *% 84941927u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 261340u32)) *% 87596362u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 269259u32)) *% 90250797u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 277178u32)) *% 92905232u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 285097u32)) *% 95559667u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 293016u32)) *% 98214102u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 300935u32)) *% 100868537u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 308854u32)) *% 103522972u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 316773u32)) *% 106177407u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 324692u32)) *% 108831842u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 332611u32)) *% 111486277u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 340530u32)) *% 114140712u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 348449u32)) *% 116795147u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 356368u32)) *% 119449582u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 364287u32)) *% 122104017u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 372206u32)) *% 124758452u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 380125u32)) *% 127412887u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 388044u32)) *% 130067322u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 395963u32)) *% 132721757u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 403882u32)) *% 135376192u32 +% p[1]
+  p[4] = (p[5] ^ (x +% 411801u32)) *% 138030627u32 +% p[6]
+  p[5] = (p[0] ^ (x +% 419720u32)) *% 140685062u32 +% p[3]
+  p[6] = (p[3] ^ (x +% 427639u32)) *% 143339497u32 +% p[0]
+  p[7] = (p[6] ^ (x +% 435558u32)) *% 145993932u32 +% p[5]
+  p[0] = (p[1] ^ (x +% 443477u32)) *% 148648367u32 +% p[2]
+  p[1] = (p[4] ^ (x +% 451396u32)) *% 151302802u32 +% p[7]
+  p[2] = (p[7] ^ (x +% 459315u32)) *% 153957237u32 +% p[4]
+  p[3] = (p[2] ^ (x +% 467234u32)) *% 156611672u32 +% p[1]
+}
+export fun chunkThenOwn(out: &mut Slice<U32>, a: &Slice<F32>) {
+  par(gpu) for (r, o in out.chunksExact(8)) {
+    mix(o, r.truncU32())
+    var t = [0u32; 8]
+    mix(t, 2u32)
+    val s = warpMaxU64 { l -> (t[(l & 7u32).toU64()] ^ a[l.toU64()].toBits()).toU64() }
+    o[0] = s.truncU32()
+  }
+}
+export fun ownThenChunk(out: &mut Slice<U32>, a: &Slice<F32>) {
+  par(gpu) for (r, o in out.chunksExact(8)) {
+    var t = [0u32; 8]
+    mix(t, 2u32)
+    mix(o, r.truncU32())
+    val s = warpMaxU64 { l -> (t[(l & 7u32).toU64()] ^ a[l.toU64()].toBits()).toU64() }
+    o[0] = s.truncU32()
+  }
+}
+
+// A thread that leaves the loop before `gpuLoadTile` no longer loads its share of a shared tile.
+export fun tileBreak(out: &mut Slice<U32>, src: &Slice<U32>, lim: &Slice<U32>) {
+  val n = src.len
+  val numTiles = (n +% 15u64) / 16u64
+  par(gpu) for (i, o in out.chunksExact(1)) {
+    val xi = src[i]
+    var acc = 0u32
+    var tile = [0u32; 16]
+    for (t in 0u64 until numTiles) {
+      val base = 16u64 *% t
+      val rem = n -% base
+      val limit = if (rem < 16u64) { rem } else { 16u64 }
+      if (acc > lim[i]) { break }
+      gpuLoadTile(tile, src, base)
+      for (k in 0u64 until limit) { acc = acc +% (xi *% tile[k]) }
+    }
+    o[0] = acc
+  }
+}
+
+// The same through a `break` in an outer loop, seen by the tile only in the next round.
+export fun tileOuter(out: &mut Slice<U32>, src: &Slice<U32>, lim: &Slice<U32>) {
+  val n = src.len
+  par(gpu) for (i, o in out.chunksExact(1)) {
+    var acc = 0u32
+    var tile = [0u32; 16]
+    for (r in 0u64 until 3u64) {
+      gpuLoadTile(tile, src, r)
+      for (k in 0u64 until 16u64) { acc = acc +% tile[k] }
+      if (acc > lim[i]) { break }
+    }
+    o[0] = acc
+  }
+}

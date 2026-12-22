@@ -225,6 +225,8 @@ def analyseRoots (pos : Pos) (what : String) (m : Module) (entry : String)
 
 structure PSt where
   insts     : Array (String × List PTy × List Root) := #[]
+  /-- Chunk buffers of the kernel that lane 0 alone writes (`FCtx.lanedChunks`). -/
+  laned     : List Nat := []
   protos    : Array String := #[]
   out       : Array String := #[]
   usesBytes : Bool := false
@@ -236,9 +238,17 @@ def emit (line : String) : M Unit := modify fun s => { s with out := s.out.push 
 
 def fail {α : Type} (msg : String) : M α := throw s!"CUDA backend: {msg}"
 
+/-- What the code of an instance depends on in the roots of its pointer parameters, beyond
+their types: which are chunks that lane 0 alone writes (`lanedChunk`), and which are the same
+array (the `noAlias` of its own calls). A `__shared__` tile is never passed to a function
+(`dirtyStackScan`), so a stack root needs no more. -/
+def rootClasses (laned : List Nat) (roots : List Root) : List (Bool × Nat) :=
+  roots.map fun r => (match r with | .buf k => laned.contains k | _ => false, roots.idxOf r)
+
 def instIndex (f : String) (ptys : List PTy) (roots : List Root) : M Nat := do
   let s ← get
-  match s.insts.findIdx? (fun (g, ps, _) => g == f && ps == ptys) with
+  let cls := rootClasses s.laned
+  match s.insts.findIdx? (fun (g, ps, rs) => g == f && ps == ptys && cls rs == cls roots) with
   | some i => pure i
   | none =>
     set { s with insts := s.insts.push (f, ptys, roots) }
@@ -811,19 +821,37 @@ def tryMulRow (fc : FCtx) (is : List Inst) : Option MulRowInfo := do
   if fc.useCounts.getD lastCo1 0 != 0 || fc.useCounts.getD lastCo2 0 != 0 then none
   -- Build def maps over `lead ++ pre1 ++ mid ++ pre2`
   let allPre := lead ++ pre1 ++ mid ++ pre2
-  -- Ensure `post1` doesn't overwrite any local read by `mid ++ pre2`
-  let (midReads, _) := usesDefs (mid ++ pre2)
-  let midReadSet : Std.HashSet LocalId := midReads.foldl (·.insert ·) {}
-  let (_, post1Writes) := usesDefs post1
-  if post1Writes.any (midReadSet.contains ·) then none
+  -- The row is one `asm`, printed after `mid ++ pre2` and before `post1`. In source order chain 1
+  -- and `post1` come before `mid ++ pre2`, and `post1` before chain 2, so none of what trades
+  -- places may touch what the other writes.
+  let toSet (xs : List LocalId) : Std.HashSet LocalId := xs.foldl (·.insert ·) {}
+  let disjoint (s : Std.HashSet LocalId) (xs : List LocalId) : Bool := !xs.any s.contains
+  let (midReads, midWrites) := usesDefs (mid ++ pre2)
+  let midWriteSet := toSet midWrites
+  let (post1Reads, post1Writes) := usesDefs post1
+  let ch1Defs := ch1.flatMap fun (s, c, _, _) => [s, c]
+  let ch2Defs := toSet (ch2.flatMap fun (s, c, _, _) => [s, c])
+  unless disjoint (toSet midReads) (ch1Defs ++ post1Writes) &&
+      disjoint midWriteSet (ch1Defs ++ post1Reads ++ post1Writes) do none
   -- Which `post1` writes are immediately overwritten by `post2`?
-  let post2WriteSet : Std.HashSet LocalId := (usesDefs post2).2.foldl (·.insert ·) {}
+  let post2WriteSet : Std.HashSet LocalId := toSet (usesDefs post2).2
   let post1Kept := post1.filter fun ins =>
     match ins with
     | .mov d _ => !post2WriteSet.contains d
     | _ => true
-  let (post1KeptReads, _) := usesDefs post1Kept
-  let post1KeptReadSet : Std.HashSet LocalId := post1KeptReads.foldl (·.insert ·) {}
+  let (post1KeptReads, post1KeptWrites) := usesDefs post1Kept
+  let post1KeptReadSet : Std.HashSet LocalId := toSet post1KeptReads
+  unless disjoint ch2Defs (post1KeptReads ++ post1KeptWrites) do none
+  -- A dropped copy must have no reader left: neither in `post1` nor in `post2` before its new value
+  let dropped := post1.filterMap fun
+    | .mov d _ => if post2WriteSet.contains d then some d else none
+    | _ => none
+  unless disjoint post1KeptReadSet dropped do none
+  let mut stale := toSet dropped
+  for ins in post2 do
+    let (rs, ws) := usesDefs [ins]
+    unless disjoint stale rs do none
+    stale := ws.foldl (·.erase ·) stale
   -- Check that `lead ++ pre1 ++ mid ++ pre2` defines each local at most once
   let mut defCount : Std.HashMap LocalId Nat := {}
   for ins in allPre do
@@ -1264,68 +1292,70 @@ def matchTileLoop (locals : Std.HashMap LocalId Local) (renv : Std.HashMap Local
   some { exitLabel := exitL, dstAlloca, srcPtr, offOp, availOp, countN, elemW }
 
 private partial def collectTileCands (locals : Std.HashMap LocalId Local)
-    (renv : Std.HashMap LocalId Root) (fname : String)
-    (encl : List LocalId) (is : List Inst) : List (TileLoopInfo × List LocalId) :=
+    (renv : Std.HashMap LocalId Root) (fname : String) (is : List Inst) : List TileLoopInfo :=
   is.flatMap fun i => match i with
     | .block l [.loop lp body] =>
       match matchTileLoop locals renv fname l lp body with
-      | some tl => [(tl, encl)]
-      | none =>
-        let headConds := match body with
-          | .bin c _ _ _ _ :: .brIf (.local c') _ :: _ => if c == c' then [c] else []
-          | .brIf (.local c) _ :: _ => [c]
-          | _ => []
-        collectTileCands locals renv fname (headConds ++ encl) body
-    | .block _ body => collectTileCands locals renv fname encl body
-    | .loop _ body =>
-      let headConds := match body with
-        | .bin c _ _ _ _ :: .brIf (.local c') _ :: _ => if c == c' then [c] else []
-        | .brIf (.local c) _ :: _ => [c]
-        | _ => []
-      collectTileCands locals renv fname (headConds ++ encl) body
-    | .ite c t e =>
-      let cLocs := opLocals c ++ encl
-      collectTileCands locals renv fname cLocs t ++ collectTileCands locals renv fname cLocs e
+      | some tl => [tl]
+      | none => collectTileCands locals renv fname body
+    | .block _ body | .loop _ body => collectTileCands locals renv fname body
+    | .ite _ t e => collectTileCands locals renv fname t ++ collectTileCands locals renv fname e
     | _ => []
 
+/-- Where the threads of a block may part ways, for `analyzeSharedTiles`. -/
+private structure Uniformity where
+  /-- Locals whose value may differ between the threads. -/
+  nu  : Std.HashSet LocalId
+  /-- Tile loops (exit labels) that some threads may reach while others do not. -/
+  bad : Std.HashSet String := {}
+
+/-- Scan `is`, which only some threads run if `split`. Returns the places that a part of the
+threads may have left for by the end: labels, and `none` for the function's end. Until such a
+label's block closes, whatever follows is run by the remaining threads only; and if a loop can
+be left that way, so is every iteration after the first. -/
 private partial def scanNonUniform (candExits : Std.HashSet String) (ptys : Std.HashMap LocalId PTy)
-    (nu : Std.HashSet LocalId) (inNonUnif : Bool) (is : List Inst) : Std.HashSet LocalId :=
-  let opNU (nu : Std.HashSet LocalId) (o : Operand) : Bool := (opLocals o).any (nu.contains ·)
-  is.foldl (fun nu i => match i with
-    | .block l [.loop _ body] =>
-      if candExits.contains l then nu
+    (split : Bool) (is : List Inst) : StateM Uniformity (List (Option String)) := do
+  let mut left : List (Option String) := []
+  for i in is do
+    let split := split || !left.isEmpty
+    let nu := (← get).nu
+    let varies (ids : List LocalId) : Bool := split || ids.any nu.contains
+    let define (ds : List LocalId) (v : Bool) : StateM Uniformity Unit :=
+      if v then modify fun s => { s with nu := ds.foldl (·.insert ·) s.nu } else pure ()
+    match i with
+    | .block l body =>
+      if candExits.contains l then
+        if split then modify fun s => { s with bad := s.bad.insert l }
       else
-        let condNU := inNonUnif || (match body with
-          | .bin _ _ _ a b :: .brIf _ _ :: _ => opNU nu a || opNU nu b
-          | .brIf c _ :: _ => opNU nu c
-          | _ => true)
-        scanNonUniform candExits ptys nu condNU body
-    | .block _ body => scanNonUniform candExits ptys nu inNonUnif body
-    | .loop _ body =>
-      let condNU := inNonUnif || (match body with
-        | .bin _ _ _ a b :: .brIf _ _ :: _ => opNU nu a || opNU nu b
-        | .brIf c _ :: _ => opNU nu c
-        | _ => true)
-      scanNonUniform candExits ptys nu condNU body
+        left := left ++ (← scanNonUniform candExits ptys split body).filter (· != some l)
+    | .loop l body =>
+      let out ← scanNonUniform candExits ptys split body
+      let falls := match body.getLast? with | some (.br _) | some (.ret _) => false | _ => true
+      -- leaving for `l` itself is `continue`: those threads are back for the next iteration
+      let exits := out.filter (· != some l)
+      if !split && (!exits.isEmpty || (falls && !out.isEmpty)) then
+        discard <| scanNonUniform candExits ptys true body
+      left := left ++ exits
     | .ite c t e =>
-      let condNU := inNonUnif || opNU nu c
-      scanNonUniform candExits ptys (scanNonUniform candExits ptys nu condNU t) condNU e
-    | .bin d _ _ a b =>
-      if inNonUnif || opNU nu a || opNU nu b then nu.insert d else nu
+      let split := varies (opLocals c)
+      left := left ++ (← scanNonUniform candExits ptys split t) ++
+        (← scanNonUniform candExits ptys split e)
+    | .br l => if split then left := some l :: left
+    | .brIf c l => if varies (opLocals c) then left := some l :: left
+    | .ret _ => if split then left := none :: left
+    | .bin d _ _ a b => define [d] (varies (opLocals a ++ opLocals b))
     | .not d _ a | .zext d _ _ a | .trunc d _ _ a | .sext d _ _ a | .mov d a =>
-      if inNonUnif || opNU nu a then nu.insert d else nu
-    | .select d _ c a b =>
-      if inNonUnif || opNU nu c || opNU nu a || opNU nu b then nu.insert d else nu
-    | .addr d a =>
-      if inNonUnif || (addrLocals a).any (nu.contains ·) then nu.insert d else nu
+      define [d] (varies (opLocals a))
+    | .select d _ c a b => define [d] (varies (opLocals c ++ opLocals a ++ opLocals b))
+    | .addr d a => define [d] (varies (addrLocals a))
     | .load d _ a =>
       let ro := match a.base with | .local b => (ptys[b]?.map (·.isConst)).getD false | _ => false
-      if inNonUnif || !ro || (addrLocals a).any (nu.contains ·) then nu.insert d else nu
-    | .prim ds _ as_ =>
-      if inNonUnif || as_.any (opNU nu) then ds.foldl (·.insert ·) nu else nu
-    | .call _ ds _ _ => ds.foldl (·.insert ·) nu
-    | .alloca d _ _ => nu.insert d
-    | _ => nu) nu
+      define [d] (!ro || varies (addrLocals a))
+    | .prim ds _ as_ => define ds (varies (as_.flatMap opLocals))
+    | .call _ ds _ _ => define ds true
+    | .alloca d _ _ => define [d] true
+    | _ => pure ()
+  return left
 
 private partial def dirtyStackScan (candExits : Std.HashSet String) (renv : Std.HashMap LocalId Root)
     (fname : String) (is : List Inst) (dirty : Std.HashSet LocalId) : Std.HashSet LocalId :=
@@ -1353,36 +1383,44 @@ def analyzeSharedTiles (f : Func) (nc : Nat) (elems : Std.HashMap Root Nat)
     (renv : Std.HashMap LocalId Root) (ptys : Std.HashMap LocalId PTy) :
     Std.HashSet LocalId × Std.HashMap String TileLoopInfo := Id.run do
   let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
-  let cands := collectTileCands locals renv f.name [] f.body
+  let cands := collectTileCands locals renv f.name f.body
   if cands.isEmpty then return ({}, {})
-  let candExits : Std.HashSet String := cands.foldl (fun s (tl, _) => s.insert tl.exitLabel) {}
+  let candExits : Std.HashSet String := cands.foldl (·.insert ·.exitLabel) {}
   let mut nonUnif : Std.HashSet LocalId := (f.params.take (1 + nc)).foldl (·.insert ·) {}
+  let mut split : Std.HashSet String := {}
   let opNonUnif (nu : Std.HashSet LocalId) (o : Operand) : Bool :=
     (opLocals o).any (nu.contains ·)
   for _ in [: f.locals.length + 2] do
-    let nxt := scanNonUniform candExits ptys nonUnif false f.body
-    if nxt.size == nonUnif.size then break
-    nonUnif := nxt
+    let (_, st) := (scanNonUniform candExits ptys false f.body).run { nu := nonUnif }
+    split := st.bad
+    if st.nu.size == nonUnif.size then break
+    nonUnif := st.nu
   let mut allocaSize : Std.HashMap LocalId Nat := {}
   for ins in flat f.body do
     if let .alloca d sz _ := ins then allocaSize := allocaSize.insert d sz
   let dirtyAllocas := dirtyStackScan candExits renv f.name f.body {}
-  let mut promotedAllocas : Std.HashSet LocalId := {}
-  let mut promotedMap : Std.HashMap String TileLoopInfo := {}
-  let mut totalSharedBytes : Nat := 0
-  for (tl, encl) in cands do
+  let safe (tl : TileLoopInfo) : Bool :=
     let sz := allocaSize.getD tl.dstAlloca 0
     let dstElem := elems.getD (.stack f.name tl.dstAlloca) 1
     let srcOk := match renv[tl.srcPtr]?, ptys[tl.srcPtr]? with
       | some (.buf _), some p => p.isConst && p.elem == tl.elemW.bytes
       | _, _ => false
-    let enclUnif := encl.all (!nonUnif.contains ·)
+    -- every thread of the block must bring its share of the tile and meet the others at the barrier
+    let ctlUnif := !split.contains tl.exitLabel
     let opsUnif := !opNonUnif nonUnif tl.offOp && !opNonUnif nonUnif tl.availOp
+    !dirtyAllocas.contains tl.dstAlloca && dstElem == tl.elemW.bytes &&
+      tl.countN * tl.elemW.bytes ≤ sz && srcOk && ctlUnif && opsUnif
+  -- A tile loop that is not promoted stays a loop in which each thread writes the whole array, so
+  -- the array is each thread's own unless all its tile loops are promoted.
+  let unshared : Std.HashSet LocalId := cands.foldl (init := {}) fun h tl =>
+    if safe tl then h else h.insert tl.dstAlloca
+  let mut promotedAllocas : Std.HashSet LocalId := {}
+  let mut promotedMap : Std.HashMap String TileLoopInfo := {}
+  let mut totalSharedBytes : Nat := 0
+  for tl in cands do
+    let sz := allocaSize.getD tl.dstAlloca 0
     let budgetOk := promotedAllocas.contains tl.dstAlloca || totalSharedBytes + sz ≤ 49152
-    if !dirtyAllocas.contains tl.dstAlloca &&
-       dstElem == tl.elemW.bytes &&
-       tl.countN * tl.elemW.bytes ≤ sz &&
-       srcOk && enclUnif && opsUnif && budgetOk then
+    if !unshared.contains tl.dstAlloca && budgetOk then
       unless promotedAllocas.contains tl.dstAlloca do
         promotedAllocas := promotedAllocas.insert tl.dstAlloca
         totalSharedBytes := totalSharedBytes + sz
@@ -1473,12 +1511,12 @@ private def tryGl64MulReduce (fc : FCtx) : List Inst →
   -- mode 0: fused `mul64(a, b)` = mul + mulhiU + block [ reduce128_64 ; mov dst r ; br ]
   | .bin lo .mul .w64 a b ::
     .bin hi .mulhiU .w64 a' b' ::
-    .block _ bBody :: rest =>
+    .block l bBody :: rest =>
     if ((a == a' && b == b') || (a == b' && b == a')) &&
        fc.useCounts.getD lo 0 == 1 && fc.useCounts.getD hi 0 == 2 then
       match matchGl64ReduceBody fc bBody with
-      | some (r, .local lo', .local hi', [.mov dst (.local r'), .br _]) =>
-        if lo == lo' && hi == hi' && r == r' && fc.useCounts.getD r 0 == 1 then
+      | some (r, .local lo', .local hi', [.mov dst (.local r'), .br l']) =>
+        if l == l' && lo == lo' && hi == hi' && r == r' && fc.useCounts.getD r 0 == 1 then
           some (0, dst, a, b, .imm .w64 0, rest)
         else none
       | _ => none
@@ -1489,15 +1527,15 @@ private def tryGl64MulReduce (fc : FCtx) : List Inst →
     .bin mh .mulhiU .w64 a' b' ::
     .prim [c1] (.scalar (.select _)) [.local c', .imm _ 1, .imm _ 0] ::
     .bin hi .add .w64 (.local mh') (.local c1') ::
-    .block _ bBody :: rest =>
+    .block l bBody :: rest =>
     if prod == prod' && c == c' && mh == mh' && c1 == c1' &&
        ((a == a' && b == b') || (a == b' && b == a')) &&
        fc.useCounts.getD prod 0 == 1 && fc.useCounts.getD c 0 == 1 &&
        fc.useCounts.getD mh 0 == 1 && fc.useCounts.getD c1 0 == 1 &&
        fc.useCounts.getD lo 0 == 1 && fc.useCounts.getD hi 0 == 2 then
       match matchGl64ReduceBody fc bBody with
-      | some (r, .local lo', .local hi', [.mov dst (.local r'), .br _]) =>
-        if lo == lo' && hi == hi' && r == r' && fc.useCounts.getD r 0 == 1 then
+      | some (r, .local lo', .local hi', [.mov dst (.local r'), .br l']) =>
+        if l == l' && lo == lo' && hi == hi' && r == r' && fc.useCounts.getD r 0 == 1 then
           some (1, dst, a, b, acc, rest)
         else none
       | _ => none
@@ -2013,6 +2051,10 @@ private def emitGpuKernelUnit (pfx : String) (k : Kernel) (m : Module) :
   let some entry := m.findFunc? k.entry
     | throw s!"CUDA backend: kernel function `{k.entry}` not found"
   let strides := k.strides ++ k.capBufs
+  -- `CLV_BUF_POOL_MAX` and `CLV_CAPS_MAX` of runtime/clever_cuda.c
+  for (n, max, what) in [(strides.length, 64, "arrays"), (k.caps.length, 256, "64-bit words of captured scalars")] do
+    if n > max then
+      throw (k.pos.errorAt s!"{k.what}: the body uses {n} {what}; a CUDA launch takes at most {max}")
   let elems ← analyseRoots k.pos k.what m k.entry strides
   let traps := trapSet m
   let nc := k.strides.length
@@ -2036,7 +2078,7 @@ private def emitGpuKernelUnit (pfx : String) (k : Kernel) (m : Module) :
       printInstance pfx k.pos k.what m elems traps done f ptys roots ncSh
         (if k.laneWriters.contains f then [] else lanedChunks)
       done := done + 1
-  let ((), st) ← act.run {}
+  let ((), st) ← act.run { laned := lanedChunks }
   let mut structs : List String := []
   for f in m.funcs do
     if f.results.length ≥ 2 then
@@ -2123,7 +2165,21 @@ private def isThreadIdxParam (p : Core.Param) : Bool :=
   (p.ty == .uint .w32 || p.ty == .uint .w64) &&
   ["i", "idx", "tid", "gid", "thread_id", "global_id"].contains p.name
 
-private def emitKernelFunUnit (pfx : String) (core : Core.Program) (cf : Core.Func) (m : Module) :
+/-- The `extern "C"` name of each `kernel fun` in a `.cu` file: `clever_kernel_` and the
+function's name, so that it is neither a C++ keyword nor a name this file or CUDA declares; made
+unique where two Clever names have the same spelling in C. -/
+def kernelFunNames (names : List String) : List String := Id.run do
+  let mut used : List String := []
+  for n in names do
+    let base := s!"clever_kernel_{sanitize n}"
+    let mut name := base
+    for i in [: used.length + 1] do
+      if !used.contains name then break
+      name := s!"{base}_{i + 2}"
+    used := used ++ [name]
+  return used
+
+private def emitKernelFunUnit (pfx symbol : String) (core : Core.Program) (cf : Core.Func) (m : Module) :
     Except String EmittedUnit := do
   unless m.target == some .wasm do
     throw "CUDA backend: kernel fun module is not legalized (Legalize.legalizeWasmC)"
@@ -2265,8 +2321,8 @@ private def emitKernelFunUnit (pfx : String) (core : Core.Program) (cf : Core.Fu
     if hasRetBuf then [s!"  clv_ret[clv_gid] = {callExpr};"]
     else [s!"  {callExpr};"]
   let kernel := [
-    s!"// Clever CUDA kernel `{sanitize cf.name}` (kernel fun {cf.name} at {cf.pos}).",
-    s!"extern \"C\" __global__ void {sanitize cf.name}({", ".intercalate kParams}) \{"] ++
+    s!"// Clever CUDA kernel `{symbol}` (kernel fun {cf.name} at {cf.pos}).",
+    s!"extern \"C\" __global__ void {symbol}({", ".intercalate kParams}) \{"] ++
     pdlEntry ++ [
     "  clv_u64 clv_gid = (clv_u64)blockIdx.x * (clv_u64)blockDim.x + (clv_u64)threadIdx.x;",
     "  if (clv_gid >= clv_n) return;"] ++
@@ -2289,8 +2345,8 @@ def emitCUModule (ks : List (Kernel × Module))
   for (k, km) in ks do
     units := units ++ [← emitGpuKernelUnit s!"k{idx}" k km]
     idx := idx + 1
-  for (core, cf, km) in kfs do
-    units := units ++ [← emitKernelFunUnit s!"k{idx}" core cf km]
+  for ((core, cf, km), symbol) in kfs.zip (kernelFunNames (kfs.map (·.2.1.name))) do
+    units := units ++ [← emitKernelFunUnit s!"k{idx}" symbol core cf km]
     idx := idx + 1
   let usesBytes := units.any (·.usesBytes)
   let usesRot64 := units.any (·.usesRot64)

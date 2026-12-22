@@ -28,7 +28,7 @@
 
 #define CLV_BATCH (UINT64_C(1) << 30)
 #define CLV_BUF_POOL_MAX 64
-#define CLV_PINNED_MAX 128
+#define CLV_STAGE_BYTES ((size_t)8 << 20)
 #define CLV_CAPS_MAX 256
 
 typedef struct {
@@ -128,8 +128,14 @@ static CUresult launch_kernel(CUfunction fn, int pdl, unsigned int grid, unsigne
 static clv_dev_slot g_pool[CLV_BUF_POOL_MAX];
 static CUdeviceptr g_trap_dev = 0;
 
-/* Pinned host allocations created by clv_cuda_alloc. */
-static void *g_pinned[CLV_PINNED_MAX];
+/* Pinned host allocations created by clv_cuda_alloc, in no order. */
+static void **g_pinned = NULL;
+static size_t g_npinned = 0, g_cappinned = 0;
+
+/* Pinned memory that clv_cuda_device_write copies through: queued copies read it until the
+ * next wait on the stream, which empties it. */
+static unsigned char *g_stage = NULL;
+static size_t g_stage_used = 0;
 
 /* Compiled kernels, for the CLEVER_CUDA_PROFILE report. */
 #define CLV_KERNELS_MAX 256
@@ -184,10 +190,22 @@ static const char *cu_err_str(CUresult r) {
     if (_r != CUDA_SUCCESS) die("%s failed: %s (%d)", (what), cu_err_str(_r), (int)_r); \
   } while (0)
 
+/* Wait for everything queued on the runtime's stream. Called with g_lock held. */
+static void wait_locked(const char *what) {
+  CU_CHECK(cuStreamSynchronize(g_stream), what);
+  g_stage_used = 0;
+}
+
+/* Make the runtime's context current: it is a property of the calling thread, and any thread
+ * may call the runtime. Called with g_lock held. */
+static void bind_locked(void) {
+  if (g_ctx) CU_CHECK(cuCtxSetCurrent(g_ctx), "cuCtxSetCurrent");
+}
+
 /* Initialize CUDA device & primary context once. Called with g_lock held. */
 static int init_locked(void) {
   if (g_init_tried) {
-    if (g_available && g_ctx) cuCtxSetCurrent(g_ctx);
+    if (g_available) bind_locked();
     return g_available;
   }
   g_init_tried = 1;
@@ -229,6 +247,10 @@ static int init_locked(void) {
   g_pdl = g_cc_major >= 9 && !(pdl && strcmp(pdl, "0") == 0);
 
   if (cuMemAlloc(&g_trap_dev, 16) != CUDA_SUCCESS) return 0;
+  /* A wait may come before the first launch (clv_cuda_device_write queues work too). */
+  if (cuMemsetD32Async(g_trap_dev, 0u, 4, g_stream) != CUDA_SUCCESS ||
+      cuStreamSynchronize(g_stream) != CUDA_SUCCESS)
+    return 0;
   if (g_profile && (cuEventCreate(&g_ev_start, CU_EVENT_DEFAULT) != CUDA_SUCCESS ||
                     cuEventCreate(&g_ev_end, CU_EVENT_DEFAULT) != CUDA_SUCCESS))
     die("CLEVER_CUDA_PROFILE: cuEventCreate failed");
@@ -256,15 +278,19 @@ void *clv_cuda_alloc(size_t bytes) {
   size_t n = bytes ? bytes : 1;
   pthread_mutex_lock(&g_lock);
   if (init_locked()) {
-    void *p = NULL;
-    if (cuMemAllocHost(&p, n) == CUDA_SUCCESS && p) {
-      memset(p, 0, n);
-      for (int i = 0; i < CLV_PINNED_MAX; i++) {
-        if (!g_pinned[i]) {
-          g_pinned[i] = p;
-          break;
-        }
+    /* room in the table first: an allocation it does not list would reach free() */
+    if (g_npinned == g_cappinned) {
+      size_t cap = g_cappinned ? 2 * g_cappinned : 64;
+      void **t = realloc(g_pinned, cap * sizeof *t);
+      if (t) {
+        g_pinned = t;
+        g_cappinned = cap;
       }
+    }
+    void *p = NULL;
+    if (g_npinned < g_cappinned && cuMemAllocHost(&p, n) == CUDA_SUCCESS && p) {
+      memset(p, 0, n);
+      g_pinned[g_npinned++] = p;
       pthread_mutex_unlock(&g_lock);
       return p;
     }
@@ -277,10 +303,10 @@ void clv_cuda_free(void *p, size_t bytes) {
   (void)bytes;
   if (!p) return;
   pthread_mutex_lock(&g_lock);
-  for (int i = 0; i < CLV_PINNED_MAX; i++) {
+  for (size_t i = g_npinned; i-- > 0;) {
     if (g_pinned[i] == p) {
-      g_pinned[i] = NULL;
-      if (g_ctx) cuCtxSetCurrent(g_ctx);
+      g_pinned[i] = g_pinned[--g_npinned];
+      bind_locked();
       cuMemFreeHost(p);
       pthread_mutex_unlock(&g_lock);
       return;
@@ -307,7 +333,8 @@ static int resident_locked(const void *p, uint64_t len) {
 static uint32_t sync_locked(void) {
   if (!g_pending) return 0;
   double t0 = now_s();
-  CU_CHECK(cuStreamSynchronize(g_stream), "cuStreamSynchronize");
+  bind_locked();
+  wait_locked("cuStreamSynchronize");
   uint32_t trap = 0;
   CU_CHECK(cuMemcpyDtoH(&trap, g_trap_dev, sizeof trap), "cuMemcpyDtoH(trap)");
   g_pending = 0;
@@ -350,7 +377,7 @@ void *clv_cuda_device_alloc(size_t bytes) {
 #endif
   /* zeroed on the device, so the pages start there */
   CU_CHECK(cuMemsetD8Async(d, 0, n, g_stream), "cuMemsetD8Async");
-  CU_CHECK(cuStreamSynchronize(g_stream), "cuStreamSynchronize(alloc)");
+  wait_locked("cuStreamSynchronize(alloc)");
   if (g_nres == g_capres) {
     size_t cap = g_capres ? 2 * g_capres : 64;
     clv_resident *r = realloc(g_res, cap * sizeof *r);
@@ -377,6 +404,7 @@ void clv_cuda_device_prefetch(const void *p, size_t bytes) {
     pthread_mutex_unlock(&g_lock);
     die("clv_cuda_device_prefetch: %zu bytes at %p are not inside one device buffer", bytes, p);
   }
+  bind_locked();
   prefetch_locked((CUdeviceptr)(uintptr_t)p, bytes);
   pthread_mutex_unlock(&g_lock);
 }
@@ -393,6 +421,7 @@ void clv_cuda_device_free(void *p) {
   }
   for (; i + 1 < g_nres; i++) g_res[i] = g_res[i + 1];
   g_nres--;
+  bind_locked();
   CU_CHECK(cuMemFree((CUdeviceptr)(uintptr_t)p), "cuMemFree");
   pthread_mutex_unlock(&g_lock);
   if (trap != 0) __builtin_trap();
@@ -409,7 +438,23 @@ void clv_cuda_device_write(void *dst, const void *src, size_t bytes) {
     pthread_mutex_unlock(&g_lock);
     die("clv_cuda_device_write: %zu bytes at %p are not inside one device buffer", bytes, dst);
   }
+  bind_locked();
+  /* A queued copy may read page-locked memory (clv_cuda_alloc, or the host's own) long after
+   * this returns, so it reads the runtime's copy of `src`; one too large for that is waited
+   * for instead. */
+  if (!g_stage && bytes <= CLV_STAGE_BYTES) {
+    void *stage = NULL;
+    if (cuMemAllocHost(&stage, CLV_STAGE_BYTES) == CUDA_SUCCESS) g_stage = stage;
+  }
+  int staged = g_stage && bytes <= CLV_STAGE_BYTES;
+  if (staged) {
+    if (bytes > CLV_STAGE_BYTES - g_stage_used) wait_locked("cuStreamSynchronize(write)");
+    memcpy(g_stage + g_stage_used, src, bytes);
+    src = g_stage + g_stage_used;
+    g_stage_used += bytes;
+  }
   CU_CHECK(cuMemcpyHtoDAsync((CUdeviceptr)(uintptr_t)dst, src, bytes, g_stream), "cuMemcpyHtoDAsync");
+  if (!staged) wait_locked("cuStreamSynchronize(write)");
   g_pending = 1;
   pthread_mutex_unlock(&g_lock);
 }
@@ -456,6 +501,7 @@ clv_cuda_graph *clv_cuda_graph_end(void) {
     die("clv_cuda_graph_end without clv_cuda_graph_begin");
   }
   g_recording = 0;
+  bind_locked();
   clv_cuda_graph *g = calloc(1, sizeof *g);
   if (!g) die("clv_cuda_graph: out of memory");
   g->recs = g_recs;
@@ -485,6 +531,7 @@ void clv_cuda_graph_launch(const clv_cuda_graph *g) {
     pthread_mutex_unlock(&g_lock);
     die("clv_cuda_graph_launch while recording a graph");
   }
+  bind_locked();
   CU_CHECK(cuGraphLaunch(g->exec, g_stream), "cuGraphLaunch");
   g_pending = 1;
   g_stats.launches += g->n;
@@ -507,8 +554,11 @@ uint64_t clv_cuda_graph_launches(const clv_cuda_graph *g) { return g->n; }
 void clv_cuda_graph_free(clv_cuda_graph *g) {
   if (!g) return;
   clv_cuda_sync();
+  pthread_mutex_lock(&g_lock);
+  bind_locked();
   cuGraphExecDestroy(g->exec);
   cuGraphDestroy(g->graph);
+  pthread_mutex_unlock(&g_lock);
   for (size_t i = 0; i < g->n; i++) free(g->recs[i].params);
   free(g->recs);
   free(g);

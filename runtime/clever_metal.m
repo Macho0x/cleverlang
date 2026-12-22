@@ -21,6 +21,7 @@
 
 static id<MTLDevice> g_dev;
 static id<MTLCommandQueue> g_queue;
+static id<MTLBuffer> g_empty;   /* bound for a capture of no bytes */
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static clv_metal_stats g_stats;
 static int g_verbose;
@@ -233,9 +234,21 @@ void clv_metal_launch(clv_metal_kernel *k, uint64_t count,
         free(is_copy);
         die("kernel %s: buffer %u is larger than the address space", k->name, j);
       }
-      if (len == 0) len = 1;
       moff[j] = 0;
       os_unfair_lock_lock(&g_lock);
+      if (len == 0) {
+        /* an empty capture: its pointer may be NULL or one past a mapping, so it is not read */
+        if (!g_empty) g_empty = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> none = g_empty;
+        os_unfair_lock_unlock(&g_lock);
+        if (!none) {
+          free(moff);
+          free(is_copy);
+          die("kernel %s: cannot create the empty buffer", k->name);
+        }
+        [mb addObject:none];
+        continue;
+      }
       id<MTLBuffer> buf = registered_locked(bufs[j].ptr, len, &moff[j]);
       os_unfair_lock_unlock(&g_lock);
       if (buf) {

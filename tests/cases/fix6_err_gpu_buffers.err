@@ -1,0 +1,1 @@
+3:12: par(gpu): the body uses 30 arrays; a Metal launch takes at most 29

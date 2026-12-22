@@ -78,7 +78,8 @@ void clv_cuda_device_free(void *p);
 
 /* Copy `bytes` from host memory `src` into the device buffer at `dst`, queued on the
  * runtime's stream: launches queued after it see the data, launches before it do not, and the
- * host never touches the device buffer's pages (no migration). `src` may be reused at once. */
+ * host never touches the device buffer's pages (no migration). `src` may be reused at once,
+ * page-locked or not: the runtime copies it first, and waits for a write above 8 MiB. */
 void clv_cuda_device_write(void *dst, const void *src, size_t bytes);
 
 /* Launch graphs. Between clv_cuda_graph_begin and clv_cuda_graph_end the runtime records

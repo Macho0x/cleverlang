@@ -45,7 +45,10 @@ private structure Builder where
   globals : Array Nat := #[]
   functions : Array Nat := #[]
   interned : List ((Op × List Nat) × Nat) := []
-  records : List (String × Nat) := []
+  /-- Records, by name, and whether the type carries a buffer layout. -/
+  records : List ((String × Bool) × Nat) := []
+  /-- Arrays with an `ArrayStride`. -/
+  laidArrays : List (Ty × Nat) := []
   funcs : List (String × Nat) := []
   -- Per-function state.
   bindings : List (String × Value) := []
@@ -96,7 +99,11 @@ private def recordOf (n : String) : M Record := do
   let some r := (← get).m.records.find? (·.name == n) | throw s!"unknown shader record {n}"
   return r
 
-private partial def typeId (t : Ty) : M Nat := do
+/-- The type of `t`. Vulkan wants explicit layouts (`Offset`, `ArrayStride`) on what a storage
+buffer holds and forbids them in every other storage class, so an aggregate has two types:
+`laid` for buffers and a plain one for values, variables and `@shared` arrays. `loadVal` and
+`store` convert between them. -/
+private partial def typeId (t : Ty) (laid := false) : M Nat := do
   match t with
   | .unit => intern .TypeVoid []
   | .bool => intern .TypeBool []
@@ -111,29 +118,30 @@ private partial def typeId (t : Ty) : M Nat := do
   | .accel _ => intern .TypeAccelerationStructureKHR []
   | .rayQuery _ => intern .TypeRayQueryKHR []
   | .mat4x3 => intern .TypeMatrix [← typeId (.num .f32 3), 4]
-  | .runtimeArray el =>
-    let args := [← typeId el]
-    if let some id := (← get).interned.lookup (.TypeRuntimeArray, args) then return id
-    let id ← intern .TypeRuntimeArray args
-    -- Vulkan forbids an ArrayStride on arrays of descriptors.
-    unless el matches .texture _ do decorate id arrayStrideDecoration [(← get).m.byteSize el]
-    return id
-  | .array el count =>
-    let args := [← typeId el, ← intern .Constant [count] (← typeId u32)]
-    if let some id := (← get).interned.lookup (.TypeArray, args) then return id
-    let id ← intern .TypeArray args
+  -- An array of descriptors has no stride either.
+  | .runtimeArray (.texture d) => intern .TypeRuntimeArray [← typeId (.texture d)]
+  | .array .. | .runtimeArray _ =>
+    let (op, el, count) ← match t with
+      | .array el count => pure (Op.TypeArray, el, [← intern .Constant [count] (← typeId u32)])
+      | .runtimeArray el => pure (.TypeRuntimeArray, el, [])
+      | _ => throw "expected an array"
+    let args := (← typeId el laid) :: count
+    unless laid do return ← intern op args
+    if let some id := (← get).laidArrays.lookup t then return id
+    let id ← fresh
+    modify fun s => { s with laidArrays := (t, id) :: s.laidArrays, types := s.types ++ instruction op (id :: args) }
     decorate id arrayStrideDecoration [(← get).m.byteSize el]
     return id
   | .record n =>
-    if let some id := (← get).records.lookup n then return id
+    if let some id := (← get).records.lookup (n, laid) then return id
     let r ← recordOf n
     let args ← r.fields.mapM (typeId ·.ty)
     let id ← fresh
-    modify fun s => { s with records := (n, id) :: s.records,
+    modify fun s => { s with records := ((n, laid), id) :: s.records,
                              types := s.types ++ instruction .TypeStruct (id :: args) }
     nameId id (typeName .wgsl t)
     for ((field, off), i) in (r.fields.zip r.layout.offsets).zipIdx do
-      memberOffset id i off
+      if laid then memberOffset id i off
       modify fun s => { s with debug := s.debug ++ instruction .MemberName ([id, i] ++ stringWords (fieldName field.name)) }
     return id
 
@@ -151,7 +159,16 @@ private def result (op : Op) (ty : Ty) (args : List Nat) : M Value := do
   return ⟨ty, ← resultId op (← typeId ty) args, none⟩
 
 private def loadVal (v : Value) : M Value := do
+  if v.storage == some storageBuffer && (v.ty matches .record _) then
+    let raw ← resultId .Load (← typeId v.ty true) [v.id]
+    return ← result .CopyLogical v.ty [raw]
   if v.storage.isSome && !v.ty.isQuery then result .Load v.ty [v.id] else return v
+
+private def store (dest v : Value) : M Unit := do
+  let mut id := v.id
+  if dest.storage == some storageBuffer && (v.ty matches .record _) then
+    id ← resultId .CopyLogical (← typeId v.ty true) [v.id]
+  inst .Store [dest.id, id]
 
 private def ptr (sc ty : Nat) := intern .TypePointer [sc, ty]
 
@@ -165,7 +182,7 @@ private def newVar (t : Ty) (sc : Nat) : M Value := do
 
 private def access (base : Value) (t : Ty) (index : Nat) : M Value := do
   let some sc := base.storage | throw "expected a storage address"
-  let id ← resultId .AccessChain (← ptr sc (← typeId t)) [base.id, index]
+  let id ← resultId .AccessChain (← ptr sc (← typeId t (sc == storageBuffer))) [base.id, index]
   return ⟨t, id, some sc⟩
 
 private def bind (n : String) (v : Value) : M Unit :=
@@ -179,15 +196,38 @@ private def splat (v : Value) (lanes : Nat) : M Value := do
   let .num s 1 := v.ty | throw "expected scalar"
   result .CompositeConstruct (.num s lanes) (List.replicate lanes v.id)
 
+/-- `v` as an integer, saturating, with NaN as 0: what Metal computes. SPIR-V leaves a value
+outside the integer's range undefined, so the conversion only ever sees one inside it. -/
+private def floatToInt (scalar : Scalar) (lanes : Nat) (v : Value) : M Value := do
+  let to := Ty.num scalar lanes
+  let bools ← if lanes == 1 then typeId .bool else intern .TypeVector [← typeId .bool, lanes]
+  let const (t : Ty) (bits : Nat) : M Nat := do
+    let c ← constant t bits
+    return (← if lanes == 1 then pure c else splat c lanes).id
+  let signed := scalar == .i32
+  -- The range [lo, hi) in binary32, and the integers at and beyond its ends.
+  let lo ← const f32 (if signed then 0xcf000000 else 0)
+  let hi ← const f32 (if signed then 0x4f000000 else 0x4f800000)
+  let atLeast ← resultId .FOrdGreaterThanEqual bools [v.id, lo]
+  let below ← resultId .FOrdLessThan bools [v.id, hi]
+  let inside ← resultId .LogicalAnd bools [atLeast, below]
+  let safe ← result .Select v.ty [inside, v.id, ← const f32 0]
+  let int ← result (if signed then .ConvertFToS else .ConvertFToU) to [safe.id]
+  let above ← resultId .FOrdGreaterThanEqual bools [v.id, hi]
+  let int ← result .Select to [above, ← const (.num scalar 1) (if signed then 0x7fffffff else 0xffffffff), int.id]
+  if !signed then return int
+  let under ← resultId .FOrdLessThan bools [v.id, lo]
+  result .Select to [under, ← const i32 0x80000000, int.id]
+
 private def construct (t : Ty) (args : List Value) : M Value := do
   if let .num scalar lanes := t then
     if let [v] := args then
       if v.ty == t then return v
       if let .num src count := v.ty then
         if count == 1 && lanes > 1 then return ← splat v lanes
+        if src == .f32 && scalar != .f32 then return ← floatToInt scalar lanes v
         let op := match src, scalar with
-          | .u32, .f32 => Op.ConvertUToF | .i32, .f32 => .ConvertSToF
-          | .f32, .u32 => .ConvertFToU | .f32, .i32 => .ConvertFToS | _, _ => .Bitcast
+          | .u32, .f32 => Op.ConvertUToF | .i32, .f32 => .ConvertSToF | _, _ => .Bitcast
         return ← result op t [v.id]
   result .CompositeConstruct t (args.map (·.id))
 
@@ -313,18 +353,36 @@ private def intrinsic (n : String) (args : List Value) : M Value := do
       if let .num _ lanes := first.ty then operands := ids.take 2 ++ [(← splat args[2]! lanes).id]
     result .ExtInst first.ty ([1, code] ++ operands)
 
+/-- The host's element count of the unsized binding `n`. -/
+private def elementCount (n : String) : M Value := do
+  let s ← get
+  let some lengths := s.lengths | throw "missing element counts"
+  let some k := s.unsized.idxOf? n | throw s!"unknown unsized binding {n}"
+  loadVal (← access lengths u32 (← constant u32 k).id)
+
 private partial def expression (e : Expr) (address : Bool := false) : M Value := do
   match e with
+  | .call (.intrinsic "$nonEmpty") [.var n] => binary "!=" (← elementCount n) (← constant u32 0)
+  | .guarded n t e =>
+    let test ← binary "!=" (← elementCount n) (← constant u32 0)
+    let empty ← if t == .unit then pure 0 else intern .ConstantNull [] (← typeId t)
+    let fromId := (← get).label
+    let run ← fresh
+    let merge ← fresh
+    inst .SelectionMerge [merge, 0]
+    inst .BranchConditional [test.id, run, merge]
+    mark run
+    let v ← expression e
+    let predId := (← get).label
+    inst .Branch [merge]
+    mark merge
+    if t == .unit then return v
+    result .Phi t [empty, fromId, v.id, predId]
   | .literal _ t bits => constant t bits
   | .var n =>
     let v ← lookupVar n
     if address then return v else loadVal v
-  | .call (.intrinsic "$lastIndex") [.var n] =>
-    let s ← get
-    let some lengths := s.lengths | throw "missing element counts"
-    let some k := s.unsized.idxOf? n | throw s!"unknown unsized binding {n}"
-    let count ← loadVal (← access lengths u32 (← constant u32 k).id)
-    binary "-" count (← constant u32 1)
+  | .call (.intrinsic "$lastIndex") [.var n] => binary "-" (← elementCount n) (← constant u32 1)
   | .index a i =>
     let base ← expression a true
     let el ← match base.ty with
@@ -410,7 +468,7 @@ private partial def block (f : Gpu.Func) (ss : List Stmt) : M Unit := do
       else bind n v
     | .assign dest x =>
       let p ← expression dest true
-      inst .Store [p.id, (← expression x).id]
+      store p (← expression x)
     | .eval x => discard <| expression x
     | .ret none => inst .Return []
     | .ret (some x) =>
@@ -510,7 +568,7 @@ private def ioVar (f : Gpu.Func) (field : Field) (out : Bool) : M Value := do
 record can then be used as an array element, a value, or a storage buffer. -/
 private def resource (p : Param) (bindingId : Nat) : M (Nat × Value) := do
   let (id, value) ← if bindingKind p.ty == "buffer" then do
-      let t ← typeId p.ty
+      let t ← typeId p.ty true
       let key := (Op.TypeStruct, [t])
       let known := (← get).interned.lookup key
       let wrap ← intern .TypeStruct [t]
@@ -556,8 +614,8 @@ private def interface (f : Gpu.Func) : M (List Nat) := do
       bind p.name (← construct p.ty vals)
     | attr => bind p.name (← loadVal (wires.lookup attr).get!)
   if !f.unsized.isEmpty then
-    let counts : Param := { name := "cs_lengths", ty := .runtimeArray u32, attr := .binding f.lengthsBinding, constant := true }
-    let (id, v) ← resource counts f.lengthsBinding
+    let counts : Param := { name := "cs_lengths", ty := .runtimeArray u32, attr := .binding (← get).m.lengthsBinding, constant := true }
+    let (id, v) ← resource counts (← get).m.lengthsBinding
     modify fun s => { s with lengths := some v, unsized := f.unsized.map (·.name) }
     ids := ids.push id
   if !f.sharedVars.isEmpty then
@@ -619,7 +677,6 @@ private def build (m : Gpu.Module) : M ByteArray := do
   unless m.funcs.any (·.stage != .helper) do throw "SPIR-V needs a vertex, fragment or compute entry point"
   -- Reserve ID 1 for GLSL.std.450, used for portable math instructions.
   discard fresh
-  for r in m.records do discard <| typeId (.record r.name)
   for n in m.specializations do
     let ty ← typeId u32
     let id ← fresh
