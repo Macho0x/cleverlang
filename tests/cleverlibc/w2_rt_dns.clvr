@@ -1,0 +1,111 @@
+// Wave-2 DNS TTL cache, negative cache & parallel A/AAAA test (PERF-RT-17)
+
+// Authoritative test DNS peer:
+//   - For "cache.test": answers the FIRST A query with 127.0.0.1 (TTL=30s) and increments hits.
+//     A second connect to "cache.test" MUST hit the TTL cache and NOT send another query!
+//   - For "nope.test": answers A and AAAA with NXDOMAIN (RCODE=3). A second connect to
+//     "nope.test" MUST hit the negative cache (<= 5s) and NOT send another query!
+partial fun dnsServer(net: &mut Net, socket: U64, cacheHits: &Atomic<U64>, negHits: &Atomic<U64>, stop: &Atomic<U64>) {
+  val pol = net.poller()
+  var event = Bytes.zeros(16)
+  if (net.watch(pol, socket, 1) != 0) { return }
+  var q = Bytes.zeros(512)
+  var peer = Bytes.zeros(32)
+  while (stop.load() == 0u64) {
+    val w = net.wait(pol, event, 50)
+    if (w == 1) {
+      val n = net.udpRecvFrom(socket, q, peer)
+      if (n >= 20) {
+        var port = 0u64
+        for (i in 10u64 until peer.len) {
+          if (peer[i] == 0u8) { break }
+          port = port * 10 + (peer[i] - 48u8).toU64()
+        }
+        val qtype = q[n - 3u64].toU64()
+        val l0 = q[12u64].toU64()
+        if (l0 == 5u64 && q.sub(13u64, 5u64).toBuf() == b"cache") {
+          if (qtype == 1u64) {
+            cacheHits.fetchAdd(1u64)
+            q[2] = 129u8
+            q[3] = 128u8
+            q[7] = 1u8
+            q[n] = 192u8
+            q[n + 1u64] = 12u8
+            q[n + 2u64] = 0u8
+            q[n + 3u64] = 1u8
+            q[n + 4u64] = 0u8
+            q[n + 5u64] = 1u8
+            q[n + 6u64] = 0u8
+            q[n + 7u64] = 0u8
+            q[n + 8u64] = 0u8
+            q[n + 9u64] = 30u8
+            q[n + 10u64] = 0u8
+            q[n + 11u64] = 4u8
+            q[n + 12u64] = 127u8
+            q[n + 13u64] = 0u8
+            q[n + 14u64] = 0u8
+            q[n + 15u64] = 1u8
+            net.udpSendTo(socket, b"127.0.0.1", port, q.sub(0u64, n + 16u64))
+          } else {
+            // Empty NODATA for AAAA
+            q[2] = 129u8
+            q[3] = 128u8
+            q[7] = 0u8
+            net.udpSendTo(socket, b"127.0.0.1", port, q.sub(0u64, n))
+          }
+        } else if (l0 == 4u64 && q.sub(13u64, 4u64).toBuf() == b"nope") {
+          if (qtype == 1u64) { negHits.fetchAdd(1u64) }
+          // NXDOMAIN (RCODE=3)
+          q[2] = 129u8
+          q[3] = 131u8
+          q[7] = 0u8
+          net.udpSendTo(socket, b"127.0.0.1", port, q.sub(0u64, n))
+        }
+      }
+    }
+  }
+  net.close(pol)
+  net.udpClose(socket)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val (client, server) = net.split()
+  val dns = server.udpBind(b"127.0.0.1", 15354u64)
+  if (dns == 0u64) { return 41u8 }
+  val listener = client.listen(0u64)
+  val port = client.port(listener)
+  val cacheHits = Atomic<U64>(0u64)
+  val negHits = Atomic<U64>(0u64)
+  val stop = Atomic<U64>(0u64)
+  val ok = Atomic<U64>(0u64)
+  scope {
+    spawn { dnsServer(server, dns, cacheHits, negHits, stop) }
+    spawn {
+      // 1. First connect populates positive TTL cache
+      val c1 = client.connectTimeout(b"cache.test", port, 2000)
+      if (c1 != 0u64) { client.close(c1); ok.fetchAdd(1u64) }
+      // 2. Second & third connects (mixed case) must hit TTL cache (0 new UDP queries!)
+      val c2 = client.connectTimeout(b"CACHE.test", port, 2000)
+      if (c2 != 0u64) { client.close(c2); ok.fetchAdd(1u64) }
+      val c3 = client.connectTimeout(b"cache.test", port, 2000)
+      if (c3 != 0u64) { client.close(c3); ok.fetchAdd(1u64) }
+      // 3. First lookup of nope.test populates negative cache (<= 5s)
+      val m1 = client.connectTimeout(b"nope.test", port, 2000)
+      if (m1 == 0u64) { ok.fetchAdd(1u64) }
+      // 4. Second lookup of nope.test hits negative cache (0 new UDP queries!)
+      val m2 = client.connectTimeout(b"NOPE.test", port, 2000)
+      if (m2 == 0u64) { ok.fetchAdd(1u64) }
+      client.close(listener)
+      stop.store(1u64)
+    }
+  }
+  if (ok.load() != 5u64 || cacheHits.load() != 1u64 || negHits.load() != 1u64) {
+    out.printU64(ok.load())
+    out.printU64(cacheHits.load())
+    out.printU64(negHits.load())
+    return 42u8
+  }
+  out.println(b"w2_rt_dns ok")
+  0u8
+}

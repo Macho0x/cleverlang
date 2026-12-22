@@ -421,3 +421,7 @@ unsafe fun jitPublish(p: U64, src: RawPtr, len: U64, mapped: U64): Bool {
 }
 unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool =
   k3(nr(226, 10), p, mapped, 3) == 0 && jitPublish(p, src, len, mapped)
+
+// Linux uses the generic getdents64 + statx loop in scan.clvr.
+unsafe partial fun scanBatchFast(fd: U64, buf: RawPtr, room: U64, full: Bool, detail: Bool, eof: Bool): U64 =
+  sysAgain

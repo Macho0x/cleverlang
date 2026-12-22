@@ -52,6 +52,8 @@ unsafe partial fun scanBatch(fs: RawPtr, h: U64, buf: RawPtr, room: U64, full: B
   advance(fs, 16, 1)
   val fd = scanFd(fs, h)
   if (room < 4096 || failed(fd)) { return sysFail }
+  val fast = scanBatchFast(fd, buf, room, full, detail, eof)
+  if (fast != sysAgain) { return fast }
   val scratch = tls(65536)
   val cap = smaller(65536, if (full) room / 2 else room)
   while (true) {
@@ -109,39 +111,117 @@ unsafe partial fun clever_fs_scan_read_full(fs: RawPtr, h: U64, p: RawPtr, n: U6
 unsafe partial fun clever_fs_scan_read_slim(fs: RawPtr, h: U64, p: RawPtr, n: U64, detail: U64): U64 = scanBatch(fs, h, p, n, false, detail != 0, true)
 unsafe partial fun clever_fs_scan_read_names(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = scanBatch(fs, h, p, n, false, false, true)
 
-// The indexed API is sorted, unlike streaming scans. Keep the last key in
-// TLS for sequential callers. The directory inode and nanosecond change
-// time invalidate the cursor after mutation, even by a different process.
-unsafe fun nextName(fd: U64, last: RawPtr, len: U64, best: RawPtr): U64 {
+// The indexed API is sorted, unlike streaming scans. Cache the full sorted
+// entry table per thread so listing N entries by index is O(N log N) once and
+// O(1) per subsequent index (sequential or random), instead of O(N^2).
+// Directory inode, device, ctime and mtime invalidate the cache on mutation.
+//
+// TLS cache header at tls(25344) (96 bytes):
+//   0: valid (1 if populated)
+//   8: ino, 16: dev, 24: ctimeSec, 32: ctimeNsec
+//   40: count (number of entries)
+//   48: offsetsPtr (packed (nameOff << 16) | nameLen, 8 bytes/entry)
+//   56: offsetsCap (bytes)
+//   64: namesPtr (NUL-terminated names packed contiguously)
+//   72: namesCap (bytes)
+//   80: mtimeSec, 88: mtimeNsec
+unsafe fun entryGrow(cache: RawPtr, ptrOff: U64, capOff: U64, need: U64): RawPtr {
+  val oldCap = wordAt(cache, capOff)
+  if (oldCap >= need) { return getPtr(cache, ptrOff) }
+  val nextCap = 1u64 << (64u64 -% clz(need | 4095).toU64())
+  val p = mapPages(nextCap)
+  if (oldCap != 0) {
+    val oldPtr = getPtr(cache, ptrOff)
+    sysio_memcpy(p, oldPtr, oldCap)
+    unmap(oldPtr, oldCap)
+  }
+  putWord(cache, ptrOff, addr(p))
+  putWord(cache, capOff, nextCap)
+  p
+}
+
+unsafe fun entryLess(names: RawPtr, a: U64, b: U64): Bool {
+  val la = a & 0xffff
+  val lb = b & 0xffff
+  sysio_memcmp(offset(names, a >> 16), offset(names, b >> 16), smaller(la, lb) +% 1) < 0i32
+}
+
+unsafe partial fun entrySiftDown(offs: RawPtr, names: RawPtr, start: U64, n: U64) {
+  var root = start
+  val rootVal = wordAt(offs, root *% 8)
+  while (root *% 2 +% 1 < n) {
+    var child = root *% 2 +% 1
+    var childVal = wordAt(offs, child *% 8)
+    if (child +% 1 < n) {
+      val rightVal = wordAt(offs, (child +% 1) *% 8)
+      if (entryLess(names, childVal, rightVal)) {
+        child = child +% 1
+        childVal = rightVal
+      }
+    }
+    if (!entryLess(names, rootVal, childVal)) { break }
+    putWord(offs, root *% 8, childVal)
+    root = child
+  }
+  putWord(offs, root *% 8, rootVal)
+}
+
+unsafe partial fun entrySort(offs: RawPtr, names: RawPtr, count: U64) {
+  if (count < 2) { return }
+  var i = count / 2
+  while (i > 0) {
+    i = i -% 1
+    entrySiftDown(offs, names, i, count)
+  }
+  var end = count -% 1
+  while (end > 0) {
+    val top = wordAt(offs, 0)
+    val last = wordAt(offs, end *% 8)
+    putWord(offs, 0, last)
+    putWord(offs, end *% 8, top)
+    entrySiftDown(offs, names, 0, end)
+    end = end -% 1
+  }
+}
+
+unsafe partial fun fillEntryCache(fd: U64, cache: RawPtr): Bool {
   val raw = tls(65536)
-  var found = 0u64
-  for (batch in 0u64 until sysMax) {
-    val n = k3(nr(61, 217), fd, addr(raw), 65536)
-    if (n == 0 || n > 65536) { return if (n == 0) found else 0u64 }
+  var count = 0u64
+  var namesUsed = 0u64
+  while (true) {
+    var n = interrupted
+    while (n == interrupted) { n = k3(nr(61, 217), fd, addr(raw), 65536) }
+    if (n > 65536) { return false }
+    if (n == 0) { break }
     var at = 0u64
-    for (j in 0u64 until n / 24) {
-      if (at == n) { break }
-      if (n -% at < 24) { return 0 }
+    while (at < n) {
+      if (n -% at < 24) { return false }
       val p = offset(raw, at)
       val stride = get16(p, linux_dirent64_reclen)
-      if (stride < 24 || stride > n -% at) { return 0 }
+      if (stride < 24 || stride > n -% at) { return false }
       val name = offset(p, linux_dirent64_name)
+      val maxLen = stride -% linux_dirent64_name
       var l = 0u64
-      for (k in 0u64 until stride -% linux_dirent64_name) {
-        if (byteAt(name, k) == 0) { break }
-        l = l +% 1
-      }
-      if (l == 0 || l > 255 || l == stride -% linux_dirent64_name) { return 0 }
+      while (l < maxLen && byteAt(name, l) != 0) { l = l +% 1 }
+      if (l == 0 || l > 255 || l == maxLen) { return false }
       val dot = byteAt(name, 0) == 46 && (l == 1 || (l == 2 && byteAt(name, 1) == 46))
-      if (!dot && (len == 0 || sysio_memcmp(name, last, smaller(l, len) +% 1) > 0i32) &&
-          (found == 0 || sysio_memcmp(name, best, smaller(l, found) +% 1) < 0i32)) {
-        sysio_memcpy(best, name, l +% 1)
-        found = l
+      if (!dot) {
+        val names = entryGrow(cache, 64, 72, namesUsed +% l +% 1)
+        val offs = entryGrow(cache, 48, 56, (count +% 1) *% 8)
+        sysio_memcpy(offset(names, namesUsed), name, l)
+        putByte(names, namesUsed +% l, 0)
+        putWord(offs, count *% 8, (namesUsed << 16) | l)
+        namesUsed = namesUsed +% l +% 1
+        count = count +% 1
       }
       at = at +% stride
     }
   }
-  0
+  if (count > 1) {
+    entrySort(getPtr(cache, 48), getPtr(cache, 64), count)
+  }
+  putWord(cache, 40, count)
+  true
 }
 
 unsafe partial fun clever_fs_entry(fs: RawPtr, p: RawPtr, n: U64, k: U64, dst: RawPtr, room: U64): U64 {
@@ -150,32 +230,35 @@ unsafe partial fun clever_fs_entry(fs: RawPtr, p: RawPtr, n: U64, k: U64, dst: R
   if (failed(fd)) { return sysFail }
   if (!statFd(fd)) { closeFd(fd); return sysFail }
   val cache = tls(25344)
-  val prev = tls(25600)
-  val best = tls(25856)
   val st = tls(1024)
-  var l = 0u64
-  var start = 0u64
-  if (k != 0 && k == wordAt(cache, 0) && wordAt(cache, 8) == wordAt(st, 32) &&
-      wordAt(cache, 16) == wordAt(st, 136) && wordAt(cache, 24) == wordAt(st, 96) &&
-      wordAt(cache, 32) == get32(st, 104)) {
-    start = k
-    l = wordAt(cache, 40)
+  val ino = wordAt(st, 32)
+  val dev = wordAt(st, 136)
+  val csec = wordAt(st, 96)
+  val cnsec = get32(st, 104)
+  val msec = wordAt(st, 112)
+  val mnsec = get32(st, 120)
+  val hit = wordAt(cache, 0) == 1 && wordAt(cache, 8) == ino && wordAt(cache, 16) == dev &&
+    wordAt(cache, 24) == csec && wordAt(cache, 32) == cnsec &&
+    wordAt(cache, 80) == msec && wordAt(cache, 88) == mnsec
+  if (!hit) {
+    putWord(cache, 0, 0)
+    val ok = fillEntryCache(fd, cache)
+    closeFd(fd)
+    if (!ok) { return sysFail }
+    putWord(cache, 8, ino)
+    putWord(cache, 16, dev)
+    putWord(cache, 24, csec)
+    putWord(cache, 32, cnsec)
+    putWord(cache, 80, msec)
+    putWord(cache, 88, mnsec)
+    putWord(cache, 0, 1)
+  } else {
+    closeFd(fd)
   }
-  putWord(cache, 0, 0)
-  for (i in start until k +% 1) {
-    if (i != start && k3(nr(62, 8), fd, 0, 0) != 0) { closeFd(fd); return sysFail }
-    l = nextName(fd, prev, l, best)
-    if (l == 0) { closeFd(fd); return sysFail }
-    sysio_memcpy(prev, best, l +% 1)
-  }
-  closeFd(fd)
-  if (l == 0) { return sysFail }
-  putWord(cache, 0, k +% 1)
-  putWord(cache, 8, wordAt(st, 32))
-  putWord(cache, 16, wordAt(st, 136))
-  putWord(cache, 24, wordAt(st, 96))
-  putWord(cache, 32, get32(st, 104))
-  putWord(cache, 40, l)
-  sysio_memcpy(dst, prev, smaller(l, room))
+  val count = wordAt(cache, 40)
+  if (k >= count) { return sysFail }
+  val entry = wordAt(getPtr(cache, 48), k *% 8)
+  val l = entry & 0xffff
+  sysio_memcpy(dst, offset(getPtr(cache, 64), entry >> 16), smaller(l, room))
   l
 }
