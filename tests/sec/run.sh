@@ -40,7 +40,7 @@ mkdir -p "$OUT"
 echo "== labels do not change the generated code"
 # every type position: `U64` as a word (`toU64`, `truncU64` and the suffix `u64` are not),
 # `Array<U8, 16>`, and `Vec<U8, 16>` as a declared type (not `Vec<U8, 16>.loadLe`)
-perl -pe 'next if m{^\s*//}; s/\bU64\b/Secret<U64>/g; s/\bArray<U8, 16>/Array<Secret<U8>, 16>/g; s/(: )(Vec<U8, 16>)(?= =)/$1Secret<$2>/g' tests/sec/labels.clvr > "$OUT/labels_secret.clvr"
+perl -pe 'next if m{^\s*(//|const\b)}; s/\bU64\b/Secret<U64>/g; s/\bArray<U8, 16>/Array<Secret<U8>, 16>/g; s/(: )(Vec<U8, 16>)(?= =)/$1Secret<$2>/g' tests/sec/labels.clvr > "$OUT/labels_secret.clvr"
 for t in 'Secret<U64>' 'Array<Secret<U8>, 16>' ': Secret<Vec<U8, 16>> ='; do
   grep -qF "$t" "$OUT/labels_secret.clvr"
 done

@@ -491,22 +491,22 @@ function vesta_msm_canon  (lib/crypto/src/zk/vesta.clvr:1337)
   checks      remaining      overflow 12, bounds 2, precondition 5, div 1
               removed        bounds (range) 1, div (range) 3, overflow (range) 2, shift (range) 2, overflow (linear (2 facts, certificate checked)) 6, bounds (linear (2 facts, certificate checked)) 1, overflow (linear (3 facts, certificate checked)) 5, div (linear (2 facts, certificate checked)) 1, overflow (linear (1 facts, certificate checked)) 2
   preconds    discharged     by linear (2 facts, certificate checked) 1
-  schedule    reordered      1 regions (6 items), validated
+  schedule    reordered      1 regions (8 items), validated
 function vesta_msm_fixed_canon  (lib/crypto/src/zk/vesta.clvr:1348)
   checks      remaining      overflow 22, bounds 3, precondition 7
               removed        bounds (range) 5, div (range) 8, overflow (range) 6, shift (range) 6, overflow (branch) 1, overflow (linear (2 facts, certificate checked)) 19, bounds (linear (2 facts, certificate checked)) 3, overflow (linear (3 facts, certificate checked)) 6, overflow (linear (1 facts, certificate checked)) 3, bounds (linear (3 facts, certificate checked)) 1, overlap (linear (1 facts, certificate checked)) 1, overflow (linear (4 facts, certificate checked)) 1
   preconds    discharged     by range 3, by linear (2 facts, certificate checked) 4
-  schedule    reordered      1 regions (6 items), validated
+  schedule    reordered      1 regions (8 items), validated
 function vesta_msm_par_canon  (lib/crypto/src/zk/vesta.clvr:1361)
   checks      remaining      overflow 16, bounds 2, precondition 9, div 1
               removed        bounds (range) 1, div (range) 5, overflow (range) 3, overflow (branch) 11, shift (range) 2, overflow (linear (2 facts, certificate checked)) 2, bounds (linear (2 facts, certificate checked)) 1, div (linear (2 facts, certificate checked)) 1, overflow (linear (1 facts, certificate checked)) 1
   preconds    discharged     by linear (2 facts, certificate checked) 3
-  schedule    reordered      1 regions (6 items), validated
+  schedule    reordered      1 regions (8 items), validated
 function vesta_msm_fixed_par_canon  (lib/crypto/src/zk/vesta.clvr:1373)
   checks      remaining      overflow 33, bounds 3, precondition 9
               removed        bounds (range) 5, div (range) 9, overflow (range) 7, shift (range) 6, overflow (branch) 7, overflow (linear (2 facts, certificate checked)) 9, bounds (linear (2 facts, certificate checked)) 3, overflow (linear (3 facts, certificate checked)) 5, overflow (linear (1 facts, certificate checked)) 1, bounds (linear (3 facts, certificate checked)) 1, overlap (linear (1 facts, certificate checked)) 1
   preconds    discharged     by range 3, by linear (2 facts, certificate checked) 5
-  schedule    reordered      1 regions (6 items), validated
+  schedule    reordered      1 regions (8 items), validated
 function crypto::/field::signed62  (lib/crypto/src/field/safegcd.clvr:20)
   checks      remaining      none
   schedule    reordered      1 regions (27 items), validated

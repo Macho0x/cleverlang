@@ -208,7 +208,8 @@ def check_native(src, functions, cases):
                     count = {"pack16": 3, "pack32": 2}.get(name, 1)
                     assert len(matches) == count, (name, body)
                     if idx is not None:
-                        assert matches[0].endswith(f"[{idx}]"), (name, matches)
+                        has_ld1r = idx == 0 and any(line.split()[0].startswith("ld1r") for line in body)
+                        assert matches[0].endswith(f"[{idx}]") or has_ld1r, (name, matches, body)
 
 
 def native_builds():

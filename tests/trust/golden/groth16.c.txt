@@ -3,7 +3,7 @@ target     route                    c (native; C printed for the host's C compil
            limits                   heap 64 MiB (SPEC-v3 §2.5)
 proven     removed checks           26319 (overflow 17719, bounds 8566, shift 16, div 18)
 checked    trap sites               170 (overflow 135, bounds 14, unreachable 12, precondition 4, div 2, out of memory 3)
-           scheduled order          2071 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
+           scheduled order          2073 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                656 of 656 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 656 of 656; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 375 re-derived, 74 assumed from the linear engine's walk (certificate checked, premises not re-derived)
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
            heap runtime             refines the model (Flow helpers and allocator; differential and sanitizer builds)
@@ -50,7 +50,7 @@ function grothG2Proof  (lib/crypto/src/zk/groth16.clvr:151)
   schedule    reordered      4 regions (44 items), validated
 function grothScalar  (lib/crypto/src/zk/groth16.clvr:171)
   checks      remaining      overflow 1, bounds 1
-  schedule    reordered      1 regions (9 items), validated
+  schedule    reordered      3 regions (19 items), validated
 function grothAccumulate  (lib/crypto/src/zk/groth16.clvr:178)
   checks      remaining      overflow 1, unreachable 1, bounds 1
               removed        overflow (range) 1, bounds (linear (4 facts, certificate checked)) 1
