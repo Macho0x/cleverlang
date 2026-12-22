@@ -835,9 +835,23 @@ fun F32.cos(this): F32 = this.toF64().cos().toF32()
 fun F32.tan(this): F32 = this.toF64().tan().toF32()
 fun F32.atan(this): F32 = this.toF64().atan().toF32()
 fun F32.atan2(this, x: F32): F32 = this.toF64().atan2(x.toF64()).toF32()
-fun F32.trunc(this): F32 = this.toF64().trunc().toF32()
-fun F32.floor(this): F32 = this.toF64().floor().toF32()
-fun F32.ceil(this): F32 = this.toF64().ceil().toF32()
+// These three stay in 32 bits, so GPU kernels without `double` have them.
+fun F32.trunc(this): F32 {
+  val b = this.toBits()
+  val e = ((b >> 23) & 0xffu32).truncI32() - 127i32
+  if (e >= 23i32) { return this }
+  if (e < 0i32) { return F32.fromBits(b & 0x80000000u32) }
+  val mask = (1u32 << (23i32 - e).truncU32()) - 1u32
+  F32.fromBits(b & ~mask)
+}
+fun F32.floor(this): F32 {
+  val t = this.trunc()
+  if (this < 0.0f32 && t != this) { t - 1.0f32 } else { t }
+}
+fun F32.ceil(this): F32 {
+  val t = this.trunc()
+  if (this > 0.0f32 && t != this) { t + 1.0f32 } else { t }
+}
 fun F32.round(this): F32 = this.toF64().round().toF32()
 fun F32.roundEven(this): F32 = this.toF64().roundEven().toF32()
 

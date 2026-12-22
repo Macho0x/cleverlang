@@ -1,0 +1,20 @@
+// Depth and color texture overloads, fragment derivatives and integer varyings.
+data Raster(@builtin(position) val point: Float4, @location(0) val face: U32)
+@vertex fun triangle(@builtin(vertex_index) index: U32): Raster {
+  val xy = Float2(F32(index & 1u32), F32(index >> 1u32))
+  Raster(Float4(xy * 4.0 - Float2(1.0), 0.0, 1.0), index)
+}
+@fragment fun slopes(pixel: Raster, @binding(0) depth: DepthTexture2D,
+  @binding(1) tex: Texture2DF32, @binding(2) smp: Sampler): Float4 {
+  val uv = pixel.point.xy * 0.01
+  val base = texLoad(tex, Int2(pixel.point.xy), 0i32)
+  val z0 = texSample(depth, smp, uv)
+  val z1 = texSampleLevel(depth, smp, uv, 0i32)
+  base + Float4(dpdx(uv.x), dpdy(uv.y), z0 - z1, F32(pixel.face))
+}
+
+// This module needs the WebGPU subgroups feature.
+@compute @workgroup_size(8, 4, 1)
+fun broadcast(@builtin(local_invocation_index) lane: U32, @binding(0) dst: &mut Array<U32, 32>) {
+  dst[lane] = simdShuffle(lane, 0u32)
+}

@@ -1,5 +1,7 @@
 import Std.Internal.UV.System
 import Clever.Prelude.System
+import Clever.Gpu.Check
+import Clever.Backend.GpuReflection
 import Clever.Toolchain
 import Clever.Syntax.Parser
 import Clever.Syntax.Tests
@@ -34,6 +36,7 @@ import Clever.Backend.WasmDirect
 import Clever.Backend.WasmSound
 import Clever.Backend.LeanModel
 import Clever.Backend.WGSL
+import Clever.Backend.SPIRV
 import Clever.Backend.Js
 import Clever.Backend.Metal
 import Clever.Backend.Cuda
@@ -579,7 +582,11 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     -- before legalization widens the chain's `bv 1` tests
     let km ← Flow.Legalize.legalizeWasmC (Flow.Unswitch.unswitchModule km)
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
-    pure (k, ← Backend.Metal.emitMSL k km allowF64)
+    let constants := core.constantParams.filterMap fun (f, p) => if f == k.host then some p else none
+    pure (k, ← Backend.Metal.emitMSL k km allowF64 constants)
+  for (f, p) in core.constantParams do
+    unless ks.any fun (k, _) => k.host == f && k.capNames.contains p do
+      throw s!"`@constant` parameter `{p}` of `{f}` is not a buffer captured by a `par(gpu) for` in `{f}`"
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/
@@ -714,6 +721,7 @@ def checkAstStaged {m : Type → Type} [Monad m]
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
+  let (ast, shaders) ← stage "shader" fun _ => Gpu.elaborate ast
   let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script platform
   stage "kernel" fun _ => do
     SystemIO.checkBoundary core
@@ -764,7 +772,10 @@ def checkAstStaged {m : Type → Type} [Monad m]
         Core.ParOutline.run (Core.ParOutline.sequential beforeOutline) >>= Core.ParOutline.runGenerics
     else pure core
   -- comptime functions (SPEC-v3 §7.3) have been checked and run; nothing after this sees them
-  pure ({ core with funcs := core.funcs.filter (!·.comptime) }, ix)
+  let constantParams := ast.decls.flatMap fun
+    | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
+    | _ => []
+  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
@@ -1170,11 +1181,19 @@ def compileMetalParts (src : String) (optimize : Bool := true)
   pure (← Backend.C.emitC host, ks)
 
 /-- `clever metal --msl`: the MSL text of every kernel, in source order. -/
-def compileMSL (src : String) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) : Except String String := do
+def compileMSLParts (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
   let core ← frontend src
   let (_, ks) ← buildMetal core optimize proven
-  pure ("\n".intercalate (ks.map (·.2)))
+  let source := Gpu.emit .metal core.shaders
+  let shaders := (if source.isEmpty then [] else [source]) ++ ks.map (·.2)
+  let manifest := if reflect then Backend.GpuReflection.manifest .metal core.shaders
+    (ks.map (Backend.GpuReflection.metalKernel ·.1)) else ""
+  return ("\n".intercalate shaders, manifest)
+
+def compileMSL (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) : Except String String :=
+  (·.1) <$> compileMSLParts src optimize proven
 
 /-- The CUDA build of a checked program: the host module (with every `par(gpu) for` replaced
 by a call to its `clever_cuda_*` launch stub) and each kernel paired with its NVRTC-ready
@@ -1345,6 +1364,13 @@ def withSourceMap (js file : String) : String := Id.run do
   return js ++ (if js.endsWith "\n" then "" else "\n") ++
     s!"//# sourceMappingURL=data:application/json;base64,{base64 map}\n"
 
+/-- Compile the explicit GPU stages of a checked module into a Vulkan shader module. -/
+def compileSPIRV (src : String) (reflect := false) : Except String (ByteArray × String × List String) := do
+  let shaders := (← frontend src).shaders
+  let bytes ← Backend.SPIRV.emit shaders
+  return (bytes, (if reflect then Backend.GpuReflection.manifest .spirv shaders [] else ""),
+    Backend.GpuReflection.spirvWarnings shaders)
+
 /-- Build all WGSL kernels of a checked program (`par(gpu) for` loops AND `kernel fun`
 declarations), each optimized and legalized via `Flow.Legalize.legalize .w32` (32-bit limbs). -/
 def buildWGSL (core : Core.Program) (optimize : Bool := true)
@@ -1374,11 +1400,24 @@ def buildWGSL (core : Core.Program) (optimize : Bool := true)
 
 /-- `clever wgsl` (SPEC-v3 §5.8): compile every `par(gpu) for` and `kernel fun` of `src` to
 WebGPU WGSL 1.0 (32-bit limbs). -/
-def compileWGSL (src : String) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) : Except String String := do
+def compileWGSLParts (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
   let core ← frontend src (gpu := .wgsl)
-  let wks ← buildWGSL core optimize proven
-  Backend.WGSL.emitWGSLKernels wks
+  if core.shaders.usesIntrinsic "atomicAdd" then throw "WebGPU WGSL needs atomic<u32> storage, which atomicAdd does not declare; use spirv or metal --msl"
+  if core.shaders.usesRayQuery then throw "WebGPU WGSL does not support hardware ray queries; use spirv or metal --msl"
+  if core.shaders.funcs.any (·.params.any (·.ty matches .runtimeArray _)) then
+    throw "WebGPU WGSL does not support `Array<T>` bindings or bindless texture tables; use spirv or metal --msl"
+  let source := Gpu.emit .wgsl core.shaders
+  let ks := Backend.WGSL.nameKernels (← buildWGSL core optimize proven) (!source.isEmpty)
+  let legacy ← if ks.isEmpty && core.shaders.funcs.any (·.stage != .helper) then pure ""
+    else Backend.WGSL.emitNamedKernels ks
+  let manifest := if reflect then Backend.GpuReflection.manifest .wgsl core.shaders
+    (ks.map Backend.GpuReflection.wgslKernel) else ""
+  return (source ++ legacy, manifest)
+
+def compileWGSL (src : String) (optimize : Bool := true)
+    (proven : List (String × Nat × String) := []) : Except String String :=
+  (·.1) <$> compileWGSLParts src optimize proven
 
 /-- `frontend` for the Lean model: the same checks, and every parallel `let` in its
 sequential reading (`ParOutline.sequential`, SPEC-v3 §10.4) instead of outlined. -/
@@ -2088,5 +2127,19 @@ def compileLeanWithCalls (src : String) (moduleName : String) (calls : List Stri
       let header := ">>> " ++ " ".intercalate words
       pure (some s!"#eval IO.println {repr header}\n{call}\n")
   pure (model ++ "\n/-! ## Calls (`clever lean --calls`) -/\n\n" ++ "\n".intercalate evals)
+
+/-- `clever cuda F --exe`: `compileCuda`'s C followed by the I/O runtime and process entry of
+`clever c --exe`, as one translation unit for `platform`. Link as `compileCuda` says. -/
+def compileCudaExe (src : String) (optimize : Bool := true) (opts : Flow.Optimize.Options := {})
+    (platform : Core.Platform := Core.Platform.host) : Except String String := do
+  let core ← frontend src (gpu := .cuda) (platform := platform)
+  exeMainCheck core
+  if core.netPolicy.isSome then throw "clever cuda --exe does not support a sandbox policy"
+  let (host, ks) ← buildCuda core optimize [] opts
+  let c ← Backend.C.emitC host
+  let stubs := if ks.isEmpty then "" else Backend.Cuda.emitStubs ks ++ "\n"
+  let entry ← exeEntryLines core
+  pure (ioPreamble platform ++ c ++ stubs ++ "\n/* runtime/clever_io.c */\n" ++
+    (← ioRuntimeC platform) ++ "\n".intercalate entry)
 
 end Clever.Driver

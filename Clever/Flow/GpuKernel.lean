@@ -64,6 +64,8 @@ structure Kernel where
   The entry takes their pointers after the chunk pointers; the launch stub takes each as
   a pointer and a unit count. -/
   capBufs  : List Nat := []
+  /-- Source names of the captured buffers, in the order of `capBufs`. -/
+  capNames : List String := []
   /-- Widths of the captured scalars, in the order of the entry's parameters. -/
   caps     : List W
   pos      : Pos
@@ -442,7 +444,8 @@ def outline (m : Module) (loops : List Lower.GpuLoop) (f : Func) (g : Lower.GpuL
   let name := s!"{symPrefix}_{sanitize f.name}_k{k}"
   let kernel : Kernel := {
     name, entry, module := km, strides := srcs.map (·.2.2), writable := g.writable
-    capBufs := bufs.map (·.2.2), caps := caps.map (·.2), pos := g.pos, host := f.name }
+    capBufs := bufs.map (·.2.2), caps := caps.map (·.2), pos := g.pos, host := f.name
+    capNames := bufs.map fun b => ((f.findLocal? b.1).map (·.name)).getD "" }
   let imp : Import := {
     name, params := .bv .w64 :: srcs.map (fun _ => VTy.ptr) ++
       bufs.flatMap (fun _ => [VTy.ptr, .bv .w64]) ++ caps.map (fun (_, w) => VTy.bv w)

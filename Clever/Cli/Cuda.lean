@@ -26,11 +26,15 @@ With `--cu`, emits pure CUDA C++ source for all `par(gpu) for` loops and standal
 namespace Clever.Cli.Cuda
 
 def usage : List String :=
-  ["clever cuda F [-o out.c] [--cu] [--no-opt] [--use-proofs M] [--tv=off|on|strict]"]
+  ["clever cuda F [-o out.c] [--cu | --exe [--platform linux-x86_64]] [--no-opt] [--use-proofs M] [--tv=off|on|strict]"]
 
 structure Opts where
   out : Option String := none
   cu : Bool := false
+  /-- `--exe`: a whole program of `main(io: Io)`, its I/O runtime and process entry included. -/
+  exe : Bool := false
+  /-- `--platform P` (with `--exe`): the machine that compiles the C (its system layer). -/
+  platform : Option String := none
   optimize : Bool := true
   useProofs : Option String := none
   tv : Option String := none
@@ -38,6 +42,8 @@ structure Opts where
 def parse : List String → List String → Opts → List String × Opts
   | "-o" :: p :: rest, pos, o => parse rest pos { o with out := some p }
   | "--cu" :: rest, pos, o => parse rest pos { o with cu := true }
+  | "--exe" :: rest, pos, o => parse rest pos { o with exe := true }
+  | "--platform" :: p :: rest, pos, o => parse rest pos { o with platform := some p }
   | "--no-opt" :: rest, pos, o => parse rest pos { o with optimize := false }
   | "--use-proofs" :: m :: rest, pos, o => parse rest pos { o with useProofs := some m }
   | a :: rest, pos, o =>
@@ -46,6 +52,17 @@ def parse : List String → List String → Opts → List String × Opts
   | [], pos, o => (pos, o)
 
 def run (file : String) (o : Opts) : IO UInt32 := do
+  if o.platform.isSome && !o.exe then
+    IO.eprintln "clever cuda: --platform goes with --exe"
+    return 2
+  if o.exe && (o.cu || o.useProofs.isSome) then
+    IO.eprintln "clever cuda: --exe does not go with --cu or --use-proofs"
+    return 2
+  let platform ← match o.platform with
+    | none => pure Core.Platform.host
+    | some p => match Core.Platform.ofCross? p with
+      | some q => pure q
+      | none => IO.eprintln s!"clever cuda: unknown --platform {p}"; return 2
   let tv := o.tv.getD ((← IO.getEnv "CLEVER_TV").getD "on")
   if tv == "log" then
     IO.eprintln "clever cuda: --tv=log (CLEVER_TV=log) prints nothing here: use `clever c --tv=log` on the same file"
@@ -67,6 +84,7 @@ def run (file : String) (o : Opts) : IO UInt32 := do
         catch e => IO.eprintln s!"clever: cannot use {m}: {e}"; return 1
   let r : Except String String :=
     if o.cu then Driver.compileCU src o.optimize proven opts
+    else if o.exe then Driver.compileCudaExe src o.optimize opts platform
     else Driver.compileCuda src o.optimize proven opts
   match r with
   | .error e => IO.eprintln (Driver.formatError file e); return 1

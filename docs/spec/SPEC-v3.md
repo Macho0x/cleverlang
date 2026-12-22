@@ -707,7 +707,7 @@ Files (planned; none of the four `Data.lean` files was created, §0.9: the work 
   and every `Bool` byte inside the current variant's payload, and traps `boundary` on a tag
   that is no discriminant or a byte above 1 (`Lower.checkHostValue`; padding and other
   variants' payloads are not read). A value class with `requires` inside an export parameter
-  (directly or in record fields) is checked by `C$ok(x.v)`, a generated function holding the
+  (directly or in record fields) is checked by `C$$ok(x.v)`, a generated function holding the
   conjunction of the clauses, as a `Requires` with `boundary := true` (trap `boundary`; the
   Lean model's `chkBnd` and `Trap.boundary`). New trap reason `TrapReason.boundary`
   (`invalid value at a boundary`).
@@ -729,7 +729,7 @@ Files (planned; none of the four `Data.lean` files was created, §0.9: the work 
   extern,vc_extern}`. Models in `tests/models/expects/data.py`.
 
 **Value-class invariants as facts (2026-11-13, `lang-data`).** Every value of a value class
-with `requires` was built by `C$new` or checked at the boundary (`C$ok`), so inside a function
+with `requires` was built by `C$new` or checked at the boundary (`C$$ok`), so inside a function
 taking one by value or by `&` (not `&mut`) Lower loads its field once at entry, reads `c.v` as
 that local, and lowers the class's `requires` over it as ghost code (SPEC-v2 §1.3, as a
 function's own `requires`): the fact engine then removes the checks the invariant implies
@@ -3588,6 +3588,17 @@ Owner `gpu` (floats matter first on GPUs). Types `F32`, `F64`; literals `1.5f32`
 built since. `clever cuda` is §5.12. `clever wgsl` prints compute shaders for every
 `par(gpu) for` and `kernel fun` (`Backend/WGSL.lean`, `tests/wgsl/run.sh`); it has no host
 runtime, and the suite does not run the shaders on a device.
+
+Shader entry points (`@compute`, `@vertex`, `@fragment`) take three further tools in 0.4:
+
+- `@specialize(n) mask: U32` is a constant the host fixes when it builds the pipeline (Metal
+  function constant `n`, SPIR-V `SpecId n`, WGSL `@id(n) override`). The driver then removes the code
+  the value rules out. Unset, it reads as all ones, so a feature mask defaults to every feature.
+- `atomicAdd(buffer[i], x): U32` adds to a `U32` element of a writable binding or `@shared` array and
+  returns the old value (relaxed order). Metal and SPIR-V; `clever wgsl` rejects it.
+- A shift amount is a constant below 32 or `n & c` with such a constant `c`.
+- `rayQueryTraceAny(scene, origin, direction, tmin, tmax, mask)` stops at the first opaque hit, for
+  visibility rays; which hit it reports is unspecified. Metal and SPIR-V.
 
 Round v3: no wgpu, WGSL or CUDA code is written in this round. The WGSL stub on `main` stays
 dormant: `clever wgsl` is changed (by `js` J1, with the target rename of §11.1) to fail
@@ -7516,7 +7527,7 @@ in the commit.
   `Result` and value classes at export boundaries with the harness support of F6. Changes to
   the contract: a value class is a one-field record in Core and Flow (the representation of
   `T` in Flow and the ABI is not built); its invariant is checked by the generated `C$new`
-  (constructions) and `C$ok` (export parameters, a `Requires` with `boundary`), and the
+  (constructions) and `C$$ok` (export parameters, a `Requires` with `boundary`), and the
   host checks of an export are part of its wrapper, so they also run on internal calls;
   inside a member or extension function a field hides a constant of the same name; `==` is
   structural on records as well; defaults are elaborated per call in a scope of the

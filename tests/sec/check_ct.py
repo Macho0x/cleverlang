@@ -70,6 +70,23 @@ CHECKS = [
     (HW, "sha512Secret", 0, 0, 0),
 ]
 
+# Public `Bool` parameters by wasm local: the entry traps on a value that is not 0 or 1. That
+# one branch tests a public value, so it does not count.
+PUBLIC_BOOL = {"selBool": (2,)}
+
+
+def without_bool_checks(body, fn):
+    """`body` without the branch of `if (b > 1) trap` for the public Bool parameters of `fn`."""
+    ops = [" ".join(l.split()) for l in body]
+    out = list(body)
+    for local in PUBLIC_BOOL.get(fn, ()):
+        check = [f"local.get {local}", "i32.const 2", "i32.lt_u", "br_if 0", "unreachable"]
+        for i in range(len(ops) - len(check) + 1):
+            if ops[i:i + len(check)] == check:
+                out[i + 3] = ""
+                break
+    return out
+
 
 def sh(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -189,7 +206,7 @@ def main():
         wbody = wasm_function(dis, fn)
         if not wbody:
             notes.append("wasm: function not found")
-        wbr = [l for l in wbody if re.match(r"(if|br_if|br_table)\b", l)]
+        wbr = [l for l in without_bool_checks(wbody, fn) if re.match(r"(if|br_if|br_table)\b", l)]
         if len(wbr) > max_wasm:
             notes.append(f"wasm: {len(wbr)} branches (at most {max_wasm}): " + "; ".join(wbr))
         print(f"{'FAIL' if notes else 'ok  '} {fn:10} native <= {max_br} branches"

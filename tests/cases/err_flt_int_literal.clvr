@@ -1,2 +1,5 @@
-// SPEC-v3 §5.7: an integer literal is not a float (`2.0f32`, or `2f32`).
-export fun f(a: F32): F32 = a * 2
+// Suffixed integer literals are rejected where a float type is expected (only unsuffixed
+// integer literals take a float type from context).
+export fun f(a: F32): F32 = a * 56u32
+export fun g(): F32 = 56i64
+export fun h(): F32 = -56i64

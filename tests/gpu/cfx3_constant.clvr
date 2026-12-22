@@ -1,0 +1,14 @@
+// `@constant` scene data and a counted `while` loop. Portable to Metal, WGSL and Vulkan.
+@gpu data Scene(val exposure: F32, val count: U32, val tint: Float4)
+
+@compute @workgroup_size(64)
+fun expose(@builtin(global_invocation_id) id: UInt3, @constant @binding(0) scene: &Scene,
+  @binding(1) @constant weights: &Array<F32, 8>, @binding(2) out: &mut Array<Float4, 256>) {
+  var i = 0u32
+  var sum = 0.0
+  while (i < scene.count) {
+    sum = sum + weights[i]
+    i = i +% 1u32
+  }
+  out[id.x] = scene.tint * (sum * scene.exposure)
+}

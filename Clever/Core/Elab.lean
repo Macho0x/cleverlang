@@ -2458,6 +2458,8 @@ partial def resolveTyL : Syntax.TypeExpr → ElabM (Ty × Labels)
     unless t.isBool || t.isInt || t.isVec do
       throwAt p s!"`Secret<..>` labels a scalar or a Vec, not {t}; label the elements instead"
     pure (t, .leaf true)
+  | .app p "Array" [_] =>
+    throwAt p "`Array<T>` without a length is a shader buffer type; host arrays need a length: `Array<T, N>`"
   | .app p "Option" [a] => resolveTyL (.optional p a)
   | .app p "Result" [a, b] => do
     let (t, l) ← resolveTyL a
@@ -3266,7 +3268,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       for q in d.params do
         for path in ← hostValuePaths q.pos (.ident q.pos q.name) (← resolveTy q.ty) do
           let (cn, e) := path
-          let ce ← elabExpr (.call q.pos (cn ++ "$ok") [.mk q.pos none e]) (some .bool)
+          let ce ← elabExpr (.call q.pos (cn ++ "$$ok") [.mk q.pos none e]) (some .bool)
           reqs := reqs ++ [{ pos := q.pos, clause := ce, boundary := true,
                              text := s!"{cn}$ok({exprText e})" }]
     for (rp, clause) in d.requires do
@@ -3674,6 +3676,11 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
 
 partial def elabIntLit (p : Pos) (v : Nat) (suf : Option Syntax.IntSuffix) (exp : Option Ty) :
     ElabM Expr := do
+  if suf.isNone then
+    if let some (.float w fast) := exp then
+      checkNoConsensus p "a float literal"
+      let l : Expr := .lit (.float w false) (Clever.SoftFloat.ofDecimal (floatFmt w) false v 0)
+      return if fast then .prim (.float w fast) (.float (.relabel (Prim.wOf w))) [l] else l
   let t ← match suf with
     | some s =>
       expectTy p exp (suffixTy s)
@@ -3849,8 +3856,14 @@ partial def elabUnary (p : Pos) (op : Syntax.UnOp) (a : Syntax.Expr) (exp : Opti
     if let some e ← elabOperator? p "unaryMinus" [a] exp then return e
   match op with
   | .neg =>
-    -- `-5`, `-1i64`, `-0x80i8`: a negative literal of a signed type (SPEC-v2 §2.1)
+    -- `-5`, `-1i64`, `-0x80i8`: a negative literal of a signed type (SPEC-v2 §2.1),
+    -- or an unsuffixed negative integer literal where a float type is expected
     if let .intLit q v suf := a then
+      if suf.isNone then
+        if let some (.float w fast) := exp then
+          checkNoConsensus p "a float literal"
+          let l : Expr := .lit (.float w false) (Clever.SoftFloat.ofDecimal (floatFmt w) true v 0)
+          return if fast then .prim (.float w fast) (.float (.relabel (Prim.wOf w))) [l] else l
       let t? : Option Ty := match suf, exp with
         | some s, _ => if s.signed then some (suffixTy s) else none
         | none, some (.sint w) => some (.sint w)
@@ -9973,7 +9986,7 @@ def reservedNames : List String :=
 
 /-- The checked constructor `C$new(v: T): C` of every value class with `requires`
 (SPEC-v3 §1.2): its `requires` are the class's, its body builds the record. Every way a `C`
-is built in the program (`C(e)`, `copy`) calls it. Also `C$ok(v: T): Bool`, the conjunction
+is built in the program (`C(e)`, `copy`) calls it. Also `C$$ok(v: T): Bool`, the conjunction
 of the clauses, which checks a `C` received from the host. -/
 def valueNews (prog : Syntax.Program) : Syntax.Program :=
   { prog with decls := prog.decls.flatMap fun d => match d with
@@ -9988,8 +10001,9 @@ def valueNews (prog : Syntax.Program) : Syntax.Program :=
                     params := [{ pos := f.pos, name := f.name, ty := f.ty }],
                     requires := dd.requires,
                     body := .expr (.call p dd.name [.mk p none (.ident p f.name)]) },
-            -- `C$ok(v)`: the invariant as a value, checked on values from the host
-            .func { pos := p, name := dd.name ++ "$ok", ret := some (.named p "Bool"),
+            -- `C$$ok(v)`: the invariant as a value, checked on values from the host. Two `$`:
+            -- `C$ok` is a method `ok` of `C`
+            .func { pos := p, name := dd.name ++ "$$ok", ret := some (.named p "Bool"),
                     params := [{ pos := f.pos, name := f.name, ty := f.ty }],
                     body := .expr (conj.getD (.boolLit p true)) }]
       else [d]

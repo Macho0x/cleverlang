@@ -1,0 +1,9 @@
+// A method `ok` of a value class with `requires`: its name is not the one of the class's
+// generated invariant checker, which still checks what the host passes (SPEC-v3 §1.2).
+value class Even(val v: U64) requires v % 2u64 == 0u64 {
+  fun ok(&this, y: U64): U64 = this.v +% y
+}
+
+export fun f(e: Even, y: U64): U64 = e.ok(y)
+
+export fun g(x: U64): U64 = if (x % 2u64 == 0u64) Even(x).ok(1u64) else 0u64

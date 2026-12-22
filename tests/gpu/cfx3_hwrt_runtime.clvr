@@ -1,0 +1,111 @@
+// Hardware ray-query semantics with known answers. 64 rays travel along +Z from x in (-2, 2).
+// The host builds (see cfx3_metal_run.swift):
+//   scene  instance 0: opaque quad at z = 2, user ID 7, mask 0x01
+//          instance 1: non-opaque quad at z = 1, user ID 9, mask 0x02, alpha 0 where x < 0
+//          instance 2: non-opaque quad at z = 0.5, user ID 11, mask 0x04
+//   moving instance 0: opaque quad at z = 3 moving from x = -3 (time 0) to x = +3 (time 1), user ID 5
+// Eight materials and two textures are bound, so user ID 9 and texture 5 clamp to the last entry.
+@gpu data Params(val time: F32, val cutoff: F32, val solid: U32, val pad: U32)
+@gpu data Material(val tint: Float4, val texture: U32)
+@gpu data Result(val masked: Float4, val step: Float4, val terminated: Float4,
+  val motion: Float4, val world: Float4, val color: Float4)
+
+@gpu fun alpha(tex: Texture2D, smp: Sampler, u: F32): F32 =
+  texSampleLevel(tex, smp, Float2(u, 0.5), 0.0).w
+
+@ray @compute @workgroup_size(64)
+fun probe(@builtin(global_invocation_id) id: UInt3,
+  @constant @binding(0) params: &Params,
+  @binding(1) scene: AccelStruct,
+  @binding(2) moving: MotionAccelStruct,
+  @constant @binding(3) materials: &Array<Material>,
+  @binding(4) textures: Array<Texture2D>,
+  @binding(5) smp: Sampler,
+  @binding(6) results: &mut Array<Result>) {
+  val x = (F32(id.x) + 0.5) / 16.0 - 2.0
+  val origin = Float3(x, 0.0, 0.0)
+  val dir = Float3(0.0, 0.0, 1.0)
+  val miss = -1.0
+
+  // Masks select instances. Traces treat every triangle as opaque.
+  val a = rayQueryTraceMasked(scene, origin, dir, 0.0, 100.0, 1u32)
+  val b = rayQueryTraceMasked(scene, origin, dir, 0.0, 100.0, 2u32)
+  var masked = Float4(miss)
+  if (rayQueryCommittedHit(a)) {
+    masked = Float4(
+      rayQueryCommittedT(a),
+      F32(rayQueryUserInstanceId(a)),
+      F32(rayQueryCommittedInstanceId(a)),
+      miss
+    )
+  }
+  if (rayQueryCommittedHit(b)) { masked = Float4(
+    masked.x,
+    masked.y,
+    masked.z,
+    F32(rayQueryUserInstanceId(b))
+  ) }
+
+  // Alpha-tested foliage: confirm the non-opaque candidate only where its texture covers it.
+  val leaf = rayQueryBegin(scene, origin, dir, 0.0, 100.0, 3u32)
+  var candidates = 0u32
+  var candidateT = miss
+  while (rayQueryProceed(leaf)) {
+    candidates = candidates +% 1u32
+    if (rayQueryCandidateHit(leaf)) {
+      candidateT = rayQueryCandidateT(leaf)
+      val m = materials[rayQueryCandidateUserInstanceId(leaf)]
+      if (alpha(textures[m.texture], smp, x * 0.25 + 0.5) >= params.cutoff) {
+        rayQueryConfirmIntersection(leaf)
+      }
+    }
+  }
+  var step = Float4(miss, miss, F32(candidates), candidateT)
+  if (rayQueryCommittedHit(leaf)) {
+    step = Float4(
+      rayQueryCommittedT(leaf),
+      F32(rayQueryUserInstanceId(leaf)),
+      F32(candidates),
+      candidateT
+    )
+  }
+
+  // Two non-opaque layers. Stopping at the first candidate without confirming it leaves one
+  // visit and no committed hit; without termination both layers would be visited.
+  rayQueryBegin(scene, origin, dir, 0.0, 100.0, 6u32)
+  var visits = 0u32
+  while (rayQueryProceed()) {
+    visits = visits +% 1u32
+    rayQueryTerminate()
+  }
+  var terminated = Float4(miss, miss, F32(visits), miss)
+  if (rayQueryCommittedHit()) { terminated = Float4(
+    rayQueryCommittedT(),
+    F32(rayQueryUserInstanceId()),
+    F32(visits),
+    miss
+  ) }
+
+  // Instance motion: at the shutter time and at time 0, when the quad is out of view.
+  val now = rayQueryTraceMotion(moving, origin, dir, 0.0, 100.0, 255u32, params.time)
+  val early = rayQueryTraceMotion(moving, origin, dir, 0.0, 100.0, 255u32, 0.0)
+  var motion = Float4(miss)
+  var world = Float4(miss)
+  if (rayQueryCommittedHit(now)) {
+    var front = 0.0
+    if (rayQueryCommittedFrontFace(now)) { front = 1.0 }
+    motion = Float4(rayQueryCommittedT(now), F32(rayQueryUserInstanceId(now)), miss, front)
+    val pivot = rayQueryObjectToWorld(now) * Float4(0.0, 0.0, 0.0, 1.0)
+    val local = rayQueryWorldToObject(now) * Float4(origin + dir * rayQueryCommittedT(now), 1.0)
+    world = Float4(pivot, local.x)
+  }
+  if (rayQueryCommittedHit(early)) { motion = Float4(
+    motion.x,
+    motion.y,
+    rayQueryCommittedT(early),
+    motion.w
+  ) }
+
+  val color = texSampleLevel(textures[params.solid], smp, Float2(0.5), 0.0)
+  results[id.x] = Result(masked, step, terminated, motion, world, color)
+}

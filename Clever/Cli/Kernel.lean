@@ -282,6 +282,22 @@ namespace RecDiff
 
 open Clever.Kernel.Rec
 
+/-- `v` with the bytes of its `U8` sequences below 128: a `String` parameter is one in Core, and the
+interpreter refuses bytes that are not UTF-8 there (`Trap.boundary`), where the kernel, which
+quantifies over all byte sequences, has a value. -/
+partial def asciiBytes : Core.Value → Core.Value
+  | .buf e xs => .buf e (xs.map (elem e))
+  | .slice e xs => .slice e (xs.map (elem e))
+  | .array e xs => .array e (xs.map (elem e))
+  | .tuple xs => .tuple (xs.map asciiBytes)
+  | .record n xs => .record n (xs.map asciiBytes)
+  | .variant t n xs => .variant t n (xs.map asciiBytes)
+  | v => v
+where
+  elem (e : Core.Ty) (v : Core.Value) : Core.Value := match e, v with
+    | .uint .w8, .uint .w8 n => .uint .w8 (n % 128)
+    | _, v => asciiBytes v
+
 /-- A value of a Core type from a stream of pseudo-random numbers; enums nest at most `depth`
 deep (then the first variant without a field of an enum type, if there is one). -/
 partial def genValue (core : Core.Program) (depth : Nat) (t : Core.Ty) : StateM Nat Core.Value := do
@@ -507,6 +523,7 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
           break
         let (args, seed') := (f.params.mapM fun p => RecDiff.genValue core (k % 5) p.ty).run seed
         seed := seed'
+        let args := if f.requires.any (·.boundary) then args.map RecDiff.asciiBytes else args
         let some vals := args.mapM (RecDiff.toVal core datas) | continue
         let arg : Rec.Val := match vals with
           | [] => .unit
@@ -547,7 +564,9 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
         -- limit and no call depth limit, SPEC-v3 §2.9, §2.5; a program traps where the kernel
         -- does not)
         if note.startsWith " (error" || note == " (trap Clever.Flow.TrapReason.outOfMemory)" ||
-            note == " (trap Clever.Flow.TrapReason.stackOverflow)" then
+            note == " (trap Clever.Flow.TrapReason.stackOverflow)" ||
+            -- a value that no caller can pass
+            note == " (trap Clever.Flow.TrapReason.boundary)" then
           calls := calls - 1
           undecided := undecided + 1
           continue
