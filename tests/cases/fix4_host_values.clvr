@@ -1,0 +1,26 @@
+// Narrow values a wasm or JS host hands over: exported parameters and extern results
+// (tests/cases/fix4_host_values.mjs is the host; the calls in .expect need none). The host adds
+// externs with tuple and secret results, which the C test driver cannot stub.
+
+pure extern fun hostU8(x: U32): U8
+pure extern fun hostI8(x: U32): I8
+pure extern fun hostI16(x: U32): I16
+
+// a `U8` index into 256 elements has no bounds check
+export fun index(x: U8): U32 {
+  var t = [7u32; 256]
+  t[3u8] = 1u32
+  t[x]
+}
+
+export fun word(x: U16): U32 = x.toU32()
+export fun negative(x: I8): Bool = x < 0i8
+
+export fun extIndex(k: U32): U32 {
+  var t = [k; 256]
+  t[3u8] = 1u32
+  t[hostU8(k)]
+}
+
+export fun extNegative8(k: U32): Bool = hostI8(k) < 0i8
+export fun extNegative16(k: U32): Bool = hostI16(k) < 0i16

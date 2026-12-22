@@ -21,7 +21,7 @@ hand. This module gives them the two pieces:
   evaluated (`step` leaves the state alone; `straight` says a body has none of them).
 
 Trusted: `binV` agrees with `Interp.binNat`, the interpreter's normative arithmetic. It is
-checked by the `#guard` below on an edge grid of every op at 8 to 64 bits, not proven.
+checked by the `#guard` below on an edge grid of every op at every width, not proven.
 -/
 
 namespace Clever.Flow.BitEval
@@ -79,22 +79,36 @@ def binV (op : BinOp) (w : W) (a b : V) : V :=
   | .eq => b2v (x == y) | .ne => b2v (!(x == y))
   | .ult => b2v (x.ult y) | .ule => b2v (x.ule y) | .ugt => b2v (y.ult x) | .uge => b2v (y.ule x)
   | .slt => b2v (x.slt y) | .sle => b2v (x.sle y) | .sgt => b2v (y.slt x) | .sge => b2v (y.sle x)
-  | .rotl | .rotr => 0
+  -- the amount is taken modulo the width (`y % k`), as `Interp.binNat` does
+  | .rotl => let s := y % BitVec.ofNat _ (wb w)
+             up ((x <<< s) ||| (x >>> (BitVec.ofNat _ (wb w) - s)))
+  | .rotr => let s := y % BitVec.ofNat _ (wb w)
+             up ((x >>> s) ||| (x <<< (BitVec.ofNat _ (wb w) - s)))
 
-/-- `binV` is `Interp.binNat` (the reference semantics), on every op the sections below use,
-at 8 to 64 bits, on an edge grid. -/
+/-- The operands of the check below: the edges of width `w` and of its shift amounts, a
+value with no symmetry (rotates) and, at 1 bit, both values. -/
 def grid (w : W) : List Nat :=
-  [0, 1, 2, 3, w.bits - 1, w.bits, w.minBits - 1, w.minBits, w.minBits + 1, w.mask - 1, w.mask]
+  ([0, 1, 2, 3, w.bits / 2, w.bits - 1, w.bits, w.bits + 1, 2 * w.bits, w.minBits - 1, w.minBits,
+    w.minBits + 1, 0x0123456789ABCDEF0F1E2D3C4B5A6978, w.mask - 1, w.mask].map (w.wrap ·)).eraseDups
 
-#guard [W.w8, .w16, .w32, .w64].all fun w =>
-  [BinOp.add, .sub, .mul, .and, .or, .xor, .lshr, .ashr, .udiv, .urem, .sdiv, .srem,
-   .mulhiU, .mulhiS, .eq, .ne, .ult, .ule, .ugt, .uge, .slt, .sle, .sgt, .sge].all fun op =>
-    (grid w).all fun a => (grid w).all fun b =>
-      -- shifts and divisions only where Flow defines them (amount < w, divisor ≠ 0)
-      ([BinOp.lshr, .ashr].contains op && b ≥ w.bits) ||
-      ([BinOp.udiv, .urem, .sdiv, .srem].contains op && b == 0) ||
-      (binV op w (BitVec.ofNat 128 a) (BitVec.ofNat 128 b)).toNat ==
-        Clever.Flow.Interp.binNat op w a b
+/-- `binV` is `Interp.binNat` (the reference semantics) on `op` at width `w`, on the grid. -/
+def agrees (op : BinOp) (w : W) : Bool :=
+  (grid w).all fun a => (grid w).all fun b =>
+    -- shifts and divisions only where Flow defines them (amount < w, divisor ≠ 0); a rotate
+    -- is defined for every amount
+    ([BinOp.shl, .lshr, .ashr].contains op && b ≥ w.bits) ||
+    ([BinOp.udiv, .urem, .sdiv, .srem].contains op && b == 0) ||
+    (binV op w (BitVec.ofNat 128 a) (BitVec.ofNat 128 b)).toNat ==
+      Clever.Flow.Interp.binNat op w a b
+
+/-- Every `BinOp` (`binOps_all`: none is missing). -/
+def binOps : List BinOp :=
+  [.add, .sub, .mul, .mulhiU, .mulhiS, .udiv, .urem, .sdiv, .srem, .and, .or, .xor, .shl, .lshr,
+   .ashr, .rotl, .rotr, .eq, .ne, .ult, .ule, .ugt, .uge, .slt, .sle, .sgt, .sge]
+
+theorem binOps_all (op : BinOp) : op ∈ binOps := by cases op <;> simp [binOps]
+
+#guard [W.w1, .w8, .w16, .w32, .w64, .w128].all fun w => binOps.all (agrees · w)
 
 /-- Trap reasons by number (`0`: no trap). -/
 def code : TrapReason → BitVec 8

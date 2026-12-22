@@ -186,7 +186,7 @@ constant arguments and the caller's facts reach the body's checks, and a wrapper
 `depth` only bounds a malformed module. -/
 partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
-  let mut out := []
+  let mut out : Array Inst := #[]
   for i in xs do
     match i with
     | .call .direct ds name args =>
@@ -214,18 +214,18 @@ partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
           modify fun s => { s with hoisted := s.hoisted ++ hs }
           let init := (f.params.zip args).map fun (p, a) => Inst.mov (base + p) a
           let body ← inlineAlways m (depth - 1) body
-          out := out ++ init ++ [.block exit body]
+          out := (out ++ init).push (.block exit body)
           continue
-      out := out ++ [i]
-    | .block l b => out := out ++ [.block l (← inlineAlways m depth b)]
-    | .loop l b => out := out ++ [.loop l (← inlineAlways m depth b)]
-    | .ite c t e => out := out ++ [.ite c (← inlineAlways m depth t) (← inlineAlways m depth e)]
+      out := out.push i
+    | .block l b => out := out.push (.block l (← inlineAlways m depth b))
+    | .loop l b => out := out.push (.loop l (← inlineAlways m depth b))
+    | .ite c t e => out := out.push (.ite c (← inlineAlways m depth t) (← inlineAlways m depth e))
     -- arms in order, then the default: the order `Validate.replayA` visits them
     | .switch c w as d =>
       let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineAlways m depth b)
-      out := out ++ [.switch c w as (← inlineAlways m depth d)]
-    | _ => out := out ++ [i]
-  return out
+      out := out.push (.switch c w as (← inlineAlways m depth d))
+    | _ => out := out.push i
+  return out.toList
 
 /-- Does the code call one of `names`? -/
 partial def callsAny (names : List String) : List Inst → Bool
@@ -240,7 +240,7 @@ partial def callsAny (names : List String) : List Inst → Bool
 
 partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
-  let mut out := []
+  let mut out : Array Inst := #[]
   for i in xs do
     match i with
     | .call .direct ds name args =>
@@ -284,18 +284,18 @@ partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
           let body := inlineReturns ds exit body
           let init := (f.params.zip args).map fun (p, a) => Inst.mov (base + p) a
           let body ← inlineBody m (depth - 1) body
-          out := out ++ init ++ [.block exit body]
+          out := (out ++ init).push (.block exit body)
           continue
-      out := out ++ [i]
-    | .block l b => out := out ++ [.block l (← inlineBody m depth b)]
-    | .loop l b => out := out ++ [.loop l (← inlineBody m depth b)]
-    | .ite c t e => out := out ++ [.ite c (← inlineBody m depth t) (← inlineBody m depth e)]
+      out := out.push i
+    | .block l b => out := out.push (.block l (← inlineBody m depth b))
+    | .loop l b => out := out.push (.loop l (← inlineBody m depth b))
+    | .ite c t e => out := out.push (.ite c (← inlineBody m depth t) (← inlineBody m depth e))
     -- arms in order, then the default: the order `Validate.replayA` visits them
     | .switch c w as d =>
       let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineBody m depth b)
-      out := out ++ [.switch c w as (← inlineBody m depth d)]
-    | _ => out := out ++ [i]
-  return out
+      out := out.push (.switch c w as (← inlineBody m depth d))
+    | _ => out := out.push i
+  return out.toList
 
 /-! ## Scalar helper inlining (wasm)
 
@@ -333,7 +333,7 @@ def scalarHelper? (f : Func) (limit : Nat) : Option (List Inst × List Operand) 
 that were already flattened themselves, so inlined bodies are not revisited. -/
 partial def inlineScalarBody (look : String → Option Func) (limit : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
-  let mut out := []
+  let mut out : Array Inst := #[]
   for i in xs do
     match i with
     | .call .direct ds name args =>
@@ -352,16 +352,16 @@ partial def inlineScalarBody (look : String → Option Func) (limit : Nat) (xs :
             let fin := (ds.zip vs).map fun (d, v) => Inst.mov d (shift v)
             out := out ++ init ++ body ++ fin
             continue
-      out := out ++ [i]
-    | .block l b => out := out ++ [.block l (← inlineScalarBody look limit b)]
-    | .loop l b => out := out ++ [.loop l (← inlineScalarBody look limit b)]
+      out := out.push i
+    | .block l b => out := out.push (.block l (← inlineScalarBody look limit b))
+    | .loop l b => out := out.push (.loop l (← inlineScalarBody look limit b))
     | .ite c t e =>
-      out := out ++ [.ite c (← inlineScalarBody look limit t) (← inlineScalarBody look limit e)]
+      out := out.push (.ite c (← inlineScalarBody look limit t) (← inlineScalarBody look limit e))
     | .switch c w as d =>
       let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineScalarBody look limit b)
-      out := out ++ [.switch c w as (← inlineScalarBody look limit d)]
-    | _ => out := out ++ [i]
-  return out
+      out := out.push (.switch c w as (← inlineScalarBody look limit d))
+    | _ => out := out.push i
+  return out.toList
 
 partial def directCallees (xs : List Inst) : List String := xs.flatMap fun
   | .call .direct _ n _ => [n]
@@ -661,7 +661,7 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
       -- constant arguments: fold through the reference semantics (`Prim.eval`)
       let consts := args.filterMap fun | .imm w n => some (PVal.bv w n) | _ => none
       let folded : Option (List Operand) :=
-        if consts.length != args.length then none else
+        if consts.length != args.length || !Interp.foldsPrim p consts then none else
         let rs := p.eval consts
         if rs.length != ds.length then none else
         rs.mapM fun | .bv w n => some (Operand.imm w n) | .vec .. => none
@@ -1974,6 +1974,9 @@ def switchFoldModule (opts : Options) (m : Module) : Module × Std.HashSet Strin
   let changed := rs.foldl (fun s (g, c) => if c then s.insert g.name else s) {}
   return ({ m with funcs := rs.toList.map (·.1) }, changed)
 
+/-- `f` without its ghost blocks (`stripGhost`): the form a backend may print. -/
+def withoutGhost (f : Func) : Func := { f with body := stripGhost f.body }
+
 /-- Optimize one function of `m`, a module `switchFoldModule` has been over (`folded`: the
 functions it changed). -/
 def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site) (f : Func)
@@ -2023,7 +2026,7 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
         ({ kept := r.kept.map fun (k, kp) => (f.name, k, kp), errors := r.errors } : LinearLog),
         r.removed.map (·.1))
     else (f, [], {}, [])
-  let f := { f with body := stripGhost f.body }
+  let f := withoutGhost f
   let ((f, l3), a3) := foldFunc facts f
   let f := prune f
   let f := if opts.on "fold" then dropZeroFills f else f
@@ -2034,7 +2037,9 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let tv := if opts.validate then [{ Validate.verdict pre0 pre f { cert, linSites, module := some callees, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, shadows, shadowHeads } opts.tvLog with switchFold := folded.contains f.name || copied.any folded.contains }] else []
   let tvRejected := tv.any fun v => !v.ok || !v.inlining
   if tvRejected && !opts.tvStrict then
-    return (((pre0, []), { errors := lg.errors, tv }), sites)
+    -- `pre0` was taken before any pass, so its ghost code goes here: its `assume`s (a measure
+    -- probe states what is still to be proved) would be undefined behaviour in C and LLVM
+    return (((withoutGhost pre0, []), { errors := lg.errors, tv }), sites)
   let lg := { lg with always := (a1 ++ a2 ++ a3).map (f.name, ·), tv }
   if !wasm then return (((f, ls), lg), sites)
   let f := ifConvert f
@@ -2101,8 +2106,8 @@ def optimize (m : Module) (wasm : Bool := false) (opts : Options := {}) : Except
 /-- Legalization introduces constant limbs and shift cases. Fold those after splitting,
 without re-running inlining or memory promotion on the target's relaxed instruction forms. -/
 def cleanup (m : Module) (allowIdx64 : Bool := false) : Except String Module := do
-  let fs := m.funcs.map fun f => prune (foldFunc {} f).1
-  let m := { m with funcs := fs }
+  let fs := Par.parMap (fun f => prune (foldFunc {} f).1) m.funcs.toArray
+  let m := { m with funcs := fs.toList }
   Legalize.validate m.target m (allowVec := true) (allowIdx64 := allowIdx64)
   return m
 

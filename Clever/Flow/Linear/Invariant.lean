@@ -18,14 +18,10 @@ def forHead? (b : List Inst) : Option (LocalId × Operand) :=
   | .bin c .uge _ (.local i) hi :: .brIf (.local c') _ :: _ => if c == c' then some (i, hi) else none
   | _ => none
 
-partial def writesOf (xs : List Inst) : List LocalId := xs.flatMap fun i => match i with
-  | .bin d .. | .not d .. | .zext d .. | .sext d .. | .trunc d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. => [d]
-  | .call _ ds .. | .prim ds .. => ds
-  | .block _ b | .loop _ b => writesOf b
-  | .ite _ t e => writesOf t ++ writesOf e
-  | .switch _ _ as d => as.flatMap (writesOf ·.2) ++ writesOf d
-  | _ => []
+/-- The locals `xs` writes, at any depth: the IR's own list (`Flow.writes`), so that an
+instruction it knows to write a local (`halloc`, `hrealloc`, `arenaEnter`) is never missed at a
+loop head. -/
+def writesOf (xs : List Inst) : List LocalId := writes xs
 
 /-- Locals written inside nested loops of `xs`. -/
 partial def writesInLoops (xs : List Inst) : List LocalId := xs.flatMap fun i => match i with
@@ -50,12 +46,7 @@ def incrOf (defs : List (LocalId × LocalId × Nat)) (x : LocalId) : Inst → Op
   | .mov d (.local t) =>
     if d != x then none else
     some ((defs.find? fun (t', y, _) => t' == t && y == x).map (·.2.2))
-  | i => match i with
-    | .bin d .. | .not d .. | .zext d .. | .sext d .. | .trunc d .. | .select d .. | .mov d ..
-    | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. =>
-      if d == x then some none else none
-    | .call _ ds .. | .prim ds .. => if ds.contains x then some none else none
-    | _ => none
+  | i => if (writesOf [i]).contains x then some none else none
 
 /-- `(min, max)` number of increments of `x` by exactly `k` on the paths through `xs` that
 fall through, or `none` if some write of `x` is not such an increment. Blocks with exits are

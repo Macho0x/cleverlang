@@ -1862,7 +1862,7 @@ theorem allTy_mem {tm : Std.HashMap LocalId VTy} {res : List VTy} :
 optimized form of `f` (no inlining log), both well typed and made of scalar operations,
 `ret` and `trap`, then `g` refines `f` in `FlowSem`: whenever `f` returns or traps on some
 arguments, `g` returns the same values or traps for the same reason. -/
-theorem checkFunc_sound_straight (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_straight (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hfx : ∀ i ∈ f.body, StraightInst i) (hfy : ∀ i ∈ g.body, StraightInst i)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines f g := by
@@ -3407,6 +3407,11 @@ theorem note_spec {cfg : Cfg} {st st' : St} {msg : String} {u : Unit} (h : Ok (n
     st'.store = st.store ∧ st'.next = st.next ∧ st'.exits = st.exits := by
   unfold note at h; rw [ok_modify] at h; subst h; exact ⟨rfl, rfl, rfl⟩
 
+theorem noteRemoved_spec {cfg : Cfg} {st st' : St} {k : Nat} {s : Side} {c : Nat} {shown : String}
+    {u : Unit} (h : Ok (noteRemoved k s c shown) cfg st u st') :
+    st'.store = st.store ∧ st'.next = st.next ∧ st'.exits = st.exits := by
+  unfold noteRemoved at h; rw [ok_modify] at h; subst h; exact ⟨rfl, rfl, rfl⟩
+
 /-- One instruction changes only the local it writes, never the side's buffers or memory. -/
 theorem exec1_frame {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side} {i : Inst}
     (hsc : ScalarInst i) (h : Ok (exec1 side i s) cfg st s' st') :
@@ -4879,7 +4884,7 @@ well-typed functions made of scalar instructions, `ret`, `trap` and nested `ite`
 (`BrL`), with no inlining (`h.module = none`) and no trap sites removed by the linear engine
 (`h.linSites = []`), `g` refines `f`: every run of `f` that returns or traps is matched by a
 run of `g` with the same result. -/
-theorem checkFunc_sound (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hlins : h.linSites = []) (hfx : BrL f.body) (hfy : BrL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines f g := by
@@ -5074,6 +5079,10 @@ theorem XK.noteRng (s : Side) (t : Nat) (r : Rng) : XK (noteRng s t r) := by
 
 theorem XK.note (msg : String) : XK (note msg) := by
   unfold Validate.note; exact XK.modify (fun _ => rfl)
+
+theorem XK.noteRemoved (k : Nat) (s : Side) (c : Nat) (shown : String) :
+    XK (noteRemoved k s c shown) := by
+  unfold Validate.noteRemoved; exact XK.modify (fun _ => rfl)
 
 theorem XK.mkImm (n : Nat) : XK (mkImm n) := by unfold Validate.mkImm; exact XK.mkN _ _
 
@@ -6808,14 +6817,14 @@ theorem loopBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results :
       exact List.mem_filter.mpr ⟨hwb, by simp [Bool.eq_false_iff.mpr hnm]⟩
 
 /-- `walk`'s step at a guard the linear engine removed (as it elaborates). -/
-theorem ok_linstep {n : Nat} {c : Operand} {a1 b1 : Side} {xs1 ys1 : List Inst} {msg : String → String}
+theorem ok_linstep {n : Nat} {c : Operand} {a1 b1 : Side} {xs1 ys1 : List Inst} {k : Nat}
     {cfg : Cfg} {st st' : St} {r : Option (Side × Side)}
     (h : Ok (do
       let ca ← use 0 a1 c
       let a ← assumeCond a1 ca false
       let b ← assumeCond b1 ca false
       let s ← showTerm 3 ca
-      note (msg s)
+      noteRemoved k a1 ca s
       walk n xs1 ys1 a b) cfg st r st') :
     ∃ ca st1 a2 st2 b2 st3 st4, Ok (use 0 a1 c) cfg st ca st1 ∧ Ok (assumeCond a1 ca false) cfg st1 a2 st2 ∧
       Ok (assumeCond b1 ca false) cfg st2 b2 st3 ∧ st4.store = st3.store ∧ st4.next = st3.next ∧
@@ -6826,7 +6835,7 @@ theorem ok_linstep {n : Nat} {c : Operand} {a1 b1 : Side} {xs1 ys1 : List Inst} 
   ok_step h as str st4 h4
   rw [RO.showTerm 3 ca cfg st3 str st4 h4] at h
   ok_step h as u st5 h5
-  obtain ⟨hs5, hn5, he5⟩ := note_spec h5
+  obtain ⟨hs5, hn5, he5⟩ := noteRemoved_spec h5
   exact ⟨ca, st1, a2, st2, b2, st3, st5, h1, h2, h3, hs5, hn5, he5, h⟩
 
 /-- `walk`'s step at an `assume` of the output only (as it elaborates). -/
@@ -9545,7 +9554,7 @@ instructions, `ret`, `trap`, `br`, `brIf`, `assume`, and nested `ite` and `block
 (`CfL`, ghost blocks of the input included), with no inlining (`h.module = none`), `g` refines
 `f` with the guards at the sites `h.linSites` ruled out (`FlowSem.dropGuards`): the validator
 takes the linear engine's word that those guards never fire, and nothing else. -/
-theorem checkFunc_sound_cf (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_cf (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hfx : CfL f.body) (hfy : CfL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines (FlowSem.dropGuards h.linSites f) g := by
@@ -9654,7 +9663,7 @@ theorem checkFunc_sound_cf (f g : Func) (h : Hints) (n : Nat) (hmod : h.module =
 
 /-- The same, end to end: when the linear engine's claim holds (its removed guards never
 fire, so that ruling them out loses no run), `g` refines `f`. -/
-theorem checkFunc_sound_lin (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_lin (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hfx : CfL f.body) (hfy : CfL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hlin : FlowSem.Refines f (FlowSem.dropGuards h.linSites f))
@@ -9662,7 +9671,7 @@ theorem checkFunc_sound_lin (f g : Func) (h : Hints) (n : Nat) (hmod : h.module 
   hlin.trans (checkFunc_sound_cf f g h n hmod hfx hfy hwf hwg hc)
 
 /-- Without removed guards: `g` refines `f`, for every function of the fragment (including loops). -/
-theorem checkFunc_sound_blocks (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_blocks (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hlins : h.linSites = []) (hfx : CfL f.body) (hfy : CfL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines f g := by

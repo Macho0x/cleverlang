@@ -1,0 +1,30 @@
+>>> diff 0
+0
+>>> diff 127
+0
+>>> diff 128
+trap: overflow
+>>> diff 255
+trap: overflow
+>>> load 127
+1
+>>> load 128
+trap: index out of bounds
+>>> load 255
+trap: index out of bounds
+>>> store 0 5
+6
+>>> store 127 5
+2
+>>> store 128 5
+trap: index out of bounds
+>>> store 255 5
+trap: index out of bounds
+>>> wide 32767
+0
+>>> wide 32768
+trap: overflow
+>>> narrow 4294967295
+0
+>>> narrow 256
+0

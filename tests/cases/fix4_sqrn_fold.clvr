@@ -1,0 +1,21 @@
+// Constant folding ran `sqrNModPM256` in the compiler, once per count: this did not end.
+
+export fun huge(x: U32): U64 {
+  if (x == 7u32) {
+    val (a, b, c, d) = sqrNModPM256(3u64, 0u64, 0u64, 0u64, 38u64, 9223372036854775807u64)
+    return a ^ b ^ c ^ d
+  }
+  1u64
+}
+
+// small counts still fold, to the value the code computes
+export fun small(): U64 {
+  val (a, _b, _c, _d) = sqrNModPM256(3u64, 0u64, 0u64, 0u64, 38u64, 5u64)
+  a
+}
+
+// above the folding limit: computed when it runs
+export fun above(): U64 {
+  val (a, b, c, d) = sqrNModPM256(3u64, 0u64, 0u64, 0u64, 38u64, 4097u64)
+  a ^ b ^ c ^ d
+}
