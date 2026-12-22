@@ -1,0 +1,134 @@
+// PERF-CG-12: loops copied without their guards behind one test at the last iteration. When
+// the test fails the original runs: the reason of a trap is the first failing check's, in
+// source order, and what the loop did before it stays done.
+import std.*
+
+export fun matmul(a: &Slice<U64>, b: &Slice<U64>, n: U64): U64 {
+  var c = Buf<U64>.zeros(n *% n)
+  for (i in 0u64 until n) {
+    for (k in 0u64 until n) {
+      val x = a[i * n + k]
+      for (j in 0u64 until n) { c[i * n + j] = c[i * n + j] +% x *% b[k * n + j] }
+    }
+  }
+  var h = 0u64
+  for (i in 0u64 until n *% n) { h = h *% 31u64 +% c[i] }
+  h
+}
+
+export fun saxpy(x: &Slice<U64>, y: &Slice<U64>, a: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until y.len) { s = s *% 3u64 +% (y[i] +% a *% x[i]) }
+  s
+}
+
+// `off + i` may wrap, or run past the end: whichever comes first is the reason
+export fun offset(xs: &Slice<U64>, off: U64, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% xs[off + i] }
+  s
+}
+
+// here the index wraps on purpose, and comes back into bounds
+export fun offsetWrap(xs: &Slice<U64>, off: U64, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) { s = s *% 5u64 +% xs[off +% i] }
+  s
+}
+
+export fun row(xs: &Slice<U64>, i: U64, w: U64, n: U64): U64 {
+  var s = 0u64
+  for (j in 0u64 until n) { s = s +% xs[i * w + j] }
+  s
+}
+
+export fun scaled(xs: &Slice<U64>, k: U64, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% xs[i * k] }
+  s
+}
+
+export fun fromTo(xs: &Slice<U64>, lo: U64, hi: U64): U64 {
+  var s = 0u64
+  for (i in lo until hi) { s = s *% 7u64 +% xs[i] }
+  s
+}
+
+export fun stride(xs: &Slice<U64>, step: U64, n: U64): U64 {
+  var s = 0u64
+  if (step == 0u64 || step > 1000u64 || n > 1000000u64) { return 99u64 }
+  var i = 0u64
+  while (i < n) decreases (n - i) { s = s *% 7u64 +% xs[i]; i = i + step }
+  s
+}
+
+// a guard that only some iterations reach: they alone may trap
+export fun sometimes(xs: &Slice<U64>, sel: &Slice<U8>, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until sel.len) {
+    if (sel[i] != 0u8) { s = s +% xs[i +% n] } else { s = s +% 1000u64 }
+  }
+  s
+}
+
+// the loop leaves before it reaches the bad index
+export fun find(xs: &Slice<U64>, v: U64, n: U64): U64 {
+  for (i in 0u64 until n) { if (xs[i] == v) { return i } }
+  n
+}
+
+export fun untilZero(xs: &Slice<U64>, ys: &Slice<U64>, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) {
+    if (xs[i] == 0u64) { break }
+    s = s +% ys[i]
+  }
+  s
+}
+
+export fun table(t: &Slice<U64>, xs: &Slice<U8>): U64 {
+  var s = 0u64
+  for (i in 0u64 until xs.len) { s = s +% t[xs[i].toU64()] }
+  s
+}
+
+export fun modIndex(t: &Slice<U64>, m: U64, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) { s = s *% 3u64 +% t[i % m] }
+  s
+}
+
+// the index goes down: no bound from its last value
+export fun reverse(xs: &Slice<U64>, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) { s = s *% 3u64 +% xs[n - 1u64 - i] }
+  s
+}
+
+// what was written before a trap is seen by nobody but the loop itself: a shifted copy
+export fun shift(n: U64, d: U64, len: U64): U64 {
+  var b = Buf<U64>.zeros(len)
+  for (i in 0u64 until len) { b[i] = i +% 1u64 }
+  for (i in 0u64 until n) { b[i + d] = b[i] +% b[i + d] }
+  var h = 0u64
+  for (i in 0u64 until len) { h = h *% 31u64 +% b[i] }
+  h
+}
+
+export fun bufArg(n: U64, len: U64): U64 {
+  val b = Buf<U64>.zeros(len)
+  readBuf(b, n)
+}
+
+@cold
+fun readBuf(b: &Buf<U64>, n: U64): U64 {
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% b[i] +% 1u64 }
+  s
+}
+
+export fun narrowIndex(xs: &Slice<U64>, lo: U32, n: U32): U64 {
+  var s = 0u64
+  for (i in 0u32 until n) { s = s +% xs[(lo + i).toU64()] }
+  s
+}

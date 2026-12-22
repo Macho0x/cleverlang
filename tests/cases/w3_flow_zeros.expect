@@ -1,0 +1,126 @@
+>>> fill 0
+0
+>>> past 0
+trap: index out of bounds
+>>> pushAfter 0
+8
+>>> perRow 0
+0
+>>> fill 1
+1
+>>> past 1
+trap: index out of bounds
+>>> pushAfter 1
+9
+>>> perRow 1
+0
+>>> fill 9
+213
+>>> past 9
+trap: index out of bounds
+>>> pushAfter 9
+17
+>>> perRow 9
+288
+>>> fill 40
+20580
+>>> past 40
+trap: index out of bounds
+>>> pushAfter 40
+48
+>>> perRow 40
+30420
+>>> lcs [] []
+0
+>>> lcs [1] []
+0
+>>> lcs [] [1,2]
+0
+>>> lcs [1,2,3,4,1] [3,4,1,2,1,3]
+3
+>>> lcs [0,2,4,1,3,0,2,4,1,3,0,2,4,1,3,0,2,4,1,3,0,2,4,1,3,0,2,4,1,3] [0,3,1,4,2,0,3,1,4,2,0,3,1,4,2,0,3,1,4,2,0,3,1,4,2]
+11
+>>> sieve 0
+0
+>>> sieve 1
+0
+>>> sieve 2
+0
+>>> sieve 3
+1
+>>> sieve 10
+4
+>>> sieve 100
+25
+>>> sieve 1000
+168
+>>> lenOfVar 0 0
+0
+>>> lenOfVar 9 0
+9
+>>> lenOfVar 9 1
+trap: index out of bounds
+>>> lenOfVar 0 1
+trap: index out of bounds
+>>> lenOfVar 20 18446744073709551615
+19
+>>> lenOfVar 20 30
+trap: index out of bounds
+>>> truncateStale 0 0
+0
+>>> truncateStale 12 12
+12
+>>> truncateStale 12 20
+12
+>>> truncateStale 12 11
+trap: index out of bounds
+>>> truncateStale 12 0
+trap: index out of bounds
+>>> truncateStale 1 0
+trap: index out of bounds
+>>> assignStale 0 0
+0
+>>> assignStale 12 12
+12
+>>> assignStale 12 20
+12
+>>> assignStale 12 11
+trap: index out of bounds
+>>> assignStale 12 0
+trap: index out of bounds
+>>> assignStale 1 0
+trap: index out of bounds
+>>> callStale 0 0
+0
+>>> callStale 12 12
+12
+>>> callStale 12 20
+12
+>>> callStale 12 11
+trap: index out of bounds
+>>> callStale 12 0
+trap: index out of bounds
+>>> callStale 1 0
+trap: index out of bounds
+>>> loopStale 0 0
+0
+>>> loopStale 12 0
+trap: index out of bounds
+>>> loopStale 12 5
+trap: index out of bounds
+>>> loopStale 12 10
+trap: index out of bounds
+>>> loopStale 12 11
+12
+>>> loopStale 12 12
+12
+>>> shadow 0 0
+0
+>>> shadow 12 12
+24
+>>> shadow 12 11
+trap: index out of bounds
+>>> shadow 12 30
+24
+>>> shadow 1 0
+trap: index out of bounds

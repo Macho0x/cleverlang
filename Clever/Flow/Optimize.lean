@@ -807,32 +807,77 @@ partial def instCount (xs : List Inst) : Nat := xs.foldl (fun n i => n + 1 + mat
   | .switch _ _ as d => as.foldl (fun n a => n + instCount a.2) 0 + instCount d
   | _ => 0) 0
 
-partial def pruneBody (live : Std.HashSet LocalId) (xs : List Inst) : List Inst :=
-  xs.filterMap fun i => match i with
-  | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .mov d ..
-  | .select d .. | .addr d .. | .dataAddr d .. =>
-    if live.contains d then some i else none
-  -- primitives are pure and total
-  | .prim ds .. => if ds.any live.contains then some i else none
-  | .block l b => some (.block l (pruneBody live b))
-  | .loop l b => some (.loop l (pruneBody live b))
-  | .ite c t e => some (.ite c (pruneBody live t) (pruneBody live e))
-  | .switch c w as d =>
-    some (.switch c w (as.map fun (ks, b) => (ks, pruneBody live b)) (pruneBody live d))
-  | _ => some i
+/-- What `prune` knows of a function: how often each local is read, and, for each instruction
+that may go when nothing reads what it writes, the number of its results still read and the
+locals it reads (`defs`: the instructions that write a local). -/
+structure PruneSt where
+  uses : Array Nat
+  defs : Array (List Nat)
+  insts : Array (Nat × List LocalId) := #[]
 
-/-- Remove dead scalar definitions, including pointer snapshots left by inlining. -/
+/-- The results of an instruction that has no effect but them (primitives are pure and total). -/
+def pureDsts? : Inst → Option (List LocalId)
+  | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .mov d ..
+  | .select d .. | .addr d .. | .dataAddr d .. => some [d]
+  | .prim ds .. => some ds
+  | _ => none
+
+partial def pruneScan (st : PruneSt) (xs : List Inst) : PruneSt := xs.foldl (init := st) fun st i =>
+  let use (st : PruneSt) (rs : List LocalId) : PruneSt :=
+    { st with uses := rs.foldl (fun u r => u.modify r (· + 1)) st.uses }
+  match i with
+  | .block _ b | .loop _ b => pruneScan st b
+  | .ite c t e => pruneScan (pruneScan (use st (reads [.ite c [] []])) t) e
+  | .switch c w as d =>
+    pruneScan (as.foldl (fun st a => pruneScan st a.2) (use st (reads [.switch c w [] []]))) d
+  | i =>
+    let rs := reads [i]
+    let st := use st rs
+    match pureDsts? i with
+    | none => st
+    | some ds =>
+      let k := st.insts.size
+      { st with insts := st.insts.push (ds.length, rs)
+                defs := ds.foldl (fun m d => m.modify d (k :: ·)) st.defs }
+
+partial def pruneBody (dead : LocalId → Bool) (xs : List Inst) : List Inst :=
+  xs.filterMap fun i => match i with
+  | .block l b => some (.block l (pruneBody dead b))
+  | .loop l b => some (.loop l (pruneBody dead b))
+  | .ite c t e => some (.ite c (pruneBody dead t) (pruneBody dead e))
+  | .switch c w as d =>
+    some (.switch c w (as.map fun (ks, b) => (ks, pruneBody dead b)) (pruneBody dead d))
+  | i => match pureDsts? i with
+    | some ds => if ds.all dead then none else some i
+    | none => some i
+
+/-- Remove dead scalar definitions, including pointer snapshots left by inlining: a definition
+goes when nothing that stays reads it. One walk counts the reads, a worklist takes away those
+of each definition that goes (so a chain of any length goes at once), and one walk rebuilds the
+body; it is not walked again for every link of a chain. -/
 def prune (f : Func) : Func := Id.run do
-  let mut body := f.body
-  let mut size := instCount body
-  for _ in [:8] do
-    let live := (reads body).foldl (fun s id => s.insert id) ({} : Std.HashSet LocalId)
-    body := pruneBody live body
-    -- a pass that removed nothing leaves the same live set: the next ones would too
-    let size' := instCount body
-    if size' == size then break
-    size := size'
-  return { f with body }
+  let n := f.nextLocalId
+  let st := pruneScan { uses := Array.replicate n 0, defs := Array.replicate n [] } f.body
+  let mut uses := st.uses
+  let mut insts := st.insts
+  let mut work : Array LocalId := #[]
+  let mut found := false
+  for d in [0:n] do
+    if uses[d]! == 0 && !st.defs[d]!.isEmpty then work := work.push d; found := true
+  unless found do return f
+  while !work.isEmpty do
+    let d := work.back!
+    work := work.pop
+    for k in st.defs[d]! do
+      let (left, rs) := insts[k]!
+      insts := insts.set! k (left - 1, rs)
+      if left == 1 then
+        for r in rs do
+          let u := uses[r]?.getD 0
+          uses := uses.setIfInBounds r (u - 1)
+          if u == 1 && !st.defs[r]!.isEmpty then work := work.push r
+  let final := uses
+  return { f with body := pruneBody (fun d => final[d]? == some 0) f.body }
 
 /-- The uses of the candidate stack buffers (prologue `alloca`s of at most 256 bytes), all
 in one walk: for each buffer its fixed-offset scalar loads and stores (`out`, in program
@@ -2142,6 +2187,704 @@ def reduceU128Mod (f : Func) : Func × Bool :=
 private def isSecretFunc (m : Module) (name : String) : Bool :=
   m.secretFns.contains name || m.secretFns.contains ((name.splitOn "$").headD name)
 
+/-! ## Loop versioning and deferred sums (PERF-CG-12, PERF-CG-13)
+
+An innermost loop that starts with a test `x ≥ L` (`L` the same in every iteration) and keeps
+trap guards is copied once. The copy has no guards and runs only when a *preheader*, evaluated
+once, shows that no guard can fire in any iteration; otherwise the original loop runs, so the
+reason, the site and the order of a trap, and every effect before it, are the original's.
+
+**The preheader** is made by walking the body with, for each local, its value when that is the
+same in every iteration (`Val.inv`, recomputed in the preheader) and an upper bound over all
+iterations (`Val.ub`). In the body after the test `x < L`, so `x ≤ L - 1` until `x` is written,
+whatever its step. A bound of a sum or product is the sum or product of the bounds, with the
+condition that it does not wrap; when it does not, the operation wraps in no iteration, which
+is what the overflow guard of that very operation asks. A bounds guard `i ≥ n` never fires when
+the bound of `i` is below the (invariant) `n`. All of it is in the width of the operation.
+
+**What runs early.** Pure total operations may be computed in the preheader wherever they stand.
+A load, or an operation with a precondition (a division, a shift), only if the first iteration
+is certain to run it: at the top level of the body, before any other way out, and behind the
+conditions of every guard before it (the preheader's `Stage`s are nested for this). A load is
+invariant in a loop that writes no memory; in one that does, only the length of a `Buf`'s block
+and the cell that holds the block's address are (`Cx.lenKept`, `Cx.cellKept`).
+
+**Deferred sums.** A guard that cannot be discharged is the overflow check of a running sum,
+`n := s + z; if (n < s) trap; s := n`. With no other guard left, no effect on memory, no other
+way out and no other use of `s` in the loop, the copy adds the `z`s into a zero-based 64-bit
+partial sum `p` and makes one check after the loop. The unsigned `z`s only make a sum grow, so
+`s + p` passes the width exactly when some step would have. `p` itself cannot wrap: with
+`z ≤ M`, the preheader requires the iteration count to be at most `(2^64 - 1) / M` (less the
+room `s` needs when it is narrower than 64 bits). The copy may read elements the original would
+not have reached, so there every load must be shown in bounds *by the preheader itself*
+(`checkLoad`), not by whatever removed its guard: that proof may have used that the sum had not
+overflowed. For the same reason such a loop has no division or shift by a variable, and no
+assumption an earlier pass left.
+
+Never applied to a function that handles secrets, nor to a GPU kernel. Like the other passes
+after the translation validator, it is tested, not validated. -/
+namespace LoopVersion
+
+/-- What is known of a local at a point of the loop's body. -/
+structure Val where
+  /-- Its value in every iteration, as an operand of the preheader. -/
+  inv : Option Operand := none
+  /-- An upper bound over all iterations (same width), valid when none of the given
+  preheader conditions is true. -/
+  ub : Option (Operand × List LocalId) := none
+  deriving Inhabited
+
+/-- Preheader code, then the conditions that send the loop to its original. The next stage
+runs only when all of them are false. -/
+structure Stage where
+  insts : Array Inst := #[]
+  conds : List LocalId := []
+
+/-- The running sum of a loop: `n := add w s z; o := ult w n _; if (o) trap r site; s := n`. -/
+structure Acc where
+  s : LocalId
+  n : LocalId
+  o : LocalId
+  w : W
+  z : Operand
+  r : TrapReason
+  site : Nat
+  /-- How often these instructions read `s`. -/
+  uses : Nat
+
+/-- What is known of a function before its loops are walked. -/
+structure FnInfo where
+  ix : LocalIx
+  extents : List (LocalId × Operand × Nat)
+  bounds : Std.HashMap LocalId Nat
+  params : List LocalId
+  /-- Parameters whose memory nothing writes during the call: `&` borrows not in `aliased`. -/
+  constParams : List LocalId
+  allocas : Std.HashSet LocalId := {}
+  /-- Locals that hold the address of a `Buf`'s block (the function loads its length). -/
+  handles : Std.HashSet LocalId := {}
+
+/-- The load of a block's length: only `Lower.lenOf` loads a word with this bound there. -/
+def isLenLoad (bounds : Std.HashMap LocalId Nat) (d : LocalId) (w : W) (a : Addr) : Bool :=
+  w == .w64 && a.index.isNone && a.offset == Heap.offLen && bounds.get? d == some Heap.maxCap
+
+def FnInfo.of (f : Func) : FnInfo := Id.run do
+  let mut r : FnInfo := { ix := LocalIx.of f, extents := f.extents, params := f.params,
+                          bounds := Std.HashMap.ofList f.loadBounds,
+                          constParams := f.readOnly.filter (!f.aliased.contains ·) }
+  for i in allInsts f.body #[] do
+    match i with
+    | .alloca d .. => r := { r with allocas := r.allocas.insert d }
+    | .load d w a@{ base := .local h, .. } =>
+      if isLenLoad r.bounds d w a then r := { r with handles := r.handles.insert h }
+    | _ => pure ()
+  return r
+
+/-- What stays the same during the walk of one loop. -/
+structure Cx extends FnInfo where
+  written : Std.HashSet LocalId
+  /-- Where the loop writes memory: each instruction's address. -/
+  stores : List Addr
+  back : String
+  checkElisions : Bool
+  acc : Option Acc := none
+  /-- The partial sum of `acc`. -/
+  part : LocalId := 0
+  /-- The body's own list (the increment of the counter is looked up in it). -/
+  body : List Inst
+
+/-- No length of a block changes in the loop. A write of the program goes to an element, a
+stack object or a borrowed place, never to a block's header; Lower's own code changes a length
+only by storing the word at `offLen` (the runtime helpers do too, but no loop with a call is
+versioned). -/
+def Cx.lenKept (cx : Cx) : Bool :=
+  cx.stores.all fun a => a.index.isSome || a.offset != Heap.offLen
+
+/-- No write of the loop reaches the memory at `base` (of a `Buf` variable's cell): `base` is
+a stack object or a parameter nobody writes, and each write is into the elements of a block,
+through a parameter, or into another stack object. -/
+def Cx.cellKept (cx : Cx) (base : Operand) : Bool := Id.run do
+  let .local c := base | return false
+  unless cx.allocas.contains c || cx.constParams.contains c do return false
+  return cx.stores.all fun a => match a.base with
+    | .local q => q != c && (cx.params.contains q || cx.allocas.contains q ||
+        (cx.handles.contains q && a.offset ≥ Heap.offData))
+    | _ => false
+
+structure St where
+  locals : Array Local
+  nextId : LocalId
+  loadBounds : Array (LocalId × Nat)
+  nextLabel : Nat := 0
+  /-- Instructions copied so far in this function. -/
+  grown : Nat := 0
+  changed : Bool := false
+  env : Std.HashMap LocalId Val := {}
+  /-- `d ↦ d := op a b` while both operands hold what they held then. -/
+  defs : Std.HashMap LocalId (BinOp × W × Operand × Operand) := {}
+  nots : Std.HashMap LocalId Operand := {}
+  /-- `h ↦` the invariant length of the heap block `h`. -/
+  heapLen : Std.HashMap LocalId Operand := {}
+  stages : Array Stage := #[]
+  cur : Stage := {}
+  /-- The loop's counter and its limit, once its test has been walked. -/
+  head : Option (LocalId × W × Operand) := none
+  /-- Code from here on may be skipped in the first iteration. -/
+  exited : Bool := false
+  guards : Nat := 0
+
+/-- `failure`: this loop is not versioned (and what was allocated for it is forgotten). -/
+abbrev M := ReaderT Cx (StateT St Option)
+
+def fresh (ty : VTy) (name : String) (mutable : Bool := false) : M LocalId :=
+  modifyGet fun s => (s.nextId, { s with
+    locals := s.locals.push { id := s.nextId, name, ty, mutable }, nextId := s.nextId + 1 })
+
+/-- Emit one preheader instruction defining a new temp. -/
+def emit (ty : VTy) (name : String) (mk : LocalId → Inst) : M LocalId := do
+  let d ← fresh ty name
+  modify fun s => { s with cur := { s.cur with insts := s.cur.insts.push (mk d) } }
+  return d
+
+def require (cs : List LocalId) : M Unit :=
+  modify fun s => { s with cur := { s.cur with conds := s.cur.conds ++ cs } }
+
+def closeStage : M Unit :=
+  modify fun s => { s with stages := s.stages.push s.cur, cur := {} }
+
+def valOf (o : Operand) : M Val := do
+  match o with
+  | .imm .. => return { inv := some o, ub := some (o, []) }
+  | .local id =>
+    if let some v := (← get).env.get? id then return v
+    -- a slot of the loop before its first write: whatever the last iteration left
+    if (← read).written.contains id then return {}
+    let isBv := ((← read).ix.findLocal? id).any (·.ty matches .bv _)
+    return { inv := some o, ub := if isBv then some (o, []) else none }
+
+/-- `d` is written: `v` is what is known of it now. -/
+def define (d : LocalId) (v : Val) : M Unit := do
+  let slot := ((← read).ix.findLocal? d).any (·.mutable)
+  modify fun s =>
+    let s := { s with env := s.env.insert d v, defs := s.defs.erase d, nots := s.nots.erase d,
+                      heapLen := s.heapLen.erase d }
+    if !slot then s else
+    { s with defs := s.defs.filter fun _ (_, _, a, b) => !mentions d a && !mentions d b
+             nots := s.nots.filter fun _ a => !mentions d a }
+
+def tyOf (d : LocalId) : M VTy := do
+  let some l := (← read).ix.findLocal? d | failure
+  return l.ty
+
+/-- The invariant value of every operand of `os`, if all have one. -/
+def invs (os : List Operand) : M (Option (List Operand)) := do
+  let vs ← os.mapM valOf
+  return vs.mapM (·.inv)
+
+/-- A bound of `a + b` from bounds of `a` and `b`, with the condition that it wraps. -/
+def addBound (w : W) (a b : Operand × List LocalId) : M (Option (Operand × List LocalId)) := do
+  let cs := a.2 ++ b.2
+  match a.1, b.1 with
+  | .imm _ x, .imm _ y => return if x + y ≤ w.mask then some (.imm w (x + y), cs) else none
+  | x, .imm _ 0 | .imm _ 0, x => return some (x, cs)
+  | x, y =>
+    let d ← emit (.bv w) "lv_sum" (.bin · .add w x y)
+    let c ← emit (.bv .w1) "lv_ovf" (.bin · .ult w (.local d) x)
+    return some (.local d, cs ++ [c])
+
+/-- A bound of `a * b`, with the condition that it wraps. -/
+def mulBound (w : W) (a b : Operand × List LocalId) : M (Option (Operand × List LocalId)) := do
+  if w.bits > 64 then return none
+  let cs := a.2 ++ b.2
+  match a.1, b.1 with
+  | .imm _ x, .imm _ y => return if x * y ≤ w.mask then some (.imm w (x * y), cs) else none
+  | _, .imm _ 0 | .imm _ 0, _ => return some (.imm w 0, cs)
+  | x, .imm _ 1 | .imm _ 1, x => return some (x, cs)
+  | x, y =>
+    let d ← emit (.bv w) "lv_prod" (.bin · .mul w x y)
+    let h ← emit (.bv w) "lv_hi" (.bin · .mulhiU w x y)
+    let c ← emit (.bv .w1) "lv_ovf" (.bin · .ne w (.local h) (.imm w 0))
+    return some (.local d, cs ++ [c])
+
+/-- The conditions under which `a op l` (`uge` or `ugt`) is false in every iteration. -/
+def belowBound (op : BinOp) (w : W) (a : Operand × List LocalId) (l : Operand) :
+    M (Option (List LocalId)) := do
+  match a.1, l with
+  | .imm _ x, .imm _ y =>
+    return if (if op == .uge then x < y else x ≤ y) then some a.2 else none
+  | x, l => return some (a.2 ++ [← emit (.bv .w1) "lv_oob" (.bin · op w x l)])
+
+def negCmp : BinOp → Option BinOp
+  | .ult => some .uge | .uge => some .ult | .ule => some .ugt | .ugt => some .ule
+  | .eq => some .ne | .ne => some .eq
+  | _ => none
+
+/-- `c` as a comparison (through `not`s). -/
+partial def asCmp (c : LocalId) (truth : Bool := true) :
+    M (Option (BinOp × W × Operand × Operand)) := do
+  if let some (.local c') := (← get).nots.get? c then return ← asCmp c' !truth
+  let some (op, w, a, b) := (← get).defs.get? c | return none
+  return if truth then some (op, w, a, b) else (negCmp op).map (·, w, a, b)
+
+/-- Preheader conditions that, all false, make `c` differ from `bad` in every iteration. -/
+partial def never (c : LocalId) (bad : Bool) : M (Option (List LocalId)) := do
+  match (← valOf (.local c)).inv with
+  | some (.imm _ n) => return if (n != 0) == bad then none else some []
+  | some (.local c') =>
+    if bad then return some [c']
+    return some [← emit (.bv .w1) "lv_not" (.bin · .eq .w1 (.local c') (.imm .w1 0))]
+  | none => pure ()
+  let some (op, w, a, b) ← asCmp c bad | return none
+  if op == .or && w == .w1 then
+    let (.local a, .local b) := (a, b) | return none
+    let some ca ← never a true | return none
+    let some cb ← never b true | return none
+    return some (ca ++ cb)
+  -- `n < s` (or `s > n`) after `n := s + z`: the sum wrapped
+  let carry (n s : Operand) : M (Option (List LocalId)) := do
+    let .local d := n | return none
+    let some (.add, w', x, y) := (← get).defs.get? d | return none
+    if w' != w || (s != x && s != y) then return none
+    return (← valOf n).ub.map (·.2)
+  -- the high half of a product is not 0: the product wrapped
+  let high (h : Operand) : M (Option (List LocalId)) := do
+    let .local d := h | return none
+    let some (.mulhiU, w', x, y) := (← get).defs.get? d | return none
+    let (some bx, some by_) := ((← valOf x).ub, (← valOf y).ub) | return none
+    return (← mulBound w' bx by_).map (·.2)
+  let below (op : BinOp) (x l : Operand) : M (Option (List LocalId)) := do
+    let some l := (← valOf l).inv | return none
+    let some bx := (← valOf x).ub | return none
+    belowBound op w bx l
+  match op, a, b with
+  | .ne, h, .imm _ 0 | .ne, .imm _ 0, h => high h
+  | .uge, x, l | .ule, l, x => below .uge x l
+  | .ugt, x, y | .ult, y, x =>
+    if let some cs ← carry y x then return some cs
+    if y matches .imm _ 0 then if let some cs ← high x then return some cs
+    below .ugt x y
+  | _, _, _ => return none
+
+/-- Operations whose result a backend may compute only under a precondition. -/
+def partialOp : BinOp → Bool
+  | .udiv | .urem | .sdiv | .srem | .shl | .lshr | .ashr => true
+  | _ => false
+
+/-- Is the precondition of `op _ b` plain from a constant `b`? -/
+def constOk (op : BinOp) (w : W) (b : Operand) : Bool := match op, b with
+  | .udiv, .imm _ n | .urem, .imm _ n => n != 0
+  | .shl, .imm _ n | .lshr, .imm _ n | .ashr, .imm _ n => n < w.bits
+  | _, _ => false
+
+/-- A pure instruction writing `d`: computed in the preheader when its operands are
+invariant (`ok`: it may be). -/
+def pureInst (d : LocalId) (os : List Operand) (ok : Bool) (mk : LocalId → List Operand → Inst)
+    (ub : M (Option (Operand × List LocalId)) := pure none) : M Unit := do
+  let isBv := (← tyOf d) matches .bv _
+  if ok then
+    if let some os' ← invs os then
+      let d' ← emit (← tyOf d) "lv_inv" (mk · os')
+      define d { inv := some (.local d'), ub := if isBv then some (.local d', []) else none }
+      return
+  define d { ub := ← ub }
+
+/-- The bound of `op a b` for operands that vary. -/
+def binBound (op : BinOp) (w : W) (a b : Operand) : M (Option (Operand × List LocalId)) := do
+  if op.isComparison then return some (.imm .w1 1, [])
+  let ua := (← valOf a).ub
+  let ub := (← valOf b).ub
+  match op, ua, ub with
+  | .add, some x, some y => addBound w x y
+  | .mul, some x, some y => mulBound w x y
+  -- the smaller operand bounds the result: a constant mask, else either one
+  | .and, _, some y@(.imm .., _) => return some y
+  | .and, some x, _ | .and, none, some x => return some x
+  | .urem, _, some (.imm _ (m + 1), _) => return some (.imm w m, [])
+  | .urem, _, _ =>
+    -- below an invariant divisor, which is not 0 where the remainder is computed
+    let some m := (← valOf b).inv | return none
+    let z ← emit (.bv .w1) "lv_div0" (.bin · .eq w m (.imm w 0))
+    return some (.local (← emit (.bv w) "lv_rem" (.bin · .sub w m (.imm w 1))), [z])
+  | .udiv, some x, some (.imm _ (_ + 1), _) => return some x
+  | .lshr, some x, some (.imm _ k, _) =>
+    if k ≥ w.bits then return none
+    match x.1 with
+    | .imm _ n => return some (.imm w (n >>> k), x.2)
+    | o => return some (.local (← emit (.bv w) "lv_shr" (.bin · .lshr w o (.imm w k))), x.2)
+  | _, _, _ => return none
+
+/-- The loop's test `if (c) leave`: from here on the counter is below the limit. -/
+def loopHead (c : LocalId) : M Unit := do
+  let some (op, w, a, b) ← asCmp c | failure
+  let (x, l) ← match op with
+    | .uge => pure (a, b)
+    | .ule => pure (b, a)
+    | _ => failure
+  let .local x := x | failure
+  -- a slot not written yet in this iteration: at the loop's entry, `x` is its first value
+  unless (← read).written.contains x && !(← get).env.contains x do failure
+  let some l := (← valOf l).inv | failure
+  -- a loop of a few constant iterations is not worth a preheader
+  if let .imm _ n := l then if n ≤ 8 then failure
+  require [← emit (.bv .w1) "lv_empty" (.bin · .uge w (.local x) l)]
+  closeStage
+  let last ← match l with
+    | .imm _ n => pure (Operand.imm w (n - 1))
+    | l => .local <$> emit (.bv w) "lv_last" (.bin · .sub w l (.imm w 1))
+  modify fun s => { s with env := s.env.insert x { ub := some (last, []) }, head := some (x, w, l) }
+
+/-- In a loop whose sum is deferred: show, from the preheader alone, that the load at `a` is
+in bounds in every iteration of the count the test gives. -/
+def checkLoad (first : Bool) (w : W) (a : Addr) : M Unit := do
+  let some base := (← valOf a.base).inv | failure
+  let some i := a.index | if first then return else failure
+  let some ui := (← valOf i).ub | failure
+  let within (len : Operand) : M Unit := do
+    let some cs ← belowBound .uge .w64 ui len | failure
+    require cs
+  -- the elements of a slice parameter
+  if let .local p := base then
+    if let some (_, len, stride) := (← read).extents.find? (·.1 == p) then
+      if a.scale == stride && a.offset + w.bytes ≤ stride then
+        let some len := (← valOf len).inv | failure
+        return ← within len
+  -- the elements of a heap block whose length the loop reads
+  let .local h := a.base | failure
+  let some len := (← get).heapLen.get? h | failure
+  unless a.offset ≥ Heap.offData && a.offset - Heap.offData + w.bytes ≤ a.scale do failure
+  within len
+
+/-- The step of the deferred sum in the copy. -/
+def accStep (acc : Acc) : M (List Inst) := do
+  let some (x, .w64, l) := (← get).head | failure
+  -- the counter goes up by one in every iteration, so there are `l - x` of them
+  let body := (← read).body
+  unless body.contains (.bin x .add .w64 (.local x) (.imm .w64 1)) &&
+    (writes body).count x == 1 do failure
+  let most ← match (← valOf acc.z).ub with
+    | some (.imm _ n, []) => pure n
+    | _ => if acc.w.bits < 64 then pure acc.w.mask else failure
+  let room := W.w64.mask - (if acc.w.bits < 64 then acc.w.mask else 0)
+  let maxTrips := room / max most 1
+  unless (match l with | .imm _ n => n ≤ maxTrips | _ => false) || maxTrips ≥ W.w64.mask do
+    let n ← emit (.bv .w64) "lv_trips" (.bin · .sub .w64 l (.local x))
+    require [← emit (.bv .w1) "lv_many" (.bin · .ugt .w64 (.local n) (.imm .w64 maxTrips))]
+  let p := (← read).part
+  let (z, ext) ← match acc.z with
+    | .imm _ n => pure (Operand.imm .w64 n, [])
+    | z => if acc.w == .w64 then pure (z, []) else
+        let e ← fresh (.bv .w64) "lv_wide"
+        pure (.local e, [Inst.zext e acc.w .w64 z])
+  define acc.s {}
+  -- the original may trap here: what follows need not run in the first iteration
+  modify fun s => { s with exited := true }
+  return ext ++ [.bin p .add .w64 (.local p) z]
+
+mutual
+
+/-- Walk a sequence of the body: the copy's code for it. `top`: every iteration that gets
+here runs it to its end. -/
+partial def walk (top : Bool) (xs : List Inst) : M (List Inst) := do
+  match xs with
+  | [] => return []
+  | i :: rest =>
+    if let some acc := (← read).acc then
+      if let .bin n .add .. := i then
+        if n == acc.n then
+          let ys ← accStep acc
+          return ys ++ (← walk top (rest.drop 3))
+    let ys ← step top rest.isEmpty i
+    return ys ++ (← walk top rest)
+
+/-- Leaving a nested sequence: nothing is known any more of what it wrote. -/
+partial def nested (bodies : List (List Inst)) : M (List (List Inst)) := do
+  let s0 ← get
+  let mut out : Array (List Inst) := #[]
+  for b in bodies do
+    modify fun s => { s with env := s0.env, defs := s0.defs, nots := s0.nots, heapLen := s0.heapLen }
+    out := out.push (← walk false b)
+  modify fun s => { s with env := s0.env, defs := s0.defs, nots := s0.nots, heapLen := s0.heapLen }
+  for b in bodies do
+    for d in writes b do define d {}
+  return out.toList
+
+partial def step (top last : Bool) (i : Inst) : M (List Inst) := do
+  let cx ← read
+  let first := top && !(← get).exited
+  match i with
+  | .bin d op w a b =>
+    if cx.acc.isSome && partialOp op && !constOk op w b then failure
+    let val := binBound op w a b
+    -- (`define` forgets what named `d`; an operation on `d` itself describes its old value)
+    pureInst d [a, b] (!partialOp op || first || constOk op w b)
+      (fun d os => .bin d op w (os.getD 0 a) (os.getD 1 b)) val
+    if a != .local d && b != .local d then
+      modify fun s => { s with defs := s.defs.insert d (op, w, a, b) }
+    return [i]
+  | .not d w a =>
+    pureInst d [a] true fun d os => .not d w (os.getD 0 a)
+    if w == .w1 && a != .local d then modify fun s => { s with nots := s.nots.insert d a }
+    return [i]
+  | .zext d fw tw a =>
+    pureInst d [a] true (fun d os => .zext d fw tw (os.getD 0 a)) do
+      match (← valOf a).ub with
+      | some (.imm _ n, cs) => return some (.imm tw n, cs)
+      | some (o, cs) => return some (.local (← emit (.bv tw) "lv_zx" (.zext · fw tw o)), cs)
+      | none => return some (.imm tw fw.mask, [])
+    return [i]
+  | .trunc d fw tw a => pureInst d [a] true fun d os => .trunc d fw tw (os.getD 0 a)
+                        return [i]
+  | .sext d fw tw a => pureInst d [a] true fun d os => .sext d fw tw (os.getD 0 a)
+                       return [i]
+  | .select d ty c a b =>
+    pureInst d [c, a, b] true fun d os => .select d ty (os.getD 0 c) (os.getD 1 a) (os.getD 2 b)
+    return [i]
+  | .mov d a => define d (← valOf a); return [i]
+  | .dataAddr d n => pureInst d [] true fun d _ => .dataAddr d n
+                     return [i]
+  | .addr d a =>
+    pureInst d (addrReads a) true fun d os =>
+      .addr d { a with base := os.getD 0 a.base, index := a.index.map fun x => os.getD 1 x }
+    return [i]
+  | .load d w a =>
+    if cx.acc.isSome then checkLoad first w a
+    let isLen := isLenLoad cx.bounds d w a
+    let kept := cx.stores.isEmpty || (isLen && cx.lenKept) || (a.index.isNone && cx.cellKept a.base)
+    pureInst d (addrReads a) (first && kept) fun d os =>
+      .load d w { a with base := os.getD 0 a.base, index := a.index.map fun x => os.getD 1 x }
+    if let some (.local d') := (← valOf (.local d)).inv then
+      if let some hi := cx.bounds.get? d then
+        modify fun s => { s with loadBounds := s.loadBounds.push (d', hi) }
+        if let .local h := a.base then
+          if isLen then
+            modify fun s => { s with heapLen := s.heapLen.insert h (.local d') }
+    return [i]
+  | .vload d .. => if cx.acc.isSome then failure
+                   define d {}; return [i]
+  | .prim ds .. => for d in ds do define d {}
+                   return [i]
+  | .assume .. => if cx.acc.isSome then failure
+                  return [i]
+  | .store .. | .vstore .. | .memcpy .. | .memset .. | .copyBytes .. | .fillBytes .. =>
+    if cx.acc.isSome then failure
+    return [i]
+  | .brIf (.local c) _ =>
+    if top && (← get).head.isNone then loopHead c else
+      if cx.acc.isSome then failure
+      modify fun s => { s with exited := true }
+    return [i]
+  | .br l =>
+    unless top && last && l == cx.back do
+      if cx.acc.isSome then failure
+      modify fun s => { s with exited := true }
+    return [i]
+  | .ret _ =>
+    if cx.acc.isSome then failure
+    modify fun s => { s with exited := true }
+    return [i]
+  | .ite (.local c) [.trap ..] [] => guard i c true
+  | .ite (.local c) [] [.trap ..] => guard i c false
+  | .ite c t e =>
+    let [t', e'] ← nested [t, e] | failure
+    return [.ite c t' e']
+  | .switch c w as d =>
+    let bs ← nested (as.map (·.2) ++ [d])
+    return [.switch c w ((as.map (·.1)).zip bs.dropLast) (bs.getLastD [])]
+  | .block l b =>
+    let [b'] ← nested [b] | failure
+    return [.block l b']
+  -- a call, a nested loop, a heap operation, a bare trap: not this kind of loop
+  | _ => failure
+
+/-- A guard that traps when `c` is `bad`: gone from the copy, on the preheader's conditions. -/
+partial def guard (i : Inst) (c : LocalId) (bad : Bool) : M (List Inst) := do
+  let some cs ← never c bad | failure
+  require cs
+  modify fun s => { s with guards := s.guards + 1 }
+  -- what the preheader computes from here on, it computes only if this guard never fires
+  closeStage
+  if !(← read).checkElisions then return []
+  -- `--check-elisions` (SPEC-v2 §1.7): kept as a checked assumption
+  let site := match i with
+    | .ite _ [.trap _ k] _ | .ite _ _ [.trap _ k] => k
+    | _ => 0
+  let a := Inst.assume (.imm .w1 0) s!"elided: site {site}"
+  return [if bad then .ite (.local c) [a] [] else .ite (.local c) [] [a]]
+
+end
+
+/-- The running sums of `xs` (`Acc`), outside nested loops. -/
+partial def sums (ix : LocalIx) (xs : List Inst) : List Acc :=
+  match xs with
+  | [] => []
+  | .bin n .add w x y :: rest@(.bin o .ult w' (.local n') x' ::
+      .ite (.local o') [.trap r k] [] :: .mov s (.local n'') :: _) =>
+    let slot (d : LocalId) : Bool := (ix.findLocal? d).any (·.mutable)
+    let uses := if x' == .local s then 2 else 1
+    let here := if w' != w || n' != n || n'' != n || o' != o || (x' != x && x' != y) ||
+        w.bits > 64 || !slot s || slot n || slot o then none else
+      if x == .local s then some { s, n, o, w, z := y, r, site := k, uses : Acc }
+      else if y == .local s then some { s, n, o, w, z := x, r, site := k, uses } else none
+    here.toList ++ sums ix rest
+  | .ite _ t e :: rest => sums ix t ++ sums ix e ++ sums ix rest
+  | _ :: rest => sums ix rest
+
+/-- `s`, `n` and `o` appear in the loop only where the sum itself names them. -/
+def Acc.alone (a : Acc) (body : List Inst) : Bool :=
+  let rs := reads body
+  rs.count a.s == a.uses && rs.count a.n == 2 && rs.count a.o == 1 && (writes body).count a.s == 1
+
+/-- The preheader's code without what no condition needs. -/
+def dropUnused (stages : Array Stage) : Array Stage := Id.run do
+  let mut live : Std.HashSet LocalId := {}
+  let mut out : Array Stage := #[]
+  for st in stages.reverse do
+    for c in st.conds do live := live.insert c
+    let mut kept : Array Inst := #[]
+    for i in st.insts.reverse do
+      if (writes [i]).any live.contains then
+        kept := kept.push i
+        for r in reads [i] do live := live.insert r
+    out := out.push { st with insts := kept.reverse }
+  return out.reverse
+
+/-- The labels `xs` defines. -/
+partial def labels (xs : List Inst) : List String := xs.flatMap fun
+  | .block l b | .loop l b => l :: labels b
+  | .ite _ t e => labels t ++ labels e
+  | .switch _ _ as d => as.flatMap (labels ·.2) ++ labels d
+  | _ => []
+
+/-- The versioned form of `block exit [loop back body]`. -/
+def version (exit back : String) (body : List Inst) : M (List Inst) := do
+  let cx ← read
+  let copy ← walk true body
+  closeStage
+  if (← get).head.isNone || ((← get).guards == 0 && cx.acc.isNone) then failure
+  -- the copy: its own temps (each is written by one instruction) and labels
+  let k ← modifyGet fun s => (s.nextLabel, { s with nextLabel := s.nextLabel + 1 })
+  let mut ids : Std.HashMap LocalId LocalId := {}
+  for d in writes copy do
+    let some l := cx.ix.findLocal? d | continue
+    if l.mutable || ids.contains d then continue
+    let d' ← fresh l.ty l.name
+    ids := ids.insert d d'
+    if let some hi := cx.bounds.get? d then
+      modify fun s => { s with loadBounds := s.loadBounds.push (d', hi) }
+  let loop := Inst.block exit [.loop back copy]
+  let own : Std.HashSet String := (labels [loop]).foldl (·.insert ·) {}
+  let fast := rename (fun d => ids.getD d d) (fun l => if own.contains l then s!"{l}_lv{k}" else l) [loop]
+  -- the one check of a deferred sum
+  let (pre, post) ← match cx.acc with
+    | none => pure ([], [])
+    | some a =>
+      let p := cx.part
+      let n ← fresh (.bv .w64) "lv_total"
+      let o ← fresh (.bv .w1) "lv_ovf"
+      let check := Inst.ite (.local o) [.trap a.r a.site] []
+      let post ← if a.w == .w64 then
+          pure [.bin n .add .w64 (.local a.s) (.local p), .bin o .ult .w64 (.local n) (.local a.s),
+                check, .mov a.s (.local n)]
+        else do
+          let s64 ← fresh (.bv .w64) "lv_wide"
+          pure [.zext s64 a.w .w64 (.local a.s), .bin n .add .w64 (.local s64) (.local p),
+                .bin o .ugt .w64 (.local n) (.imm .w64 a.w.mask), check,
+                .trunc a.s .w64 a.w (.local n)]
+      pure ([Inst.mov p (.imm .w64 0)], post)
+  let ok ← fresh (.bv .w1) "lv_ok" (mutable := true)
+  let mut code : List Inst := [.mov ok (.imm .w1 1)]
+  -- (a condition is tested once, by the first stage that has it)
+  let mut tested : List LocalId := []
+  let mut stages : Array Stage := #[]
+  for st in dropUnused (← get).stages do
+    let cs := st.conds.eraseDups.filter (!tested.contains ·)
+    stages := stages.push { st with conds := cs }
+    tested := cs ++ tested
+  for st in stages.reverse do
+    match st.conds with
+    | [] => code := st.insts.toList ++ code
+    | c :: cs =>
+      let mut any := c
+      let mut ors : Array Inst := #[]
+      for c in cs do
+        let d ← fresh (.bv .w1) "lv_bad"
+        ors := ors.push (.bin d .or .w1 (.local any) (.local c))
+        any := d
+      code := st.insts.toList ++ ors.toList ++ [.ite (.local any) [] code]
+  return [.mov ok (.imm .w1 0)] ++ code ++
+    [.ite (.local ok) (pre ++ fast ++ post) [.block exit [.loop back body]]]
+
+partial def hasLoop (xs : List Inst) : Bool := xs.any fun
+  | .loop .. => true
+  | .block _ b => hasLoop b
+  | .ite _ t e => hasLoop t || hasLoop e
+  | .switch _ _ as d => as.any (hasLoop ·.2) || hasLoop d
+  | _ => false
+
+/-- The addresses `xs` writes to. -/
+partial def stores (xs : List Inst) : List Addr := xs.flatMap fun
+  | .store _ a _ | .vstore _ _ a _ | .memcpy a .. | .memset a .. | .copyBytes a .. | .fillBytes a .. => [a]
+  | .block _ b | .loop _ b => stores b
+  | .ite _ t e => stores t ++ stores e
+  | .switch _ _ as d => as.flatMap (stores ·.2) ++ stores d
+  | _ => []
+
+/-- The largest loop body copied, and the most copied in one function (`cost`). -/
+def maxBody : Nat := 200
+def maxGrowth : Nat := 800
+
+/-- Version one innermost loop, if it can be. -/
+def loop? (fn : FnInfo) (checkElisions : Bool)
+    (exit back : String) (body : List Inst) (s : St) : Option (List Inst × St) := do
+  let size := cost body
+  if (siteIds body).isEmpty || size > maxBody || s.grown + size > maxGrowth then none
+  let s0 : St := { locals := s.locals, nextId := s.nextId, loadBounds := s.loadBounds,
+                   nextLabel := s.nextLabel, grown := s.grown + size, changed := true }
+  let cx : Cx := { fn with back, checkElisions, body, stores := stores body,
+                           written := (writes body).foldl (·.insert ·) {} }
+  if let some r := (version exit back body).run cx |>.run s0 then return r
+  unless cx.stores.isEmpty do none
+  let [acc] := (sums fn.ix body).filter (·.alone body) | none
+  let run : M (List Inst) := do
+    let part ← fresh (.bv .w64) "lv_part" (mutable := true)
+    withReader ({ · with acc := some acc, part }) (version exit back body)
+  run.run cx |>.run s0
+
+partial def walkBody (fn : FnInfo) (ce : Bool)
+    (xs : List Inst) : StateM St (List Inst) := do
+  let mut out : Array Inst := #[]
+  for i in xs do
+    match i with
+    | .block exit [.loop back body] =>
+      if hasLoop body then
+        out := out.push (.block exit [.loop back (← walkBody fn ce body)])
+      else match loop? fn ce exit back body (← get) with
+        | some (ys, s) => set s; out := out ++ ys.toArray
+        | none => out := out.push i
+    | .block l b => out := out.push (.block l (← walkBody fn ce b))
+    | .loop l b => out := out.push (.loop l (← walkBody fn ce b))
+    | .ite c t e =>
+      -- `CoWHoist` has versioned this loop: its second arm is the original, one is enough
+      let done := t matches [.block _ [.loop ..]] && e matches [.block _ [.loop ..]]
+      let t ← walkBody fn ce t
+      out := out.push (.ite c t (← if done then pure e else walkBody fn ce e))
+    | .switch c w as d =>
+      let as' ← as.mapM fun (ks, b) => do pure (ks, ← walkBody fn ce b)
+      out := out.push (.switch c w as' (← walkBody fn ce d))
+    | i => out := out.push i
+  return out.toList
+
+/-- Version the innermost loops of `f`. -/
+def runFunc (isSecret checkElisions : Bool) (f : Func) : Func × Bool :=
+  if isSecret || !f.secretParams.isEmpty || f.name.startsWith "gpu$" ||
+      !(hasLoop f.body && !(siteIds f.body).isEmpty) then (f, false) else
+  let (body, st) := (walkBody (FnInfo.of f) checkElisions f.body).run
+    { locals := f.locals.toArray, nextId := f.nextLocalId, loadBounds := f.loadBounds.toArray }
+  if !st.changed then (f, false) else
+  ({ f with body, locals := st.locals.toList, loadBounds := st.loadBounds.toList }, true)
+
+end LoopVersion
+
 /-- `f` without its ghost blocks (`stripGhost`): the form a backend may print. -/
 def withoutGhost (f : Func) : Func := { f with body := stripGhost f.body }
 
@@ -2209,17 +2952,21 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
     -- probe states what is still to be proved) would be undefined behaviour in C and LLVM
     return (((withoutGhost pre0, []), { errors := lg.errors, tv }), sites)
   let lg := { lg with always := (a1 ++ a2 ++ a3).map (f.name, ·), tv }
-  -- Post-TV structural & strength-reduction passes (PERF-CG-05, 06, 07, 14):
+  -- Post-TV structural & strength-reduction passes (PERF-CG-05, 06, 07, 12, 13, 14):
   -- Preserve exact semantics, `--tv=strict`, `@noabort`, and `Secret<T>` CT.
   let (f, ls, lg) := if opts.on "fold" then
       let (f, c14) := reduceU128Mod f
       let (f, c05) := CoWHoist.runFunc f
       let (f, c06) := PushStrip.runFunc ix.find? f
       let (f, c07) := if !wasm then ByteLoop.runFunc (isSecretFunc m f.name) f else (f, false)
-      if c14 || c05 || c06 || c07 then
-        let ((f, lp), ap) := foldFunc facts f
-        (prune f, ls ++ lp, { lg with always := lg.always ++ ap.map (f.name, ·) })
-      else (f, ls, lg)
+      let (f, ls, lg) := if c14 || c05 || c06 || c07 then
+          let ((f, lp), ap) := foldFunc facts f
+          (prune f, ls ++ lp, { lg with always := lg.always ++ ap.map (f.name, ·) })
+        else (f, ls, lg)
+      -- last: it wants the guards and the moves the passes above leave behind folded. What the
+      -- folder settles in the copy or its preheader is no removed (or failing) source check
+      let (f, c12) := LoopVersion.runFunc (isSecretFunc m f.name) opts.checkElisions f
+      if c12 then (prune (foldFunc facts f).1.1, ls, lg) else (f, ls, lg)
     else (f, ls, lg)
   if !wasm then return (((f, ls), lg), sites)
   let f := ifConvert f
