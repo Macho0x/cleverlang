@@ -34,7 +34,7 @@ def checkPrivate (prog : Syntax.Program) : Except String Unit := do
       if f.isExport then
         throw (f.pos.errorAt "a system module cannot export platform handles or scratch storage")
 
-def program : Except String Syntax.Program := do
+def program (_ : Unit := ()) : Except String Syntax.Program := do
   let mut ds := []
   for (file, src) in sources do
     let p ← (Syntax.Parser.parseProgram src).mapError (s!"sys/{file}:" ++ ·)

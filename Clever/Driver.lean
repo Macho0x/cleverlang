@@ -2029,7 +2029,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
 Callbacks cannot be supplied by a user or resolved against a package. Only the
 existing world ABI and file-local C entry points root the native call graph. -/
 def systemCore (platform : Core.Platform) : Except String Core.Program := do
-  let ast ← SystemIO.program
+  let ast ← SystemIO.program ()
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let p ← checkAst { ast with decls := ast.decls ++ pre.decls } (platform := platform)
   let roots := (← Syntax.Parser.parseProgram ioPrelude).decls.flatMap fun
