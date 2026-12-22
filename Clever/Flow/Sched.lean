@@ -66,6 +66,42 @@ private partial def find (parent : Array Nat) (x : Nat) : Nat :=
   let p := parent[x]!
   if p == x then x else find parent p
 
+private partial def heapSiftUp {α : Type} [Inhabited α] (lt : α → α → Bool) (v : α)
+    (i : Nat) (h : Array α) : Array α :=
+  if i == 0 then h.set! 0 v
+  else
+    let p := (i - 1) >>> 1
+    let pv := h[p]!
+    if lt v pv then heapSiftUp lt v p (h.set! i pv)
+    else h.set! i v
+
+@[inline] private def heapPush {α : Type} [Inhabited α] (h : Array α) (v : α) (lt : α → α → Bool) :
+    Array α :=
+  let h := h.push v
+  heapSiftUp lt v (h.size - 1) h
+
+private partial def heapSiftDown {α : Type} [Inhabited α] (lt : α → α → Bool) (last : α) (m : Nat)
+    (i : Nat) (h : Array α) : Array α :=
+  let l := (i <<< 1) + 1
+  if l ≥ m then h.set! i last
+  else
+    let r := l + 1
+    let lv := h[l]!
+    let (c, cv) := if r < m then
+        let rv := h[r]!
+        if lt rv lv then (r, rv) else (l, lv)
+      else (l, lv)
+    if lt cv last then heapSiftDown lt last m c (h.set! i cv)
+    else h.set! i last
+
+@[inline] private def heapPop {α : Type} [Inhabited α] (h : Array α) (lt : α → α → Bool) : Array α :=
+  let n := h.size
+  if n ≤ 1 then #[]
+  else
+    let last := h[n - 1]!
+    let h := h.pop
+    heapSiftDown lt last h.size 0 h
+
 /-- How a region is ordered (SPEC-v2 §6.1). `issue`: the in-order issue model (the next item
 is the first in input order that can start without waiting). `height`: highest first, ties
 to the data component scheduled least recently, then input order (the pass before 37aa90b). -/
@@ -91,8 +127,7 @@ def dataComps (env : Env) (items : Array Inst) : Array Nat := Id.run do
     for a in ps do
       if a != b then
         let ra := find parent a
-        let rb := find parent b
-        if ra != rb then parent := parent.set! ra rb
+        if ra != b then parent := parent.set! ra b
     for w in ib.writes do
       lastWrite := lastWrite.insert w b
       readsSince := readsSince.insert w #[]
@@ -107,39 +142,48 @@ def heightOrder (succs : Array (Array Nat)) (npreds0 : Array Nat) (height : Arra
   let n := succs.size
   let mut npreds := npreds0
   let mut lastTime : Array Int := Array.replicate n (-1)
-  let mut ready : Array Nat := (Array.range n).filter (npreds[·]! == 0)
+  let mut stamp : Array Int := Array.replicate n (-1)
+  let mut heap : Array Nat := Array.mkEmpty n
+  let ltH (st : Array Int) (x y : Nat) : Bool :=
+    let hx := height[x]!
+    let hy := height[y]!
+    hx > hy || (hx == hy && (st[x]! < st[y]! || (st[x]! == st[y]! && x < y)))
+  for i in [0:n] do
+    if npreds[i]! == 0 then
+      heap := heapPush heap i (ltH stamp)
   let mut order : Array Nat := Array.mkEmpty n
   let mut time : Int := 0
-  while !ready.isEmpty do
-    let mut best := 0
-    for k in [1:ready.size] do
-      let x := ready[k]!
-      let y := ready[best]!
-      let hx := height[x]!
-      let hy := height[y]!
-      let tx := lastTime[comp[x]!]!
-      let ty := lastTime[comp[y]!]!
-      if hx > hy || (hx == hy && (tx < ty || (tx == ty && x < y))) then best := k
-    let x := ready[best]!
-    ready := ready.swapAt! best ready.back! |>.2 |>.pop
+  while !heap.isEmpty do
+    let x := heap[0]!
+    heap := heapPop heap (ltH stamp)
+    let cur := lastTime[comp[x]!]!
+    if stamp[x]! != cur then
+      stamp := stamp.set! x cur
+      heap := heapPush heap x (ltH stamp)
+      continue
     order := order.push x
     lastTime := lastTime.set! comp[x]! time
     time := time + 1
     for s in succs[x]! do
-      npreds := npreds.modify s (· - 1)
-      if npreds[s]! == 0 then ready := ready.push s
+      let rem := npreds[s]! - 1
+      npreds := npreds.set! s rem
+      if rem == 0 then
+        stamp := stamp.set! s lastTime[comp[s]!]!
+        heap := heapPush heap s (ltH stamp)
   if order.size != n then return Array.range n
   return order
 
 /-- The scheduled order of one region (a permutation of `0..n`) and its critical path.
 `lats` are the items' latencies, `sizes` their instruction counts. -/
 def scheduleRegion (env : Env) (items : Array Inst) (lats sizes : Array Nat)
-    (policy : Policy := .issue) : Array Nat × Nat :=
+    (policy : Policy := .issue) (comps? : Option (Array Nat) := none) : Array Nat × Nat :=
   Id.run do
   let n := items.size
   let infos := items.map (info env)
   let mut succs : Array (Array Nat) := Array.replicate n #[]
   let mut npreds : Array Nat := Array.replicate n 0
+  let needComps := policy == .height && comps?.isNone
+  let mut parent : Array Nat := if needComps then Array.range n else #[]
   -- state for the reduced dependency edges
   let mut lastWrite : Std.HashMap LocalId Nat := {}
   let mut readsSince : Std.HashMap LocalId (Array Nat) := {}
@@ -162,6 +206,11 @@ def scheduleRegion (env : Env) (items : Array Inst) (lats sizes : Array Nat)
     for w in ib.writes do
       if let some a := lastWrite.get? w then dataPreds := dataPreds.push a
       dataPreds := dataPreds ++ readsSince.getD w #[]
+    if needComps then
+      for a in dataPreds do
+        if a != b then
+          let ra := find parent a
+          if ra != b then parent := parent.set! ra b
     -- trap order
     if ib.ordered then if let some a := lastTrapper then preds := preds.push a
     if ib.trapper then preds := preds ++ writesSinceTrapper
@@ -218,39 +267,57 @@ def scheduleRegion (env : Env) (items : Array Inst) (lats sizes : Array Nat)
     let below := succs[i]!.foldl (fun m s => max m height[s]!) 0
     height := height.set! i (lats[i]! + below)
   let crit := height.foldl max 0
-  let mut preds : Array (Array Nat) := Array.replicate n #[]
-  for a in [0:n] do
-    for b in succs[a]! do preds := preds.modify b (·.push a)
   if policy == .height then
-    return (heightOrder succs npreds height (dataComps env items), crit)
+    let comp := match comps? with
+      | some c => c
+      | none => (Array.range n).map (find parent)
+    return (heightOrder succs npreds height comp, crit)
   -- list scheduling, top down, against the issue model (times in 1/issueWidth cycles)
   let w := issueWidth
-  let mut fin : Array Nat := Array.replicate n 0
+  let mut earliest : Array Nat := Array.replicate n 0
   let mut cursor := 0
-  let mut ready : Array Nat := (Array.range n).filter (npreds[·]! == 0)
+  -- `avail`: ready items with `earliest[x] ≤ cursor`, min-heap by input order `x`.
+  -- `wait`: ready items with `earliest[x] > cursor`, min-heap by `(earliest, -height, x)`.
+  let mut avail : Array Nat := Array.mkEmpty n
+  let mut wait : Array Nat := Array.mkEmpty n
+  for i in [0:n] do
+    if npreds[i]! == 0 then
+      avail := avail.push i -- ascending input order is already a valid min-heap
+  let ltNat (a b : Nat) : Bool := a < b
+  let ltWait (ear : Array Nat) (x y : Nat) : Bool :=
+    let ex := ear[x]!
+    let ey := ear[y]!
+    ex < ey || (ex == ey && (height[x]! > height[y]! || (height[x]! == height[y]! && x < y)))
   let mut order : Array Nat := Array.mkEmpty n
-  while !ready.isEmpty do
-    let mut best := 0
+  while !avail.isEmpty || !wait.isEmpty do
+    while !wait.isEmpty do
+      let top := wait[0]!
+      if earliest[top]! ≤ cursor then
+        wait := heapPop wait (ltWait earliest)
+        avail := heapPush avail top ltNat
+      else break
+    let mut x := 0
     let mut bestStart := 0
-    for k in [0:ready.size] do
-      let x := ready[k]!
-      let start := max cursor (preds[x]!.foldl (fun m q => max m fin[q]!) 0)
-      let better := k == 0 || (
-        let y := ready[best]!
-        if start ≤ cursor && bestStart ≤ cursor then x < y
-        else start < bestStart ||
-          (start == bestStart && (height[x]! > height[y]! || (height[x]! == height[y]! && x < y))))
-      if better then
-        best := k
-        bestStart := start
-    let x := ready[best]!
-    ready := ready.swapAt! best ready.back! |>.2 |>.pop
+    if !avail.isEmpty then
+      x := avail[0]!
+      avail := heapPop avail ltNat
+      bestStart := cursor
+    else
+      x := wait[0]!
+      wait := heapPop wait (ltWait earliest)
+      bestStart := earliest[x]!
     order := order.push x
-    fin := fin.set! x (bestStart + lats[x]! * w)
+    let finX := bestStart + lats[x]! * w
     cursor := bestStart + sizes[x]!
     for s in succs[x]! do
-      npreds := npreds.modify s (· - 1)
-      if npreds[s]! == 0 then ready := ready.push s
+      if finX > earliest[s]! then earliest := earliest.set! s finX
+      let rem := npreds[s]! - 1
+      npreds := npreds.set! s rem
+      if rem == 0 then
+        if earliest[s]! ≤ cursor then
+          avail := heapPush avail s ltNat
+        else
+          wait := heapPush wait s (ltWait earliest)
   -- a dependency cycle cannot happen (edges go forward); keep the input order if it did
   if order.size != n then return (Array.range n, crit)
   return (order, crit)
@@ -294,17 +361,25 @@ partial def schedList (env : Env) (xs : List Inst) (keep : Bool := false) :
     | .region items =>
       -- units first: their bodies are regions of their own, left in their order when a
       -- unit of another data component is beside them (lanes)
-      let comps := dataComps env items
-      let unitComps := (List.range items.size).filter (fun k => match items[k]! with
-        | .block .. => true | _ => false) |>.map (comps[·]!)
-      let mut items' : Array Inst := #[]
-      let mut lats : Array Nat := #[]
-      let mut sizes : Array Nat := #[]
+      let mut nBlocks := 0
+      for i in items do
+        if i matches .block .. then nBlocks := nBlocks + 1
+      let comps? : Option (Array Nat) := if nBlocks ≥ 2 then some (dataComps env items) else none
+      let unitComps : List Nat := match comps? with
+        | some comps =>
+          (List.range items.size).filter (fun k => match items[k]! with
+            | .block .. => true | _ => false) |>.map (comps[·]!)
+        | none => []
+      let mut items' : Array Inst := Array.mkEmpty items.size
+      let mut lats : Array Nat := Array.mkEmpty items.size
+      let mut sizes : Array Nat := Array.mkEmpty items.size
       for k in [0:items.size] do
         let i := items[k]!
         match i with
         | .block l b =>
-          let lane := unitComps.any (· != comps[k]!)
+          let lane := match comps? with
+            | some comps => unitComps.any (· != comps[k]!)
+            | none => false
           let (b, c) ← schedList env b (keep || lane)
           items' := items'.push (.block l b)
           lats := lats.push (latencyOf i c)
@@ -321,7 +396,7 @@ partial def schedList (env : Env) (xs : List Inst) (keep : Bool := false) :
         out := out ++ items'
         crit := crit + items'.size
       else
-        let (order, c) := scheduleRegion env items' lats sizes (policyOf items')
+        let (order, c) := scheduleRegion env items' lats sizes (policyOf items') comps?
         if order != Array.range items'.size then
           modify fun g => { g with regions := g.regions + 1, items := g.items + items'.size }
         out := out ++ order.map (items'[·]!)

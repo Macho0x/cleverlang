@@ -223,7 +223,7 @@ abbrev M := ReaderT Cfg (ExceptT String (StateM St))
 
 def fullBits (bits : Nat) : Rng := ⟨0, 2 ^ bits - 1⟩
 /-- No claim (pointers, memory states). -/
-def anyRng : Rng := ⟨0, 2 ^ 128⟩
+def anyRng : Rng := ⟨0, 340282366920938463463374607431768211456⟩
 
 def mk (n : Node) (r : Rng) : M Nat := modifyGet fun st =>
   match st.store.ix.get? n with
@@ -307,7 +307,7 @@ def addRel (s : Side) (r : Rel) (x y : Nat) : Side :=
 /-- The path from here on knows that condition `c` is `truth`. -/
 def assumeCond (s : Side) (c : Nat) (truth : Bool) : M Side := do
   let mut s := { s with truth := s.truth.insert c truth }
-  s ← noteRng s c (if truth then ⟨1, 2 ^ 128⟩ else ⟨0, 0⟩)
+  s ← noteRng s c (if truth then ⟨1, 340282366920938463463374607431768211456⟩ else ⟨0, 0⟩)
   if let .bin op _ a b ← node c then
     if let some (r, flip) := cmpRel op truth then
       s := if flip then addRel s r b a else addRel s r a b
@@ -463,7 +463,7 @@ def addrT (side : Nat) (s : Side) (a : Addr) : M (Nat × Nat) := do
     let i ← if iw == .w64 then pure i else pure (← unT s 1 iw .w64 i).1
     let (sc, _) ← binT s .mul .w64 i (← mkImm a.scale)
     off ← add64 s off sc
-  off ← add64 s off (← mkImm (a.offset % 2 ^ 64))
+  off ← add64 s off (← mkImm (a.offset % 18446744073709551616))
   return (root, off)
 
 /-- The pointer value `root + off`. -/
@@ -869,15 +869,17 @@ def refuted (st : Store) (s : Side) (path : Array LFact) (goal : List LFact) : B
         (LFact.le (Lin.atom x) (Lin.ofInt r.hi))
       for d in defFacts st s x do
         facts := facts.push d
-        pending := pending ++ d.atoms.toArray
+        for (y, _) in d.lin.terms do
+          unless atoms.contains y do pending := pending.push y
     for h : i in [0:path.size] do
       if n ≥ takeMax then break
-      if !taken[i]! && path[i].atoms.any atoms.contains then
+      if !taken[i]! && path[i].lin.terms.any (fun (y, _) => atoms.contains y) then
         taken := taken.set! i true
         n := n + 1
         facts := facts.push path[i]
-        pending := pending ++ path[i].atoms.toArray
-    if pending.all atoms.contains then break
+        for (y, _) in path[i].lin.terms do
+          unless atoms.contains y do pending := pending.push y
+    if pending.isEmpty then break
   return match Linear.refute facts { rows := 256 } with
     | .inl (.ok (some _)) => true
     | _ => false
@@ -900,6 +902,21 @@ def noteRemoved (k : Nat) (s : Side) (c : Nat) (shown : String) : M Unit :=
       trail := (if st.trail.size ≥ 10 then st.trail.extract 1 10 else st.trail).push msg
       linear := if st.linear.get? k == some false then st.linear
         else st.linear.insert k (Recheck.neverTrue st.store s c) }
+
+/-- Fast injective string tag for `Prim` (avoids `Std.Format.pretty` on hot scalar primitives). -/
+def primKey : Prim → String
+  | .scalar (.addCarry .w64) => "p:adc64"
+  | .scalar (.addCarry .w32) => "p:adc32"
+  | .scalar (.addCarry w) => s!"p:adc{w.bits}"
+  | .scalar (.subBorrow .w64) => "p:sbb64"
+  | .scalar (.subBorrow .w32) => "p:sbb32"
+  | .scalar (.subBorrow w) => s!"p:sbb{w.bits}"
+  | .scalar (.byteSwap w) => s!"p:bswap{w.bits}"
+  | .scalar (.ctz w) => s!"p:ctz{w.bits}"
+  | .scalar (.clz w) => s!"p:clz{w.bits}"
+  | .scalar (.expect true) => "p:likely"
+  | .scalar (.expect false) => "p:unlikely"
+  | p => "prim:" ++ toString (repr p)
 
 /-- One instruction that is not a synchronisation point (`isLocal`), on one side. -/
 def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
@@ -1042,7 +1059,7 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
   | .prim ds p args =>
     let ts ← args.mapM (use side s)
     let tys := (← read).ty[side]!
-    let mut consts : List PVal := []
+    let mut consts : Array PVal := #[]
     let mut allConst := true
     for (a, t) in args.zip ts do
       match ← immOf? t with
@@ -1053,19 +1070,21 @@ def exec1 (side : Nat) (i : Inst) (s : Side) : M Side := do
             | some (.bv w) => some w
             | _ => none
         match w with
-        | some w => consts := consts ++ [PVal.bv w n]
-        | none => allConst := false
-      | none => allConst := false
+        | some w => consts := consts.push (PVal.bv w n)
+        | none => allConst := false; break
+      | none => allConst := false; break
     let folded : Option (List Nat) :=
-      if !allConst || !Interp.foldsPrim p consts then none else
-      let rs := p.eval consts
+      if !allConst then none else
+      let cs := consts.toList
+      if !Interp.foldsPrim p cs then none else
+      let rs := p.eval cs
       if rs.length != ds.length then none else
       rs.mapM fun | .bv _ n => some n | .vec .. => none
     match folded with
     | some vs =>
       for (d, v) in ds.zip vs do s := bind s d (← mkImm v)
     | none =>
-      let e ← mk (.op ("prim:" ++ toString (repr p)) ts []) anyRng
+      let e ← mk (.op (primKey p) ts []) anyRng
       let mut k := 0
       for d in ds do
         -- the bound of the primitive's semantics, where it is tighter (`Prim.resultMax`)
@@ -1151,6 +1170,76 @@ def writesOfArms : List (List Nat × List Inst) → List LocalId
   | [] => []
   | (_, b) :: rest => writesOf b ++ writesOfArms rest
 end
+
+private theorem foldl_push_toList {α : Type} : ∀ (ds : List α) (acc : Array α),
+    (ds.foldl Array.push acc).toList = acc.toList ++ ds
+  | [], acc => by simp
+  | d :: ds, acc => by
+    rw [List.foldl_cons, foldl_push_toList ds (acc.push d), Array.toList_push, List.append_assoc]
+    rfl
+
+mutual
+/-- O(N) array-accumulating `writesOfI` (no repeated `List.append`). -/
+def writesOfIAcc : Inst → Array LocalId → Array LocalId
+  | .bin d .., acc | .not d .., acc | .zext d .., acc | .trunc d .., acc | .sext d .., acc
+  | .select d .., acc | .mov d .., acc | .alloca d .., acc | .dataAddr d .., acc
+  | .addr d .., acc | .load d .., acc | .vload d .., acc | .halloc d .., acc
+  | .hrealloc d .., acc | .arenaEnter d, acc => acc.push d
+  | .call _ ds .., acc | .prim ds .., acc => ds.foldl Array.push acc
+  | .block _ b, acc | .loop _ b, acc => writesOfAcc b acc
+  | .ite _ t e, acc => writesOfAcc e (writesOfAcc t acc)
+  | .switch _ _ as d, acc => writesOfAcc d (writesOfArmsAcc as acc)
+  | _, acc => acc
+
+def writesOfAcc : List Inst → Array LocalId → Array LocalId
+  | [], acc => acc
+  | i :: rest, acc => writesOfAcc rest (writesOfIAcc i acc)
+
+def writesOfArmsAcc : List (List Nat × List Inst) → Array LocalId → Array LocalId
+  | [], acc => acc
+  | (_, b) :: rest, acc => writesOfArmsAcc rest (writesOfAcc b acc)
+end
+
+mutual
+private theorem writesOfIAcc_toList : ∀ (i : Inst) (acc : Array LocalId),
+    (writesOfIAcc i acc).toList = acc.toList ++ writesOfI i
+  | .bin d .., acc | .not d .., acc | .zext d .., acc | .trunc d .., acc | .sext d .., acc
+  | .select d .., acc | .mov d .., acc | .alloca d .., acc | .dataAddr d .., acc
+  | .addr d .., acc | .load d .., acc | .vload d .., acc | .halloc d .., acc
+  | .hrealloc d .., acc | .arenaEnter d, acc => by
+    simp [writesOfIAcc, writesOfI]
+  | .call _ ds .., acc | .prim ds .., acc => by
+    simp [writesOfIAcc, writesOfI]
+  | .block _ b, acc | .loop _ b, acc => by
+    simp [writesOfIAcc, writesOfI, writesOfAcc_toList]
+  | .ite _ t e, acc => by
+    simp [writesOfIAcc, writesOfI, writesOfAcc_toList]
+  | .switch _ _ as d, acc => by
+    simp [writesOfIAcc, writesOfI, writesOfAcc_toList, writesOfArmsAcc_toList, List.append_assoc]
+  | .store .., acc | .vstore .., acc | .memcpy .., acc | .memset .., acc
+  | .copyBytes .., acc | .fillBytes .., acc | .hfree .., acc | .arenaExit .., acc
+  | .par .., acc | .br .., acc | .brIf .., acc | .ret .., acc | .trap .., acc
+  | .assume .., acc => by
+    simp [writesOfIAcc, writesOfI]
+
+private theorem writesOfAcc_toList : ∀ (xs : List Inst) (acc : Array LocalId),
+    (writesOfAcc xs acc).toList = acc.toList ++ writesOf xs
+  | [], acc => by simp [writesOfAcc, writesOf]
+  | i :: rest, acc => by
+    rw [writesOfAcc, writesOfAcc_toList rest, writesOfIAcc_toList i, writesOf, List.append_assoc]
+
+private theorem writesOfArmsAcc_toList : ∀ (as : List (List Nat × List Inst)) (acc : Array LocalId),
+    (writesOfArmsAcc as acc).toList = acc.toList ++ writesOfArms as
+  | [], acc => by simp [writesOfArmsAcc, writesOfArms]
+  | (_, b) :: rest, acc => by
+    rw [writesOfArmsAcc, writesOfArmsAcc_toList rest, writesOfAcc_toList b, writesOfArms, List.append_assoc]
+end
+
+def writesOfFast (xs : List Inst) : List LocalId := (writesOfAcc xs #[]).toList
+
+@[csimp] theorem writesOf_eq_writesOfFast : writesOf = writesOfFast := by
+  funext xs
+  simp [writesOfFast, writesOfAcc_toList]
 
 mutual
 /-- The buffers (regions of `side`) that instruction `i` may write, and whether it may write
@@ -1265,6 +1354,53 @@ def joinPaths (pre : Side × Side) (paths : List (Side × Side)) (kIn kOut wIn w
     let a ← joinSide 0 j pre.1 (paths.map (·.1)) kIn wIn
     let b ← joinSide 1 j pre.2 (paths.map (·.2)) kOut wOut
     return some (a, b)
+
+/-- Join incoming paths, skipping write-set computation when fewer than two paths reach the join
+and computing `writesOf` once per side (deduplicated). -/
+def joinPathsLazy (pre : Side × Side) (paths : List (Side × Side)) (bIn bOut : List Inst) :
+    M (Option (Side × Side)) := do
+  match paths with
+  | [] => return none
+  | [p] => return some p
+  | _ =>
+    let cfg ← read
+    let wIn := dedup (writesOf bIn)
+    let wOut := dedup (writesOf bOut)
+    let kIn := wIn.filter cfg.mut_[0]!.contains
+    let kOut := wOut.filter cfg.mut_[1]!.contains
+    joinPaths pre paths kIn kOut wIn wOut
+
+/-- Two-arm variant of `joinPathsLazy` that avoids even concatenating `t ++ e` when fewer than
+two paths reach the join. -/
+def joinPathsLazy2 (pre : Side × Side) (paths : List (Side × Side))
+    (t e t' e' : List Inst) : M (Option (Side × Side)) := do
+  match paths with
+  | [] => return none
+  | [p] => return some p
+  | _ =>
+    let cfg ← read
+    let wIn := dedup (writesOfAcc e (writesOfAcc t #[])).toList
+    let wOut := dedup (writesOfAcc e' (writesOfAcc t' #[])).toList
+    let kIn := wIn.filter cfg.mut_[0]!.contains
+    let kOut := wOut.filter cfg.mut_[1]!.contains
+    joinPaths pre paths kIn kOut wIn wOut
+
+theorem writesOfAcc_two (t e : List Inst) :
+    (writesOfAcc e (writesOfAcc t #[])).toList = writesOf (t ++ e) := by
+  rw [writesOfAcc_toList, writesOfAcc_toList, Array.toList_empty, List.nil_append]
+  induction t with
+  | nil => simp [writesOf]
+  | cons i rest ih => simp [writesOf, ih, List.append_assoc]
+
+theorem joinPathsLazy2_eq (pre : Side × Side) (paths : List (Side × Side)) (t e t' e' : List Inst) :
+    joinPathsLazy2 pre paths t e t' e' = joinPathsLazy pre paths (t ++ e) (t' ++ e') := by
+  unfold joinPathsLazy2 joinPathsLazy
+  cases paths with
+  | nil => rfl
+  | cons p ps =>
+    cases ps with
+    | nil => rfl
+    | cons q qs => simp only [writesOfAcc_two]
 
 def eqTerms (what : String) (xs ys : List Nat) : M Unit := do
   unless xs == ys do throw s!"{what} differ"
@@ -1417,10 +1553,7 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
         throw s!"branch conditions differ: {← showTerm 4 ca} against {← showTerm 4 cb}"
       let pt ← walk fuel t t' (← assumeCond a ca true) (← assumeCond b ca true)
       let pe ← walk fuel e e' (← assumeCond a ca false) (← assumeCond b ca false)
-      let kIn := (← mutWrites 0 (t ++ e))
-      let kOut := (← mutWrites 1 (t' ++ e'))
-      match ← joinPaths (a, b) ([pt, pe].filterMap id) kIn kOut (writesOf (t ++ e))
-          (writesOf (t' ++ e')) with
+      match ← joinPathsLazy2 (a, b) ([pt, pe].filterMap id) t e t' e' with
       | some (a', b') => a := a'; b := b'; xs := xs'; ys := ys'
       | none => return none
     | .switch c w as d, .switch c' w' as' d' =>
@@ -1449,12 +1582,15 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
         | some (lo, hi) => pure (← noteRng a ca ⟨lo, hi⟩, ← noteRng b ca ⟨lo, hi⟩)
         | none => pure (a, b)
       if let some p ← walk fuel d d' da db then paths := paths.push p
-      let bodyIn := as.flatMap (·.2) ++ d
-      let bodyOut := as'.flatMap (·.2) ++ d'
-      match ← joinPaths (a, b) paths.toList (← mutWrites 0 bodyIn) (← mutWrites 1 bodyOut)
-          (writesOf bodyIn) (writesOf bodyOut) with
-      | some (a', b') => a := a'; b := b'; xs := xs'; ys := ys'
-      | none => return none
+      match paths.toList with
+      | [] => return none
+      | [(a', b')] => a := a'; b := b'; xs := xs'; ys := ys'
+      | ps =>
+        let bodyIn := as.flatMap (·.2) ++ d
+        let bodyOut := as'.flatMap (·.2) ++ d'
+        match ← joinPathsLazy (a, b) ps bodyIn bodyOut with
+        | some (a', b') => a := a'; b := b'; xs := xs'; ys := ys'
+        | none => return none
     | .loop l body, .loop l' body' =>
       unless l == l' do throw s!"loops {l} and {l'}"
       match ← loopBoth fuel l body body' a b with
@@ -1597,8 +1733,7 @@ def blockBoth : Nat → String → List Inst → List Inst → Side → Side →
   let es ← takeExits l
   modify fun st => if saved.isEmpty then st else { st with exits := st.exits.insert l saved }
   let paths := p.toList ++ es.toList
-  joinPaths (a, b) paths (← mutWrites 0 body) (← mutWrites 1 body') (writesOf body)
-    (writesOf body')
+  joinPathsLazy (a, b) paths body body'
 
 def loopBoth : Nat → String → List Inst → List Inst → Side → Side → M (Option (Side × Side))
   | 0, _, _, _, _, _ => throw "step budget exhausted"
@@ -1645,24 +1780,29 @@ def loopRound : Nat → String → List Inst → List Inst → Side → Side →
   let wInS := setOf wIn
   let wOutS := setOf wOut
   let gInS := setOf gIn
-  let certIdle := cfg.cert.toList.filterMap fun (x, (g, o, w)) =>
-    if gInS.contains g && !wOutS.contains x && cfg.outReads.contains x && related x then some (x, g, o, w) else none
+  let certIdle := if cfg.cert.isEmpty then [] else
+    cfg.cert.toList.filterMap fun (x, (g, o, w)) =>
+      if gInS.contains g && !wOutS.contains x && cfg.outReads.contains x && related x then some (x, g, o, w) else none
   -- a buffer an inlined callee allocates inside the loop does not exist at its head on
   -- the input side: the scalars standing for it are rewritten before they are read
   let certd := (certd ++ certIdle).filter fun (_, g, _, _) => a.regs.contains g
-  let tempIn := setOf ((writesOf body).filter (!cfg.mut_[0]!.contains ·))
-  let tempOut := setOf ((writesOf body').filter (!cfg.mut_[1]!.contains ·))
-  let joint := (dedup (wIn ++ wOut)).filter fun x =>
+  let tInL := (writesOf body).filter (!cfg.mut_[0]!.contains ·)
+  let tOutL := (writesOf body').filter (!cfg.mut_[1]!.contains ·)
+  let tempIn := setOf tInL
+  let tempOut := setOf tOutL
+  let wBoth := dedup (wIn ++ wOut)
+  let joint := wBoth.filter fun x =>
     cfg.outReads.contains x && !cfg.cert.contains x && cfg.ty[0]!.contains x &&
     a.vals.contains x && b.vals.contains x && !tempIn.contains x && !tempOut.contains x
   let jointS := setOf joint
-  let regsBoth := (dedup (gIn ++ gOut)).filter fun g => a.regs.contains g && b.regs.contains g
+  let gBoth := dedup (gIn ++ gOut)
+  let regsBoth := gBoth.filter fun g => a.regs.contains g && b.regs.contains g
   let keys : LoopKeys := { joint, certd, regs := regsBoth }
   if round == 1 then checkLoopRel keys a b s!"on entry to loop {l}"
   -- head states
   let mut a' := a
   let mut b' := b
-  for x in dedup (wIn ++ wOut) do
+  for x in wBoth do
     if jointS.contains x then
       let t ← mk (.lphi j x 2) (rngOfTy (← tyOf 0 x))
       a' := bind a' x t
@@ -1672,7 +1812,7 @@ def loopRound : Nat → String → List Inst → List Inst → Side → Side →
         a' := bind a' x (← mk (.lphi j x 0) (rngOfTy (← tyOf 0 x)))
       if wOutS.contains x && b.vals.contains x then
         b' := bind b' x (← mk (.lphi j x 1) (rngOfTy (← tyOf 1 x)))
-  for g in dedup (gIn ++ gOut) do
+  for g in gBoth do
     let shared := regsBoth.contains g
     if let some r := a'.regs.get? g then
       if gIn.contains g || shared then
@@ -1690,10 +1830,8 @@ def loopRound : Nat → String → List Inst → List Inst → Side → Side →
   -- iteration, the value the body wrote, not its value before the loop: it is unbound at the
   -- head (a well-formed temp has one defining instruction, so it is not bound there anyway;
   -- one written before the loop and in it would otherwise keep a stale term)
-  a' := ((writesOf body).filter (!cfg.mut_[0]!.contains ·)).foldl
-    (fun s x => { s with vals := s.vals.erase x }) a'
-  b' := ((writesOf body').filter (!cfg.mut_[1]!.contains ·)).foldl
-    (fun s x => { s with vals := s.vals.erase x }) b'
+  a' := tInL.foldl (fun s x => { s with vals := s.vals.erase x }) a'
+  b' := tOutL.foldl (fun s x => { s with vals := s.vals.erase x }) b'
   for (g, o, w) in keep do
     if let (some r0, some r) := (a.regs.get? g, a'.regs.get? g) then
       a' := setReg a' g { r with cells := r.cells.insert o (w, ← loadReg r0 (← mkImm o) w) }
@@ -1729,7 +1867,7 @@ def loopRound : Nat → String → List Inst → List Inst → Side → Side →
   -- iteration: walk again with its value on entry in place of the symbol, so that what
   -- follows knows it (a field the loop never writes, beside one it does)
   let mut more : List (LocalId × Nat × W) := []
-  for (_, (g, o, w)) in cfg.cert.toList do
+  for (_, (g, o, w)) in (if gIn.isEmpty || cfg.cert.isEmpty then [] else cfg.cert.toList) do
     if !gIn.contains g || keep.contains (g, o, w) || more.contains (g, o, w) then continue
     -- (cells of one buffer may overlap: only disjoint ones are kept)
     if (keep ++ more).any fun (g', o', w') => g' == g && o' < o + w.bytes && o < o' + w'.bytes then continue
@@ -1809,6 +1947,129 @@ def readsOfArms : List (List Nat × List Inst) → List LocalId
   | (_, b) :: rest => readsOf b ++ readsOfArms rest
 end
 
+@[inline] private def pushOp (o : Operand) (acc : Array LocalId) : Array LocalId :=
+  match o with | .local x => acc.push x | _ => acc
+
+@[inline] private def pushAddr (a : Addr) (acc : Array LocalId) : Array LocalId :=
+  let acc := pushOp a.base acc
+  match a.index with | some ix => pushOp ix acc | none => acc
+
+private theorem pushOp_toList (o : Operand) (acc : Array LocalId) :
+    (pushOp o acc).toList = acc.toList ++ ([o].filterMap fun | .local x => some x | _ => none) := by
+  cases o <;> simp [pushOp]
+
+private theorem pushOp_foldl_toList : ∀ (os : List Operand) (acc : Array LocalId),
+    (os.foldl (fun a o => pushOp o a) acc).toList =
+      acc.toList ++ os.filterMap (fun | .local x => some x | _ => none)
+  | [], acc => by simp
+  | o :: os, acc => by
+    rw [List.foldl_cons, pushOp_foldl_toList os (pushOp o acc)]
+    cases o <;> simp [pushOp, List.append_assoc]
+
+private theorem pushAddr_toList (a : Addr) (acc : Array LocalId) :
+    (pushAddr a acc).toList =
+      acc.toList ++ (a.base :: a.index.toList).filterMap (fun | .local x => some x | _ => none) := by
+  rcases a with ⟨base, index, scale, offset⟩
+  cases index with
+  | none => cases base <;> simp [pushAddr, pushOp]
+  | some ix => cases base <;> cases ix <;> simp [pushAddr, pushOp, List.append_assoc]
+
+mutual
+/-- O(N) array-accumulating `readsOfI`. -/
+def readsOfIAcc : Inst → Array LocalId → Array LocalId
+  | .bin _ _ _ a b, acc => pushOp b (pushOp a acc)
+  | .not _ _ a, acc | .zext _ _ _ a, acc | .trunc _ _ _ a, acc | .sext _ _ _ a, acc
+  | .mov _ a, acc => pushOp a acc
+  | .select _ _ c a b, acc => pushOp b (pushOp a (pushOp c acc))
+  | .addr _ a, acc | .load _ _ a, acc | .memset a .., acc | .vload _ _ _ a, acc => pushAddr a acc
+  | .store _ a v, acc | .vstore _ _ a v, acc => pushAddr a (pushOp v acc)
+  | .memcpy a b _, acc => pushAddr b (pushAddr a acc)
+  | .copyBytes a b n, acc => pushAddr b (pushAddr a (pushOp n acc))
+  | .fillBytes a b n, acc => pushAddr a (pushOp n (pushOp b acc))
+  | .halloc _ n _, acc => pushOp n acc
+  | .hfree p, acc | .arenaExit p, acc => pushOp p acc
+  | .hrealloc _ p n, acc =>
+    let acc := pushOp n acc
+    match p with | some x => pushOp x acc | none => acc
+  | .call _ _ _ vs, acc | .ret vs, acc | .prim _ _ vs, acc => vs.foldl (fun a o => pushOp o a) acc
+  | .par _ c n, acc => pushOp n (pushOp c acc)
+  | .ite c t e, acc => readsOfAcc e (readsOfAcc t (pushOp c acc))
+  | .switch c _ as d, acc => readsOfAcc d (readsOfArmsAcc as (pushOp c acc))
+  | .brIf c _, acc | .assume c _, acc => pushOp c acc
+  | .block _ b, acc | .loop _ b, acc => readsOfAcc b acc
+  | _, acc => acc
+
+def readsOfAcc : List Inst → Array LocalId → Array LocalId
+  | [], acc => acc
+  | i :: rest, acc => readsOfAcc rest (readsOfIAcc i acc)
+
+def readsOfArmsAcc : List (List Nat × List Inst) → Array LocalId → Array LocalId
+  | [], acc => acc
+  | (_, b) :: rest, acc => readsOfArmsAcc rest (readsOfAcc b acc)
+end
+
+mutual
+private theorem readsOfIAcc_toList : ∀ (i : Inst) (acc : Array LocalId),
+    (readsOfIAcc i acc).toList = acc.toList ++ readsOfI i
+  | .bin _ _ _ a b, acc => by
+    cases a <;> cases b <;> simp [readsOfIAcc, readsOfI, pushOp, List.append_assoc]
+  | .not _ _ a, acc | .zext _ _ _ a, acc | .trunc _ _ _ a, acc | .sext _ _ _ a, acc
+  | .mov _ a, acc => by
+    simp [readsOfIAcc, readsOfI, pushOp_toList]
+  | .select _ _ c a b, acc => by
+    cases c <;> cases a <;> cases b <;> simp [readsOfIAcc, readsOfI, pushOp, List.append_assoc]
+  | .addr _ a, acc | .load _ _ a, acc | .memset a .., acc | .vload _ _ _ a, acc => by
+    simp [readsOfIAcc, readsOfI, pushAddr_toList]
+  | .store _ a v, acc | .vstore _ _ a v, acc => by
+    rw [readsOfIAcc, pushAddr_toList, pushOp_toList, readsOfI]
+    cases v <;> simp [List.append_assoc]
+  | .memcpy a b _, acc => by
+    rw [readsOfIAcc, pushAddr_toList, pushAddr_toList, readsOfI, List.append_assoc, ← List.filterMap_append]
+  | .copyBytes a b n, acc => by
+    rw [readsOfIAcc, pushAddr_toList, pushAddr_toList, pushOp_toList, readsOfI,
+      List.append_assoc, List.append_assoc, ← List.filterMap_append, ← List.filterMap_append]
+    rfl
+  | .fillBytes a b n, acc => by
+    rw [readsOfIAcc, pushAddr_toList, pushOp_toList, pushOp_toList, readsOfI]
+    cases b <;> cases n <;> simp [List.append_assoc]
+  | .halloc _ n _, acc | .hfree n, acc | .arenaExit n, acc | .brIf n _, acc | .assume n _, acc => by
+    simp [readsOfIAcc, readsOfI, pushOp_toList]
+  | .hrealloc _ p n, acc => by
+    cases p with
+    | none => cases n <;> simp [readsOfIAcc, readsOfI, pushOp]
+    | some x => cases n <;> cases x <;> simp [readsOfIAcc, readsOfI, pushOp, List.append_assoc]
+  | .call _ _ _ vs, acc | .ret vs, acc | .prim _ _ vs, acc => by
+    simp [readsOfIAcc, readsOfI, pushOp_foldl_toList]
+  | .par _ c n, acc => by
+    cases c <;> cases n <;> simp [readsOfIAcc, readsOfI, pushOp, List.append_assoc]
+  | .ite c t e, acc => by
+    simp [readsOfIAcc, readsOfI, readsOfAcc_toList, pushOp_toList, List.append_assoc]
+  | .switch c _ as d, acc => by
+    simp [readsOfIAcc, readsOfI, readsOfAcc_toList, readsOfArmsAcc_toList, pushOp_toList, List.append_assoc]
+  | .block _ b, acc | .loop _ b, acc => by
+    simp [readsOfIAcc, readsOfI, readsOfAcc_toList]
+  | .alloca .., acc | .dataAddr .., acc | .arenaEnter .., acc | .br .., acc | .trap .., acc => by
+    simp [readsOfIAcc, readsOfI]
+
+private theorem readsOfAcc_toList : ∀ (xs : List Inst) (acc : Array LocalId),
+    (readsOfAcc xs acc).toList = acc.toList ++ readsOf xs
+  | [], acc => by simp [readsOfAcc, readsOf]
+  | i :: rest, acc => by
+    rw [readsOfAcc, readsOfAcc_toList rest, readsOfIAcc_toList i, readsOf, List.append_assoc]
+
+private theorem readsOfArmsAcc_toList : ∀ (as : List (List Nat × List Inst)) (acc : Array LocalId),
+    (readsOfArmsAcc as acc).toList = acc.toList ++ readsOfArms as
+  | [], acc => by simp [readsOfArmsAcc, readsOfArms]
+  | (_, b) :: rest, acc => by
+    rw [readsOfArmsAcc, readsOfArmsAcc_toList rest, readsOfAcc_toList b, readsOfArms, List.append_assoc]
+end
+
+def readsOfFast (xs : List Inst) : List LocalId := (readsOfAcc xs #[]).toList
+
+@[csimp] theorem readsOf_eq_readsOfFast : readsOf = readsOfFast := by
+  funext xs
+  simp [readsOfFast, readsOfAcc_toList]
+
 mutual
 /-- Every `block` / `loop` label declared in `i`. -/
 def labelsOfI : Inst → List String
@@ -1827,6 +2088,60 @@ def labelsOfArms : List (List Nat × List Inst) → List String
   | (_, b) :: rest => labelsOf b ++ labelsOfArms rest
 end
 
+mutual
+/-- O(N) array-accumulating `labelsOfI`. -/
+def labelsOfIAcc : Inst → Array String → Array String
+  | .block l b, acc | .loop l b, acc => labelsOfAcc b (acc.push l)
+  | .ite _ t e, acc => labelsOfAcc e (labelsOfAcc t acc)
+  | .switch _ _ as d, acc => labelsOfAcc d (labelsOfArmsAcc as acc)
+  | _, acc => acc
+
+def labelsOfAcc : List Inst → Array String → Array String
+  | [], acc => acc
+  | i :: rest, acc => labelsOfAcc rest (labelsOfIAcc i acc)
+
+def labelsOfArmsAcc : List (List Nat × List Inst) → Array String → Array String
+  | [], acc => acc
+  | (_, b) :: rest, acc => labelsOfArmsAcc rest (labelsOfAcc b acc)
+end
+
+mutual
+private theorem labelsOfIAcc_toList : ∀ (i : Inst) (acc : Array String),
+    (labelsOfIAcc i acc).toList = acc.toList ++ labelsOfI i
+  | .block l b, acc | .loop l b, acc => by
+    simp [labelsOfIAcc, labelsOfI, labelsOfAcc_toList]
+  | .ite _ t e, acc => by
+    simp [labelsOfIAcc, labelsOfI, labelsOfAcc_toList, List.append_assoc]
+  | .switch _ _ as d, acc => by
+    simp [labelsOfIAcc, labelsOfI, labelsOfAcc_toList, labelsOfArmsAcc_toList, List.append_assoc]
+  | .bin .., acc | .not .., acc | .zext .., acc | .trunc .., acc | .sext .., acc
+  | .select .., acc | .mov .., acc | .alloca .., acc | .dataAddr .., acc | .addr .., acc
+  | .load .., acc | .vload .., acc | .store .., acc | .vstore .., acc | .memcpy .., acc
+  | .memset .., acc | .copyBytes .., acc | .fillBytes .., acc | .halloc .., acc
+  | .hfree .., acc | .hrealloc .., acc | .arenaEnter .., acc | .arenaExit .., acc
+  | .call .., acc | .prim .., acc | .par .., acc | .br .., acc | .brIf .., acc
+  | .ret .., acc | .trap .., acc | .assume .., acc => by
+    simp [labelsOfIAcc, labelsOfI]
+
+private theorem labelsOfAcc_toList : ∀ (xs : List Inst) (acc : Array String),
+    (labelsOfAcc xs acc).toList = acc.toList ++ labelsOf xs
+  | [], acc => by simp [labelsOfAcc, labelsOf]
+  | i :: rest, acc => by
+    rw [labelsOfAcc, labelsOfAcc_toList rest, labelsOfIAcc_toList i, labelsOf, List.append_assoc]
+
+private theorem labelsOfArmsAcc_toList : ∀ (as : List (List Nat × List Inst)) (acc : Array String),
+    (labelsOfArmsAcc as acc).toList = acc.toList ++ labelsOfArms as
+  | [], acc => by simp [labelsOfArmsAcc, labelsOfArms]
+  | (_, b) :: rest, acc => by
+    rw [labelsOfArmsAcc, labelsOfArmsAcc_toList rest, labelsOfAcc_toList b, labelsOfArms, List.append_assoc]
+end
+
+def labelsOfFast (xs : List Inst) : List String := (labelsOfAcc xs #[]).toList
+
+@[csimp] theorem labelsOf_eq_labelsOfFast : labelsOf = labelsOfFast := by
+  funext xs
+  simp [labelsOfFast, labelsOfAcc_toList]
+
 /-- The constant an operand has from constant temps (`known`). -/
 def constOf (known : Std.HashMap LocalId Nat) : Operand → Option Nat
   | .imm _ n => some n
@@ -1843,16 +2158,17 @@ partial def liveInsts (mutable : Std.HashSet LocalId) (known : Std.HashMap Local
       match v with
       | some n => known.insert d n
       | none => known.erase d
-    let forget (k : Std.HashMap LocalId Nat) (b : List Inst) : Std.HashMap LocalId Nat :=
-      (writesOf b).foldl (fun k d => if mutable.contains d then k.erase d else k) k
+    let forgetList (k : Std.HashMap LocalId Nat) (ws : List LocalId) : Std.HashMap LocalId Nat :=
+      ws.foldl (fun k d => if mutable.contains d then k.erase d else k) k
     match i with
     | .loop _ b =>
-      let k := forget known b
+      let ws := writesOf b
+      let k := forgetList known ws
       let (k', acc) := liveInsts mutable k b acc
-      (forget k' b, acc)
+      (forgetList k' ws, acc)
     | .block _ b =>
       let (k', acc) := liveInsts mutable known b acc
-      (forget k' b, acc)
+      (forgetList k' (writesOf b), acc)
     | .ite c t e =>
       match constOf known c with
       | some n => liveInsts mutable known (if n != 0 then t else e) acc
@@ -1876,7 +2192,7 @@ partial def liveInsts (mutable : Std.HashSet LocalId) (known : Std.HashMap Local
     | .zext d _ _ a => (def_ d (constOf known a), acc)
     | .trunc d _ t a => (def_ d ((constOf known a).map (truncNat t)), acc)
     | .not d w a => (def_ d ((constOf known a).map (Interp.notNat w)), acc)
-    | i => ((writesOf [i]).foldl (fun k d => k.erase d) known, acc)) (known, acc)
+    | i => ((writesOfI i).foldl (fun k d => k.erase d) known, acc)) (known, acc)
 
 /-! ## Buffers lent to calls
 
@@ -1961,7 +2277,7 @@ def closeUnderCalls (own : Std.HashMap String Nat) (calls : Array (String × Str
       let mut k := 0
       for src in srcs do
         let has := match ck with
-          | some km => km &&& 2 ^ k != 0
+          | some km => km &&& (1 <<< k) != 0
           | none => true
         if has then add := add ||| src
         k := k + 1
@@ -1981,7 +2297,7 @@ def paramUseOf (f : Func) : Nat × Nat × Array (String × String × List Nat) :
   let mut from_ : Std.HashMap LocalId Nat := {}
   let mut k := 0
   for p in f.params do
-    from_ := from_.insert p (from_.getD p 0 ||| 2 ^ k)
+    from_ := from_.insert p (from_.getD p 0 ||| (1 <<< k))
     k := k + 1
   let mut grew := true
   while grew do
@@ -2033,7 +2349,8 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
   let mutable : Std.HashSet LocalId := f.locals.foldl (fun s l => if l.mutable then s.insert l.id else s) {}
   let mut roots : Std.HashMap LocalId LocalId := {}
   let mut esc : Std.HashSet LocalId := {}
-  let mut allocas : List LocalId := []
+  let mut allocas : Array LocalId := #[]
+  let mut allocaSet : Std.HashSet LocalId := {}
   -- the instructions, in order (temps are defined before their uses), leaving out the arms
   -- of branches on constants: the validator's own folding never enters them (inlining
   -- leaves `if 0:` arms that pass a buffer to a call, which would make it escape)
@@ -2048,32 +2365,50 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
       m.insert d (src :: m.getD d [])
     match i with
     | .alloca d .. =>
-      if allocas.contains d || mutable.contains d then esc := esc.insert d
-      allocas := d :: allocas
+      if allocaSet.contains d || mutable.contains d then esc := esc.insert d
+      unless allocaSet.contains d do
+        allocaSet := allocaSet.insert d
+        allocas := allocas.push d
       roots := roots.insert d d
     | .addr d { base := .local y, .. } | .mov d (.local y) => srcs := add d (some y) srcs
     | .block .. | .loop .. | .ite .. | .switch .. => pure ()
-    | i => for d in writesOf [i] do srcs := add d none srcs
+    | i => for d in writesOfI i do srcs := add d none srcs
+  -- Filter to locals whose writes are all pointer copies (`some _`) for the fixed-point loop,
+  -- and locals that have at least one pointer copy (`some _`) for the escape check.
+  let mut pureCands : Array (LocalId × List LocalId) := #[]
+  let mut ptrSrcs : Array (LocalId × List (Option LocalId)) := #[]
+  for (d, ss) in srcs do
+    let mut hasSome := false
+    let mut allSome := true
+    let mut ys : List LocalId := []
+    for s in ss do
+      match s with
+      | some y => hasSome := true; ys := y :: ys
+      | none => allSome := false
+    if hasSome then
+      ptrSrcs := ptrSrcs.push (d, ss)
+      if allSome && !roots.contains d then
+        pureCands := pureCands.push (d, ys)
   -- a local points into buffer `g` when every write copies a pointer into `g` (to a fixed
   -- point: copies of copies)
   let mut changed := true
   while changed do
     changed := false
-    for (d, ss) in srcs.toList do
+    for (d, ys) in pureCands do
       if roots.contains d then continue
-      let rs := ss.map fun | some y => roots.get? y | none => none
-      match rs.head? with
-      | some (some g) =>
-        if rs.all (· == some g) then
-          roots := roots.insert d g
-          changed := true
-      | _ => pure ()
+      match ys with
+      | y0 :: rest =>
+        if let some g := roots.get? y0 then
+          if rest.all (fun y => roots.get? y == some g) then
+            roots := roots.insert d g
+            changed := true
+      | [] => pure ()
   -- a local that mixes a pointer into `g` with anything else lets `g` escape
-  for (d, ss) in srcs.toList do
+  for (d, ss) in ptrSrcs do
     let rs := ss.map fun | some y => roots.get? y | none => none
     let gs := rs.filterMap id
     if gs.isEmpty then continue
-    if !(rs.all (· == rs.head!)) || (roots.get? d).isNone || allocas.contains d then
+    if !(rs.all (· == rs.head!)) || (roots.get? d).isNone || allocaSet.contains d then
       for g in gs do esc := esc.insert g
       if let some g := roots.get? d then esc := esc.insert g
   -- uses outside address bases
@@ -2138,6 +2473,16 @@ structure Replay where
   usedLocals : Std.HashSet LocalId := {}
   /-- Block/loop labels already in use by the caller or earlier inlined copies. -/
   usedLabels : Std.HashSet String := {}
+
+private structure ReplayFast where
+  visits : Nat := 0
+  todo   : List InlinedCall
+  locals : Array Local := #[]
+  slots  : Std.HashSet LocalId := {}
+  hoisted : Array Inst := #[]
+  usedLocals : Std.HashSet LocalId := {}
+  usedLabels : Std.HashSet String := {}
+  calleeCache : Std.HashMap String (List LocalId × List String × List Nat) := {}
 
 mutual
 def renameCopyI (base : Nat) (pfx : String) (exit : String) (ds : List LocalId) : Inst → List Inst
@@ -2310,6 +2655,98 @@ def siteIdsVA : List (List Nat × List Inst) → List Nat
 end
 
 mutual
+private def siteIdsVIAcc : Inst → Array Nat → Array Nat
+  | .trap _ k, acc => acc.push k
+  | .block _ b, acc | .loop _ b, acc => siteIdsVAcc b acc
+  | .ite _ t e, acc => siteIdsVAcc e (siteIdsVAcc t acc)
+  | .switch _ _ as d, acc => siteIdsVAcc d (siteIdsVAAcc as acc)
+  | _, acc => acc
+
+private def siteIdsVAcc : List Inst → Array Nat → Array Nat
+  | [], acc => acc
+  | i :: rest, acc => siteIdsVAcc rest (siteIdsVIAcc i acc)
+
+private def siteIdsVAAcc : List (List Nat × List Inst) → Array Nat → Array Nat
+  | [], acc => acc
+  | (_, b) :: rest, acc => siteIdsVAAcc rest (siteIdsVAcc b acc)
+end
+
+private def siteIdsVFast (xs : List Inst) : List Nat := (siteIdsVAcc xs #[]).toList
+
+/-- Single-pass fused `renameCopy` + `mapSitesV` + optional `hoist`, accumulating into `Array Inst`. -/
+private partial def copyBodyFast (base : Nat) (pfx exit : String) (ds : List LocalId)
+    (siteTbl : Std.HashMap Nat Nat) (doHoist : Bool) (xs : List Inst)
+    (hoisted : Array Inst) : List Inst × Array Inst := Id.run do
+  let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
+  let ad : Addr → Addr := fun a => { a with base := op a.base, index := a.index.map op }
+  let mut out : Array Inst := Array.mkEmpty xs.length
+  let mut ho := hoisted
+  for i in xs do
+    match i with
+    | .bin d k w a b => out := out.push (.bin (base + d) k w (op a) (op b))
+    | .not d w a => out := out.push (.not (base + d) w (op a))
+    | .zext d a b x => out := out.push (.zext (base + d) a b (op x))
+    | .trunc d a b x => out := out.push (.trunc (base + d) a b (op x))
+    | .sext d a b x => out := out.push (.sext (base + d) a b (op x))
+    | .select d ty c a b => out := out.push (.select (base + d) ty (op c) (op a) (op b))
+    | .mov d x => out := out.push (.mov (base + d) (op x))
+    | .alloca d n a =>
+      let nd := base + d
+      if doHoist then
+        ho := ho.push (.alloca nd n a)
+        if n > 0 then out := out.push (.memset { base := .local nd } 0 n)
+      else
+        out := out.push (.alloca nd n a)
+    | .dataAddr d g => out := out.push (.dataAddr (base + d) g)
+    | .addr d a => out := out.push (.addr (base + d) (ad a))
+    | .load d w a => out := out.push (.load (base + d) w (ad a))
+    | .store w a x => out := out.push (.store w (ad a) (op x))
+    | .memcpy a b n => out := out.push (.memcpy (ad a) (ad b) n)
+    | .memset a b n => out := out.push (.memset (ad a) b n)
+    | .prim ds' p vs => out := out.push (.prim (ds'.map (base + ·)) p (vs.map op))
+    | .vload d l n a => out := out.push (.vload (base + d) l n (ad a))
+    | .vstore l n a x => out := out.push (.vstore l n (ad a) (op x))
+    | .assume c o => out := out.push (.assume (op c) o)
+    | .par g c n => out := out.push (.par g (op c) (op n))
+    | .copyBytes a b n => out := out.push (.copyBytes (ad a) (ad b) (op n))
+    | .fillBytes a b n => out := out.push (.fillBytes (ad a) (op b) (op n))
+    | .halloc d n a => out := out.push (.halloc (base + d) (op n) a)
+    | .hfree p => out := out.push (.hfree (op p))
+    | .hrealloc d p n => out := out.push (.hrealloc (base + d) (p.map op) (op n))
+    | .arenaEnter d => out := out.push (.arenaEnter (base + d))
+    | .arenaExit q => out := out.push (.arenaExit (op q))
+    | .call k ds' g vs => out := out.push (.call k (ds'.map (base + ·)) g (vs.map op))
+    | .block l b =>
+      let (b', ho') := copyBodyFast base pfx exit ds siteTbl doHoist b ho
+      ho := ho'
+      out := out.push (.block s!"{pfx}_{base}_{l}" b')
+    | .loop l b =>
+      let (b', ho') := copyBodyFast base pfx exit ds siteTbl doHoist b ho
+      ho := ho'
+      out := out.push (.loop s!"{pfx}_{base}_{l}" b')
+    | .ite c t e =>
+      let (t', ho1) := copyBodyFast base pfx exit ds siteTbl doHoist t ho
+      let (e', ho2) := copyBodyFast base pfx exit ds siteTbl doHoist e ho1
+      ho := ho2
+      out := out.push (.ite (op c) t' e')
+    | .switch c w as d =>
+      let mut arms : Array (List Nat × List Inst) := Array.mkEmpty as.length
+      for (ks, b) in as do
+        let (b', ho') := copyBodyFast base pfx exit ds siteTbl doHoist b ho
+        ho := ho'
+        arms := arms.push (ks, b')
+      let (d', ho') := copyBodyFast base pfx exit ds siteTbl doHoist d ho
+      ho := ho'
+      out := out.push (.switch (op c) w arms.toList d')
+    | .br l => out := out.push (.br s!"{pfx}_{base}_{l}")
+    | .brIf c l => out := out.push (.brIf (op c) s!"{pfx}_{base}_{l}")
+    | .ret vs =>
+      for (d, x) in ds.zip vs do out := out.push (.mov d (op x))
+      out := out.push (.br exit)
+    | .trap k n => out := out.push (.trap k (siteTbl.getD n n))
+  return (out.toList, ho)
+
+mutual
 /-- Total trap-site renumberer for `replayI`. -/
 def mapSitesVI (f : Nat → Nat) : Inst → Inst
   | .trap r k => .trap r (f k)
@@ -2412,6 +2849,77 @@ def replay (m : Module) (pfx : String) (xs : List Inst) :
   let st ← get
   replayL st.todo.length m pfx xs
 
+/-- Tail-recursive, cached inlining replay over `xs`. -/
+private partial def replayFast (fuel : Nat) (fm : Std.HashMap String Func) (pfx : String)
+    (xs : List Inst) : StateT ReplayFast (Except String) (List Inst) := do
+  if (← get).todo.isEmpty then return xs
+  let mut out : Array Inst := Array.mkEmpty xs.length
+  for i in xs do
+    match i with
+    | .call .direct ds name args =>
+      let st ← get
+      let visit := st.visits
+      set { st with visits := visit + 1 }
+      match st.todo with
+      | (v, base, siteBase) :: rest =>
+        if v == visit then
+          let some f := fm.get? name | throw s!"the inliner names a call of {name}, not in the module"
+          unless f.params.length == args.length do throw s!"inlined call of {name}: arity"
+          unless f.results.length == ds.length do throw s!"inlined call of {name}: result arity"
+          unless dedup f.params == f.params do throw s!"inlined call of {name}: duplicate parameter"
+          let exit := s!"{pfx}_{base}_exit"
+          let (calleeIds, calleeLabs, calleeSites, cc') := match st.calleeCache.get? name with
+            | some info => (info.1, info.2.1, info.2.2, st.calleeCache)
+            | none =>
+              let cids := funcLocalIds f
+              let clabs := labelsOf f.body
+              let csites := dedup (siteIdsVFast f.body)
+              (cids, clabs, csites, st.calleeCache.insert name (cids, clabs, csites))
+          let mut ul := st.usedLocals
+          for id in calleeIds do
+            let nid := base + id
+            if ul.contains nid then throw s!"inlined call of {name}: local {nid} collides"
+            ul := ul.insert nid
+          let mut ub := st.usedLabels
+          if ub.contains exit then throw s!"inlined call of {name}: label {exit} collides"
+          ub := ub.insert exit
+          for lb in calleeLabs do
+            let nlb := s!"{pfx}_{base}_{lb}"
+            if nlb == exit || ub.contains nlb then throw s!"inlined call of {name}: label {nlb} collides"
+            ub := ub.insert nlb
+          let tbl : Std.HashMap Nat Nat :=
+            calleeSites.zipIdx.foldl (fun t (k, j) => t.insert k (siteBase + j)) {}
+          let (body, hoisted') := copyBodyFast base pfx exit ds tbl (pfx == "inl") f.body st.hoisted
+          let mut locals' := st.locals
+          for l in f.locals do
+            locals' := locals'.push (Local.mk (base + l.id) l.name l.ty l.mutable l.hint)
+          let slots' := ds.foldl (fun s d => s.insert d) st.slots
+          set { st with visits := visit + 1, todo := rest, slots := slots', locals := locals',
+                        hoisted := hoisted', usedLocals := ul, usedLabels := ub, calleeCache := cc' }
+          let body ← match fuel with
+            | 0 => throw s!"inlined call of {name}: replay depth exhausted"
+            | fuel' + 1 => replayFast fuel' fm pfx body
+          for (p, a) in f.params.zip args do
+            out := out.push (.mov (base + p) a)
+          out := out.push (.block exit body)
+        else
+          out := out.push (.call .direct ds name args)
+      | [] => out := out.push (.call .direct ds name args)
+    | .block l b => out := out.push (.block l (← replayFast fuel fm pfx b))
+    | .loop l b => out := out.push (.loop l (← replayFast fuel fm pfx b))
+    | .ite c t e =>
+      let t ← replayFast fuel fm pfx t
+      let e ← replayFast fuel fm pfx e
+      out := out.push (.ite c t e)
+    | .switch c w as d =>
+      let mut arms : Array (List Nat × List Inst) := Array.mkEmpty as.length
+      for (k, b) in as do
+        arms := arms.push (k, ← replayFast fuel fm pfx b)
+      let d ← replayFast fuel fm pfx d
+      out := out.push (.switch c w arms.toList d)
+    | i => out := out.push i
+  return out.toList
+
 /-- The input with the inlined calls expanded: first those of `inlineAlways` (`inl_`), then
 those of `inlineBody` (`opt_inline_`) over the result. -/
 def expandInlined (m : Module) (f : Func) (always body : List InlinedCall) : Except String Func := do
@@ -2421,6 +2929,27 @@ def expandInlined (m : Module) (f : Func) (always body : List InlinedCall) : Exc
     let ul := (funcLocalIds f).foldl (fun s x => s.insert x) {}
     let ub := (labelsOf f.body).foldl (fun s l => s.insert l) {}
     let (b, st) ← (replay m pfx f.body).run { todo := log, usedLocals := ul, usedLabels := ub }
+    unless st.todo.isEmpty do throw s!"the inliner names {st.todo.length} calls the input does not have"
+    let locals := (f.locals ++ st.locals.toList).map fun l =>
+      if st.slots.contains l.id then { l with mutable := true } else l
+    f := { f with body := st.hoisted.toList ++ b, locals }
+  return f
+
+/-- Fast cached equivalent of `expandInlined` (indexed callee lookup, per-callee local/label/site
+cache, single-pass fused copy/remap/hoist, O(1) slot set). -/
+def expandInlinedFast (m : Module) (f : Func) (always body : List InlinedCall) : Except String Func := do
+  if always.isEmpty && body.isEmpty then return f
+  let fm : Std.HashMap String Func :=
+    m.funcs.foldl (fun mp fn => if mp.contains fn.name then mp else mp.insert fn.name fn) {}
+  let mut f := f
+  let mut cc : Std.HashMap String (List LocalId × List String × List Nat) := {}
+  for (pfx, log) in [("inl", always), ("opt_inline", body)] do
+    if log.isEmpty then continue
+    let ul := (funcLocalIds f).foldl (fun s x => s.insert x) {}
+    let ub := (labelsOf f.body).foldl (fun s l => s.insert l) {}
+    let (b, st) ← (replayFast log.length fm pfx f.body).run
+      { todo := log, usedLocals := ul, usedLabels := ub, calleeCache := cc }
+    cc := st.calleeCache
     unless st.todo.isEmpty do throw s!"the inliner names {st.todo.length} calls the input does not have"
     let locals := (f.locals ++ st.locals.toList).map fun l =>
       if st.slots.contains l.id then { l with mutable := true } else l
@@ -2462,7 +2991,7 @@ structure Checked where
 removed never fire (`r.linear`: which of them were shown again); `.error why`: not shown. -/
 def checkFunc (f g : Func) (h : Hints := {}) : Except String Checked := do
   let f ← match h.module with
-    | some m => expandInlined m f h.inlAlways h.inlBody
+    | some m => expandInlinedFast m f h.inlAlways h.inlBody
     | none => pure f
   unless f.params == g.params && f.results == g.results do throw "signatures differ"
   let tyOf (f : Func) : Std.HashMap LocalId VTy :=
@@ -2536,7 +3065,7 @@ and `f`, the function after it. The passes after inlining are checked symbolical
 (`expandInlined`, the meaning of a call): it is validated when that gives `f` exactly. -/
 def verdict (f0 f g : Func) (h : Hints := {}) (keep : Bool := false) : Verdict :=
   let (inlining, inlWhy) : Bool × String := match h.module with
-    | some m => match expandInlined m f0 h.inlAlways h.inlBody with
+    | some m => match expandInlinedFast m f0 h.inlAlways h.inlBody with
       | .ok e => if e.body == f.body && e.locals == f.locals then (true, "")
           else (false, "the expansion of the logged calls differs from the inliners' output")
       | .error e => (false, e)
