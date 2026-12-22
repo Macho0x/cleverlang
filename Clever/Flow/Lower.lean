@@ -3451,7 +3451,7 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
     let exit ← newLabel "while_end"
     let lp ← newLabel "while"
     let (_, b) ← collect do
-      let cv ← withHeapScope (need (← scalar c))
+      let cv ← withHeapScope (do need (← scalar c))
       let nc ← fresh (.bv .w1) "stop"
       emit (.not nc .w1 cv)
       emit (.brIf (.local nc) exit)
@@ -3471,12 +3471,12 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
     let exit ← newLabel "while_end"
     let lp ← newLabel "while"
     let (_, b) ← collect do
-      let cv ← withHeapScope (need (← scalar c))
+      let cv ← withHeapScope (do need (← scalar c))
       let nc ← fresh (.bv .w1) "stop"
       emit (.not nc .w1 cv)
       emit (.brIf (.local nc) exit)
       let curT ← fresh (.bv mw) "cur"
-      emit (.mov curT (← withHeapScope (need (← scalar m))))
+      emit (.mov curT (← withHeapScope (do need (← scalar m))))
       let cur : Operand := .local curT
       let (_, chk) ← collect do
         let bad ← bin .uge mw cur (.local prev) "bad"
