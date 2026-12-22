@@ -1,0 +1,4 @@
+// `clever gate` must count this `sorry` (CPU-13): `«"»` is a name, not a string.
+export fun id(x: U64): U64 = x
+law bad(x: U64): id(x) == x
+  proof by lean: have «"» : True := trivial; sorry -- "

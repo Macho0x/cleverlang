@@ -1,0 +1,8 @@
+// The heap of `clever wasm --direct` in memory the host also grows (RT-09; host: heap_grow.mjs).
+export fun work(n: U64): U64 {
+  var b = Bytes.zeros(n)
+  for (i in 0u64 until n) { b[i] = 0xEEu8 }
+  var s = 0u64
+  for (i in 0u64 until n) { s = s +% b[i].toU64() }
+  s
+}

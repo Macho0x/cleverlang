@@ -1,0 +1,9 @@
+// Narrow integers from a JS or wasm host (LEG-02; host: narrow.mjs).
+pure extern fun getn(x: U32): U8
+pure extern fun geti(x: U32): I8
+pure extern fun geth(x: U32): I16
+export fun h(x: U8): U32 { var t = [7u32; 256]; t[3u8] = 1u32; t[x] }
+export fun h16(x: U16, y: I8, s: &Slice<U32>): U32 = x.toU32() +% (if (y < 0i8) 100000u32 else 0u32) +% s.len.truncU32()
+export fun nar(k: U32): U32 { var t = [k; 256]; t[getn(k)] }
+export fun sg(k: U32): Bool = geti(k) < 0i8
+export fun sh(k: U32): Bool = geth(k) < 0i16

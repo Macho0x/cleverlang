@@ -53,8 +53,23 @@ structure AsmFn where
   labels : List (String × Nat) := []
   deriving Inhabited
 
-/-- Split `clang -S` output (Mach-O or ELF, AArch64) into functions by their global labels. -/
+/-- The functions an ELF listing declares (`.type NAME, @function`); none for Mach-O. -/
+def elfFunctions (asm : String) : Std.HashSet String := Id.run do
+  let mut out : Std.HashSet String := {}
+  for raw in asm.splitOn "\n" do
+    let l := (raw.replace "\t" " ").trimAscii.toString
+    if l.startsWith ".type " then
+      if let [n, t] := (l.drop 6).toString.splitOn "," then
+        if ["@function", "%function"].contains t.trimAscii.toString then
+          out := out.insert (n.trimAscii.toString.replace "\"" "")
+  return out
+
+/-- Split `clang -S` output (Mach-O or ELF, AArch64) into functions. ELF says which labels
+are functions, whatever letter they start with; on Mach-O every C symbol has a `_`, and the
+labels without one are local. -/
 def parseAsm (asm : String) : Std.HashMap String AsmFn := Id.run do
+  let elf := elfFunctions asm
+  let isFunction (n : String) : Bool := if elf.isEmpty then n.startsWith "_" else elf.contains n
   let mut out : Std.HashMap String AsmFn := {}
   let mut cur : Option (String × AsmFn) := none
   for raw in asm.splitOn "\n" do
@@ -65,12 +80,10 @@ def parseAsm (asm : String) : Std.HashMap String AsmFn := Id.run do
     let line := if marker then "; InlineAsm Start" else if endMarker then "; InlineAsm End"
       else code.trimAscii.toString
     if line.isEmpty then continue
-    -- a global function label starts a function (`_name:` on Mach-O, `name:` on ELF)
-    if !raw.startsWith " " && !raw.startsWith "\t" && line.endsWith ":" && !line.startsWith "L" &&
-        !line.startsWith ".L" && !line.startsWith "l" && !line.startsWith ";" then
+    let label := (line.dropEnd 1).toString.replace "\"" ""
+    if !raw.startsWith " " && !raw.startsWith "\t" && line.endsWith ":" && isFunction label then
       if let some (n, f) := cur then out := out.insert n f
-      let n := (line.dropEnd 1).toString
-      cur := some ((if n.startsWith "_" then (n.drop 1).toString else n), {})
+      cur := some ((if elf.isEmpty then (label.drop 1).toString else label), {})
       continue
     let some (n, f) := cur | continue
     if line.startsWith ".cfi_endproc" then
@@ -95,6 +108,14 @@ def parseAsm (asm : String) : Std.HashMap String AsmFn := Id.run do
     cur := some (n, { f with insts := f.insts.push line })
   if let some (n, f) := cur then out := out.insert n f
   return out
+
+-- a global that starts with `l` is a function on ELF; `.LBB` and `l_` labels never are
+#guard
+  let elf := parseAsm "\t.type\tladder,@function\nladder:\n\tudiv x0, x0, x1\n.LBB0_1:\n\tret\n\t.type\t_x,@function\n_x:\n\tret\n"
+  (elf.get? "ladder").any (fun f => f.insts.size == 2 && f.labels.length == 1) && elf.contains "_x"
+#guard
+  let macho := parseAsm "_lead:\n\tnop\nLBB0_1:\n\tret\nl_tab:\n\t.byte 1\n"
+  (macho.get? "lead").any (·.insts.size == 2) && macho.size == 1
 
 def mnemonic (i : String) : String := ((i.splitOn " ").headD "" |>.splitOn "\t").headD ""
 
@@ -162,24 +183,30 @@ def count (f : AsmFn) (cpuTargets : List String := []) : Counts := Id.run do
       | none => c := { c with forward := c.forward ++ [i] }
   return c
 
-/-- The C symbol of each Flow function, read from the generated C: each definition follows
-`/* Flow function NAME */`. -/
-def cSymbols (c : String) : Std.HashMap String String := Id.run do
+/-- The C symbols of the Flow functions the generated C defines: each definition follows
+`/* Flow function NAME */`. The comment only finds them. `NAME` there has lost every character
+C does not allow, so `T.f` and `T_f` share one: which symbol is whose, `symbolOf` says. -/
+def cSymbols (c : String) : Std.HashSet String := Id.run do
   let ls := (c.splitOn "\n").toArray
-  let mut out : Std.HashMap String String := {}
+  let mut out : Std.HashSet String := {}
   for k in [0:ls.size] do
     let l := ls[k]!
     if l.startsWith "/* Flow function " then
-      let rest := (l.drop "/* Flow function ".length).toString
-      let name := ((rest.splitOn " ").headD "").trimAscii.toString
       if let some d := ls[k+1]? then
         -- after any `__attribute__((..))` block: `static __attribute__((noinline)) void f(..`
         let d := ((d.splitOn ")) ").getLastD d)
         let pre := (d.splitOn "(").headD ""
         let sym := ((pre.splitOn " ").filter (· != "")).getLastD ""
         let sym := (sym.dropWhile (· == '*')).toString
-        out := out.insert name sym
+        out := out.insert sym
   return out
+
+/-- The symbol that holds the code of function `k` of the printed module, as `emitCWith` names
+it: an export by its own name, any other by its position; the body of an entry of a secret
+computation or of a function with a stack check behind a prefix. -/
+def symbolOf (defined : Std.HashSet String) (f : Flow.Func) (k : Nat) : Option String :=
+  let cname := f.export_.getD s!"clv_f{k}_{Backend.C.sanitize f.name}"
+  [Backend.C.secretBodyName cname, Backend.C.guardName cname, cname].find? defined.contains
 
 /-- One row of the verdict. -/
 structure Row where
@@ -249,13 +276,11 @@ def verifyFile (file : String) (levels : List String) (dit json : Bool) (outDir 
   let stem := outDir ++ "/" ++ ((System.FilePath.mk file).fileStem.getD "prog")
   IO.FS.createDirAll outDir
   IO.FS.writeFile (stem ++ ".c") c
-  -- the C comments name each function with every character outside [A-Za-z0-9_] as `_`
-  let syms0 := cSymbols c
-  let key (n : String) : String := Backend.C.commentSafe n
+  let defined := cSymbols c
   -- the module as the C printer has it: with the copies of the run-time group (§8.6)
   let (m, plan) := Backend.C.hwDispatch (Backend.C.dropUnreachable m)
-  let syms : Std.HashMap String String := m.funcs.foldl (fun h f =>
-    match syms0.get? (key f.name) with | some s => h.insert f.name s | none => h) {}
+  let syms : Std.HashMap String String := m.funcs.zipIdx.foldl (fun h (f, k) =>
+    match symbolOf defined f k with | some s => h.insert f.name s | none => h) {}
   -- a copy is judged as the function it copies
   let source (n : String) : String :=
     match plan.dispatchers.find? (fun (_, r, h) => r == n || h == n) with
@@ -290,7 +315,12 @@ def verifyFile (file : String) (levels : List String) (dit json : Bool) (outDir 
       let some sym := syms.get? fn | continue
       let entry := sym.startsWith "clv_s_"
       let wsym := if entry then (sym.drop "clv_s_".length).toString else sym
-      let some af := fns.get? sym | continue
+      let some af := fns.get? sym
+        | -- a static function inlined everywhere has no code; the body of an entry always has
+          if entry then
+            notes := notes ++ [s!"{flag}: no code found for {fn} ({sym})"]
+            fails := fails + 1
+          continue
       let k := count af (cpuTargets fn)
       -- the wrapper of an entry that is not exported may be inlined into its public caller:
       -- then the caller is the function that calls both the body and the erasure

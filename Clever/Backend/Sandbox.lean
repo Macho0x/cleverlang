@@ -285,6 +285,7 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "struct clv_bpf_prog { unsigned short len; struct clv_bpf *filter; };",
   "#define CLV_LD_W_ABS 0x20",
   "#define CLV_JEQ_K 0x15",
+  "#define CLV_JGE_K 0x35",
   "#define CLV_JSET_K 0x45",
   "#define CLV_RET_K 0x06",
   "#define CLV_SECCOMP_RET_ALLOW 0x7fff0000u",
@@ -292,8 +293,10 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "#define CLV_SECCOMP_RET_KILL 0x80000000u",
   "#if defined(__x86_64__)",
   "#define CLV_AUDIT_ARCH 0xc000003eu",
+  "#define CLV_SYS_pkey_mprotect 329",
   "#elif defined(__aarch64__)",
   "#define CLV_AUDIT_ARCH 0xc00000b7u",
+  "#define CLV_SYS_pkey_mprotect 288",
   "#endif",
   "static void clv_install_sandbox(void) {",
   "  long abi = syscall(CLV_LL_CREATE, NULL, 0, 1u /* LANDLOCK_CREATE_RULESET_VERSION */);",
@@ -349,6 +352,10 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "    { CLV_JEQ_K, 1, 0, CLV_AUDIT_ARCH },",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_KILL },",
   "    { CLV_LD_W_ABS, 0, 0, 0 },                                   /* nr */",
+  "#if defined(__x86_64__)",
+  "    /* x32 calls share the audit arch and set bit 30: none of the numbers below match them */",
+  "    { CLV_JGE_K, 0, 1, 0x40000000u }, { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
+  "#endif",
   "    { CLV_JEQ_K, 0, 1, SYS_execve }, { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
   "    { CLV_JEQ_K, 0, 1, SYS_execveat }, { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
   "#if defined(SYS_fork)",
@@ -386,6 +393,17 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
   "#endif",
+  "    /* the other ways to executable memory. io_uring runs operations no filter sees. The",
+  "       last two have one number on every architecture and may be missing from old headers. */",
+  "#if defined(SYS_shmat)",
+  "    { CLV_JEQ_K, 0, 4, SYS_shmat },",
+  "    { CLV_LD_W_ABS, 0, 0, 32 },                                  /* args[2] (shmflg), low word */",
+  "    { CLV_JSET_K, 0, 1, 0x8000 /* SHM_EXEC */ },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
+  "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
+  "#endif",
+  "    { CLV_JEQ_K, 0, 1, CLV_SYS_pkey_mprotect }, { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
+  "    { CLV_JEQ_K, 0, 1, 425 /* io_uring_setup */ }, { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ERRNO | EPERM },",
   "    { CLV_RET_K, 0, 0, CLV_SECCOMP_RET_ALLOW },",
   "  };",
   "  struct clv_bpf_prog prog = { (unsigned short)(sizeof f / sizeof f[0]), f };",
@@ -418,7 +436,7 @@ def describe (c : Caps) (net : Option Core.NetPolicy := none) : String :=
    else "; TCP bind/connect denied (ABI >= 4)") ++
   "; no_new_privs; seccomp: execve, execveat, fork, vfork, clone without CLONE_THREAD -> EPERM, clone3 -> ENOSYS" ++
   (if c.net then "" else ", socket(non-AF_UNIX) -> EPERM") ++
-  ", mmap/mprotect(PROT_EXEC) -> EPERM\n"
+  ", mmap/mprotect(PROT_EXEC), shmat(SHM_EXEC), pkey_mprotect, io_uring_setup -> EPERM\n"
 
 
 end Clever.Backend.Sandbox

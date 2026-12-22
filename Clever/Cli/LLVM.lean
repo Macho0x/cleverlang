@@ -6,6 +6,38 @@ namespace Clever.Cli.LLVM
 open System (FilePath)
 open Backend.LLVM
 
+/-- The words of `f` at the C boundary, in the order `Lower.paramVTys` gives them. Floats
+cross in FP registers only for imports: an export passes their bits, as `clever c` does and
+`clever header` (which publishes no float export) allows. -/
+private def signature (f : Core.Func) (floats : Bool) : Signature :=
+  let word : Core.Ty → Word
+    | .sint _ => .signed
+    | .float .. => if floats then .float else .unsigned
+    | _ => .unsigned
+  let params := f.params.flatMap fun q =>
+    (Flow.Lower.paramVTys q).map fun _ => if q.mode == .own then word q.ty else .unsigned
+  { params := (if f.ret.isAggregate then [.unsigned] else []) ++ params
+    results := f.ret.components.filterMap fun t => (Flow.Lower.valTy? t).map fun _ => word t }
+
+/-- What the printer needs to know from Core and from the whole module. The erasure of
+nested allocations deeper than the C route's 64 KiB stops at 256 KiB, half of the smallest
+default thread stack. -/
+private def options (core : Core.Program) (m : Flow.Module) (o : Opts) : Options := Id.run do
+  let mut exports := {}
+  let mut imports := {}
+  for f in core.funcs do
+    if f.isExtern then
+      unless Flow.Lower.isMmioExtern f do imports := Std.HashMap.insert imports f.name (signature f true)
+    else if f.isExport then exports := Std.HashMap.insert exports f.name (signature f false)
+  let entries := (Backend.C.secretEntries m { o.host with dit := false } false).1
+  let scrub := entries.fold (init := {}) fun (h : Std.HashMap String Nat) n bytes =>
+    match m.findFunc? n with
+    | some f => if bytes == 0 then h else
+        h.insert n (min 262144 (max bytes ((Backend.C.chainEstimate m f + 4095) / 4096 * 4096)))
+    | none => h
+  { exports, imports, scrub, zeroize := o.host.zeroize
+    stackReserve := Backend.C.stackReserve m (Backend.C.stackGuarded m) }
+
 /-- The native Flow target historically named .c preserves all scalar and
 vector widths. No source printer or native C toolchain is involved here. -/
 def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
@@ -17,7 +49,8 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
-  if !o.exe then return ← emitLLVM app arm (darwin := darwin)
+  let facts := options core app o
+  if !o.exe then return ← emitLLVM app arm (darwin := darwin) (opts := facts)
   let (u,sm) ← Driver.linuxModules core m o.host platform (directLLVM := true)
   let args ← Driver.initialCapabilities core
   let sandbox := if o.host.sandbox then
@@ -28,7 +61,7 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   let rt : Runtime := {
     sandbox, single := !u.sharedHeap
     flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
-  emitLLVM app arm (some rt) darwin
+  emitLLVM app arm (some rt) darwin facts
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
@@ -76,8 +109,11 @@ def build (ir out : String) (platform : Core.Platform) (keep release : Bool) : I
       let obj := (dir / "module.o").toString
       IO.FS.writeFile ll ir
       let level := if release then "-O3" else "-O2"
-      run opt #[level, ll, "-o", bc]
-      let archFlags := if arm then #["-mattr=-outline-atomics"] else #[]
+      -- The oldest arm64 Mac has an M1. Without a CPU, LLVM schedules for a generic core
+      -- and turns predictable searches and sorts into chains of selects.
+      let cpu := if darwin then #["-mcpu=apple-m1"] else #[]
+      run opt (#[level] ++ cpu ++ #[ll, "-o", bc])
+      let archFlags := cpu ++ (if arm then #["-mattr=-outline-atomics"] else #[])
       run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
         "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[bc, "-o", obj])
       if darwin then

@@ -1,0 +1,12 @@
+// `T.f` and `T_f` are two functions for `clever secrets --verify-bin` (CPU-11).
+data T(val k: U64)
+@cold
+fun T.f(&this, y: Secret<U64>): Secret<U64> = y *% this.k
+@cold
+fun T_f(x: Secret<U64>, n: U64): Secret<U64> {
+  var s = x
+  for (i in 0u64 until n) { s = rotr(s, 7u32) ^ (s *% 5u64) }
+  s
+}
+export fun one(x: Secret<U64>, k: U64): Secret<U64> { val t = T(k); t.f(x) }
+export fun many(x: Secret<U64>, n: U64): Secret<U64> = T_f(x, n)

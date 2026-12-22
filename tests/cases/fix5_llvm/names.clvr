@@ -1,0 +1,11 @@
+// Exports named like C library functions keep their own meaning (CPU-03).
+export fun abs(x: I32): I32 = x *% 3i32
+export fun toascii(c: I32): I32 = c +% 1000i32
+export fun ffs(x: I32): I32 = x ^ 7i32
+export fun labs(x: I64): I64 = x -% 9i64
+export fun strlen(x: U64): U64 = x +% 1u64
+export fun useAbs(x: I32): I32 = abs(x) +% 1i32
+export fun useAscii(x: I32): I32 = toascii(x) +% 1i32
+export fun useFfs(x: I32): I32 = ffs(x) +% 1i32
+export fun useLabs(x: I64): I64 = labs(x) +% 1i64
+export fun useStrlen(x: U64): U64 = strlen(x) +% 1u64
