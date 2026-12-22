@@ -28,10 +28,11 @@ Owner: Metal.
 namespace Clever.Cli.Metal
 
 def usage : List String :=
-  ["clever metal F [-o out.c] [--msl | --msl-source] [--no-opt] [--use-proofs M]"]
+  ["clever metal F [-o out.c] [--msl | --msl-source] [--no-opt] [--use-proofs M] [--emit-reflection FILE]"]
 
 structure Opts where
   out : Option String := none
+  reflection : Option String := none
   msl : Bool := false
   /-- Embed the MSL source only; the runtime compiles it at the first launch. -/
   mslSource : Bool := false
@@ -40,6 +41,7 @@ structure Opts where
 
 def parse : List String → List String → Opts → List String × Opts
   | "-o" :: p :: rest, pos, o => parse rest pos { o with out := some p }
+  | "--emit-reflection" :: p :: rest, pos, o => parse rest pos { o with reflection := some p }
   | "--msl" :: rest, pos, o => parse rest pos { o with msl := true }
   | "--msl-source" :: rest, pos, o => parse rest pos { o with mslSource := true }
   | "--no-opt" :: rest, pos, o => parse rest pos { o with optimize := false }
@@ -73,6 +75,19 @@ def aot (name msl : String) : IO ByteArray := do
     try IO.FS.removeDirAll dir catch _ => pure ()
     throw e
 
+/-- Write the source and its requested companion manifest from one checked module. -/
+def writeShader (file : String) (out reflection : Option String)
+    (result : Except String (String × String)) : IO UInt32 := do
+  if out.isSome && out == reflection then
+    IO.eprintln "shader source and reflection need distinct output paths"
+    return 2
+  match result with
+  | .error e => IO.eprintln (Driver.formatError file e); return 1
+  | .ok (source, manifest) =>
+    if let some p := reflection then IO.FS.writeFile p manifest
+    if let some p := out then IO.FS.writeFile p source else IO.print source
+    return 0
+
 def run (file : String) (o : Opts) : IO UInt32 := do
   let src ← try Driver.loadSource file catch e =>
     IO.eprintln s!"clever: cannot read {file}: {e}"
@@ -85,8 +100,12 @@ def run (file : String) (o : Opts) : IO UInt32 := do
       | .ok core =>
         try pure (← Proof.loadProven core m src).1
         catch e => IO.eprintln s!"clever: cannot use {m}: {e}"; return 1
-  let r : Except String String ← if o.msl then pure (Driver.compileMSL src o.optimize proven)
-    else if o.mslSource then pure (Driver.compileMetal src o.optimize proven)
+  if o.msl then
+    return ← writeShader file o.out o.reflection (Driver.compileMSLParts src o.optimize proven o.reflection.isSome)
+  if o.reflection.isSome then
+    IO.eprintln "clever metal: --emit-reflection requires --msl"
+    return 2
+  let r : Except String String ← if o.mslSource then pure (Driver.compileMetal src o.optimize proven)
     else match Driver.compileMetalParts src o.optimize proven with
       | .error e => pure (.error e)
       | .ok (c, []) => pure (.ok c)

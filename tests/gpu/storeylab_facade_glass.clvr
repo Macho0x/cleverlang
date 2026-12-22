@@ -1,0 +1,89 @@
+// Storeylab facade. RGB output is linear for an sRGB render target.
+// Hosts supply clip-space facade vertices and the eye in the facade's tangent frame.
+data MeshIn(@location(0) val point: Float3, @location(1) val uv: Float2,
+            @builtin(vertex_index) val vertex: U32, @builtin(instance_index) val instance: U32)
+data FacadeIO(@builtin(position) val clip: Float4, @location(0) val uv: Float2,
+              @location(1) val eyeRay: Float3)
+@gpu data Scene(val eye: Float3, val exposure: F32, val grid: Float2, val ior: F32)
+
+@vertex fun facadeVertex(mesh: MeshIn, @binding(0) scene: &Scene): FacadeIO {
+  val point = mesh.point + Float3(F32(mesh.instance) * 0.1, 0.0, 0.0)
+  FacadeIO(Float4(point, 1.0), mesh.uv, scene.eye - point)
+}
+
+// AgX Rec.709 inset, log exposure, default sigmoid contrast fit, and outset.
+@gpu fun agxCurve(x: Float3): Float3 {
+  val x2 = x * x
+  val x4 = x2 * x2
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - Float3(0.00232)
+}
+
+@gpu fun agx(rgb: Float3): Float3 {
+  val inset = Float3(dot(rgb, Float3(0.842479, 0.078434, 0.079224)),
+                     dot(rgb, Float3(0.042328, 0.878469, 0.079166)),
+                     dot(rgb, Float3(0.042376, 0.078434, 0.879143)))
+  val encoded = clamp((log2(max(inset, Float3(0.000001))) + Float3(12.47393)) / Float3(16.5), Float3(0.0), Float3(1.0))
+  val c = agxCurve(encoded)
+  val outset = Float3(dot(c, Float3(1.196879, -0.098020, -0.099030)),
+                      dot(c, Float3(-0.052896, 1.151903, -0.098962)),
+                      dot(c, Float3(-0.052972, -0.098043, 1.151074)))
+  pow(max(outset, Float3(0.0)), Float3(2.2))
+}
+
+// Distance along a ray to the far plane of one unit-box axis.
+@gpu fun farPlane(origin: F32, direction: F32): F32 {
+  var t = (1.0 - origin) / max(direction, 0.00001)
+  if (direction < 0.0) { t = -origin / min(direction, -0.00001) }
+  t
+}
+
+@gpu fun roomHit(uv: Float2, eye: Float3): Float3 {
+  val ray = Float3(-eye.xy, -max(abs(eye.z), 0.00001))
+  val t = min(min(farPlane(uv.x, ray.x), farPlane(uv.y, ray.y)), -1.0 / ray.z)
+  Float3(uv, 1.0) + ray * t
+}
+
+@gpu fun fresnel(cosine: F32, ior: F32): F32 {
+  val eta = (ior - 1.0) / (ior + 1.0)
+  val f0 = eta * eta
+  f0 + (1.0 - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0)
+}
+
+@fragment fun facadeGlass(surface: FacadeIO, @binding(0) scene: &Scene,
+    @binding(1) rooms: Texture2D<F32>, @binding(2) linearSampler: Sampler,
+    @binding(3) depthMap: DepthTexture2D): Float4 {
+  val cells = surface.uv * scene.grid
+  val uv = fract(cells)
+  val distance = min(uv, Float2(1.0) - uv)
+  val aa = max(fwidth(cells) * 0.5, Float2(0.0001))
+  val coverage = smoothstep(Float2(0.045) - aa, Float2(0.045) + aa, distance)
+  val pane = coverage.x * coverage.y
+  val eye = normalize(surface.eyeRay)
+  val hit = roomHit(uv, eye)
+  val roomUV = hit.xy + Float2(0.25, 0.5) * hit.z
+  val interior = texSample(rooms, linearSampler, roomUV).xyz
+  val skyUV = Float2(0.5) + 0.5 * eye.xy
+  val sky = texSampleLevel(rooms, linearSampler, skyUV, 2.0).xyz
+  val depth = texLoad(depthMap, Int2(surface.clip.xy), 0i32)
+  val glass = mix(interior * (0.4 + 0.6 * depth), sky, fresnel(abs(eye.z), scene.ior))
+  val radiance = mix(Float3(0.055, 0.06, 0.07), glass, pane) * exp2(scene.exposure)
+  Float4(agx(radiance), 1.0)
+}
+
+// Sum 64 luminance samples per workgroup. Dispatch 16 groups for 1024 samples.
+// All invocations reach every barrier, including lanes inactive at a tree level.
+@workgroup_size(64)
+@compute fun reduceLuminance(@builtin(local_invocation_index) lane: U32,
+    @builtin(workgroup_id) group: UInt3, @binding(0) luminance: &Array<F32, 1024>,
+    @binding(1) sums: &mut Array<F32, 16>) {
+  @shared var tile: Array<F32, 64>
+  tile[lane] = luminance[group.x *% 64u32 +% lane]
+  workgroupBarrier()
+  var stride = 32u32
+  for (step in 0u32 until 6u32) {
+    if (lane < stride) { tile[lane] = tile[lane] + tile[lane +% stride] }
+    workgroupBarrier()
+    stride = stride >> 1u32
+  }
+  if (lane == 0u32) { sums[group.x] = tile[0u32] }
+}

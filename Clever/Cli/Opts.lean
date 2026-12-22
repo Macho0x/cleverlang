@@ -13,6 +13,7 @@ namespace Clever.Cli
 /-- Options given anywhere on the command line. -/
 structure Opts where
   out : Option String := none
+  reflection : Option String := none
   target : Option String := none
   calls : Option String := none
   /-- Run `Flow.Optimize` for the C, wasm and WGSL paths (`--no-opt` clears it). -/
@@ -110,6 +111,7 @@ def parseOpts (args : List String) : List String × Opts :=
 where
   go : List String → List String → Opts → List String × Opts
     | "-o" :: p :: rest, pos, o => go rest pos { o with out := some p }
+    | "--emit-reflection" :: p :: rest, pos, o => go rest pos { o with reflection := some p }
     | "--target" :: t :: rest, pos, o => go rest pos { o with target := some t }
     | "--calls" :: f :: rest, pos, o => go rest pos { o with calls := some f }
     | "--no-opt" :: rest, pos, o => go rest pos { o with optimize := false }

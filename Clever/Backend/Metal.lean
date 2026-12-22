@@ -986,7 +986,8 @@ static inline uint clv_f32_sqrt(uint x) {
 
 /-- Print kernel `k` as MSL. `m` is `k.module` after `Optimize` and `Legalize.legalizeWasmC`
 (the entry keeps its name and parameter order). -/
-def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false) : Except String String := do
+def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false)
+    (constants : List String := []) : Except String String := do
   unless m.target == some .wasm do
     throw "Metal backend: the kernel module is not legalized (Legalize.legalizeWasmC)"
   -- kernels print structured `if`s only: a `switch` becomes its chain of `ite`s
@@ -997,7 +998,11 @@ def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false) : Except String
   let traps := trapSet m
   let nc := k.strides.length
   let nb := nc + k.capBufs.length
-  let bufTys : List PTy := (List.range nb).map fun i => ⟨.device, elems.getD (.buf i) 1⟩
+  -- A captured `@constant` parameter is read through the `constant` address space, and so
+  -- is every helper instance it reaches.
+  let space (i : Nat) : Space :=
+    if i ≥ nc && (k.capNames[i - nc]?.any constants.contains) then .constant else .device
+  let bufTys : List PTy := (List.range nb).map fun i => ⟨space i, elems.getD (.buf i) 1⟩
   unless entry.params.length == 1 + nb + k.caps.length do
     throw s!"Metal backend: kernel `{k.entry}`: unexpected parameter list after legalization"
   let act : M Unit := do

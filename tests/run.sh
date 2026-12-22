@@ -123,9 +123,10 @@ python3 tests/models/poseidon2_ref.py expect-lazy | diff -q - examples/poseidon2
 python3 tests/models/poseidon2_ref.py check >/dev/null \
   || { echo "tests/models/poseidon2_ref.py disagrees with tests/vectors/poseidon2_perm_vectors.txt"; exit 1; }
 # `clever runtime DIR` writes every runtime file and all of package std, as they are now
+# (not driver_stdin.c and natir_jit.c, which lakefile.toml links into the compiler itself)
 rt=$(mktemp -d)
 .lake/build/bin/clever runtime "$rt" >/dev/null
-stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
+stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do [[ $f == runtime/driver_stdin.c || $f == runtime/natir_jit.c ]] || cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
 rm -rf "$rt"
 [[ -z "$stale" ]] || { echo "clever runtime is out of date (Clever/Cli/Runtime.lean): $stale"; exit 1; }
 python3 tests/models/mont_ref.py | diff -q - examples/mont.expect >/dev/null \
@@ -458,6 +459,18 @@ python3 tools/perf_expect.py --kinds static,count
 @@ compile cost: a &mut record lent through a deep, wide helper chain stays within time and RSS budgets (tests/compile_cost)
 inputs: tests/compile_cost/ Clever/Flow/Lower.lean
 python3 tests/compile_cost/run.py
+
+@@ GPU graphics stages, workgroup memory, and binding reflection
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
+python3 tests/gpu/stages.py
+
+@@ Native SPIR-V shaders and hardware ray queries
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean
+python3 tests/gpu/spirv_ray.py
+
+@@ CleverFX v3 ray queries, constant buffers and bindless tables (Metal and SPIR-V)
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Syntax/ Clever/Driver.lean Main.lean
+python3 tests/gpu/cfx3_features.py
 
 @@ JS target: typed API, w32 legalization in the interpreter, clever wgsl (SPEC-v3 §11)
 inputs: tests/js/ tests/cases/ examples/

@@ -480,14 +480,14 @@ def lexAttr (s : LState) : Except String LState :=
     -- `@limits(heap = 64 MiB)` (SPEC-v3 §2.1), `@budget(code = 200 KiB)` (§6.7): ordinary tokens
     if name == "limits" || name == "budget" || name == "sandbox" then .ok ((s.advTo j).push (.attr name none) p) else
     -- `@derive(Eq, Ord)` (SPEC-v3 §3.6): the argument is the text up to `)` on the line
-    if name == "derive" && src[j]? == some '(' then
+    if (name == "derive" || name == "workgroup_size") && src[j]? == some '(' then
       let rec closeParen (k : Nat) (fuel : Nat) : Option Nat :=
         match fuel, src[k]? with
         | 0, _ | _, none | _, some '\n' => none
         | _ + 1, some ')' => some k
         | n + 1, some _ => closeParen (k + 1) n
       match closeParen (j + 1) src.size with
-      | none => .error (p.errorAt "`@derive(`: expected `)` on the same line")
+      | none => .error (p.errorAt s!"`@{name}(`: expected `)` on the same line")
       | some k => .ok ((s.advTo (k + 1)).push (.attr name (some (sliceStr src (j + 1) k))) p)
     else
     if src[j]? == some '(' then
