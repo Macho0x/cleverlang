@@ -26,7 +26,7 @@ checked by the `#guard` below on an edge grid of every op at every width, not pr
 
 namespace Clever.Flow.BitEval
 
-open Lean Elab Command
+open _root_.Lean Elab Command
 
 
 
