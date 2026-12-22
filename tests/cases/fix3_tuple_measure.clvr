@@ -1,0 +1,10 @@
+// A recursive call with a tuple result checks the `decreases` measure like any other.
+fun down(n: U64, by: U64): (U64, U64) decreases (n) {
+  if (n == 0u64) { return (0u64, 1u64) }
+  val (a, b) = down(n - by, by)
+  (a + n, b * 2u64)
+}
+fun one(n: U64, by: U64): U64 decreases (n) { if (n == 0u64) 0u64 else n + one(n - by, by) }
+
+export fun tup(n: U64, by: U64): U64 { val (a, b) = down(n, by); a * 1000u64 + b }
+export fun scalar(n: U64, by: U64): U64 = one(n, by)
