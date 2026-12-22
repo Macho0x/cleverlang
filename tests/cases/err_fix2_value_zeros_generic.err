@@ -1,0 +1,1 @@
+`Buf<NonZero>.zeros(n)`: an element holds a value class with a `requires` invariant

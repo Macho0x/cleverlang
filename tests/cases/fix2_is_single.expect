@@ -1,0 +1,4 @@
+>>> f 1
+1
+>>> f 7
+trap: index out of bounds

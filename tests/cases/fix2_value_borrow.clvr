@@ -1,0 +1,16 @@
+// Allowed: borrowing a field `&`, replacing the whole value through `&mut`, and writes inside a
+// value class without an invariant.
+value class Pct(val v: U8) requires v <= 100u8
+value class Tag(val b: Bytes)
+fun get(x: &U8): U8 = x
+fun next(p: &mut Pct) { p = Pct(p.v + 1u8) }
+export fun f(n: U8): U8 {
+  var p = Pct(n)
+  next(p)
+  get(p.v)
+}
+export fun g(): U64 {
+  var t = Tag(Bytes())
+  t.b.push(1u8)
+  t.b.len
+}

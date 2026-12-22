@@ -1,0 +1,34 @@
+// The `requires` of a value class holds of every value: nothing changes a field in place.
+value class Pct(val v: U8) requires v <= 100u8
+value class Short(val b: Bytes) requires b.len <= 2u64
+value class Arr(val a: Array<U8, 4>) requires a[0u64] < 10u8
+data In(val x: U64)
+value class Rec(val r: In) requires r.x < 10u64
+data Out(val p: Pct)
+fun set(x: &mut U8) { x = 200u8 }
+fun wrec(r: &mut In) { r.x = 1000u64 }
+export fun a(): U8 {
+  var p = Pct(5u8)
+  set(p.v)
+  p.v
+}
+export fun b(): U64 {
+  var s = Short(Bytes())
+  s.b.push(1u8)
+  s.b.len
+}
+export fun c(): U8 {
+  var s = Arr([1u8, 1u8, 1u8, 1u8])
+  s.a.fill(99u8)
+  s.a[0u64]
+}
+export fun d(): U64 {
+  var s = Rec(In(1u64))
+  wrec(s.r)
+  s.r.x
+}
+export fun e(): U8 {
+  var o = [Out(Pct(1u8)), Out(Pct(2u8))]
+  set(o[1u64].p.v)
+  o[1u64].p.v
+}

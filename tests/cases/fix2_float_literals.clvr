@@ -1,0 +1,16 @@
+// Integer literals round like float literals; huge exponents are decided by magnitude.
+export fun round32(): U32 {
+  val x: F32 = 16777217
+  x.toBits()
+}
+export fun max32(): U32 {
+  val x: F32 = 340282346638528859811704183484516925440
+  x.toBits()
+}
+export fun inf(): U64 = 1e100000000f64.toBits()
+export fun zero(): U64 = 1e-100000000f64.toBits()
+export fun zeroMant(): U64 = 0e100000000f64.toBits()
+export fun maxF64(): U64 = 1.7976931348623157e308f64.toBits()
+export fun minF64(): U64 = 5e-324f64.toBits()
+export fun half(): U64 = 2e-324f64.toBits()
+export fun over(): U64 = 1.8e308f64.toBits()

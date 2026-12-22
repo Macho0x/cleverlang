@@ -1,0 +1,12 @@
+fun both(f: () -> Unit, g: () -> U64): U64 {
+  f()
+  g()
+}
+export fun t(): U64 {
+  var n = 1u64
+  both({ n = n + 10u64 }, { n })
+}
+export fun u(): U64 {
+  var n = 1u64
+  both({ val k = n }, { n })
+}

@@ -1,0 +1,6 @@
+# errors: 5
+12:3: cannot change field `v` of value class `Pct` in place
+cannot change field `b` of value class `Short` in place
+cannot change field `a` of value class `Arr` in place
+cannot change field `r` of value class `Rec` in place
+cannot change field `v` of value class `Pct` in place
