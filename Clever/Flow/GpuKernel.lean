@@ -205,6 +205,24 @@ partial def reachable (m : Module) (roots : List String) : List Func := Id.run d
     if todo.isEmpty then break
   return out.toList
 
+/-- The functions of `m` whose direct calls can reach themselves. Whatever survives after
+removing, again and again, the functions that call no survivor lies on a call cycle or calls
+into one; of those, a function on a cycle is reported. -/
+def recursive? (m : Module) : Option String := Id.run do
+  let mut left := m.funcs.map fun f => (f.name, directCallees f.body)
+  for _ in [: m.funcs.length + 1] do
+    let names : Std.HashSet String := left.foldl (fun h (n, _) => h.insert n) {}
+    let next := left.filter fun (_, cs) => cs.any names.contains
+    if next.length == left.length then break
+    left := next
+  -- every survivor calls a survivor: following one call each time ends on a cycle
+  let some (start, _) := left.head? | return none
+  let mut cur := start
+  for _ in left do
+    cur := ((left.find? (·.1 == cur)).bind fun (_, cs) =>
+      cs.find? fun c => left.any (·.1 == c)).getD cur
+  return some cur
+
 /-- The kernel profile, checked on the kernel's function and everything it calls. A GPU
 thread has no host to call, no vector registers Flow knows about and no way to keep a
 pointer in memory (MSL pointers carry an address space in their type). Unlike the first
@@ -213,6 +231,8 @@ and loop bounds need not be constants (every Clever loop is bounded, and MSL has
 def checkProfile (pos : Pos) (m : Module) (who : String := "par(gpu)") : Except String Unit := do
   let bad {α : Type} (f : Func) (what : String) : Except String α :=
     throw (pos.errorAt s!"{who}: {what} (in `{f.name}`); this is outside the GPU kernel profile (SPEC-v1 §10.5)")
+  if let some f := (recursive? m).bind m.findFunc? then
+    bad f s!"`{f.name}` is recursive; GPU code has no call stack for recursion"
   for f in m.funcs do
     if (flat f.body).any (fun i => i matches .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit ..) then
       bad f "GPU code cannot allocate or free heap memory (SPEC-v3 §5.2)"
