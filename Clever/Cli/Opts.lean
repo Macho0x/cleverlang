@@ -100,6 +100,8 @@ structure Opts where
   cleverlibc : Bool := false
   llvm : Bool := false
   keepLL : Bool := false
+  /-- `--cgu N` (with `--llvm --exe`): number of parallel LLVM codegen units (`none` = auto). -/
+  cgu : Option Nat := none
   /-- `--print-sandbox` (with `--exe`): print the capabilities the build can exercise and the
   kernel sandbox `--sandbox` derives from them, instead of building. -/
   printSandbox : Bool := false
@@ -152,6 +154,7 @@ where
     | "--asan" :: rest, pos, o => go rest pos { o with profile := some "asan" }
     | "--llvm" :: rest, pos, o | "--backend" :: "llvm" :: rest, pos, o => go rest pos { o with llvm := true }
     | "--keep-ll" :: rest, pos, o => go rest pos { o with keepLL := true }
+    | "--cgu" :: n :: rest, pos, o => go rest pos { o with cgu := Driver.parseNat? n }
     | "--cleverlibc" :: rest, pos, o => go rest pos { o with cleverlibc := true }
     | "--platform" :: p :: rest, pos, o => go rest pos { o with platform := some p }
     | "--root" :: d :: rest, pos, o => go rest pos { o with root := some d }
@@ -170,6 +173,7 @@ where
     | a :: rest, pos, o =>
       if a.startsWith "--interp=" then go rest pos { o with interp := some (a.drop 9).toString }
       else if a.startsWith "--tv=" then go rest pos { o with tv := some (a.drop 5).toString }
+      else if a.startsWith "--cgu=" then go rest pos { o with cgu := Driver.parseNat? (a.drop 6).toString }
       else go rest (pos ++ [a]) o
     | [], pos, o => (pos, o)
 

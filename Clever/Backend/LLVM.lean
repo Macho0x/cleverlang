@@ -33,7 +33,7 @@ private def target (c : Context) (name : String) : M String := do
   let some sym := c.names.get? name | throw s!"LLVM: unknown function {name}"
   return sym
 
-private def prototype (im : Import) (sig : Signature := {}) : String :=
+def prototype (im : Import) (sig : Signature := {}) : String :=
   let params := im.params.zipIdx.map fun (t, i) =>
     (ty t ++ " " ++ extension (sig.params.getD i .unsigned) t).trimAsciiEnd.toString
   let types := match im.fixed with
@@ -318,12 +318,12 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
     facts := record c facts i
     c := withMultiple (withPointer c i) i
 
-private def validName (s : String) : Bool :=
+def validName (s : String) : Bool :=
   !s.isEmpty && !s.toList.head!.isDigit &&
     s.toList.all fun ch => ch.isAlphanum || "_.$-".toList.contains ch
 
 /-- The symbols the platform unit shows to the linker or to code LLVM generates. -/
-private def external (f : Func) : Bool :=
+def external (f : Func) : Bool :=
   match f.export_ with
   | none => false
   | some n => ["sysio_boot","sysio_worker","sysio_memcpy","sysio_memmove",
@@ -336,31 +336,31 @@ private def synthesized : List String :=
 
 /-- A generic x86-64 target turns llvm.fma into an external libm call.
 Request FMA only for functions that actually use fused arithmetic. -/
-private partial def usesFma (xs : List Inst) : Bool := xs.any fun
+partial def usesFma (xs : List Inst) : Bool := xs.any fun
   | .prim _ (.float p) _ => (p.exact matches .fma _)
   | .block _ b | .loop _ b => usesFma b
   | .ite _ t e => usesFma t || usesFma e
   | .switch _ _ arms d => arms.any (fun (_, b) => usesFma b) || usesFma d
   | _ => false
 
-private partial def directCalls (xs : List Inst) : List String := xs.flatMap fun
+partial def directCalls (xs : List Inst) : List String := xs.flatMap fun
   | .call .direct _ n _ => [n]
   | .block _ b | .loop _ b => directCalls b
   | .ite _ t e => directCalls t ++ directCalls e
   | .switch _ _ arms d => arms.flatMap (fun (_, b) => directCalls b) ++ directCalls d
   | _ => []
 
-private partial def foreignCalls (xs : List Inst) : List String := xs.flatMap fun
+partial def foreignCalls (xs : List Inst) : List String := xs.flatMap fun
   | .call .extern _ n _ => [n]
   | .block _ b | .loop _ b => foreignCalls b
   | .ite _ t e => foreignCalls t ++ foreignCalls e
-  | .switch _ _ arms d => arms.flatMap (fun (_, b) => foreignCalls b) ++ foreignCalls d
+  | .switch _ _ arms d => foreignCalls d ++ arms.flatMap (fun (_, b) => foreignCalls b)
   | _ => []
 
 /-- Does every return of `f` give storage that no other pointer reaches: an allocation made
 here (or by a function of `known`) whose address goes nowhere but the result? The shared
 empty block qualifies, since nothing ever writes it. -/
-private partial def returnsFresh (known : Std.HashSet String) (f : Func) : Bool := Id.run do
+partial def returnsFresh (known : Std.HashSet String) (f : Func) : Bool := Id.run do
   if f.results != [.ptr] then return false
   let rec flat (xs : List Inst) : List Inst := xs.flatMap fun
     | .block _ b | .loop _ b => flat b
@@ -404,7 +404,18 @@ private def libraryStackCheck (limit : String) (c : Context) : M Unit := do
   trap c.arm
   label "body"
 
-private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M Unit := do
+/-- Promote the last emitted `define internal ` line to `define dso_local hidden ` when needed
+for cross-shard CGU visibility (avoids touching `Crypto.lean`). -/
+private def promoteLastDefine (startIdx : Nat) : M Unit :=
+  modify fun st =>
+    if h : startIdx < st.out.size then
+      let ln := st.out[startIdx]
+      if ln.startsWith "define internal " then
+        { st with out := st.out.set! startIdx ("define dso_local hidden " ++ (ln.drop 16).toString) }
+      else st
+    else st
+
+def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M Unit := do
   let (f, tail) ← if f.musttail then
       match TailCall.normalize m f with
       | .ok g => pure (g, TailCall.group m f)
@@ -435,12 +446,23 @@ private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Fun
     else attr
   let attr := if c.system && f.export_ == some "sysio_alloc" then attr ++ " noinline" else attr
   let fma := !c.arm && usesFma f.body
-  let own := if fresh || (c.system && f.export_ == some "sysio_alloc") then "noalias noundef nonnull " else ""
+  let own := if fresh || (c.system && f.export_ == some "sysio_alloc") then
+      "noalias noundef nonnull " ++ (if c.bare then "align 16 " else "")
+    else if c.bare && (f.name == Heap.reserveFn || f.name == Heap.cloneFn ||
+        f.name == Heap.uniqueFn || (c.system && f.export_ == some "sysio_resize")) then
+      "align 16 "
+    else ""
   let group := if c.crypto && !c.system then Crypto.group? c.arm f else none
   if let some g := group then
     -- every Mac has these instructions: no copy, no test, and LLVM can inline the leaf
-    if c.darwin then return ← Crypto.leaf c.arm g sym (", ".intercalate params) shared f names
+    if c.darwin then
+      let idx ← getTheState (·.out.size)
+      Crypto.leaf c.arm g sym (", ".intercalate params) shared f names
+      if c.cguCross.contains f.name then promoteLastDefine idx
+      return
+    let idx ← getTheState (·.out.size)
     Crypto.leaf c.arm g (sym ++ ".hw") (", ".intercalate params) shared f names
+    if c.cguCross.contains (f.name ++ ".hw") then promoteLastDefine idx
   -- Linux: a function that uses accelerated leaves is printed twice, so that the test for
   -- the CPU runs once and the leaves are inlined into the copy which has their features.
   let used := if c.leaves.isEmpty || group.isSome || c.guarded || f.musttail then [] else
@@ -474,7 +496,12 @@ private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Fun
       unless ← getTheState (·.closed) do
         if f.results.isEmpty then ret c [] else trap c.arm
     line "}\n"
-  let link := if c.system && external f then "hidden " else "internal "
+  let link := if c.system then
+      if c.cguSystem && (external f || f.export_.any c.cguCross.contains) then "dso_local hidden "
+      else if external f then "hidden " else "internal "
+    else if secretBody.isSome then
+      if c.cguCross.contains (f.name ++ ".secret") then "dso_local hidden " else "internal "
+    else if c.cguCross.contains f.name then "dso_local hidden " else "internal "
   let body := secretBody.getD sym
   if used.isEmpty then
     print c link body cc [] <| match group with
@@ -487,7 +514,8 @@ private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Fun
     (if takesLimit then ["i64 %clv.sl"] else [])
   if secretBody.isSome then
     -- not inlined: the attribute that clears the registers belongs to this function
-    line s!"define internal {cc}{resultTy f.results} {sym}({", ".intercalate params}) noinline {shared} {clearRegisters} \{"
+    let wlink := if c.cguCross.contains f.name then "dso_local hidden " else "internal "
+    line s!"define {wlink}{cc}{resultTy f.results} {sym}({", ".intercalate params}) noinline {shared} {clearRegisters} \{"
     line "entry:"
     modify fun s => { s with closed := false, next := 0 }
     let instr := s!"notail call {cc}{resultTy f.results} {body}({", ".intercalate passed})"
@@ -497,7 +525,7 @@ private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Fun
     line "}\n"
   if let some n := f.export_ then
     if !c.system && (!c.bare || n == "clever_main") then
-      exportWrapper c n (if c.bare then "hidden " else "") sym cc (shared ++ " nobuiltin \"no-builtins\"")
+      exportWrapper c n (if c.bare then (if c.cguSystem then "dso_local hidden " else "hidden ") else "") sym cc (shared ++ " nobuiltin \"no-builtins\"")
         f.paramTys f.results info.params names (opts.exports.getD f.name {})
         (do if takesLimit then pure ["i64 " ++ (← stackLimitArg c)] else pure [])
 
@@ -505,14 +533,14 @@ private def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Fun
 Their caller uses the platform ABI. cc 21 is preserve_nonecc, in numeric
 syntax so older assemblers can also read the module. An export of the
 application is an internal body behind a wrapper with the platform ABI. -/
-private partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
+partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
   | .par n .. => [n]
   | .block _ b | .loop _ b => callbacks b
   | .ite _ t e => callbacks t ++ callbacks e
   | .switch _ _ arms d => (arms.flatMap fun (_, b) => callbacks b) ++ callbacks d
   | _ => []
 
-private def conventions (m : Flow.Module) (arm system : Bool) :
+def conventions (m : Flow.Module) (arm system : Bool) :
     Std.HashMap String String × Std.HashSet String := Id.run do
   let cb := Std.HashSet.ofList ("clv$dispatch" :: m.funcs.flatMap (callbacks ·.body))
   let abi (f : Func) := (system && f.export_.isSome) || cb.contains f.name
@@ -529,8 +557,8 @@ private def conventions (m : Flow.Module) (arm system : Bool) :
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
-private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String)
-    (opts : Options := {}) : M Unit := do
+def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String)
+    (opts : Options := {}) (cguSystem := false) (cguCross : Std.HashSet String := {}) : M Unit := do
   let (cc,coldFns) := conventions m arm system
   let mut systemImports := {}
   if system && darwin then
@@ -601,7 +629,7 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
     let (f, scope) := job
     let c : Context := {
       arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
-      limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize
+      limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize, cguCross, cguSystem
       exits := system && f.name == "die"
       guarded := recs.contains f.name
       secret := isSecret f.name }

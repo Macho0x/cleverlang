@@ -111,7 +111,7 @@ def usage : String :=
   clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
-  clever c F --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--llvm [--keep-ll]] [--release] -o prog
+  clever c F --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--llvm [--keep-ll] [--cgu N] [--dev|--release]] -o prog
   clever c F --backend llvm [-o module.ll]          emit LLVM IR directly (--llvm is equivalent)
       [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
@@ -664,19 +664,22 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.keepLL && !(o.llvm && o.exe) then
     IO.eprintln "clever: --keep-ll requires --llvm --exe"
     return 2
+  if o.cgu.isSome && !(o.llvm && o.exe) then
+    IO.eprintln "clever: --cgu requires --llvm --exe"
+    return 2
   if o.llvm && (pos.head? != some "c" || o.keepC || o.checkStack || countChecks ||
       o.checkElisions || o.host.freestanding || o.host.trapReturn || o.host.heapHost ||
       o.host.dit || o.printSandbox || o.debug || !o.links.isEmpty ||
-      o.splitUnits || o.cache || o.profile.any (· != "release") || (o.exe && !o.cleverlibc) ||
+      o.splitUnits || o.profile.any (fun p => p != "release" && p != "dev") || (o.exe && !o.cleverlibc) ||
       o.platform.any (fun pl => pl != "darwin-arm64" && !Cross.platforms.contains pl)) then
-    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-ll] -o prog"
+    IO.eprintln "use clever c FILE --llvm [-o module.ll] or --llvm --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--dev|--release] [--cgu N] [--keep-ll] -o prog"
     return 2
   if o.keepC && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
     return 2
   if o.cleverlibc && (pos.head? != some "c" || !o.exe || o.platform.isNone ||
-      !o.links.isEmpty || o.splitUnits || o.cache || o.host.trapReturn || o.host.heapHost ||
-      o.host.dit || o.profile.any (· != "release")) then
+      !o.links.isEmpty || o.splitUnits || (!o.llvm && o.cache) || o.host.trapReturn || o.host.heapHost ||
+      o.host.dit || o.profile.any (fun p => p != "release" && !(o.llvm && p == "dev"))) then
     IO.eprintln "use clever c FILE --exe --platform linux-arm64|linux-x86_64|darwin-arm64 --cleverlibc [--release] [--keep-c] without host runtime options or links"
     return 2
   if o.keepC && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
@@ -736,12 +739,13 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       let proven ← match ← provenOf file src useProofs o.verify with
         | .ok p => pure p
         | .error e => IO.eprintln e; return 1
-      match Cli.LLVM.compile src o opts platform proven with
+      let cores ← if o.exe && o.cgu.isNone then Pkg.Build.cpuCount else pure 1
+      match Cli.LLVM.compileShards src o opts platform proven cores with
       | .error e => reportError file e
-      | .ok ir =>
-        if !o.exe then return ← writeText out ir
+      | .ok shards =>
+        if !o.exe then return ← writeText out shards[0]!
         let some path := out | IO.eprintln "clever LLVM: -o prog is required"; return 2
-        Cli.LLVM.build ir path platform o.keepLL (o.profile == some "release")
+        Cli.LLVM.buildShards shards path platform o.keepLL o.profile o.jobs (!o.noCache)
     else if o.checkStack then cmdCheckStack file
     else if o.exe && !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
