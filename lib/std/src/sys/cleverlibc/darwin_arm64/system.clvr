@@ -10,6 +10,7 @@ extern fun sysabi_darwin_pthread_get_stacksize_np(t: U64): U64
 extern fun sysabi_darwin_sysctlbyname(name: RawPtr, dst: RawPtr, len: RawPtr, v: U64, n: U64): U32
 extern fun sysabi_darwin_os_unfair_lock_lock(p: RawPtr)
 extern fun sysabi_darwin_os_unfair_lock_unlock(p: RawPtr)
+extern fun sysabi_darwin_os_unfair_lock_trylock(p: RawPtr): U32
 extern fun sysabi_darwin_os_sync_wait_on_address(p: RawPtr, v: U64, n: U64, flags: U32): U32
 extern fun sysabi_darwin_os_sync_wait_on_address_with_timeout(p: RawPtr, v: U64, n: U64, flags: U32, clock: U32, ns: U64): U32
 extern fun sysabi_darwin_os_sync_wake_by_address_any(p: RawPtr, n: U64, flags: U32): U32
@@ -26,6 +27,7 @@ unsafe fun wake(p: RawPtr, count: U64) {
 }
 unsafe fun sysio_lock(p: RawPtr) { sysabi_darwin_os_unfair_lock_lock(p) }
 unsafe fun sysio_unlock(p: RawPtr) { sysabi_darwin_os_unfair_lock_unlock(p) }
+unsafe fun tryLock(p: RawPtr): Bool = sysabi_darwin_os_unfair_lock_trylock(p) & 1 != 0
 unsafe fun sysabi_cpus(): U64 {
   val p = tls(512)
   putWord(p, 0, 0x76697463612e7768)
@@ -65,6 +67,7 @@ unsafe fun sysio_boot(argc: U64, argv: U64, env: U64): U64 {
   initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
   val code = sysabi_main()
+  sysio_flush()
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   code
 }

@@ -50,10 +50,12 @@ unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
 }
 unsafe fun pollEvents(kq: U64, count: U64, ms: U64): U64 =
   pollNanos(kq, count, if (ms == sysFail) sysFail else ms *% 1000000)
-unsafe fun armSocket(fd: U64, mask: U64): Bool {
+// Report every edge of `add` (read 1, write 4) from now on; the filters of `old`
+// stay as they are. What is ready now counts as an edge. EV_ADD | EV_CLEAR
+unsafe fun armSocket(fd: U64, old: U64, add: U64): Bool {
   val ep = state(tReactor)
-  if (mask & 1 != 0 && change(ep, fd, 65535, 17, 0, 0) != 0) { return false }
-  if (mask & 4 != 0 && change(ep, fd, 65534, 17, 0, 0) != 0) { return false }
+  if (add & 1 != 0 && change(ep, fd, 65535, 33, 0, 0) != 0) { return false }
+  if (add & 4 != 0 && change(ep, fd, 65534, 33, 0, 0) != 0) { return false }
   true
 }
 // How many events arrived within ns (sysFail: no limit), none when interrupted.

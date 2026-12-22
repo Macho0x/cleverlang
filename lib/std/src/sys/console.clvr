@@ -1,4 +1,6 @@
 // The host transfers one chunk per call. A short transfer commits its prefix.
+// cleverlibc has its own `output` (cleverlibc/io.clvr), which collects what goes
+// to a pipe or a file; linuxProgram leaves this one out there.
 extern fun sysabi_output(stream: U64, p: RawPtr, n: U64): U64
 extern fun sysabi_input(p: RawPtr, n: U64): U64
 

@@ -1,5 +1,10 @@
 // Slot classes 7 stream, 8 listener, 9 epoll, 10 datagram.
-unsafe fun netOp(net: RawPtr) { advance(net, 8, 1) }
+// What was printed before a network operation is visible before it: the call
+// may block, and its peer may be waiting for the line.
+unsafe fun netOp(net: RawPtr) {
+  advance(net, 8, 1)
+  flushAside()
+}
 unsafe fun socketFd(udp: Bool, ip: U64): U64 = k3(nr(198, 41), if (ip == ip6) 10u64 else 2u64, if (udp) 0x80002u64 else 0x80001u64, 0)
 unsafe fun sockOpt(fd: U64, level: U64, option: U64, x: U64): U64 {
   put32(tls(1408), 0, x)
@@ -168,13 +173,17 @@ unsafe partial fun acceptFd(net: RawPtr, h: U64, report: Bool): U64 {
   if (!nb && inTask() && wordAt(slot(fd), 24) == 0 && nonblock(fd, true)) { putWord(slot(fd), 24, 2) }
   val polled = !nb && wordAt(slot(fd), 24) & 2 != 0
   while (true) {
+    val seen = edgesOf(fd)
     val c = kernel(nr(242, 288), fd, 0, 0, (if (nb) 2048u64 else 0u64) | 0x80000, 0, 0)
     if (!failed(c)) {
       if (polled && targetOs() == "darwin") { nonblock(c, false) }
       return newSocket(c, 7, nb)
     }
     if (c == wouldBlock) {
-      if (!polled) { return if (report) sysAgain else 0u64 }
+      if (!polled) {
+        blockedOn(fd, false, seen)
+        return if (report) sysAgain else 0u64
+      }
       if (waitFd(fd, 1, sysFail) != 1 || runEnded()) { return 0 }
     } else if (c == 0xffffffffffffffe8 || c == 0xffffffffffffffe9) {
       // EMFILE, ENFILE: the connection stays queued until a descriptor is
@@ -314,7 +323,8 @@ unsafe partial fun clever_net_connect_check(net: RawPtr, h: U64): U64 {
   netOp(net)
   val fd = streamFd(h)
   if (fd == sysFail) { return sysFail }
-  if (waitFd(fd, 4, 0) == 0) { return sysAgain }
+  val seen = edgesOf(fd)
+  if (waitFd(fd, 4, 0) == 0) { blockedOn(fd, true, seen); return sysAgain }
   if (connectionOk(fd)) 0u64 else sysFail
 }
 // 0x4000 is MSG_NOSIGNAL, 64 MSG_DONTWAIT. In a task a blocking socket is
@@ -327,9 +337,10 @@ unsafe partial fun socketData(fd: U64, buf: RawPtr, n: U64, send: Bool, peer: U6
   val wait = mayWait(fd)
   var done = 0u64
   while (true) {
+    val seen = edgesOf(fd)
     val r = socketCall(fd, offset(buf, done), n -% done, send, peer, len, if (wait) 64u64 else 0u64)
     if (r == wouldBlock) {
-      if (!wait) { return sysAgain }
+      if (!wait) { blockedOn(fd, send, seen); return sysAgain }
       if (waitFd(fd, if (send) 4u64 else 1u64, sysFail) != 1 || runEnded()) { return if (done != 0) done else sysFail }
     } else if (failed(r)) {
       if (r != interrupted) { return if (done != 0) done else sysFail }
@@ -478,9 +489,10 @@ unsafe partial fun clever_net_send2(net: RawPtr, h: U64, a: RawPtr, n: U64, b: R
   val wait = mayWait(fd)
   var done = 0u64
   while (true) {
+    val seen = edgesOf(fd)
     val r = k3(nr(211, 46), fd, addr(msg), if (wait) 0x4040u64 else 0x4000u64)
     if (r == wouldBlock) {
-      if (!wait) { return sysAgain }
+      if (!wait) { blockedOn(fd, true, seen); return sysAgain }
       if (waitFd(fd, 4, sysFail) != 1 || runEnded()) { return if (done != 0) done else sysFail }
     } else if (failed(r)) {
       if (r != interrupted) { return if (done != 0) done else sysFail }

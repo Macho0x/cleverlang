@@ -133,6 +133,7 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, ptr {args[2]!}, ptr {args[3]!})"
   | "sysabi_jit_handler" => cast "ptrtoint" "ptr" "i64" "@sysio_jit_signal"
+  | "sysabi_trap_handler" => cast "ptrtoint" "ptr" "i64" "@sysio_trap_signal"
   | "sysabi_jit_frame" =>
     cast "ptrtoint" "ptr" "i64" (← intrinsic "frameaddress.p0" "ptr" [("i32","0")])
   | "sysabi_jit_restorer" =>

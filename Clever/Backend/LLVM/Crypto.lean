@@ -34,6 +34,8 @@ def probe (arm : Bool) : M Unit := do
   for g in groups do line s!"{g.flag} = internal global i1 false"
   if arm then
     -- Search auxv for AT_HWCAP. Bits 3 and 4 are AES and PMULL, 6 is SHA2, 21 is SHA512.
+    -- LLVM's sha3 feature covers FEAT_SHA3 too, and LLVM then merges XORs into EOR3 and
+    -- BCAX on its own: ask for bit 17 as well.
     line r#"define internal void @clv.detect(ptr %stack) {
 entry:
   %argc = load i64, ptr %stack
@@ -60,15 +62,15 @@ found:
   %b2 = and i64 %hw, 64
   %ok2 = icmp ne i64 %b2, 0
   store i1 %ok2, ptr @clv.sha256
-  %b5 = and i64 %hw, 2097152
-  %ok5 = icmp ne i64 %b5, 0
+  %b5 = and i64 %hw, 2228224
+  %ok5 = icmp eq i64 %b5, 2228224
   store i1 %ok5, ptr @clv.sha512
   br label %done
 done:
   ret void
 }"#
   else
-    -- Leaf 1: AES and PCLMULQDQ (with SSSE3 and SSE4.1 for the SHA code). Leaf 7, where
+    -- Leaf 1: AES and PCLMULQDQ (with SSE3, SSSE3 and SSE4.1 for the SHA code). Leaf 7, where
     -- there is one: SHA. The instruction writes all four registers, its inputs included.
     line r#"define internal {i32, i32, i32, i32} @clv.cpuid(i32 %leaf) {
   %r = call {i32, i32, i32, i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},0,2,~{flags}"(i32 %leaf, i32 0)
@@ -82,8 +84,8 @@ define internal void @clv.detect(ptr %stack) {
   %bits = and i32 %hw, 33554434
   %ok = icmp eq i32 %bits, 33554434
   store i1 %ok, ptr @clv.crypto
-  %vec = and i32 %hw, 524800
-  %okv = icmp eq i32 %vec, 524800
+  %vec = and i32 %hw, 524801
+  %okv = icmp eq i32 %vec, 524801
   %has7 = icmp uge i32 %max, 7
   %try = and i1 %okv, %has7
   br i1 %try, label %seven, label %done

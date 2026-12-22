@@ -607,18 +607,64 @@ unsafe partial fun sysio_signal(key: U64) {
 
 const readKey: U64 = 0x5000000000000000
 const writeKey: U64 = 0x6000000000000000
+// A socket enters the reactor once per direction, edge triggered, and stays
+// until it is closed: a wait costs no system call. An edge is reported once,
+// also when nobody waits for it, so each one is counted in word 8 of the
+// socket's slot (0 for a new socket, see track):
+//   bits 0, 1    registered for reads, for writes
+//   bits 2..33   read edges,  bits 34..63  write edges
+// A call that would block has read that word before it asked the kernel, and
+// leaves it in TLS for the wait that follows (blockedOn). An edge the task has
+// not seen has then changed its count, whichever thread took it, and the task
+// tries again instead of sleeping. Comparing counts rather than consuming one
+// `ready` bit keeps several tasks on one socket from hiding edges from each
+// other. Counts only grow under the task lock.
+const readEdge: U64 = 4
+const writeEdge: U64 = 0x400000000
+const readEdges: U64 = 0x3fffffffc
+const writeEdges: U64 = 0xfffffffc00000000
+unsafe fun edgeWord(fd: U64): RawPtr = offset(slot(fd), 8)
+unsafe fun edgesOf(fd: U64): U64 = sysabi_load(edgeWord(fd), acquire)
+// TLS 408: descriptor + 1, bit 32 for a write; 416: edgesOf before the call.
+// pollTask clears it before each dispatch.
+unsafe fun blockedOn(fd: U64, write: Bool, seen: U64) {
+  putWord(tls(408), 0, (fd +% 1) | (if (write) 0x100000000u64 else 0u64))
+  putWord(tls(416), 0, seen)
+}
+unsafe fun isSocket(fd: U64): Bool {
+  val k = kindOf(fd)
+  k == 7 || k == 8 || k == 10
+}
 unsafe partial fun socketInterest(fd: U64): U64 {
   val r = if (hasWaiter(readKey | fd)) 1u64 else 0u64
   if (hasWaiter(writeKey | fd)) r | 4 else r
 }
 unsafe partial fun socketReady(fd: U64, mask: U64) {
+  if (isSocket(fd)) {
+    sysabi_fetchAdd(edgeWord(fd), (if (mask & 1 != 0) readEdge else 0u64) +% (if (mask & 4 != 0) writeEdge else 0u64), acqRel)
+  }
   if (mask & 1 != 0) { sysio_signal(readKey | fd) }
   if (mask & 4 != 0) { sysio_signal(writeKey | fd) }
-  val rest = socketInterest(fd)
-  if (rest != 0 && !armSocket(fd, rest)) {
-    sysio_signal(readKey | fd)
-    sysio_signal(writeKey | fd)
+}
+// Whether the task may sleep until the next edge: nothing happened to the
+// socket since it said it would block. A wait that no such answer precedes may
+// have left bytes behind, for which no edge will come: ask the kernel.
+unsafe fun stillBlocked(fd: U64, write: Bool): Bool {
+  if (isSocket(fd) && wordAt(tls(408), 0) == (fd +% 1) | (if (write) 0x100000000u64 else 0u64)) {
+    return (edgesOf(fd) ^ wordAt(tls(416), 0)) & (if (write) writeEdges else readEdges) == 0
   }
+  pollFor(fd, if (write) 4u64 else 1u64, sysFail, 0) == 0
+}
+unsafe partial fun watchSocket(fd: U64, write: Bool): Bool {
+  val add = if (write) 4u64 else 1u64
+  // Another kind of descriptor has no word for this: register it every time.
+  if (!isSocket(fd)) { return armSocket(fd, socketInterest(fd), add) }
+  val bit = if (write) 2u64 else 1u64
+  val on = edgesOf(fd) & 3
+  if (on & bit != 0) { return true }
+  if (!armSocket(fd, (on & 1) | ((on & 2) << 1), add)) { return false }
+  sysabi_fetchAdd(edgeWord(fd), bit, acqRel)
+  true
 }
 unsafe partial fun unblockTask(id: U64) {
   val b = bucket(wordAt(waiter(id +% 1), 0))
@@ -673,8 +719,7 @@ unsafe partial fun suspendTask(id: U64, key: U64, deadline: U64) {
     val fd = ioFd(value)
     if (fd == sysFail) { enqueue(id); return }
     val k = (key & 0xf000000000000000) | fd
-    val mask = socketInterest(fd) | (if (tag == 5) 1u64 else 4u64)
-    if (armSocket(fd, mask)) {
+    if (stillBlocked(fd, tag == 6) && watchSocket(fd, tag == 6)) {
       advance(team(tWaits), 0, 1)
       blockTask(id, k)
       // One wake: readiness, a close or the deadline, whichever is first.
@@ -788,7 +833,7 @@ unsafe partial fun beginBlocking() {
   sysio_taskLock(getPtr(team(tContext), 0))
   advance(team(tBlocked), 0, 1)
   if (sysabi_load(team(tStop), relaxed) == 0) {
-    if (state(tSleepers) != state(tPending) || state(tPolling) != 0) { rouse(1) }
+    if (state(tSleepers) != state(tPending) || state(tPolling) == 1) { rouse(1) }
     else if (awake() < state(tBase)) {
       launchTo(sysabi_load(team(tSize), relaxed) +% 1, sysabi_load(team(tEpoch), acquire) -% 1)
     }
@@ -821,16 +866,20 @@ unsafe partial fun waitFd(fd: U64, mask: U64, ms: U64): U64 {
   val now = pollFor(fd, mask, sysFail, 0)
   if (now != 0 || ms == 0) { return now }
   val deadline = if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
-  if (!inTask()) { return pollFor(fd, mask, sysFail, deadline) }
+  if (!inTask()) {
+    flushAside()
+    return pollFor(fd, mask, sysFail, deadline)
+  }
   val halt = haltFd()
   beginBlocking()
+  flushAside()
   val r = pollFor(fd, mask, halt, deadline)
   endBlocking()
   r
 }
-unsafe partial fun pollFor(fd: U64, mask: U64, halt: U64, deadline: U64): U64 {
+unsafe fun pollFor(fd: U64, mask: U64, halt: U64, deadline: U64): U64 {
   val fds = tls(96)
-  while (true) {
+  for (i in 0u64 until sysMax) {
     putWord(fds, 0, fd | (mask << 32))
     putWord(fds, 8, (halt & 0xffffffff) | 0x100000000)
     var ms = if (deadline == 0) 0u64 else sysFail
@@ -896,6 +945,35 @@ unsafe partial fun pollReactor() {
   }
   applyEvents(n)
 }
+// A worker about to sleep sends off what was printed, outside the task lock.
+// A full pipe may hold it up as it would hold up a task that prints, so
+// somebody else has to see to the waits. True when the task lock was released:
+// look at everything anew.
+unsafe partial fun flushIdle(): Bool {
+  if (!outTry()) { return false }
+  if (state(tWaits) != 0 && state(tPolling) == 0) { nudge() }
+  releaseTasks()
+  drainOut()
+  outUnlock()
+  sysio_taskLock(getPtr(team(tContext), 0))
+  true
+}
+// Look into the reactor on the way to the next task, without the task lock.
+// tPolling is 2 meanwhile: this worker does not sleep there, so it counts as
+// awake and needs no poke. One that went to sleep because of it is told that
+// nobody polls any more.
+unsafe partial fun peekReactor(): U64 {
+  val asleep = state(tSleepers)
+  setState(tPoked, 1)
+  setState(tPolling, 2)
+  releaseTasks()
+  val n = reactorWait(0)
+  sysio_taskLock(getPtr(team(tContext), 0))
+  setState(tPolling, 0)
+  setState(tPoked, 0)
+  if (state(tSleepers) > asleep) { nudge() }
+  n
+}
 unsafe partial fun sleepIdle() {
   val watching = state(tWatch) != 2 && state(tLinger) != 0
   if (watching) { setState(tWatch, 2) }
@@ -920,6 +998,7 @@ unsafe partial fun pollTask(s: RawPtr, cb: U64, id: U64, ticks: U64): U64 {
   releaseTasks()
   putWord(tls(56), 0, 0)
   putWord(tls(400), 0, 0)
+  putWord(tls(408), 0, 0)
   val result = sysabi_dispatch(cb, fn, frame, s)
   val key = wordAt(tls(56), 0)
   val deadline = wordAt(tls(400), 0)
@@ -947,7 +1026,7 @@ unsafe partial fun pollTasks(s: RawPtr, cb: U64) {
       // One runnable worker too many (endBlocking). Its queue stays stealable,
       // and the workers that remain look there.
       if (id != sysFail) { pushWork(localDeque(), id) }
-      sleepIdle()
+      if (!flushIdle()) { sleepIdle() }
       id = findWork(false)
     } else {
       // Recheck under the publication lock before becoming idle.
@@ -955,12 +1034,15 @@ unsafe partial fun pollTasks(s: RawPtr, cb: U64) {
       if (state(tWaits) != 0 && (id == sysFail || ticks & 31 == 0)) {
         // The poller, when there is one, sees to the sockets.
         val sockets = id != sysFail && state(tPolling) == 0 && state(tWaits) != state(tTimerCount)
-        applyEvents(if (sockets) reactorWait(0) else 0u64)
+        applyEvents(if (sockets) peekReactor() else 0u64)
         if (id == sysFail) { id = findWork(false) }
       }
       if (id == sysFail) {
-        if (state(tActive) == 0 && state(tWaits) == 0) { deadlock() }
-        if (state(tPolling) == 0) { pollReactor() } else { sleepIdle() }
+        if (flushIdle()) { id = findWork(false) }
+        else {
+          if (state(tActive) == 0 && state(tWaits) == 0) { deadlock() }
+          if (state(tPolling) == 0) { pollReactor() } else { sleepIdle() }
+        }
       } else if (!isHelper(id)) { id = pollTask(s, cb, id, ticks) }
     }
   }
@@ -990,7 +1072,7 @@ unsafe partial fun sysio_tasks(s: RawPtr, cb: U64) {
   absorb(s)
   submit(addr(s), 0)
   if (state(tHalt) != 0) { closeFd(state(tHalt) -% 1) }
-  // Drain any stale trigger/oneshot events before the next run reuses the reactor.
+  // Drain any stale trigger/edge events before the next run reuses the reactor.
   while (reactorWait(0) == 256) {}
   freeVector(team(tWaiters))
   freeVector(team(tScopes))

@@ -10,6 +10,7 @@
 @sys_global Atomic<U64> 65536 sysabi_jit
 @sys_global Atomic<U64> 65536 sysabi_guarded
 @sys_global Atomic<U64> 128 sysabi_dns
+@sys_global Atomic<U64> 4224 sysabi_stdout
 @sys_tls 262144 sysabi_tls
 @entry("_start") sysio_boot
 
@@ -34,7 +35,9 @@ extern fun sysabi_fetchAdd32(p: RawPtr, v: U32, order: U64): U32
 // Linux trampoline its return needs. The Darwin symbols resolve only there.
 extern fun sysabi_jit_handler(): U64
 extern fun sysabi_jit_restorer(): U64
+extern fun sysabi_trap_handler(): U64
 extern fun sysabi_darwin_sigaction(sig: U32, act: RawPtr, prev: RawPtr): U32
+extern fun sysabi_darwin_signal(sig: U32, handler: U64): U64
 const relaxed: U64 = 0
 const acquire: U64 = 2
 const release: U64 = 3
@@ -90,10 +93,16 @@ unsafe fun get16(p: RawPtr, i: U64): U64 {
   val perm = Perm()
   load<U16>(p, i, perm).toU64()
 }
-unsafe fun die(code: U64) { k3(nr(94, 231), code, 0, 0) }
+// Every exit but the return of main on Darwin (sysio_boot flushes there).
+unsafe fun die(code: U64) {
+  sysio_flush()
+  k3(nr(94, 231), code, 0, 0)
+}
 // Name the trap on descriptor 2 before the process ends: `trap: <reason>`,
-// n bytes in at most four little-endian words. One raw write, no buffer.
+// n bytes in at most four little-endian words. One raw write, no buffer, after
+// what the program printed.
 unsafe fun trapExit(code: U64, a: U64, b: U64, c: U64, d: U64, n: U64) {
+  sysio_flush()
   val p = tls(3584)
   putWord(p, 0, a)
   putWord(p, 8, b)

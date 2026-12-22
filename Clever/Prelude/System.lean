@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 40). -/
+Keep in sync with the embedded files (include_str revision 44). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -117,6 +117,8 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
   let files := if darwin then darwinSources ++ linuxSources.filter (·.1 != "linux.clvr") else linuxSources
   -- `sysio_jit_signal`, the process's signal entry point, has one definition: guard.clvr
   -- extends the stop flag of signals.clvr with the recovery of guarded machine code.
+  -- What cleverlibc defines itself replaces the shared world routine of that name.
+  let mut own : Std.HashSet String := {}
   let files := if guarded then files.filter (·.1 != "signals.clvr") ++
     [("guard.clvr", include_str "../../lib/std/src/sys/cleverlibc/guard.clvr")] else files
   for (file, src) in files do
@@ -151,6 +153,9 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
         if f.isExtern && file != "abi.clvr" && file != "guard.clvr" && !file.startsWith "darwin_arm64/" then continue
+        if file == "console.clvr" then
+          if own.contains f.name then continue
+        else own := own.insert f.name
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
@@ -228,6 +233,8 @@ __asm__(".text\n.globl _start\n_start:\n mov %rsp,%rdi\n and $-16,%rsp\n call EN
     r#"
 static void sysio_jit_signal(uint32_t,uint8_t *,uint8_t *);
 static inline uint64_t sysabi_jit_handler(void) { return (uintptr_t)sysio_jit_signal; }
+static void sysio_trap_signal(uint32_t,uint8_t *,uint8_t *);
+static inline uint64_t sysabi_trap_handler(void) { return (uintptr_t)sysio_trap_signal; }
 static inline uint64_t sysabi_addr(uint8_t *p) { return (uintptr_t)p; }
 static inline uint8_t *sysabi_ptr(uint64_t p) { return (uint8_t *)p; }
 static inline void sysabi_invoke(uint64_t fn,uint64_t ctx,uint64_t lo,uint64_t hi) {

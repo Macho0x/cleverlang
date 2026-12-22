@@ -1,0 +1,88 @@
+// PERF-CG-10: SHA-256 and SHA-512 through the runtime dispatch of the direct LLVM route.
+// One digest over the digests of messages of every length up to 300 bytes and two long
+// ones, on either side of the CPU test. The expected values are hashlib's (they are also
+// in tests/cases/fix5_llvm/sha_host.c). With an argument: throughput in MB/s.
+import crypto.hash.sha256
+import crypto.hash.sha512_init
+import crypto.hash.sha512_update
+import crypto.hash.sha512_final
+
+fun hash512(h: &mut Array<U8, 64>, m: &Bytes) {
+  var ctx: Array<U8, 200> = [0u8; 200]
+  sha512_init(ctx)
+  sha512_update(ctx, m)
+  sha512_final(ctx, h)
+}
+
+fun message(n: U64): Bytes {
+  var m = Bytes.zeros(n)
+  for (i in 0u64 until n) { m[i] = (i *% 7u64 +% 1u64).truncU8() }
+  m
+}
+
+fun length(k: U64): U64 = if (k < 301u64) k else if (k == 301u64) 4096u64 else 100001u64
+
+fun folded256(m: &Bytes): Bytes {
+  var acc = Bytes.zeros(32u64)
+  for (k in 0u64 until 303u64) {
+    var h: Array<U8, 32> = [0u8; 32]
+    sha256(h, m.sub(0u64, length(k)))
+    for (i in 0u64 until 32u64) { acc[i] = acc[i] *% 3u8 +% h[i] }
+  }
+  acc
+}
+
+fun folded512(m: &Bytes): Bytes {
+  var acc = Bytes.zeros(64u64)
+  for (k in 0u64 until 303u64) {
+    var h: Array<U8, 64> = [0u8; 64]
+    hash512(h, m.sub(0u64, length(k)))
+    for (i in 0u64 until 64u64) { acc[i] = acc[i] *% 3u8 +% h[i] }
+  }
+  acc
+}
+
+fun nibble(c: U8): U8 = if (c < 58u8) c -% 48u8 else c -% 87u8
+fun hexIs(b: &Bytes, want: &Bytes): Bool {
+  if (want.len != b.len * 2u64) { return false }
+  for (i in 0u64 until b.len) {
+    if (b[i] != nibble(want[2u64 * i]) *% 16u8 +% nibble(want[2u64 * i + 1u64])) { return false }
+  }
+  true
+}
+
+// The best of 24 passes over 1 MiB.
+partial fun speed(out: &mut Out, clock: &mut Clock, name: &Bytes, wide: Bool, m: &Bytes) {
+  var best = 0xffffffffffffffffu64
+  var h: Array<U8, 32> = [0u8; 32]
+  var g: Array<U8, 64> = [0u8; 64]
+  for (k in 0u64 until 24u64) {
+    val t = clock.now()
+    if (wide) { hash512(g, m) } else { sha256(h, m) }
+    val d = clock.now() -% t
+    if (d < best) { best = d }
+  }
+  // a digest nobody reads would not be computed
+  if (h[0] == g[0] && h[1] == g[1] && h[2] == g[2]) { out.println(b"?") }
+  out.print(name)
+  out.printU64(m.len * 1000u64 / (if (best == 0u64) 1u64 else best))
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val m = message(1048576u64)
+  if (!hexIs(folded256(m), b"9d14e6e8f28264eab216d9c4bb26633c41f91e5be5ea78b5a08313bede51a0b5")) {
+    err.println(b"FAIL sha256")
+    return 1u8
+  }
+  if (!hexIs(folded512(m), b"cba7be06896c94fbda148e2892e4bb90957e0cc4394537e696ea850c548fa2ccaf1eef75a34793ab42acdf7cd3e63acef6fdee9a23f4bd84df90b720e0a49d88")) {
+    err.println(b"FAIL sha512")
+    return 2u8
+  }
+  if (args.len() != 0u64) {
+    speed(out, clock, b"sha256 MB/s ", false, m)
+    speed(out, clock, b"sha512 MB/s ", true, m)
+  }
+  out.println(b"w3_sha_dispatch ok")
+  0u8
+}

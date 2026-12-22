@@ -1,0 +1,175 @@
+// PERF-RT-15: sockets stay registered, edge triggered. Each part hangs if an edge is lost.
+partial fun fill(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push((i % 251u64).truncU8()) }
+  b
+}
+
+// A wait that no `netAgain` precedes, with bytes left behind: no new edge comes for them.
+suspend fun leftovers(net: &mut Net, a: U64, b: U64): Bool {
+  if (net.sendAsync(a, fill(8u64)) != 8u64) { return false }
+  var one = Bytes.zeros(1u64)
+  for (i in 0u64 until 8u64) {
+    clvWaitRead(b - 1u64)
+    if (net.recvAsync(b, one) != 1u64 || one[0] != i.truncU8()) { return false }
+  }
+  // nor for room that was there all the time
+  clvWaitWrite(a - 1u64)
+  clvWaitWrite(a - 1u64)
+  true
+}
+
+suspend fun takeOne(net: &mut Net, h: U64, got: &Atomic<U64>) {
+  var one = Bytes.zeros(1u64)
+  for (i in 0u64 until 500u64) {
+    if (net.recvAsync(h, one) != 1u64) { return }
+    got.fetchAdd(1u64)
+  }
+}
+
+suspend fun feed(net: &mut Net, h: U64, total: U64) {
+  var off = 0u64
+  while (off < total) {
+    val k = if (total - off < 1u64 + off % 7u64) total - off else 1u64 + off % 7u64
+    if (net.sendAllAsync(h, fill(k)) != k) { return }
+    off = off + k
+  }
+}
+
+// Four tasks on one socket, one byte at a time.
+suspend fun crowd(net: Net, a: U64, b: U64): Bool {
+  val (n0, rest) = net.split()
+  val (n1, rest1) = rest.split()
+  val (n2, rest2) = rest1.split()
+  val (n3, n4) = rest2.split()
+  val got = Atomic<U64>(0u64)
+  scope {
+    spawn { takeOne(n0, b, got) }
+    spawn { takeOne(n1, b, got) }
+    spawn { takeOne(n2, b, got) }
+    spawn { takeOne(n3, b, got) }
+    spawn { feed(n4, a, 2000u64) }
+  }
+  got.load() == 2000u64
+}
+
+suspend fun echo(net: &mut Net, l: U64, count: U64) {
+  var buf = Bytes.zeros(64u64)
+  for (i in 0u64 until count) {
+    val c = net.acceptAsync(l)
+    val n = net.recvAsync(c, buf)
+    net.sendAllAsync(c, buf.sub(0u64, if (n > 64u64) 0u64 else n))
+    net.close(c)
+  }
+}
+
+// Every connection reuses the descriptors of the one before. Two acceptors.
+suspend fun churn(net: Net, count: U64): Bool {
+  val (n0, rest) = net.split()
+  val (n1, n2) = rest.split()
+  val l = n2.listen(0u64)
+  val port = n2.port(l)
+  val ok = Atomic<U64>(0u64)
+  scope {
+    spawn { echo(n0, l, count / 2u64) }
+    spawn { echo(n1, l, count / 2u64) }
+    spawn {
+      var buf = Bytes.zeros(64u64)
+      for (i in 0u64 until count) {
+        val c = n2.connectAsync(b"127.0.0.1", port)
+        n2.sendAllAsync(c, fill(9u64))
+        if (n2.recvAsync(c, buf) == 9u64) { ok.fetchAdd(1u64) }
+        n2.close(c)
+      }
+    }
+  }
+  n2.close(l)
+  ok.load() == count
+}
+
+// Backpressure: write edges, then a close that wakes the blocked reader.
+suspend fun pressure(net: Net, clock: &mut Clock, a: U64, b: U64): Bool {
+  val (n0, n1) = net.split()
+  val total = 4000000u64
+  val got = Atomic<U64>(0u64)
+  scope {
+    spawn {
+      val m = fill(total)
+      if (n0.sendAllAsync(a, m) == total) { n0.shutdown(a) }
+    }
+    spawn {
+      var buf = Bytes.zeros(30000u64)
+      while (true) {
+        val n = n1.recvAsync(b, buf)
+        if (n == 0u64 || n > 30000u64) { break }
+        got.fetchAdd(n)
+      }
+    }
+  }
+  got.load() == total
+}
+
+suspend fun closing(net: Net, clock: &mut Clock, b: U64): Bool {
+  val (n0, n1) = net.split()
+  val r = Atomic<U64>(99u64)
+  scope {
+    spawn {
+      var one = Bytes.zeros(1u64)
+      r.store(1u64 +% n0.recvAsync(b, one))
+    }
+    spawn {
+      clock.sleepMs(20u64)
+      n1.close(b)
+    }
+  }
+  // fsFail or 0, plus one
+  r.load() <= 1u64
+}
+
+// The reader of standard output does not read: only the task that prints may stand still.
+// The others go on, and say so with a file.
+suspend fun stuck(out: &mut Out, net: &mut Net, clock: &mut Clock, fs: &mut Fs) {
+  val p = net.pair()
+  scope {
+    spawn { for (i in 0u64 until 200000u64) { out.printU64(i + 1u64) } }
+    spawn {
+      var buf = Bytes.zeros(16u64)
+      for (i in 0u64 until 20u64) {
+        clock.sleepMs(10u64)
+        net.sendAllAsync(left(p), fill(9u64))
+        net.recvAsync(right(p), buf)
+      }
+      val f = fs.open(b"ticked", 1u64)
+      fs.close(f)
+    }
+  }
+}
+
+fun left(p: U64): U64 = p >> 32
+fun right(p: U64): U64 = p & 0xffffffffu64
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() != 0u64) {
+    stuck(out, net, clock, fs)
+    return 0u8
+  }
+  // printed, then asleep: w3_check.sh reads this line long before the end
+  out.println(b"start")
+  clock.sleepMs(300u64)
+  val (n0, rest) = net.split()
+  val (n1, rest1) = rest.split()
+  val (n2, rest2) = rest1.split()
+  val (n3, n4) = rest2.split()
+  val p = n0.pair()
+  n0.setNonBlock(left(p))
+  n0.setNonBlock(right(p))
+  if (!leftovers(n0, left(p), right(p))) { out.println(b"FAIL leftovers"); return 1u8 }
+  if (!crowd(n1, left(p), right(p))) { out.println(b"FAIL crowd"); return 2u8 }
+  if (!churn(n2, 400u64)) { out.println(b"FAIL churn"); return 3u8 }
+  if (!pressure(n3, clock, left(p), right(p))) { out.println(b"FAIL pressure"); return 4u8 }
+  val q = n0.pair()
+  if (!closing(n4, clock, right(q))) { out.println(b"FAIL closing"); return 5u8 }
+  out.println(b"w3_reactor_edge ok")
+  0u8
+}

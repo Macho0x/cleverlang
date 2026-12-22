@@ -1,0 +1,70 @@
+// PERF-RT-20: standard output collected for pipes and files. Every byte arrives, in
+// order, before anything that shows it missing. w3_check.sh runs the modes.
+partial fun number(b: &Bytes): U64 {
+  var n = 0u64
+  for (c in b) { n = n * 10u64 + (c -% 48u8).toU64() }
+  n
+}
+
+// Lines of every length around the buffer's 4096 bytes, and prints without a line break.
+partial fun sizes(out: &mut Out) {
+  var line = Bytes()
+  for (k in 0u64 until 9000u64) {
+    if (k < 40u64 || (k > 2040u64 && k < 2056u64) || (k > 4080u64 && k < 4110u64) || k > 8180u64) {
+      out.println(line)
+      out.print(line)
+      out.println(b"|")
+    }
+    line.push(97u8 +% (k % 26u64).truncU8())
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() == 0u64) { out.println(b"w3_stdout_buf ok"); return 0u8 }
+  val mode = args.bytes(0u64)
+  if (mode == b"lines") {
+    for (i in 0u64 until number(args.bytes(1u64))) { out.printU64(i + 1u64) }
+  } else if (mode == b"text") {
+    for (i in 0u64 until number(args.bytes(1u64))) { out.println(b"hello line") }
+  } else if (mode == b"sizes") { sizes(out) }
+  else if (mode == b"exit") {
+    out.print(b"no line break")
+    return 7u8
+  } else if (mode == b"trap") {
+    out.println(b"before the trap")
+    out.print(b"tail")
+    val a: Array<U8, 4> = [1u8, 2u8, 3u8, 4u8]
+    // out of bounds whenever there is a second argument
+    return a[args.len() + 3u64]
+  } else if (mode == b"err") {
+    for (i in 0u64 until 200u64) {
+      out.printU64(2u64 * i)
+      err.printU64(2u64 * i + 1u64)
+    }
+  } else if (mode == b"ask") {
+    // the other side answers only what it has read
+    var line = Bytes.zeros(64u64)
+    for (i in 0u64 until 100u64) {
+      out.print(b"q")
+      out.printU64(i)
+      val n = inp.readSome(line)
+      if (n == 0u64 || line[0] != 97u8) { return 9u8 }
+    }
+  } else if (mode == b"flush") {
+    // an empty write is the explicit flush; then nothing that flushes until the reader,
+    // who has seen it, makes the file `go`
+    out.print(b"early")
+    out.write(Bytes())
+    while (fs.open(b"go", 0u64) == 0u64) {}
+    out.print(b" late")
+  } else if (mode == b"serve") {
+    // visible before a blocking accept
+    val l = net.listen(0u64)
+    out.printU64(net.port(l))
+    val c = net.accept(l)
+    if (c == 0u64) { return 8u8 }
+    out.println(b"served")
+  } else { return 99u8 }
+  0u8
+}

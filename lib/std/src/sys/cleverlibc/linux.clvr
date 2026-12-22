@@ -287,10 +287,14 @@ unsafe fun pokeReactor() { signalFd(state(tWaker)) }
 // Written once and never read, so it stays readable.
 unsafe fun newHalt(): U64 = eventFd()
 unsafe fun tripHalt(fd: U64) { signalFd(fd) }
-unsafe fun armSocket(fd: U64, mask: U64): Bool {
+// Report every edge of `add` (EPOLLIN 1, EPOLLOUT 4) from now on, beside those
+// of `old`, already watched. What is ready now counts as an edge.
+unsafe fun armSocket(fd: U64, old: U64, add: U64): Bool {
   val ep = state(tReactor)
-  val events = mask | 0x40002000
-  return epollCtl(ep, fd, events, 3) == 0 || epollCtl(ep, fd, events, 1) == 0
+  // EPOLLET | EPOLLRDHUP
+  val events = old | add | 0x80002000
+  val first = if (old == 0) 1u64 else 3u64
+  return epollCtl(ep, fd, events, first) == 0 || epollCtl(ep, fd, events, first ^ 2) == 0
 }
 // How many events arrived within ns (sysFail: no limit), none when
 // interrupted. epoll_wait counts milliseconds: round up, never spin before a
@@ -344,6 +348,7 @@ unsafe fun sysio_boot(stack: RawPtr) {
   initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
   val code = sysabi_main()
+  sysio_flush()
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   die(code)
 }
@@ -394,10 +399,14 @@ unsafe fun parkFor(p: RawPtr, expected: U64, ns: U64) {
 }
 unsafe fun wake(p: RawPtr, n: U64) { k3(nr(98, 202), addr(p), 129, n) }
 
-unsafe partial fun sysio_lock(p: RawPtr) {
+unsafe fun sysio_lock(p: RawPtr) {
   if (sysabi_cas(p, 0, 1, acquire)) { return }
-  while (sysabi_xchg(p, 2, acquire) != 0) { park(p, 2) }
+  for (i in 0u64 until sysMax) {
+    if (sysabi_xchg(p, 2, acquire) == 0) { return }
+    park(p, 2)
+  }
 }
+unsafe fun tryLock(p: RawPtr): Bool = sysabi_cas(p, 0, 1, acquire)
 
 unsafe fun sysio_unlock(p: RawPtr) {
   if (sysabi_xchg(p, 0, release) == 2) { wake(p, 1) }
