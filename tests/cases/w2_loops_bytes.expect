@@ -1,0 +1,66 @@
+>>> testFindPositions 0 0
+0
+>>> testFindPositions 1 0
+1
+>>> testFindPositions 1 1
+10010
+>>> testFindPositions 15 0
+1
+>>> testFindPositions 15 14
+140141
+>>> testFindPositions 15 15
+150150
+>>> testFindPositions 16 0
+1
+>>> testFindPositions 16 15
+150151
+>>> testFindPositions 16 16
+160160
+>>> testFindPositions 17 0
+1
+>>> testFindPositions 17 15
+150151
+>>> testFindPositions 17 16
+160161
+>>> testFindPositions 17 17
+170170
+>>> testFindPositions 32 31
+310311
+>>> testFindPositions 33 32
+320321
+>>> testFindPositions 64 55
+550551
+>>> testFindPositions 100 99
+990991
+>>> testFindPositions 100 100
+1001000
+>>> testEqPositions 0 0
+true
+>>> testEqPositions 1 0
+false
+>>> testEqPositions 1 1
+true
+>>> testEqPositions 15 14
+false
+>>> testEqPositions 15 15
+true
+>>> testEqPositions 16 0
+false
+>>> testEqPositions 16 15
+false
+>>> testEqPositions 16 16
+true
+>>> testEqPositions 17 16
+false
+>>> testEqPositions 17 17
+true
+>>> testEqPositions 32 16
+false
+>>> testEqPositions 32 31
+false
+>>> testEqPositions 32 32
+true
+>>> testEqPositions 65 64
+false
+>>> testEqPositions 65 65
+true

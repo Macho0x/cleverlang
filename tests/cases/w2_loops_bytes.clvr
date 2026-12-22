@@ -1,0 +1,55 @@
+// PERF-CG-07: Early-exit byte find / equality SIMD vectorizer & CT-preservation tests.
+import std.*
+
+export fun findByte(b: &Bytes, c: U8): U64 {
+  for (i in 0u64 until b.len) { if (b[i] == c) { return i } }
+  b.len
+}
+
+export fun findNotByte(b: &Bytes, c: U8): U64 {
+  for (i in 0u64 until b.len) { if (b[i] != c) { return i } }
+  b.len
+}
+
+export fun containsByte(b: &Bytes, c: U8): Bool {
+  for (i in 0u64 until b.len) { if (b[i] == c) { return true } }
+  false
+}
+
+export fun eqBytes(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+
+// Secret function MUST NOT be early-exit vectorized (constant-time preservation)
+export fun ctEqBytes(a: &Slice<Secret<U8>>, b: &Slice<Secret<U8>>): Secret<Bool> {
+  var diff: Secret<U8> = 0u8
+  val n = if (a.len < b.len) a.len else b.len
+  for (i in 0u64 until n) {
+    diff = diff | (a[i] ^ b[i])
+  }
+  (diff == 0u8) & (a.len == b.len)
+}
+
+export fun testFindPositions(len: U64, pos: U64): U64 {
+  var b = Buf<U8>.zeros(len)
+  for (i in 0u64 until len) { b[i] = 1u8 }
+  if (pos < len) { b[pos] = 42u8 }
+  val f1 = findByte(b, 42u8)
+  val f2 = findNotByte(b, 1u8)
+  val f3 = if (containsByte(b, 42u8)) 1u64 else 0u64
+  f1 *% 10000u64 +% f2 *% 10u64 +% f3
+}
+
+export fun testEqPositions(len: U64, diffPos: U64): Bool {
+  var a = Buf<U8>.zeros(len)
+  var b = Buf<U8>.zeros(len)
+  for (i in 0u64 until len) {
+    val v = (i +% 7u64).truncU8()
+    a[i] = v
+    b[i] = v
+  }
+  if (diffPos < len) { b[diffPos] = b[diffPos] ^ 1u8 }
+  eqBytes(a, b)
+}

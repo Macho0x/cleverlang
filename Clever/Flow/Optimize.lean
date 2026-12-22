@@ -4,6 +4,10 @@ import Clever.Flow.Facts
 import Clever.Flow.Linear.Query
 import Clever.Flow.Validate
 import Clever.Flow.SwitchFold
+import Clever.Flow.CoWHoist
+import Clever.Flow.PushStrip
+import Clever.Flow.ByteLoop
+import Clever.Flow.SmallAgg
 import Clever.Par
 import Std.Data.HashMap
 
@@ -1974,6 +1978,170 @@ def switchFoldModule (opts : Options) (m : Module) : Module × Std.HashSet Strin
   let changed := rs.foldl (fun s (g, c) => if c then s.insert g.name else s) {}
   return ({ m with funcs := rs.toList.map (·.1) }, changed)
 
+/-! ## Strength-reduce constant `U128 % m` for Mersenne and pseudo-Mersenne moduli (PERF-CG-14)
+
+Rewrites `urem .w128 x (.imm .w128 m)` using purely branchless shift/mask/add/`select`
+instructions (safe for `Secret<T>` constant-time functions as well as public code):
+- `m = 2^k` (`1 <= k <= 127`): `x & (m - 1)`
+- `m = 2^128 - c` (`1 <= c <= 2^127`): `select (x >= m) (x - m) x`
+- `m = 2^127 - c` (`1 <= c <= 2^125`, incl. `2^127 - 1`): one fold + `select`
+- `m = 2^k - 1` (`64 <= k <= 126`, incl. `2^107 - 1`, `2^89 - 1`, `2^64 - 1`): two folds + `select`
+- `m = 2^k - 1` (`43 <= k <= 63`, incl. `2^61 - 1`): 3-limb fold + fold + `select`
+- `m = 2^k - c` (`65 <= k <= 126`, `c * 2^(128 - k) <= 2^(k - 1)`): two folds + `select` -/
+
+private inductive U128ModKind where
+  | pow2 (mask : Nat)
+  | near128 (m : Nat)
+  | near127 (m c : Nat)
+  | mersenneHi (k m : Nat)         -- 64 <= k <= 126, m = 2^k - 1
+  | mersenneMid (k m : Nat)        -- 43 <= k <= 63, m = 2^k - 1
+  | pseudoMersenne (k m c : Nat)   -- 65 <= k <= 126, m = 2^k - c
+
+private def classifyU128Mod (m : Nat) : Option U128ModKind := Id.run do
+  if m ≤ 1 then return none
+  let pow128 : Nat := 1 <<< 128
+  if m ≥ pow128 then return none
+  -- Power of 2: m & (m - 1) == 0
+  if (m &&& (m - 1)) == 0 then
+    return some (.pow2 (m - 1))
+  -- 2^128 - c with 1 <= c <= 2^127 (so x < 2^128 <= 2*m)
+  let pow127 : Nat := 1 <<< 127
+  if m ≥ pow127 then
+    return some (.near128 m)
+  -- 2^127 - c with 1 <= c <= 2^125 (includes 2^127 - 1!)
+  let c127 := pow127 - m
+  if c127 ≥ 1 && c127 ≤ (1 <<< 125) then
+    return some (.near127 m c127)
+  -- Exact Mersenne 2^k - 1: check if (m + 1) is a power of 2
+  let mp1 := m + 1
+  if (mp1 &&& m) == 0 then
+    -- Compute k = log2(m + 1)
+    let mut k := 0
+    let mut v := mp1
+    while v > 1 do
+      v := v >>> 1
+      k := k + 1
+    if k ≥ 64 && k ≤ 126 then return some (.mersenneHi k m)
+    if k ≥ 43 && k ≤ 63 then return some (.mersenneMid k m)
+    return none
+  -- Pseudo-Mersenne 2^k - c with 65 <= k <= 126 and c * 2^(128 - k) <= 2^(k - 1)
+  -- Find smallest k with 2^k > m (i.e. k = bitLength(m))
+  let mut k := 0
+  let mut v := m
+  while v > 0 do
+    v := v >>> 1
+    k := k + 1
+  if k ≥ 65 && k ≤ 126 then
+    let c := (1 <<< k) - m
+    if c ≥ 1 && (c <<< (128 - k)) ≤ (1 <<< (k - 1)) then
+      return some (.pseudoMersenne k m c)
+  return none
+
+private structure ModState where
+  locals  : Array Local
+  nextId  : LocalId
+  changed : Bool := false
+
+private def modFresh (ty : VTy) (name : String) : StateM ModState LocalId := do
+  let s ← get
+  let id := s.nextId
+  set { s with locals := s.locals.push { id, name, ty, mutable := false }, nextId := id + 1 }
+  pure id
+
+private def emitU128Mod (d : LocalId) (x : Operand) (kind : U128ModKind) :
+    StateM ModState (List Inst) := do
+  let i128 (n : Nat) : Operand := .imm .w128 n
+  let mkBin (op : BinOp) (a b : Operand) (nm : String) : StateM ModState (LocalId × Inst) := do
+    let r ← modFresh (if op.isComparison then .bv .w1 else .bv .w128) nm
+    pure (r, .bin r op .w128 a b)
+  modify fun s => { s with changed := true }
+  match kind with
+  | .pow2 mask =>
+    return [.bin d .and .w128 x (i128 mask)]
+  | .near128 m =>
+    let (ge, i1) ← mkBin .uge x (i128 m) "um_ge"
+    let (sub, i2) ← mkBin .sub x (i128 m) "um_sub"
+    return [i1, i2, .select d (.bv .w128) (.local ge) (.local sub) x]
+  | .near127 m c =>
+    let mask := (1 <<< 127) - 1
+    let (lo, i1) ← mkBin .and x (i128 mask) "um_lo"
+    let (hi, i2) ← mkBin .lshr x (i128 127) "um_hi"
+    if c == 1 then
+      let (y, i3) ← mkBin .add (.local lo) (.local hi) "um_y"
+      let (ge, i4) ← mkBin .uge (.local y) (i128 m) "um_ge"
+      let (sub, i5) ← mkBin .sub (.local y) (i128 m) "um_sub"
+      return [i1, i2, i3, i4, i5, .select d (.bv .w128) (.local ge) (.local sub) (.local y)]
+    else
+      let (hc, i3) ← mkBin .mul (.local hi) (i128 c) "um_hc"
+      let (y, i4) ← mkBin .add (.local lo) (.local hc) "um_y"
+      let (ge, i5) ← mkBin .uge (.local y) (i128 m) "um_ge"
+      let (sub, i6) ← mkBin .sub (.local y) (i128 m) "um_sub"
+      return [i1, i2, i3, i4, i5, i6, .select d (.bv .w128) (.local ge) (.local sub) (.local y)]
+  | .mersenneHi k m =>
+    let (lo1, i1) ← mkBin .and x (i128 m) "um_lo1"
+    let (hi1, i2) ← mkBin .lshr x (i128 k) "um_hi1"
+    let (y1, i3) ← mkBin .add (.local lo1) (.local hi1) "um_y1"
+    let (lo2, i4) ← mkBin .and (.local y1) (i128 m) "um_lo2"
+    let (hi2, i5) ← mkBin .lshr (.local y1) (i128 k) "um_hi2"
+    let (y2, i6) ← mkBin .add (.local lo2) (.local hi2) "um_y2"
+    let (eq, i7) ← mkBin .eq (.local y2) (i128 m) "um_eq"
+    return [i1, i2, i3, i4, i5, i6, i7, .select d (.bv .w128) (.local eq) (i128 0) (.local y2)]
+  | .mersenneMid k m =>
+    let (lo1, i1) ← mkBin .and x (i128 m) "um_lo1"
+    let (s1, i2) ← mkBin .lshr x (i128 k) "um_s1"
+    let (mid1, i3) ← mkBin .and (.local s1) (i128 m) "um_mid1"
+    let (hi1, i4) ← mkBin .lshr x (i128 (2 * k)) "um_hi1"
+    let (y0, i5) ← mkBin .add (.local lo1) (.local mid1) "um_y0"
+    let (y1, i6) ← mkBin .add (.local y0) (.local hi1) "um_y1"
+    let (lo2, i7) ← mkBin .and (.local y1) (i128 m) "um_lo2"
+    let (hi2, i8) ← mkBin .lshr (.local y1) (i128 k) "um_hi2"
+    let (y2, i9) ← mkBin .add (.local lo2) (.local hi2) "um_y2"
+    let (ge, i10) ← mkBin .uge (.local y2) (i128 m) "um_ge"
+    let (sub, i11) ← mkBin .sub (.local y2) (i128 m) "um_sub"
+    return [i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11,
+            .select d (.bv .w128) (.local ge) (.local sub) (.local y2)]
+  | .pseudoMersenne k m c =>
+    let mask := (1 <<< k) - 1
+    let (lo1, i1) ← mkBin .and x (i128 mask) "um_lo1"
+    let (hi1, i2) ← mkBin .lshr x (i128 k) "um_hi1"
+    let (hc1, i3) ← mkBin .mul (.local hi1) (i128 c) "um_hc1"
+    let (y1, i4) ← mkBin .add (.local lo1) (.local hc1) "um_y1"
+    let (lo2, i5) ← mkBin .and (.local y1) (i128 mask) "um_lo2"
+    let (hi2, i6) ← mkBin .lshr (.local y1) (i128 k) "um_hi2"
+    let (hc2, i7) ← mkBin .mul (.local hi2) (i128 c) "um_hc2"
+    let (y2, i8) ← mkBin .add (.local lo2) (.local hc2) "um_y2"
+    let (ge, i9) ← mkBin .uge (.local y2) (i128 m) "um_ge"
+    let (sub, i10) ← mkBin .sub (.local y2) (i128 m) "um_sub"
+    return [i1, i2, i3, i4, i5, i6, i7, i8, i9, i10,
+            .select d (.bv .w128) (.local ge) (.local sub) (.local y2)]
+
+private partial def reduceU128ModBody (xs : List Inst) : StateM ModState (List Inst) := do
+  let mut out : Array Inst := #[]
+  for i in xs do
+    match i with
+    | .bin d .urem .w128 x (.imm .w128 m) =>
+      if let some kind := classifyU128Mod m then
+        let seq ← emitU128Mod d x kind
+        out := out ++ seq.toArray
+      else
+        out := out.push i
+    | .block l b => out := out.push (.block l (← reduceU128ModBody b))
+    | .loop l b => out := out.push (.loop l (← reduceU128ModBody b))
+    | .ite c t e => out := out.push (.ite c (← reduceU128ModBody t) (← reduceU128ModBody e))
+    | .switch c w as d =>
+      let as' ← as.mapM fun (ks, b) => do pure (ks, ← reduceU128ModBody b)
+      out := out.push (.switch c w as' (← reduceU128ModBody d))
+    | other => out := out.push other
+  return out.toList
+
+def reduceU128Mod (f : Func) : Func × Bool :=
+  let (body, st) := (reduceU128ModBody f.body).run { locals := f.locals.toArray, nextId := f.nextLocalId }
+  if !st.changed then (f, false)
+  else ({ f with body, locals := st.locals.toList }, true)
+
+private def isSecretFunc (m : Module) (name : String) : Bool :=
+  m.secretFns.contains name || m.secretFns.contains ((name.splitOn "$").headD name)
+
 /-- `f` without its ghost blocks (`stripGhost`): the form a backend may print. -/
 def withoutGhost (f : Func) : Func := { f with body := stripGhost f.body }
 
@@ -2041,6 +2209,18 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
     -- probe states what is still to be proved) would be undefined behaviour in C and LLVM
     return (((withoutGhost pre0, []), { errors := lg.errors, tv }), sites)
   let lg := { lg with always := (a1 ++ a2 ++ a3).map (f.name, ·), tv }
+  -- Post-TV structural & strength-reduction passes (PERF-CG-05, 06, 07, 14):
+  -- Preserve exact semantics, `--tv=strict`, `@noabort`, and `Secret<T>` CT.
+  let (f, ls, lg) := if opts.on "fold" then
+      let (f, c14) := reduceU128Mod f
+      let (f, c05) := CoWHoist.runFunc f
+      let (f, c06) := PushStrip.runFunc ix.find? f
+      let (f, c07) := if !wasm then ByteLoop.runFunc (isSecretFunc m f.name) f else (f, false)
+      if c14 || c05 || c06 || c07 then
+        let ((f, lp), ap) := foldFunc facts f
+        (prune f, ls ++ lp, { lg with always := lg.always ++ ap.map (f.name, ·) })
+      else (f, ls, lg)
+    else (f, ls, lg)
   if !wasm then return (((f, ls), lg), sites)
   let f := ifConvert f
   let ((f, l4), a4) := foldFunc facts f
@@ -2090,6 +2270,15 @@ def optimizeFull (m : Module) (wasm : Bool := false) (opts : Options := {}) :
     if let some v := lg.tv.find? (fun v => !v.ok || !v.inlining) then
       let why := if !v.ok then v.why else s!"inlining: {v.inlWhy}"
       throw s!"translation validation: {v.func}: {why}"
+  -- Module-level small-aggregate register-return / scalar-param pass (PERF-CG-11)
+  let m := if opts.on "fold" then
+      let (m', changed) := SmallAgg.runModule m
+      if changed.isEmpty then m'
+      else
+        let facts : Facts := { boolSelect := wasm, useFacts := opts.on "facts" }
+        { m' with funcs := m'.funcs.map fun f =>
+            if changed.contains f.name then prune (foldFunc facts f).1 else f }
+    else m
   Legalize.validate none m
   return (m, rs.flatMap (·.1.2), lg)
 
