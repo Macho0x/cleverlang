@@ -1,0 +1,66 @@
+>>> testU64Push 0
+0
+>>> testU64Push 1
+1
+>>> testU64Push 3
+15755400384260043842
+>>> testU64Push 4
+13064056694810536066
+>>> testU64Push 5
+3326683750974675159
+>>> testU64Push 31
+7116841830645981764
+>>> testU64Push 32
+10050863829183654096
+>>> testU64Push 33
+5938856573334973297
+>>> testU64Push 200
+16166286051584078132
+>>> testBytePush 0
+0
+>>> testBytePush 1
+1
+>>> testBytePush 31
+3955
+>>> testBytePush 32
+3996
+>>> testBytePush 33
+4195
+>>> testBytePush 64
+8214
+>>> testBytePush 65
+8356
+>>> testBytePush 200
+25670
+>>> testCapPush 0 0
+0
+>>> testCapPush 0 10
+805
+>>> testCapPush 10 10
+805
+>>> testCapPush 4 50
+21025
+>>> testCapPush 50 10
+805
+>>> testRecPush 0
+0
+>>> testRecPush 1
+1
+>>> testRecPush 2
+16294208416658607539
+>>> testRecPush 3
+5807750865143411616
+>>> testRecPush 40
+8997837977365002785
+>>> testSharedPush 0
+2020036
+>>> testSharedPush 1
+2030136
+>>> testSharedPush 20
+2222226
+>>> testStatefulPush 0
+1
+>>> testStatefulPush 1
+0
+>>> testStatefulPush 35
+8259465327063754950

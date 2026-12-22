@@ -1,0 +1,43 @@
+// PERF-CG-14: Strength-reduced U128 % (2^k - 1) and pseudo-Mersenne moduli (CT-safe).
+
+// 2^127 - 1 (near127, c = 1)
+export fun modM127(x: U128): U128 = x % 170141183460469231731687303715884105727u128
+
+// 2^107 - 1 (mersenneHi, k = 107)
+export fun modM107(x: U128): U128 = x % 162259276829213363391578010288127u128
+
+// 2^89 - 1 (mersenneHi, k = 89)
+export fun modM89(x: U128): U128 = x % 618970019642690137449562111u128
+
+// 2^64 - 1 (mersenneHi, k = 64)
+export fun modM64(x: U128): U128 = x % 18446744073709551615u128
+
+// 2^61 - 1 (mersenneMid, k = 61)
+export fun modM61(x: U128): U128 = x % 2305843009213693951u128
+
+// 2^128 - 159 (near128)
+export fun modNear128(x: U128): U128 = x % 340282366920938463463374607431768211297u128
+
+// 2^127 - 15 (near127, c = 15)
+export fun modNear127(x: U128): U128 = x % 170141183460469231731687303715884105713u128
+
+// 2^100 - 15 (pseudoMersenne, k = 100, c = 15)
+export fun modPM100(x: U128): U128 = x % 1267650600228229401496703205361u128
+
+// 2^64 (pow2)
+export fun modPow64(x: U128): U128 = x % 18446744073709551616u128
+
+// Loop test (like k.clvr u128Mix)
+export fun u128Mix(n: U64): U64 {
+  var s = 1u128
+  for (i in 1u64 until n) {
+    s = (s *% 6364136223846793005u128 +% i.toU128()) % 170141183460469231731687303715884105727u128
+  }
+  (s >> 64).truncU64() ^ s.truncU64()
+}
+
+// Public U128 mod inside a function that also handles Secret data (must remain branchless CT!)
+export fun secretMixMod(k: Secret<U64>, pubX: U128): Secret<U64> {
+  val r = pubX % 170141183460469231731687303715884105727u128
+  k ^ r.truncU64()
+}

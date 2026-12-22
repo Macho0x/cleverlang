@@ -1,0 +1,60 @@
+// PERF-CG-11: Register-return & scalar-param small internal aggregate tests.
+
+data P2(val x: U64, val y: U64)
+data Mix(val a: U64, val b: U32, val c: U16, val d: U8)
+
+@cold
+fun stepCold(p: P2, k: U64): P2 {
+  val a = (p.y +% k) ^ (p.x >> 3)
+  val b = (p.x ^ k) +% (p.y *% 3u64)
+  P2(a, b)
+}
+
+@cold
+fun branchStep(p: P2, k: U64): P2 {
+  if ((k & 1u64) == 0u64) {
+    P2(p.x +% k, p.y ^ k)
+  } else {
+    P2(p.y +% 1u64, p.x *% 3u64)
+  }
+}
+
+@cold
+fun mixStep(m: Mix, k: U64): Mix {
+  Mix(m.a +% k, m.b +% k.truncU32(), m.c +% k.truncU16(), m.d ^ k.truncU8())
+}
+
+@cold
+fun recStep(p: P2, n: U64): P2 decreases (n) {
+  if (n == 0u64) { p }
+  else { recStep(P2(p.y +% n, p.x ^ n), n - 1u64) }
+}
+
+export fun testP2(n: U64): U64 {
+  var p = P2(1u64, 2u64)
+  for (i in 0u64 until n) {
+    p = stepCold(p, i)
+  }
+  p.x +% p.y
+}
+
+export fun testBranch(n: U64): U64 {
+  var p = P2(3u64, 5u64)
+  for (i in 0u64 until n) {
+    p = branchStep(p, i)
+  }
+  p.x +% p.y
+}
+
+export fun testMix(n: U64): U64 {
+  var m = Mix(1u64, 2u32, 3u16, 4u8)
+  for (i in 0u64 until n) {
+    m = mixStep(m, i)
+  }
+  m.a +% m.b.toU64() +% m.c.toU64() +% m.d.toU64()
+}
+
+export fun testRec(n: U64): U64 {
+  val p = recStep(P2(10u64, 20u64), n)
+  p.x +% p.y
+}
