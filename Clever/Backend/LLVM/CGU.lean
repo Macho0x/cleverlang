@@ -348,9 +348,18 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
           Crypto.probe arm
           promoteGlobalInternal idx
         if let some rt := runtime then
+          let mut usedSyms : List String := []
           unless arm do
             line "@clv.writable = internal global i8 1"
-            line "@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\""
+            usedSyms := usedSyms ++ ["ptr @clv.writable"]
+          unless darwin do
+            -- `_start` and `sysabi_clone` call these from inline asm; keep them alive under ThinLTO.
+            if rt.flow.funcs.any (·.export_ == some "sysio_boot") then
+              usedSyms := usedSyms ++ ["ptr @clever_entry"]
+            if rt.flow.funcs.any (·.export_ == some "sysio_worker") then
+              usedSyms := usedSyms ++ ["ptr @sysio_worker"]
+          unless usedSyms.isEmpty do
+            line s!"@llvm.used = appending global [{usedSyms.length} x ptr] [{", ".intercalate usedSyms}], section \"llvm.metadata\""
           for (gname, bytes, _) in rt.globals do
             line s!"@{gname} = internal global [{bytes} x i8] zeroinitializer, align 64"
           if rt.single then line "@clv.local = dso_local hidden global ptr null, align 8"
