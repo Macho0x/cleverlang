@@ -1,12 +1,12 @@
 import Clever.Backend.WGSL
 import Clever.Gpu.Emit
-import Lean.Data.Json
+import Clever.Util.Json
 
 /-! Host-visible shader interfaces. All indices are those used by the selected target.
 Offsets and sizes describe buffer memory, independently of vertex attribute packing. -/
 namespace Clever.Backend.GpuReflection
 
-open Lean (Json toJson)
+open Clever.Util (Json toJson)
 open Clever.Gpu
 
 private def fieldJson (f : Field) : Json :=

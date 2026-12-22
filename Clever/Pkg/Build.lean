@@ -367,15 +367,21 @@ def phase {α} (on : Bool) (name : String) (act : IO α) : IO α := do
   IO.eprintln s!"  [time] {name}: {((← IO.monoNanosNow) - t) / 1000000} ms"
   return r
 
-/-- The extra link flags thin LTO needs here, or `none` when it cannot link: nothing on macOS
-(its linker reads LLVM bitcode); on Linux clang needs lld (`-fuse-ld=lld`) or the gold plugin,
-so `-fuse-ld=lld` when `ld.lld` is on the PATH, else no LTO (the build still succeeds, a little
-slower). -/
-def ltoLinkFlags : IO (Option (List String)) := do
-  if System.Platform.isOSX then return some []
+/-- The extra link flags thin LTO needs here, or `none` when it cannot link. When `ltoCache?`
+is provided, attaches `-Wl,-cache_path_lto,...` (Darwin) or `-Wl,--thinlto-cache-dir=...` (lld)
+so ThinLTO reuses compiled bitcode partitions across builds. -/
+def ltoLinkFlags (ltoCache? : Option FilePath := none) : IO (Option (List String)) := do
+  if System.Platform.isOSX then
+    return some (match ltoCache? with
+      | some d => [s!"-Wl,-cache_path_lto,{d}"]
+      | none => [])
   try
     let o ← IO.Process.output { cmd := "ld.lld", args := #["--version"] }
-    return if o.exitCode == 0 then some ["-fuse-ld=lld"] else none
+    return if o.exitCode == 0 then
+      some ("-fuse-ld=lld" :: match ltoCache? with
+        | some d => [s!"-Wl,--thinlto-cache-dir={d}"]
+        | none => [])
+    else none
   catch _ => return none
 
 /-- The compiler and linker flags that leave unreachable code and data out of an executable for
@@ -401,9 +407,15 @@ def build (rq : Request) : IO Result := do
   let (ccid, clang) ← IO.ofExcept (← IO.wait ccT)
   let ccid := match target with | some t => ccid ++ " " ++ t.id | none => ccid
   -- a target links with lld, which does LTO itself
+  let ltoCache? : Option FilePath := if rq.useCache then some (root / "lto") else none
   let ltoLink ← if rq.profile.lto && clang && rq.kind == .exe then
-      (if target.isSome then pure (some []) else ltoLinkFlags) else pure none
+      if target.isSome then
+        pure (some (match ltoCache? with | some d => [s!"-Wl,--thinlto-cache-dir={d}"] | none => []))
+      else ltoLinkFlags ltoCache?
+    else pure none
   let lto := ltoLink.isSome
+  if lto then
+    if let some d := ltoCache? then IO.FS.createDirAll d
   let os := ((rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host).os
   let (stripCc, stripLd) := if rq.kind == .exe && !rq.profile.debug then deadStrip os else ([], [])
   let flags := rq.profile.compileFlags lto ++ stripCc ++ (target.map (·.compileFlags)).getD []

@@ -1,7 +1,7 @@
 import Clever.Driver
 import Clever.Flow.Checks
 import Clever.Flow.InputDeps
-import Lean.Data.Json
+import Clever.Util.Json
 
 /-!
 # Clever.Cli.Checks — `clever checks` (SPEC-v2 §1.9)
@@ -21,7 +21,7 @@ such records, or an object `{"K": N, ...}`.
 
 namespace Clever.Cli.Checks
 
-open Lean (Json)
+open Clever.Util (Json)
 
 def usage : List String :=
   ["clever checks F [--target c|wasm] [--fn NAME] [--counts COUNTS.json] [--json] [--input]"]

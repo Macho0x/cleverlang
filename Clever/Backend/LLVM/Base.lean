@@ -85,6 +85,10 @@ structure Context where
   leaves : Std.HashMap String String := {}
   /-- Functions whose result is storage no other pointer reaches. -/
   freshFns : Std.HashSet String := {}
+  /-- Multi-CGU sharding: symbols referenced from another shard get `dso_local hidden` linkage. -/
+  cguCross : Std.HashSet String := {}
+  /-- Multi-CGU sharding: system exports in shard 0 get `dso_local hidden` linkage. -/
+  cguSystem : Bool := false
 
 structure State where
   out : Array String := #[]

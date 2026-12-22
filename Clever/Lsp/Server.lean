@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import Clever.Util.Json
 import Std.Data.HashMap
 import Clever.Driver
 import Clever.Core.Effects
@@ -52,7 +52,7 @@ Owner: `script`.
 
 namespace Clever.Lsp
 
-open Lean
+open Clever.Util
 
 /-! ## Framing -/
 
