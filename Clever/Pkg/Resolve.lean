@@ -125,8 +125,35 @@ def entryMarker (pkg : String) (deps : List String) (mode path : String) (mod : 
 def nativeReserved : String :=
   "`@native` is reserved for the compiler's prelude and the standard library (package `std`): its claim, that the alternative computes the reference, is assumed (SPEC-v1 §8.5)"
 
+/-- Do the bytes of `b` from `i` start with `p`? -/
+private def startsAt (b p : ByteArray) (i : Nat) : Bool := Id.run do
+  if i + p.size > b.size then return false
+  for k in [0:p.size] do
+    if b.get! (i + k) != p.get! k then return false
+  return true
+
+/-- The lines of `b` that are marker lines: where each starts and ends (before its line
+break), and its number, from 0. A scan of the bytes: `String.splitOn` decodes a character
+at a time, and a combined source is megabytes. -/
+private def markerLines (b : ByteArray) : Array (Nat × Nat × Nat) := Id.run do
+  let p := markerPrefix.toUTF8
+  let mut out := #[]
+  let mut start := 0
+  let mut line := 0
+  let mut marker := startsAt b p 0
+  for i in [0:b.size] do
+    if b.get! i == 10 then
+      if marker then out := out.push (start, i, line)
+      start := i + 1
+      line := line + 1
+      marker := startsAt b p start
+  if marker then out := out.push (start, b.size, line)
+  return out
+
 def isCombined (src : String) : Bool :=
-  (src.splitOn ("\n" ++ markerPrefix ++ "entry ")).length > 1
+  let b := src.toUTF8
+  let p := (markerPrefix ++ "entry ").toUTF8
+  (markerLines b).any fun (a, _, _) => a > 0 && startsAt b p a
 
 /-- The program marked as consensus code (SPEC-v3 §5.7): `@consensus` added as the last line
 of the program's own text, so no position in the user's text moves. In a combined source
@@ -151,33 +178,34 @@ private def listField (l key : String) : List String :=
 
 /-- The files of a combined source and the build mode (`file` or `package`). -/
 def segments (src : String) : List Seg × String := Id.run do
-  let lines := (src.splitOn "\n").toArray
+  let b := src.toUTF8
+  -- the bytes from `i` to `j`, which start and end at line breaks or ends of `src`
+  let str (i j : Nat) : String := if i < j then (String.fromUTF8? (b.extract i j)).getD "" else ""
   let mut segs : Array Seg := #[]
-  let mut cur : Array String := #[]
   let mut curHdr : Option String := none
+  -- where the text after the last marker line starts: its byte and its line
+  let mut from_ := 0
   let mut start := 1
   let mut entryText : Option (String × Nat) := none
   let mut mode := "file"
-  for i in [0:lines.size] do
-    let l := lines[i]!
-    if l.startsWith markerPrefix then
-      let text := "\n".intercalate cur.toList
-      match curHdr with
-      | none => entryText := some (text, start)
-      | some h =>
-        segs := segs.push { path := field h "path", pkg := field h "pkg", mod := field h "mod",
-                            deps := listField h "deps", start, text, hash := field h "hash" }
-      if l.startsWith (markerPrefix ++ "entry ") then
-        let (t, s) := entryText.getD ("", 1)
-        let pkg := field l "pkg"
-        mode := field l "mode"
-        segs := #[{ path := field l "path", pkg := if pkg == "-" then "" else pkg, mod := field l "mod",
-                    deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
-        break
-      curHdr := some l
-      cur := #[]
-      start := i + 2
-    else cur := cur.push l
+  for (a, e, i) in markerLines b do
+    let l := str a e
+    let text := str from_ (a - 1)
+    match curHdr with
+    | none => entryText := some (text, start)
+    | some h =>
+      segs := segs.push { path := field h "path", pkg := field h "pkg", mod := field h "mod",
+                          deps := listField h "deps", start, text, hash := field h "hash" }
+    if l.startsWith (markerPrefix ++ "entry ") then
+      let (t, s) := entryText.getD ("", 1)
+      let pkg := field l "pkg"
+      mode := field l "mode"
+      segs := #[{ path := field l "path", pkg := if pkg == "-" then "" else pkg, mod := field l "mod",
+                  deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
+      break
+    curHdr := some l
+    from_ := e + 1
+    start := i + 2
   return (segs.toList, mode)
 
 /-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when

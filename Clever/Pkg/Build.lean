@@ -366,6 +366,27 @@ def pushTok (b : ByteArray) (t : Syntax.Tok) : ByteArray :=
   | .ampEq | .pipeEq | .caretEq | .shlEq | .shrEq
   | .newline | .eof => b
 
+/-- The files `tokenHash?` hashes one by one, and the build mode. -/
+private def tokenSegs (src : String) : List Pkg.Seg × String :=
+  if Pkg.isCombined src then Pkg.segments src
+  else ([{ path := "", pkg := "", deps := [], start := 0, text := src, isEntry := true }], "")
+
+/-- The hash of the tokens of one file and of its marker line. -/
+private def segTokenHash? (s : Pkg.Seg) : Option String :=
+  match Syntax.Lexer.tokenize s.text with
+  | .error _ => none
+  | .ok toks =>
+    let first := if (toks[0]?).any (·.tok == .newline) then 1 else 0
+    -- (the last token is `eof`, after at most one line break)
+    let last := toks.size - 1
+    let last := if last > first && (toks[last - 1]?).any (·.tok == .newline) then last - 1 else last
+    some (Hash.Fast.hexBytes (toks.foldl (fun b t => pushTok b t.tok)
+      (reprStr { s with text := "", start := 0 }).toUTF8 first last))
+
+private def tokenHashOf (mode : String) (hs : Array (Option String)) : Option String :=
+  if hs.any (·.isNone) then none else
+    some (Hash.Fast.hexStr ("\n".intercalate (mode :: hs.toList.filterMap id)))
+
 /-- A hash of what `src` says, the same for two sources that differ only in comments, spacing
 and blank lines (PERF-BLD-09): the tokens of each file, without positions, and what the marker
 lines of a combined source say of it (`Pkg.segments`; they are comments to the lexer, and name
@@ -373,21 +394,29 @@ the package, the module and the dependencies). Line breaks at either end of a fi
 comment there adds, separate nothing and are left out. `none` when a file does not lex: the
 front end reports that. -/
 def tokenHash? (src : String) : Option String :=
-  let (segs, mode) := if Pkg.isCombined src then Pkg.segments src
-    else ([{ path := "", pkg := "", deps := [], start := 0, text := src, isEntry := true }], "")
-  let one (s : Pkg.Seg) : Option String :=
-    match Syntax.Lexer.tokenize s.text with
-    | .error _ => none
-    | .ok toks =>
-      let first := if (toks[0]?).any (·.tok == .newline) then 1 else 0
-      -- (the last token is `eof`, after at most one line break)
-      let last := toks.size - 1
-      let last := if last > first && (toks[last - 1]?).any (·.tok == .newline) then last - 1 else last
-      some (Hash.Fast.hexBytes (toks.foldl (fun b t => pushTok b t.tok)
-        (reprStr { s with text := "", start := 0 }).toUTF8 first last))
-  let hs := Par.parMap one segs.toArray
-  if hs.any (·.isNone) then none else
-    some (Hash.Fast.hexStr ("\n".intercalate (mode :: hs.toList.filterMap id)))
+  let (segs, mode) := tokenSegs src
+  tokenHashOf mode (Par.parMap segTokenHash? segs.toArray)
+
+/-- `tokenHash?`, with the hashes of the files the last call with the same index saw read from
+`idx` (lines of `key hash`, the key over all of a file that `segTokenHash?` reads): only the
+files that changed are lexed. The index must be the compiler's own (the lexer). -/
+def tokenHashCached (idx : FilePath) (src : String) : IO (Option String) := do
+  let (segs, mode) := tokenSegs src
+  let old : Std.HashMap String String ← try
+      pure <| ((← IO.FS.readFile idx).splitOn "\n").foldl (fun m l =>
+        match l.splitOn " " with
+        | [k, h] => m.insert k h
+        | _ => m) {}
+    catch _ => pure {}
+  let hs := Par.parMap (fun (s : Pkg.Seg) =>
+    let key := Hash.Fast.hexStr (reprStr { s with text := "", start := 0 } ++ "\x00" ++ s.text)
+    match old[key]? with
+    | some h => (key, some h, false)
+    | none => (key, segTokenHash? s, true)) segs.toArray
+  if hs.any (fun (_, h, new) => new && h.isSome) then
+    let lines := hs.filterMap fun (k, h, _) => h.map fun h => s!"{k} {h}\n"
+    try writeAtomic idx (String.join lines.toList).toUTF8 catch _ => pure ()
+  return tokenHashOf mode (hs.map (·.2.1))
 
 -- comments, spacing and blank lines are not in the hash
 #guard tokenHash? "package p\n\nfun f(x: U64): U64 = x +% 1u64\n" ==
@@ -634,7 +663,9 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let dump := !((← IO.getEnv "CLEVER_BUILD_DUMP").getD "").isEmpty
   let mut sameKey : Option String := none
   if rq.useCache && !rq.profile.debug && !opts.debugLines then
-    sameKey ← phase timing "token key" <| IO.lazyPure fun _ => (tokenHash? rq.src).map (keyFor "tokens ")
+    sameKey ← phase timing "token key" do
+      let idx := root / "tok" / Hash.Fast.hexStr s!"tok1 {cid} {rq.out}"
+      pure ((← tokenHashCached idx rq.src).map (keyFor "tokens "))
     if let some key := sameKey then
       wholeEntry := entryDir key / artifactName
       if !keepLL then
