@@ -1569,6 +1569,20 @@ partial def guardDecided (base : Nat) (f : Func) : Func × List Nat :=
   let (body, ls, n) := (go f.body).run (#[], 0)
   ({ f with body, locals := f.locals ++ ls.toList }, (List.range n).map (base + ·))
 
+/-- `xs` without what follows an instruction that leaves (the rest of a list whose exit test was
+decided). -/
+partial def cutDead (xs : List Inst) : List Inst := Id.run do
+  let mut out : Array Inst := #[]
+  for i in xs do
+    out := out.push (match i with
+      | .block l b => .block l (cutDead b)
+      | .loop l b => .loop l (cutDead b)
+      | .ite c t e => .ite c (cutDead t) (cutDead e)
+      | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, cutDead b)) (cutDead d)
+      | i => i)
+    if leaves [i] then break
+  return out.toList
+
 /-- `f` is a result of `guardDecided`: the arm that runs in place of each decided branch and its
 guard. With `ce` (`checkElisions`) the guard becomes `assume false`, as a removed one does. -/
 def takeDecided (ce : Bool) (f : Func) : Func :=
@@ -1578,7 +1592,7 @@ def takeDecided (ce : Bool) (f : Func) : Func :=
     | .ite _ t e => if truth then t else e
     | .brIf _ l => if truth then [.br l] else []
     | i => [i]
-  { f with body := mapDecided (fun truth b => match b with
+  { f with body := cutDead <| mapDecided (fun truth b => match b with
       | [n, .ite g [.trap _ k] [], i] => n :: note g k ++ arm truth i
       | [.ite g [.trap _ k] [], i] => note g k ++ arm truth i
       | b => b) f.body }
@@ -1589,6 +1603,8 @@ structure Result where
   (`dropDecided`, `guardDecided`). -/
   func    : Func
   decided : Nat := 0
+  /-- `func` of the walk through every arm, if `runFunc` made one. -/
+  full    : Option Func := none
   queries : Nat := 0
   removed : List (Nat × TrapReason × Nat)
   kept    : List (Nat × Kept)
@@ -1620,14 +1636,18 @@ def runOnce (f : Func) (checkElisions : Bool) (traceSites : List Nat) (prune : B
            -- optimized before this one
            kept := kept.toList.mergeSort (fun a b => a.1 ≤ b.1), errors := e.errors.toList, trace := e.trace.toList }
 
-/-- Run the engine over `f`. Leaving out dead arms mostly helps the walk, but the slices and
-paths it looks at are bounded, so another set of facts can also lose a proof. So when a guard
-stays and some branch was decided, `f` is walked again with every arm, and the walk that keeps
-fewer guards counts: deciding branches never costs a check. -/
-def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := []) : Result :=
-  let r := runOnce f checkElisions traceSites true
-  if r.decided == 0 || r.kept.isEmpty then r else
+/-- Run the engine over `f`. With `branches`, for a caller that takes the decided branches
+(`takeDecided`): it leaves out the arms that do not run, whose guards are then neither removed
+nor `kept`. That mostly helps the walk, but the slices and paths it looks at are bounded, so
+another set of facts can also lose a proof. So when a guard stays and some branch was decided,
+`f` is walked again with every arm (`Result.full`), and the first walk counts only if it keeps no
+guard the second removes. -/
+def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := [])
+    (branches : Bool := true) : Result :=
+  let r := runOnce f checkElisions traceSites branches
+  if !branches || r.decided == 0 || r.kept.isEmpty then r else
     let r' := runOnce f checkElisions traceSites false
-    if r'.kept.length < r.kept.length then r' else r
+    if r.kept.all fun (k, _) => r'.kept.any (·.1 == k) then { r with full := some r'.func }
+    else { r' with full := some r'.func }
 
 end Clever.Flow.Linear

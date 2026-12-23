@@ -407,8 +407,33 @@ def compoundCondTests : IO Unit := do
       s!"compound {f} {repr args}: optimized result differs"
   IO.println "compound &&/||/! conditions: ok"
 
+/-- Decided branches leave no check that goes without them: a loop of 8 unrolled steps whose last
+exit always runs (what follows it is dead code with a guard in it), with the phase on and off
+(off, the arms that do not run stay, and so must be walked). -/
+def decideTests : IO Unit := do
+  let src :=
+    "export fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {\n" ++
+    "  if (a >= b || b > src.len || max > src.len - b) { return 0u64 }\n  var k = 0u64\n" ++
+    "  for (it in 0u64 until (max >> 3) + 1u64) {\n" ++
+    "    if (k > max || max - k < 8u64) { break }\n" ++
+    "    val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)\n" ++
+    "    if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }\n    k = k + 8u64\n  }\n" ++
+    "  for (j in 0u64 until 8u64) {\n" ++
+    "    if (k >= max || src[a + k] != src[b + k]) { break }\n    k = k + 1u64\n  }\n  k\n}\n"
+  let core ← match Driver.frontend src with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL: decided branches: {e}")
+  for off in [[], ["decide"]] do
+    match Driver.buildFlow core .c true [] { tvStrict := true, off } with
+    | .ok b =>
+      let left := (b.module.funcs.flatMap fun f => Optimize.trapSites f.body).length
+      check (left == 0) s!"matchLen keeps {left} checks (off: {off})"
+    | .error e => throw (IO.userError s!"FAIL: decided branches: {e}")
+  IO.println "decided branches keep no check: ok"
+
 def main : IO Unit := do
   certTests
+  decideTests
   ruleTests
   fragmentTests
   programTests

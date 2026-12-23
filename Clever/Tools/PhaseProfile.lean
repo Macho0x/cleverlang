@@ -98,11 +98,11 @@ def profileFunc (m : Module) (opts : Optimize.Options) (sites : Array Site) (f :
   let (f, t) ← timed fun _ => Optimize.prune (foldFunc facts f)
   steps := steps.push ("fold2", t)
   let ((f, linSites, decided), t) ← timed fun _ => if opts.linear && open_ "linear" then
-      let r := Linear.runFunc f opts.checkElisions
+      let r := Linear.runFunc f opts.checkElisions (branches := open_ "decide")
       (r.func, r.removed.map (·.1), r.decided) else (f, [], 0)
   steps := steps.push ("linear", t)
-  -- the optimizer drops this step for a function whose validation fails; the comparison with
-  -- `clever c` in `run` would show it
+  -- the optimizer drops this step for a function whose validation fails or that would keep a
+  -- check; the comparison with `clever c` in `run` would show it
   let decide := decided > 0 && open_ "decide"
   let (d, ks) := if decide then Linear.guardDecided sites.size f else (f, [])
   let whole := Optimize.withoutGhost (Linear.dropDecided f)

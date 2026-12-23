@@ -51,8 +51,9 @@ compares optimized code against an unoptimized oracle.
   arm that runs takes the branch's place. The validator checks the step from the function with
   each such branch behind a guard on the refuted value, which it treats, re-derives and counts
   in the trust report as it does a guard the engine removed; a function it rejects keeps its
-  branches. A branch query is small and runs once, and a function where the walk without the
-  dead arms keeps a guard is walked again with them, so the phase costs no proof. With
+  branches. A branch query is small and runs once. The engine does not walk the dead arms; where
+  that walk, or the folder after it, keeps a check that goes with every arm in place, the branches
+  stay. With
   `--check-elisions` the dead side becomes `assume false`.
 - **Always-failing checks** are reported, not removed: a guard the folder reduces to
   "traps" outside an undecided branch is a `clever c` warning with its position (SPEC-v1
