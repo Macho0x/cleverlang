@@ -667,12 +667,12 @@ def callRegions (side : Nat) (s : Side) (kind : CallKind) (callee : String)
       | none => regionPtr? s t
     if let some g := g? then
       let keeps := kind != .direct || match cfg.kept.get? callee with
-        | some km => km &&& (1 <<< k) != 0
+        | some km => km.testBit k
         | none => true
       if keeps then throw s!"buffer {g} escapes through the call of {callee}"
       unless gs.contains g do gs := gs.push g
       let writes := match cfg.written.get? callee with
-        | some wm => wm &&& (1 <<< k) != 0
+        | some wm => wm.testBit k
         | none => true
       if writes && !ws.contains g then ws := ws.push g
     k := k + 1
@@ -1257,7 +1257,7 @@ def memWritesI (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap Stri
     let wm := written.get? callee
     (args.zipIdx.foldl (fun gs (v, k) => match v with
       | .local x => match roots.get? x with
-        | some g => if (wm.map fun m => m &&& (1 <<< k) != 0).getD true then gs.push g else gs
+        | some g => if (wm.map fun m => m.testBit k).getD true then gs.push g else gs
         | none => gs
       | _ => gs) gs, true)
   | .halloc .., (gs, _) | .hfree .., (gs, _) | .hrealloc .., (gs, _) | .par .., (gs, _)
@@ -2256,6 +2256,12 @@ def bodyReplaced (f : Func) : Bool :=
   f.hw.isSome || f.name == "clv$dispatch" ||
     ["clv$atomic$", "clv$locked$", "clv$sched$"].any fun pre => f.name.startsWith pre
 
+/-- `1 <<< k`, the set holding parameter `k` alone. In machine words below 62: compiled
+`Nat` shifts go through GMP even when the result is small, and the fixpoints over these
+sets showed it (read a bit with `Nat.testBit`, which shifts right and does not). -/
+@[inline] def paramBit (k : Nat) : Nat :=
+  if k < 62 then ((1 : UInt64) <<< k.toUInt64).toNat else 1 <<< k
+
 /-- What the functions of a module may do with their pointer parameters, as sets of
 positions (bit `k`). `kept`: keep a pointer derived from the parameter. `written`: write
 memory through one, or keep it (then the write can come later). -/
@@ -2277,7 +2283,7 @@ def closeUnderCalls (own : Std.HashMap String Nat) (calls : Array (String × Str
       let mut k := 0
       for src in srcs do
         let has := match ck with
-          | some km => km &&& (1 <<< k) != 0
+          | some km => km.testBit k
           | none => true
         if has then add := add ||| src
         k := k + 1
@@ -2297,7 +2303,7 @@ def paramUseOf (f : Func) : Nat × Nat × Array (String × String × List Nat) :
   let mut from_ : Std.HashMap LocalId Nat := {}
   let mut k := 0
   for p in f.params do
-    from_ := from_.insert p (from_.getD p 0 ||| (1 <<< k))
+    from_ := from_.insert p (from_.getD p 0 ||| paramBit k)
     k := k + 1
   let mut grew := true
   while grew do
@@ -2433,7 +2439,7 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
       -- an argument of a direct call whose callee keeps no pointer to that parameter is
       -- the buffer lent for the call (`callRegions`): not an escape
       | .call .direct _ g vs => match kept.get? g with
-        | some km => (vs.zipIdx.filter fun (_, k) => km &&& (1 <<< k) != 0).map (·.1)
+        | some km => (vs.zipIdx.filter fun (_, k) => km.testBit k).map (·.1)
         | none => vs
       | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
       | .par _ c n => [c, n]

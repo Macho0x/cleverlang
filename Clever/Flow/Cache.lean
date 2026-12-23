@@ -150,8 +150,11 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     (sched : Bool := false) : Prep := Id.run do
   let m := if wasm then Optimize.inlineScalars m0 else m0
   let (m, folded) := Optimize.switchFoldModule opts m
-  let kept : Optimize.ParamSets := if opts.on "shadow" then Optimize.paramSets m else {}
+  -- the two analyses of the whole module side by side
+  let keptT : Task Optimize.ParamSets :=
+    Task.spawn fun _ => if opts.on "shadow" then Optimize.paramSets m else {}
   let vkept : Validate.ParamUse := if opts.validate then Validate.paramUse m else {}
+  let kept := keptT.get
   -- each function's own hash, in parallel tasks
   let fs := m.funcs.toArray
   let hs := Par.parMap (fun f => Hash.Fast.hexBytes (selfBytes kept vkept m.sites f)) fs

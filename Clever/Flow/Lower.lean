@@ -4306,10 +4306,14 @@ def heapTables (p : Core.Program) : HeapEnum.Tables :=
 
 /-- The contents of every `Bytes` literal, each once, in order of first occurrence. -/
 def bytesLiterals (p : Core.Program) : List (List Nat) :=
-  (p.funcs.flatMap fun f => f.codeExprs.flatMap fun e =>
+  let all : Array (List Nat) := p.funcs.foldl (fun all f => f.codeExprs.foldl (fun all e =>
     Core.foldExpr (fun acc x => match x with
-      | .sliceOp _ _ (.bufLit bs) _ _ _ => acc ++ [bs]
-      | _ => acc) [] e).eraseDups
+      | .sliceOp _ _ (.bufLit bs) _ _ _ => acc.push bs
+      | _ => acc) all e) all) #[]
+  -- the first occurrences, in order, through a hash set (`eraseDups` is quadratic)
+  (all.foldl (fun (seen, out) bs =>
+      if seen.contains bs then (seen, out) else (seen.insert bs, out.push bs))
+    ((∅ : Std.HashSet (List Nat)), (#[] : Array (List Nat)))).2.toList
 
 /-- The functions of `p` that handle secret data (`Module.secretFns`): a secret parameter,
 result or binding (the labels `Core.Secrecy` leaves), or a parameter, result or `val` of a

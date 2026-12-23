@@ -191,7 +191,8 @@ def bool : D Bool := do return (← byte bytes) != 0
 
 def list {α} (f : D α) : D (List α) := do
   let n ← nat bytes
-  let mut acc : Array α := #[]
+  -- every element takes a byte or more, so a damaged count reserves no more than the input
+  let mut acc : Array α := Array.mkEmpty (min n (bytes.size - (← get)))
   for _ in [0:n] do acc := acc.push (← f)
   return acc.toList
 

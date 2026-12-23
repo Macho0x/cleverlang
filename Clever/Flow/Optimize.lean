@@ -1131,11 +1131,11 @@ structure KeepInfo where
   calls  : List (Nat × String × Nat) := []
 
 def keepInfo (f : Func) : KeepInfo := Id.run do
-  if opaqueBody f then return { direct := (1 <<< f.params.length) - 1, writes := (1 <<< f.params.length) - 1 }
+  if opaqueBody f then return { direct := Validate.paramBit f.params.length - 1, writes := Validate.paramBit f.params.length - 1 }
   let insts := allInsts f.body #[]
   -- the parameters each local may point into (through `mov`, `addr`)
   let mut taint : Std.HashMap LocalId Nat := {}
-  for (p, k) in f.params.zipIdx do taint := taint.insert p (taint.getD p 0 ||| (1 <<< k))
+  for (p, k) in f.params.zipIdx do taint := taint.insert p (taint.getD p 0 ||| Validate.paramBit k)
   let maskOf (t : Std.HashMap LocalId Nat) (o : Operand) : Nat := match o with
     | .local x => t.getD x 0
     | _ => 0
@@ -1175,7 +1175,7 @@ def closeParams (infos : List (String × KeepInfo)) (own : KeepInfo → Nat) : S
       let mut k := old
       for (mask, g, pos) in i.calls do
         let has := match set.get? g with
-          | some km => km &&& (1 <<< pos) != 0
+          | some km => km.testBit pos
           | none => true
         if has then k := k ||| mask
       if k != old then
@@ -1272,7 +1272,7 @@ def shadowRoots (kept : Std.HashMap String Nat) (f : Func) :
         | .base _ => true
         | .derive d _ => (root.get? d).any (·.1 == g)
         | .arg callee k => match kept.get? callee with
-          | some km => km &&& (1 <<< k) == 0
+          | some km => !km.testBit k
           | none => false
         | .other => false
       if !fine then bad := bad.insert g
@@ -1331,7 +1331,7 @@ def shEff (cx : ShadowCx) (i : Inst) : ShEff :=
     let wr := cx.written.get? callee
     let gs := (args.zipIdx.filterMap fun (v, k) =>
       let may := match wr with
-        | some wm => wm &&& (1 <<< k) != 0
+        | some wm => wm.testBit k
         | none => true
       if may then (rootOf v).map (·.1) else none).eraseDups
     { stale := gs.flatMap fun g => (cx.cells.getD g []).map (·.slot) }
