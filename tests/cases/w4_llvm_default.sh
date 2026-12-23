@@ -79,6 +79,32 @@ for f in "" --dev --release; do
   n=$(ls "$T/cgu$f".*ll | wc -l | tr -d ' ')
   [[ $n == 4 ]] && ok "--cgu 4 $f: four modules" || no "--cgu 4 $f: $n modules"
 done
+# secret computations in several modules: each has the function that erases their stack (SPEC-v1 §9.7)
+{
+  for i in 1 2 3 4 5 6 7 8; do
+    cat << EOF
+fun tag$i(b: &Bytes): U8 {
+  var k: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { k[i] = b[i % b.len] }
+  var acc: Secret<U8> = ${i}u8
+  for (i in 0u64 until 32u64) { acc = (acc ^ k[i]) +% k[(i +% ${i}u64) & 31u64] }
+  declassify(acc)
+}
+EOF
+  done
+  echo 'fun main(io: Io): U8 {'
+  echo '  val (out, err, inp, fs, clock, rng, net, args) = io'
+  for i in 1 2 3 4 5 6 7 8; do echo "  out.printU64(tag$i(b\"secret key\").toU64())"; done
+  echo '  0u8'
+  echo '}'
+} > "$T/sec.clvr"
+SW=$("$C" run "$T/sec.clvr" main < /dev/null 2> /dev/null); SS=$?
+for f in "" --dev --release; do
+  rm -f "$T/sec$f"; log=$("$C" c "$T/sec.clvr" --exe --cgu 4 --keep-ll $f -o "$T/sec$f" 2>&1)
+  built "secrets, --cgu 4 $f" llvm "$T/sec$f" "$SW" $SS
+  n=$(grep -lE 'call void @clv\.stack\.scrub' "$T/sec$f".*ll 2> /dev/null | wc -l | tr -d ' ')
+  [[ $n -ge 2 ]] && ok "secrets, --cgu 4 $f: $n modules erase" || no "secrets, --cgu 4 $f: $n modules erase"
+done
 # libLLVM in the compiler's process (macOS) writes the executable that opt and llc write
 if [[ $(uname -s) == Darwin ]]; then
   for f in --dev "--release --cgu 1"; do
