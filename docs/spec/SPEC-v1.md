@@ -441,7 +441,7 @@ constant arguments and the caller's facts reach the body's checks:
 `nttLayer(a, 128)` then has no bounds or overflow check that depends on `len`. The heuristic
 inliner, which runs next, copies the body a small function had *before* this step, so it leaves
 alone a function that calls (directly or through `inline fun`s) an `inline fun` with a loop or of
-more than 180 instructions: that function keeps the copy specialised to its constant arguments,
+more than 180 instructions with a constant argument: that function keeps the copy specialised to its constant arguments,
 and no shared copy with run-time flags is called (`Optimize.callersOfKernels`). In C a
 function is printed `static inline __attribute__((always_inline))` if it is an `inline fun`
 with a remaining copy, a `clv_hw_*` wrapper (§8), or a non-exported function with a `Vec`

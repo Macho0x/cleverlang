@@ -120,7 +120,7 @@ structure FuncIx where
   fns : Std.HashMap String Func := {}
   /-- The `Mmio.withWindow` instances: `inlineBody` leaves their callers alone. -/
   mmio : List String := []
-  /-- The functions that call a large `inline fun` (`callersOfKernels`): `inlineBody` leaves them
+  /-- The functions that call a large `inline fun` with constants (`callersOfKernels`): `inlineBody` leaves them
   alone. -/
   kernelCallers : Std.HashSet String := {}
 
@@ -141,28 +141,49 @@ partial def directCallees (xs : List Inst) : List String := xs.flatMap fun
   | .switch _ _ as d => as.flatMap (directCallees ·.2) ++ directCallees d
   | _ => []
 
-/-- The functions of `m` that call, directly or through other `inline fun`s, an `inline fun`
-which has a loop or is larger than `bodyLimit`: a kernel. `inlineAlways` puts the kernel into
-their own bodies, specialised to its constant arguments. A copy of the unoptimized body into
-one of *their* callers, made by `inlineBody` after `inlineAlways` has run, would keep the call
-of the shared kernel instead, with the constants as run-time flags tested in its loops. -/
+/-- The direct calls in `xs`: the callee, and the positions of its constant arguments. -/
+partial def directCalls (xs : List Inst) : List (String × List Nat) := xs.flatMap fun
+  | .call .direct _ n args =>
+    [(n, args.zipIdx.filterMap fun (a, i) => if a matches .imm .. then some i else none)]
+  | .block _ b | .loop _ b => directCalls b
+  | .ite _ t e => directCalls t ++ directCalls e
+  | .switch _ _ as d => as.flatMap (directCalls ·.2) ++ directCalls d
+  | _ => []
+
+/-- The parameters of `f` that are the length of a slice (`x_len` after the pointer `x`): a
+constant there is the size of a view (`b.sub(p, 64)`), not a flag that selects code. -/
+def sliceLens (f : Func) : List Nat :=
+  let names := f.params.map fun p => ((f.locals.find? (·.id == p)).map (·.name)).getD ""
+  (names.zip (names.drop 1)).zipIdx.filterMap fun ((x, y), i) =>
+    if y == x ++ "_len" then some (i + 1) else none
+
+/-- The functions of `m` that call, directly or through other `inline fun`s, a kernel with a
+constant argument (`sliceLens` aside). A kernel is an `inline fun` which has a loop or is larger than `bodyLimit`.
+`inlineAlways` puts it into their own bodies, specialised to the constants. A copy of the
+unoptimized body into one of *their* callers, made by `inlineBody` after `inlineAlways` has
+run, would keep the call of the shared kernel instead, with the constants as run-time flags
+tested in its loops. -/
 partial def callersOfKernels (fns : Std.HashMap String Func) (m : Module) : Std.HashSet String :=
   let kernel (g : Func) : Bool := g.inline_ && (containsLoop g.body || cost g.body > bodyLimit)
-  -- does `f` call a kernel? memoized; an `inline fun` is never recursive, `seen` cuts the rest
-  let rec go (seen : List String) (f : Func) : StateM (Std.HashMap String Bool) Bool := do
-    if let some b := (← get).get? f.name then return b
-    if seen.contains f.name then return false
-    let mut hit := false
-    for c in (directCallees f.body).eraseDups do
-      if hit then break
+  -- for `f`: does it reach a kernel through `inline fun`s, and with a constant on the way?
+  -- memoized; an `inline fun` is never recursive, `seen` cuts the rest
+  let rec go (seen : List String) (f : Func) : StateM (Std.HashMap String (Bool × Bool)) (Bool × Bool) := do
+    if let some r := (← get).get? f.name then return r
+    if seen.contains f.name then return (false, false)
+    let mut reaches := false
+    let mut constant := false
+    for (c, imms) in (directCalls f.body).eraseDups do
       if let some g := fns.get? c then
         if g.inline_ && g.hw.isNone && !g.noinline then
-          hit := kernel g || (← go (f.name :: seen) g)
-    modify (·.insert f.name hit)
-    return hit
+          let (r, k) ← go (f.name :: seen) g
+          if r || kernel g then
+            reaches := true
+            constant := constant || k || (!imms.isEmpty && imms.any (!(sliceLens g).contains ·))
+    modify (·.insert f.name (reaches, constant))
+    return (reaches, constant)
   if !m.funcs.any kernel then {} else
   (m.funcs.foldlM (fun (s : Std.HashSet String) f => do
-    pure (if ← go [] f then s.insert f.name else s)) {}).run' {}
+    pure (if (← go [] f).2 then s.insert f.name else s)) {}).run' {}
 
 def FuncIx.of (m : Module) : FuncIx :=
   let fns : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
