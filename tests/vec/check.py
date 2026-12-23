@@ -168,14 +168,17 @@ def check_wasm(src, cases):
     sigs = signatures(src.read_text())
     calls = [[name, [clvr_bytes(bytes(len(want))), clvr_bytes(data)]] for name, data, want in cases]
     expect = [f"R () ; out = {list(want)}" for _, _, want in cases]
-    for simd in ("1", "0"):
-        wasm = OUT / f"vec-{simd}.wasm"
-        run(CLEVER, "wasm", "--direct", src, "--require-noabort", "-o", wasm, CLEVER_WASM_DIRECT_SIMD=simd)
+    routes = [("direct-simd", ["--direct"], {"CLEVER_WASM_DIRECT_SIMD": "1"}),
+              ("direct-scalar", ["--direct"], {"CLEVER_WASM_DIRECT_SIMD": "0"}),
+              ("c-simd", ["--via-c"], {"CLEVER_WASM_CFLAGS": "-O2 -msimd128"})]
+    for label, options, env in routes:
+        wasm = OUT / f"vec-{label}.wasm"
+        run(CLEVER, "wasm", *options, src, "--require-noabort", "-o", wasm, **env)
         spec = OUT / "wasm.json"
         spec.write_text(json.dumps({"wasm": str(wasm), "sigs": {k: v.json() for k, v in sigs.items()}, "calls": calls}))
         got = run("node", "tools/wasm_run.mjs", spec).splitlines()
         assert got == expect, next(((call, w, g) for call, w, g in zip(calls, expect, got) if w != g), len(got))
-    print(f"vector Wasm: {len(cases)} cases each with direct SIMD enabled and disabled")
+    print(f"vector Wasm: {len(cases)} cases each with direct SIMD enabled and disabled, and through C")
 
 
 def check_native(src, functions, cases):
@@ -219,20 +222,23 @@ X86_LEVELS = [("ssse3", ["-mssse3"], "ssse3"), ("sse4", ["-march=x86-64-v2"], "s
               ("vbmi", ["-march=icelake-client"], "avx512_vbmi2")]
 
 
-def llvm_ir(src, platform_name, ll):
-    run(CLEVER, "c", src, "--backend", "llvm", "--platform", platform_name, "--no-zeroize-secrets", "-o", ll)
+def llvm_ir(src, platform_name, ll, *options):
+    run(CLEVER, "c", src, "--backend", "llvm", "--platform", platform_name, "--no-zeroize-secrets", *options, "-o", ll)
 
 
 def check_llvm(src, cases):
     """The direct LLVM route on this machine, through `opt` and `llc`."""
     host = {"Darwin": "darwin", "Linux": "linux"}[platform.system()] + ("-arm64" if ARM else "-x86_64")
-    if not (shutil.which("opt") and shutil.which("llc")):
+    # the directories the compiler itself looks in (Clever/Cli/LLVM.lean, `locate`)
+    path = os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"])
+    opt, llc = shutil.which("opt", path=path), shutil.which("llc", path=path)
+    if not (opt and llc):
         print("vector LLVM: skipped (opt or llc unavailable)")
         return
     ll, obj, shared = OUT / "multiply.ll", OUT / "multiply.o", OUT / "multiply-llvm.so"
     llvm_ir(src, host, ll)
-    run("opt", "-O3", ll, "-o", OUT / "multiply.bc")
-    run("llc", "-O3", "-relocation-model=pic", "-filetype=obj", OUT / "multiply.bc", "-o", obj)
+    run(opt, "-O3", ll, "-o", OUT / "multiply.bc")
+    run(llc, "-O3", "-relocation-model=pic", "-filetype=obj", OUT / "multiply.bc", "-o", obj)
     run(CC, "-shared", obj, "-o", shared)
     lib = ctypes.CDLL(str(shared.resolve()))
     for name, data, want in cases:
@@ -476,15 +482,20 @@ def main():
         assert check.returncode and diagnostic in check.stderr, check.stderr
     if "--emit" in sys.argv:
         run(CLEVER, "c", src, "--require-noabort", "-o", OUT / "multiply.c")
-        llvm_ir(src, "linux-x86_64", OUT / "standalone-x86_64.ll")
+        for cpu in ("x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"):
+            llvm_ir(src, "linux-x86_64", OUT / f"standalone-{cpu}.ll", "--cpu", cpu)
         return emit_standalone(OUT / "multiply.c", cases)
     check_native(src, functions, cases)
     check_llvm(src, cases)
     if "--native" in sys.argv:
         return
-    check_models(src, cases)
-    check_wasm(src, cases)
-    print(f"vector multiply and compaction: {len(cases)} cases each in reference, Lean, native C and portable C")
+    # the interpreters take minutes for every lane case: every 32nd, after all of the rest
+    lane = {fn[0] for fn, _ in lane_functions(random.Random(0))}
+    some = [c for i, c in enumerate(cases) if c[0] not in lane or i % 32 == 0]
+    check_models(src, some)
+    check_wasm(src, some)
+    print(f"vector multiply and compaction: {len(cases)} cases each in native C and portable C, "
+          f"{len(some)} in reference and Lean")
 
 
 if __name__ == "__main__":

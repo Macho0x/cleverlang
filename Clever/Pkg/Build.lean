@@ -539,7 +539,7 @@ private def buildBy (rq : Request) : IO (Except String Result) := do
   -- the key for a source hashed as `h`, `how` saying what `h` covers
   let keyFor (how h : String) : String := Hash.Fast.hexStr ("clever-build v1\n" ++ cid ++ "\n" ++ ccid ++ "\n" ++
     reprStr rq.profile ++ s!"\nlto={lto} kind={reprStr rq.kind} split={rq.split}/{rq.maxFnsPerUnit} opt={rq.optimize}\n" ++
-    Flow.Cache.optionsText opts ++ s!"\ncaps={host.caps} fs={host.freestanding} z={host.zeroize} dit={host.dit} sb={host.sandbox}\n" ++ reprStr rq.proven ++ "\n" ++
+    Flow.Cache.optionsText opts ++ s!"\ncaps={host.caps} fs={host.freestanding} z={host.zeroize} dit={host.dit} sb={host.sandbox} x86={host.x86Level}\n" ++ reprStr rq.proven ++ "\n" ++
     linkKey ++ rq.extraKey ++ "\n" ++ how ++ h)
   let artifactName := (rq.out.fileName.getD "out")
   let entryDir (key : String) : FilePath := root / "out" / (key.take 2).toString / key

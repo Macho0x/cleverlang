@@ -71,6 +71,8 @@ structure Context where
   laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
   /-- Vector temps whose lanes are 0 or all ones. -/
   laneMasks : Std.HashSet LocalId := {}
+  /-- The x86-64 microarchitecture level (`HostOpts.x86Level`). -/
+  x86Level : Nat := 1
   tail : List String := []
   exits : Bool := false
   guarded : Bool := false

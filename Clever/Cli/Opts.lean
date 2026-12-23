@@ -106,6 +106,8 @@ structure Opts where
   llvm : Bool := false
   /-- `--keep-ll` (with `--exe`): keep the LLVM IR beside the executable. -/
   keepLL : Bool := false
+  /-- `--cpu C` (direct LLVM): the x86-64 level the program needs (`Backend.C.x86Cpus`). -/
+  cpu : Option String := none
   /-- `--backend X` for an X that is none. -/
   badBackend : Option String := none
   /-- `--cgu N` (with `--exe`): number of parallel LLVM codegen units (`none` = auto). -/
@@ -167,6 +169,8 @@ where
     | "--keep-ll" :: rest, pos, o => go rest pos { o with keepLL := true }
     | "--cgu" :: n :: rest, pos, o => go rest pos { o with cgu := Driver.parseNat? n }
     | "--cleverlibc" :: rest, pos, o => go rest pos { o with cleverlibc := true }
+    | "--cpu" :: c :: rest, pos, o =>
+      go rest pos { o with cpu := some c, host := { o.host with x86Level := Backend.C.x86LevelOf (some c) } }
     | "--platform" :: p :: rest, pos, o => go rest pos { o with platform := some p }
     | "--root" :: d :: rest, pos, o => go rest pos { o with root := some d }
     | "--net" :: f :: rest, pos, o => go rest pos { o with net := some f }
@@ -196,7 +200,7 @@ where
 route has (`Opts.needsC`), unless LLVM was asked for by name: then the two are an error. -/
 
 /-- Is LLVM asked for by name, or by an option only it has? -/
-def Opts.forcesLLVM (o : Opts) : Bool := o.llvm || o.keepLL || o.cgu.isSome
+def Opts.forcesLLVM (o : Opts) : Bool := o.llvm || o.keepLL || o.cgu.isSome || o.cpu.isSome
 
 /-- The options given that direct LLVM and `cleverlibc` do not have. -/
 def Opts.needsC (o : Opts) : List String :=
@@ -212,7 +216,7 @@ def llvmConflict (flag : String) (needsC : List String) : String :=
 
 /-- The option that asks for LLVM, for messages. -/
 def Opts.llvmFlag (o : Opts) : String :=
-  if o.llvm then "--llvm" else if o.keepLL then "--keep-ll" else "--cgu"
+  if o.llvm then "--llvm" else if o.keepLL then "--keep-ll" else if o.cgu.isSome then "--cgu" else "--cpu"
 
 /-- The modes of `--tv` (SPEC-v3 §6.12). -/
 def tvModes : List String := ["off", "on", "strict", "log"]

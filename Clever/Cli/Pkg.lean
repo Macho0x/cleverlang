@@ -62,7 +62,7 @@ open System (FilePath)
 open Clever.Pkg
 
 def usage : List String :=
-  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64|darwin-arm64] [--llvm|--backend llvm] [--cgu N] [--keep-ll] [--via-c|--backend c]",
+  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64|darwin-arm64] [--llvm|--backend llvm] [--cgu N] [--cpu x86-64-v2|x86-64-v3|x86-64-v4] [--keep-ll] [--via-c|--backend c]",
    "    executables are built by direct LLVM and cleverlibc; --via-c (--backend c) builds through C, as do [link] objects, --asan, --freestanding, --dit, --single-tu, foreign functions and @sandbox(..)",
    "clever test-pkg [DIR] [--dev|--release|--asan] [--jobs N] [--package NAME] [--via-c|--backend c]   (= clever build --tests)",
    "clever lock [DIR] [--accept]",
@@ -380,11 +380,13 @@ structure BuildOpts where
   keepLL : Bool := false
   /-- `--cgu N`: the number of LLVM codegen units. -/
   cgu : Option Nat := none
+  /-- `--cpu C`: the x86-64 level the programs need (`Backend.C.x86Cpus`). -/
+  cpu : Option String := none
 
 /-- The option that asks for LLVM, if one does (`Opts.forcesLLVM`). -/
 def BuildOpts.llvmFlag? (o : BuildOpts) : Option String :=
   if o.llvm then some "--llvm" else if o.keepLL then some "--keep-ll"
-  else if o.cgu.isSome then some "--cgu" else none
+  else if o.cgu.isSome then some "--cgu" else if o.cpu.isSome then some "--cpu" else none
 
 /-- Is this the legacy `clever build` (one C file of the package, SPEC-v3 §8.3)? -/
 def BuildOpts.legacy (o : BuildOpts) (m : Manifest) : Bool :=
@@ -445,6 +447,7 @@ def nativeFor (m : Manifest) (o : BuildOpts) (prof : Build.Profile) (hasObjects 
     unless needsC.isEmpty do throw (IO.userError ((Cli.llvmConflict flag needsC).drop "clever: ".length).toString)
   unless needsC.isEmpty do return none
   let platform := o.platform.getD Cross.hostPlatform
+  if let some e := Backend.C.cpuError? o.cpu platform then throw (IO.userError e)
   if o.llvmFlag?.isNone then
     if let some why ← Cli.LLVM.missing? platform then
       Build.noteC s!"package `{m.name.getD "pkg"}`" why
@@ -513,7 +516,7 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
     let rq : Build.Request := {
       name := t.name, src := src, out := out, kind := if isObj then .object else .exe,
       profile := prof, jobs := o.jobs, useCache := !o.noCache, split := !o.singleTU,
-      opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit,
+      opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit, x86Level := Backend.C.x86LevelOf o.cpu,
                               sandbox := !isObj && (o.sandbox || t.sandbox) },
       links := if isObj then [] else objects,
       extraKey := s!"clever build {name} {t.name} {t.entry}", platform := o.platform, native }
@@ -761,6 +764,7 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
     else if a.startsWith "--cgu=" then ["--cgu", (a.drop 6).toString] else [a]
   let (backend, rest) := Cli.Core.takeOpt "--backend" rest
   let (cgu, rest) := Cli.Core.takeOpt "--cgu" rest
+  let (cpu, rest) := Cli.Core.takeOpt "--cpu" rest
   let (llvm, viaC) := (llvm || backend == some "llvm", viaC || backend == some "c")
   let profs := (if dev then ["dev"] else []) ++ (if rel then ["release"] else []) ++
     (if asan then ["asan"] else []) ++ (if fs then ["freestanding"] else [])
@@ -771,6 +775,10 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
     some (do IO.eprintln s!"clever build: --backend {backend.getD ""}: expected llvm or c"; return 2) else
   if cgu.any fun n => (n.toNat?.getD 0) == 0 then
     some (do IO.eprintln "clever build: --cgu takes a positive number"; return 2) else
+  if viaC && cpu.isSome then
+    some (do IO.eprintln "clever build: --cpu is of the LLVM backend; with --via-c set the C compiler's flags"; return 2) else
+  if cpu.isSome && (t.isSome && t != some "exe") then
+    some (do IO.eprintln "clever build: --cpu is an option of executables (--target exe)"; return 2) else
   if viaC && (llvm || keepLL || cgu.isSome) then
     some (do IO.eprintln s!"clever build: choose one backend (--via-c or {if llvm then "--llvm" else if keepLL then "--keep-ll" else "--cgu"})"; return 2) else
   if (llvm || keepLL || cgu.isSome) && (t.isSome && t != some "exe") then
@@ -778,7 +786,7 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
   let o : BuildOpts := { out, target := t, profile := profs.head?, jobs := (jobs.bind (·.toNat?)).getD 0,
                          package := pkg, all, noLock, noCache, singleTU := single, tests := tests || tst,
                          zeroize := !noZ, dit, sandbox := sbx, platform, llvm, viaC, keepLL,
-                         cgu := cgu.bind (·.toNat?) }
+                         cgu := cgu.bind (·.toNat?), cpu }
   match rest with
   | [] => some (cmdBuildWith "." o)
   | [d] => some (cmdBuildWith d o)

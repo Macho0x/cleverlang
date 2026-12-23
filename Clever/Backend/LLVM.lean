@@ -132,8 +132,8 @@ private def primitive (c : Context) (ds : List LocalId) (p : Prim) (args : List 
     | .vec (.reduce .mask .w8 n) =>
       let known := args.any fun | .local v => c.laneMasks.contains v | _ => false
       if c.arm && known && [16,32,64].contains n then do pure [← knownMask n xs[0]!]
-      else vector c.arm (.reduce .mask .w8 n) xs
-    | .vec v => vector c.arm v xs
+      else vector c.arm c.x86Level (.reduce .mask .w8 n) xs
+    | .vec v => vector c.arm c.x86Level v xs
     | .ct op => do pure [← secret op xs]
     | .float op => do pure [← floating op xs]
   if values.length != ds.length then throw s!"LLVM: result count for {p.name}"
@@ -402,6 +402,8 @@ structure Options where
   zeroize : Bool := true
   /-- Bytes a library keeps free below the stack limit of its recursive functions. -/
   stackReserve : Nat := 262144
+  /-- `HostOpts.x86Level`. -/
+  x86Level : Nat := 1
 
 private def libraryStackCheck (limit : String) (c : Context) : M Unit := do
   let frame ← cast "ptrtoint" "ptr" "i64" (← intrinsic "frameaddress.p0" "ptr" [("i32","0")])
@@ -442,7 +444,8 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
   let cc := c.cc.getD f.name ""
   let takesLimit := c.limited.contains f.name
   let params := info.params ++ (if takesLimit then ["i64 %clv.sl"] else [])
-  let cpu := if c.darwin then " \"target-cpu\"=\"apple-m1\"" else ""
+  let cpu := if c.darwin then " \"target-cpu\"=\"apple-m1\""
+    else if !c.arm && c.x86Level > 1 then s!" \"target-cpu\"=\"x86-64-v{c.x86Level}\"" else ""
   let shared := "nounwind" ++ cpu
   let secretBody := c.secretBodies.get? f.name
   let fresh := c.freshFns.contains f.name
@@ -641,6 +644,7 @@ def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (global
     let c : Context := {
       arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize, cguCross, cguSystem
+      x86Level := opts.x86Level
       exits := system && f.name == "die"
       guarded := recs.contains f.name
       secret := isSecret f.name }

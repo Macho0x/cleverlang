@@ -478,7 +478,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
         let c : Context := {
           arm, darwin, system := false, single := false, crypto, names, data := dataMap,
           globals := [], bare, variadic := hostVar, cc, coldFns, dataAlign,
-          limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize,
+          limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize, x86Level := opts.x86Level,
           cguCross := crossShard, cguSystem := true,
           exits := false, guarded := recs.contains f.name, secret := isSecret f.name }
         match (function c app opts f).run { nextScope := scope } with

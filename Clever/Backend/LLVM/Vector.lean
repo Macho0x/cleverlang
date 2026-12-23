@@ -116,7 +116,7 @@ private def reduce (arm : Bool) (op : VRed) (l : W) (n : Nat) (a : String) : M S
     let fn := if op == .max then "umax" else if op == .min then "umin" else "or"
     intrinsic s!"vector.reduce.{fn}.v{n}{l}" (toString l) [(t,a)]
 
-private def table (arm : Bool) (tn n : Nat) (a b : String) : M String := do
+private def table (arm : Bool) (level : Nat) (tn n : Nat) (a b : String) : M String := do
   -- A TBL zeroes out-of-range indices, matching public lookup exactly.
   -- Each chunk of indices addresses the entire table, even for TBL4.
   if arm && [16,32,48,64].contains tn && [16,32,64].contains n then
@@ -132,6 +132,31 @@ private def table (arm : Bool) (tn n : Nat) (a b : String) : M String := do
     if n == 32 then return lo
     let hi ← shuffle t lanes[2]! lanes[3]! (List.range 32)
     return ← shuffle (vec .w8 32) lo hi (List.range 64)
+  -- PSHUFB (128 bits from x86-64-v2, 256 from v3) reads the low four bits of an index and gives
+  -- 0 when its top bit is set: `0x70` added with saturation sets it for every index of 16 or more.
+  if !arm && level ≥ 2 && [16,32,48,64].contains tn && [16,32,64].contains n then
+    let c := if level ≥ 3 && n ≥ 32 then 32 else 16
+    let t := vec .w8 c
+    let name := if c == 32 then "x86.avx2.pshuf.b" else "x86.ssse3.pshuf.b.128"
+    let regs ← (List.range (tn/16)).mapM fun r =>
+      shuffle (vec .w8 tn) a "poison" ((List.range c).map (· % 16 + 16*r))
+    let mut parts ← (List.range (n/c)).mapM fun j => do
+      let idx ← shuffle (vec .w8 n) b "poison" ((List.range c).map (· + c*j))
+      let mut acc := ""
+      for (q, r) in regs.zipIdx do
+        let i ← if r == 0 then pure idx else vbin .sub .w8 c idx (splat .w8 c (16*r))
+        let i ← intrinsic s!"uadd.sat.v{c}i8" t [(t,i),(t,splat .w8 c 0x70)]
+        let x ← intrinsic name t [(t,q),(t,i)]
+        acc ← if r == 0 then pure x else vbin .or .w8 c acc x
+      pure acc
+    let mut lanes := c
+    while lanes < n do
+      let k := lanes
+      let ps := parts
+      parts ← (List.range (ps.length / 2)).mapM fun j =>
+        shuffle (vec .w8 k) ps[2*j]! ps[2*j+1]! (List.range (2*k))
+      lanes := 2 * lanes
+    return parts[0]!
   let t := vec .w8 n
   let mut out := "poison"
   for i in [:n] do
@@ -143,10 +168,13 @@ private def table (arm : Bool) (tn n : Nat) (a b : String) : M String := do
   return out
 
 /-- Secret lookup indexes never participate in an address. TBL on arm64,
-or sixteen fixed broadcasts and vector equality masks on baseline x86. -/
-private def tbl16 (arm : Bool) (a b : String) : M String := do
+PSHUFB from x86-64-v2, or sixteen fixed broadcasts and vector equality masks on baseline x86. -/
+private def tbl16 (arm : Bool) (level : Nat) (a b : String) : M String := do
   let t := vec .w8 16
   if arm then return ← intrinsic "aarch64.neon.tbl1.v16i8" t [(t,a),(t,b)]
+  if level ≥ 2 then
+    let i ← intrinsic "uadd.sat.v16i8" t [(t,b),(t,splat .w8 16 0x70)]
+    return ← intrinsic "x86.ssse3.pshuf.b.128" t [(t,a),(t,i)]
   let mut x := "zeroinitializer"
   for i in [:16] do
     let lane ← shuffle t a "poison" (List.replicate 16 i)
@@ -199,7 +227,7 @@ def laneTest (r : LaneBound.Reduction) (t : LaneBound.Test) (a : String) : M Str
   let bits ← cast "bitcast" s!"<{r.lanes} x i1>" s!"i{r.lanes}" hit
   bindVal s!"icmp {if t.negate then "eq" else "ne"} i{r.lanes} {bits}, 0"
 
-def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) := do
+def vector (arm : Bool) (level : Nat) (op : VecPrim) (args : List String) : M (List String) := do
   let a := args[0]!
   let b := args.getD 1 ""
   let c := args.getD 2 ""
@@ -212,7 +240,7 @@ def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) :=
     let x ← bindVal s!"insertelement {vec l n} poison, {l} {a}, i32 0"
     return [← shuffle (vec l n) x "poison" (List.replicate n 0)]
   | .bin instr l n =>
-    if (instr == .eq || instr == .lt || instr == .ltS) && l.bits * n > 128 then
+    if VecPrim.isWideCompare instr l n then
       return [← wideCompare arm (if instr == .eq then "eq" else if instr == .lt then "ult" else "slt") l n a b]
     return [← vbin instr l n a b]
   | .mulLane rnd l n idx =>
@@ -238,8 +266,8 @@ def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) :=
   | .bcax n =>
     let inv ← vbin .xor .w64 n c (splat .w64 n W.w64.mask)
     return [← vbin .xor .w64 n a (← vbin .and .w64 n b inv)]
-  | .lookup tn n => return [← table arm tn n a b]
-  | .tbl16 => return [← tbl16 arm a b]
+  | .lookup tn n => return [← table arm level tn n a b]
+  | .tbl16 => return [← tbl16 arm level a b]
   | .deinterleave3 | .deinterleave4 =>
     let k := op.flowSig.results.length
     (List.range k).mapM fun j =>

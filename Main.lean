@@ -119,6 +119,7 @@ def usage : String :=
   clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
   clever c F --exe -o prog [--dev|--release] [--cgu N] [--keep-ll]
       a native executable of main(io: Io), by direct LLVM and cleverlibc (the default; needs LLVM's opt and llc)
+      --cpu x86-64-v2|x86-64-v3|x86-64-v4  an x86-64 program that needs a CPU of that level (v3: AVX2, BMI2); default x86-64
   clever c F --exe --via-c | --backend c -o prog [--link host.c ...] [--keep-c] [--asan] [-g]
       the same through C and $CC. Also taken, without --via-c, for an option LLVM does not have (--link, --asan, -g,
       --keep-c, --split-units, --caps=host, --trap=return, --heap=host, --dit, --check-elisions, --count-checks,
@@ -724,6 +725,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     return 2
   if o.cgu.isSome && !exeC then
     IO.eprintln "clever: --cgu is an option of `clever c F --exe` (and `clever build`)"
+    return 2
+  if o.cpu.isSome && !(pos.head? == some "c" && (exeC || o.llvm)) then
+    IO.eprintln "clever: --cpu is an option of `clever c F --exe` or `--llvm` (and `clever build`)"
+    return 2
+  if let some e := Backend.C.cpuError? o.cpu (o.platform.getD Cross.hostPlatform) then
+    IO.eprintln s!"clever: {e}"
     return 2
   if o.forcesLLVM && !o.needsC.isEmpty then
     IO.eprintln (Cli.llvmConflict o.llvmFlag o.needsC)

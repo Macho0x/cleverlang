@@ -39,7 +39,7 @@ private def options (core : Core.Program) (m : Flow.Module) (host : Backend.C.Ho
     | some f => if bytes == 0 then h else
         h.insert n (min 262144 (max bytes ((Backend.C.chainEstimate m f + 4095) / 4096 * 4096)))
     | none => h
-  { exports, imports, scrub, zeroize := host.zeroize
+  { exports, imports, scrub, zeroize := host.zeroize, x86Level := host.x86Level
     stackReserve := Backend.C.stackReserve m (Backend.C.stackGuarded m) }
 
 /-- Why a program was not lowered. `unsupported` is this backend's own limit (a foreign
