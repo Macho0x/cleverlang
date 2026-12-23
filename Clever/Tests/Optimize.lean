@@ -304,6 +304,28 @@ private def kernelTests : IO Unit := do
   for c in [65, 97, 98, 99] do
     check (same (Interp.callFunc raw "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)
       (Interp.callFunc built.module "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)) s!"both({c})"
+  -- the callers of `countPlain` and `findFold` hold specialised copies of both, not calls: the
+  -- facts of a caller reach the checks of a small function that calls a kernel
+  check (loops "both" == 2) s!"both has {loops "both"} loops"
+  let src := src ++
+    "fun at(h: &Slice<U8>, i: U64): U64 { val q = kernel(h, 97u8, false, true)\n q +% h[i].toU64() }\n" ++
+    "fun atHalf(h: &Slice<U8>, i: U64): U64 = at(h, i >> 1)\n" ++
+    "export fun guarded(h: &Slice<U8>, i: U64): U64 = if (i < h.len) { at(h, i) +% atHalf(h, i) } else { 0u64 }\n"
+  let .ok core := Clever.Driver.frontend src | throw (IO.userError "frontend failed")
+  let build (opts : Optimize.Options) : IO Module := do
+    let .ok built := Clever.Driver.buildFlow core .c (opts := opts) | throw (IO.userError "C pipeline failed")
+    pure built.module
+  let sites (m : Module) : Nat := ((m.findFunc? "guarded").map fun f => (Optimize.trapSites f.body).length).getD 99
+  let m ← build { tvStrict := true }
+  check (sites m == 0) s!"guarded has {sites m} checks"
+  let guarded ← match m.findFunc? "guarded" with
+    | some f => pure f
+    | none => throw (IO.userError "no guarded")
+  check (Optimize.directCallees guarded.body).isEmpty "guarded calls a function that was to be copied"
+  -- `--opt-off inline` turns this copying off with the rest of the heuristic inliner
+  let off ← build { off := ["inline"] }
+  check (((off.findFunc? "guarded").map (Optimize.directCallees ·.body)).getD [] == ["at", "atHalf"])
+    "--opt-off inline copies a caller of a kernel"
   IO.println "inline kernels with constant flags: ok"
 
 /-- The expansion cost model (`Flow/ExpandCost.lean`) and the `@unroll` / `@rolled` hints

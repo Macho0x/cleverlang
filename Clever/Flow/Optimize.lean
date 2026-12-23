@@ -120,9 +120,13 @@ structure FuncIx where
   fns : Std.HashMap String Func := {}
   /-- The `Mmio.withWindow` instances: `inlineBody` leaves their callers alone. -/
   mmio : List String := []
-  /-- The functions that call a large `inline fun` with constants (`callersOfKernels`): `inlineBody` leaves them
-  alone. -/
+  /-- The functions that call a large `inline fun` with constants (`callersOfKernels`).
+  `inlineAlways` copies the small ones, and expands the kernel in the copy; `inlineBody`, which
+  runs after it, leaves them alone. -/
   kernelCallers : Std.HashSet String := {}
+  /-- The functions that call one of `kernelCallers`: a copy of a small one is made by
+  `inlineAlways` too, since it holds such a call. -/
+  kernelCallers2 : Std.HashSet String := {}
 
 /-- `inlineBody` copies a callee of at most this many instructions (`cost`), without loops. -/
 def bodyLimit : Nat := 180
@@ -162,7 +166,8 @@ constant argument (`sliceLens` aside). A kernel is an `inline fun` which has a l
 `inlineAlways` puts it into their own bodies, specialised to the constants. A copy of the
 unoptimized body into one of *their* callers, made by `inlineBody` after `inlineAlways` has
 run, would keep the call of the shared kernel instead, with the constants as run-time flags
-tested in its loops. -/
+tested in its loops. So `inlineAlways` makes that copy: the caller's facts still reach the
+checks of the small function, and the kernel is specialised in the copy as well. -/
 partial def callersOfKernels (fns : Std.HashMap String Func) (m : Module) : Std.HashSet String :=
   let kernel (g : Func) : Bool := g.inline_ && (containsLoop g.body || cost g.body > bodyLimit)
   -- for `f`: does it reach a kernel through `inline fun`s, and with a constant on the way?
@@ -187,9 +192,13 @@ partial def callersOfKernels (fns : Std.HashMap String Func) (m : Module) : Std.
 
 def FuncIx.of (m : Module) : FuncIx :=
   let fns : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
+  let kernelCallers := callersOfKernels fns m
   { fns
-    mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none
-    kernelCallers := callersOfKernels fns m }
+    kernelCallers
+    kernelCallers2 := if kernelCallers.isEmpty then {} else
+      m.funcs.foldl (fun s f =>
+        if (directCallees f.body).any kernelCallers.contains then s.insert f.name else s) {}
+    mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none }
 
 def FuncIx.find? (ix : FuncIx) (n : String) : Option Func := ix.fns.get? n
 
@@ -248,13 +257,54 @@ partial def inlinedCost (m : FuncIx) (cap : Nat) (depth : Nat) (xs : List Inst) 
       | none => 1
     | _ => 1) 0
 
+/-- Does the code call one of `names`? -/
+partial def callsAny (names : List String) : List Inst → Bool
+  | [] => false
+  | i :: is =>
+    (match i with
+      | .call .direct _ name _ => names.contains name
+      | .block _ b | .loop _ b => callsAny names b
+      | .ite _ t e => callsAny names t || callsAny names e
+      | .switch _ _ as d => as.any (callsAny names ·.2) || callsAny names d
+      | _ => false) || callsAny names is
+
+/-- May the heuristic inliner copy `f`, a small function not marked `inline_`, into its caller? -/
+def smallCallee (m : FuncIx) (st : InlineState) (f : Func) : Bool :=
+  -- never an intrinsic (v1 §8.1): the C printer replaces its body by the instruction
+  -- nor the task lock and dispatch (SPEC-v3 §10.9 C5): the C printer gives the lock the
+  -- runtime mutex and hands the dispatch to the runtime
+  -- nor an atomic operation (SPEC-v3 §10.12): the C printer makes it one atomic step
+  let lockName := f.name == "clv$dispatch" || f.name.startsWith "clv$atomic$" ||
+    f.name == "clv$locked$lock" || f.name == "clv$locked$unlock" ||
+    ["lock", "unlock", "waitid", "waitptr", "sigid", "sigptr", "waitstatus", "iokey"].any (f.name == "clv$sched$" ++ ·)
+  -- nor the slow path of a Buf write (`clv$buf$reserve`: copy a shared block or grow
+  -- it, SPEC-v3 §2.3): Lower already inlines its fast case (a unique block that fits),
+  -- so a copy of the rest at every write only grows the caller, which LLVM then
+  -- declines to inline (SPEC-v3 §17.11)
+  let coldName := f.name == "clv$buf$reserve"
+  -- nor a callee that calls a function of `keep` (`Options.inlineKeep`): the copy
+  -- would keep those calls (`inlineAlways` has run), where the callee's own body has
+  -- them inlined
+  let keepAll := st.keep ++ m.mmio
+  let partial_ := !keepAll.isEmpty && callsAny keepAll f.body
+  -- nor a `@musttail` function (SPEC-v3 §6.13): the handlers of a threaded interpreter
+  -- are jump targets, and copying one into another (and its successors into it) only
+  -- multiplies the code by the number of handlers per level; LLVM decides as it likes
+  f.hw.isNone && !f.noinline && !f.cold && !f.musttail && !lockName && !coldName && !partial_ &&
+    cost f.body ≤ bodyLimit && cost f.body ≤ st.budget && f.paramTys.contains .ptr &&
+    !hasStackOrLoop f.body
+
 /-- Replace every call of a function marked `inline_` by its body (SPEC-v1 §4.7, §6.4):
 `inline fun`s and the checking wrappers of functions with `requires`. No size budget;
 bodies with loops and stack slots included. It runs before interval and fact analysis, so
 constant arguments and the caller's facts reach the body's checks, and a wrapper's
 `requires` guards sit in the caller. Functions are total (no recursion), so this ends;
-`depth` only bounds a malformed module. -/
-partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
+`depth` only bounds a malformed module.
+
+`small`: how deep to copy small functions that call a kernel (`callersOfKernels`), by the rule
+and within the budget of `inlineBody`, whose work this is but for the order: the kernel in the
+copy is expanded with its constants only here. -/
+partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) (small : Nat := 0) :
     StateM InlineState (List Inst) := do
   let mut out : Array Inst := #[]
   for i in xs do
@@ -268,7 +318,11 @@ partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
           | some cap => inlinedCost m cap depth f.body > cap &&
               !(f.paramTys.any isVec || f.results.any isVec)
           | none => false
-        if f.inline_ && f.hw.isNone && !f.noinline && depth > 0 && !capped then
+        let always := f.inline_ && f.hw.isNone && !f.noinline && !capped
+        let copy := !f.inline_ && ((small > 0 && m.kernelCallers.contains name) ||
+          (small > 1 && m.kernelCallers2.contains name)) && smallCallee m (← get) f
+        if depth > 0 && (always || copy) then
+          if copy then modify fun s => { s with budget := s.budget - cost f.body }
           let st : InlineState ← get
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }
@@ -283,30 +337,19 @@ partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
           let (body, hs) := hoistAllocas (inlineReturns ds exit body)
           modify fun s => { s with hoisted := s.hoisted ++ hs }
           let init := (f.params.zip args).map fun (p, a) => Inst.mov (base + p) a
-          let body ← inlineAlways m (depth - 1) body
+          let body ← inlineAlways m (depth - 1) body (if copy then small - 1 else small)
           out := (out ++ init).push (.block exit body)
           continue
       out := out.push i
-    | .block l b => out := out.push (.block l (← inlineAlways m depth b))
-    | .loop l b => out := out.push (.loop l (← inlineAlways m depth b))
-    | .ite c t e => out := out.push (.ite c (← inlineAlways m depth t) (← inlineAlways m depth e))
+    | .block l b => out := out.push (.block l (← inlineAlways m depth b small))
+    | .loop l b => out := out.push (.loop l (← inlineAlways m depth b small))
+    | .ite c t e => out := out.push (.ite c (← inlineAlways m depth t small) (← inlineAlways m depth e small))
     -- arms in order, then the default: the order `Validate.replayA` visits them
     | .switch c w as d =>
-      let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineAlways m depth b)
-      out := out.push (.switch c w as (← inlineAlways m depth d))
+      let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineAlways m depth b small)
+      out := out.push (.switch c w as (← inlineAlways m depth d small))
     | _ => out := out.push i
   return out.toList
-
-/-- Does the code call one of `names`? -/
-partial def callsAny (names : List String) : List Inst → Bool
-  | [] => false
-  | i :: is =>
-    (match i with
-      | .call .direct _ name _ => names.contains name
-      | .block _ b | .loop _ b => callsAny names b
-      | .ite _ t e => callsAny names t || callsAny names e
-      | .switch _ _ as d => as.any (callsAny names ·.2) || callsAny names d
-      | _ => false) || callsAny names is
 
 partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
@@ -318,29 +361,8 @@ partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
       modify fun s => { s with visits := s.visits + 1 }
       let st : InlineState ← get
       if let some f := m.find? name then
-        -- never an intrinsic (v1 §8.1): the C printer replaces its body by the instruction
-        -- nor the task lock and dispatch (SPEC-v3 §10.9 C5): the C printer gives the lock the
-        -- runtime mutex and hands the dispatch to the runtime
-        -- nor an atomic operation (SPEC-v3 §10.12): the C printer makes it one atomic step
-        let lockName := name == "clv$dispatch" || name.startsWith "clv$atomic$" ||
-          name == "clv$locked$lock" || name == "clv$locked$unlock" ||
-          ["lock", "unlock", "waitid", "waitptr", "sigid", "sigptr", "waitstatus", "iokey"].any (name == "clv$sched$" ++ ·)
-        -- nor the slow path of a Buf write (`clv$buf$reserve`: copy a shared block or grow
-        -- it, SPEC-v3 §2.3): Lower already inlines its fast case (a unique block that fits),
-        -- so a copy of the rest at every write only grows the caller, which LLVM then
-        -- declines to inline (SPEC-v3 §17.11)
-        let coldName := name == "clv$buf$reserve"
-        -- nor a callee that calls a function of `keep` (`Options.inlineKeep`): the copy
-        -- would keep those calls (`inlineAlways` has run), where the callee's own body has
-        -- them inlined
-        let keepAll := st.keep ++ m.mmio
-        let partial_ := !keepAll.isEmpty && callsAny keepAll f.body
-        -- nor a `@musttail` function (SPEC-v3 §6.13): the handlers of a threaded interpreter
-        -- are jump targets, and copying one into another (and its successors into it) only
-        -- multiplies the code by the number of handlers per level; LLVM decides as it likes
-        if depth > 0 && f.hw.isNone && !f.noinline && !f.cold && !f.musttail && !lockName && !coldName && !partial_ &&
-            !m.kernelCallers.contains name && cost f.body ≤ bodyLimit &&
-            cost f.body ≤ st.budget && f.paramTys.contains .ptr && !hasStackOrLoop f.body then
+        -- nor a caller of a kernel: `inlineAlways` has made the copies of it there are to be
+        if depth > 0 && !m.kernelCallers.contains name && smallCallee m st f then
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }
           let locals := st.locals.map fun l =>
@@ -2963,14 +2985,15 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   -- the inputs the validator compares the result with (SPEC-v3 §6.12): before inlining,
   -- and after it
   let pre0 := f
-  let (body, st) := (inlineAlways ix 64 f.body).run
-    { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap }
+  let (body, st) := (inlineAlways ix 64 f.body (if opts.on "inline" then 2 else 0)).run
+    { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap,
+      keep := opts.inlineKeep }
   let inlAlways := st.log.toList
   let copied := st.copied
   let f := { f with body := st.hoisted ++ body, locals := st.locals }
   let (body, st, inlBody) := if opts.on "inline" then
       let (b, st') := (inlineBody ix 2 f.body).run
-        { locals := f.locals, next := f.nextLocalId, budget := 4000, sites := st.sites,
+        { locals := f.locals, next := f.nextLocalId, budget := st.budget, sites := st.sites,
           keep := opts.inlineKeep, copied }
       (b, st', st'.log.toList)
     else (f.body, st, [])

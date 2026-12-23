@@ -19,7 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Performance
 
 - **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
-- **`inline fun` kernels stay specialised:** a small function that calls a large `inline fun` with constant flags is no longer copied into its callers with that call left unspecialised.
+- **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the call in the copy is specialised too.
 
 ## [0.4.2] — 2026-12-23
 
