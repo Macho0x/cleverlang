@@ -559,9 +559,11 @@ def finishParse (prog : Syntax.Program) (src : String)
 
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`
 needs it; resolving lexes and parses every file again). -/
-def parseResolved (src : String) (keepTests := false) : Except String (Syntax.Program × Option Pkg.Resolved) := do
+def parseResolved (src : String) (keepTests := false)
+    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) :
+    Except String (Syntax.Program × Option Pkg.Resolved) := do
   if Pkg.isCombined src then
-    let r ← Pkg.resolve src
+    let r ← Pkg.resolve src { parsed }
     pure (← finishParse r.prog src r.toks keepTests, some r)
   else
     let toks ← Syntax.Lexer.tokenize src
@@ -904,8 +906,9 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
 /-- `frontend` without `sealPackages`: what `clever check` needs. Sealing only marks which
 bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
 package build it costs as much as a twentieth of the whole check. -/
-def checkSource (src : String) : Except String Core.Program :=
-  (do checkAst (← parse src)).mapError (Pkg.relocate src)
+def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) :
+    Except String Core.Program :=
+  (do checkAst (← parseResolved src (parsed := parsed)).1).mapError (Pkg.relocate src)
 
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so

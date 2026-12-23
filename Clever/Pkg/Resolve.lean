@@ -688,6 +688,9 @@ structure Options where
   /-- Keep the laws of non-root files that mention a kept declaration (the lock's surface,
   §8.4); their proofs are dropped. -/
   depLaws : Bool := false
+  /-- What `parseFile` answered for each file, by index, where the caller knows it
+  (`Build.AstCache`). -/
+  parsed : Array (Option (PFile × Array Token)) := #[]
 
 /-- The result of resolution. -/
 structure Resolved where
@@ -749,9 +752,12 @@ def parseFile (s : Seg) (i : Nat) : Except String (PFile × Array Token) := do
 the error, as if they were parsed one after the other. Also the tokens of every file, in file
 order without their `eof`s, and one `eof` at the end: the tokens of the combined source
 (`Driver.finishParse` reads its identifiers instead of lexing the combined text again). -/
-def parseFilesToks (segs : List Seg) : Except String (Array PFile × Array Token) := do
+def parseFilesToks (segs : List Seg) (parsed : Array (Option (PFile × Array Token)) := #[]) :
+    Except String (Array PFile × Array Token) := do
   let tasks := segs.zipIdx.map fun (s, i) =>
-    if Par.width segs.length == 1 then Task.pure (parseFile s i) else Task.spawn fun _ => parseFile s i
+    if let some (some r) := parsed[i]? then Task.pure (Except.ok r)
+    else if Par.width segs.length == 1 then Task.pure (parseFile s i)
+    else Task.spawn fun _ => parseFile s i
   let mut out : Array PFile := #[]
   let mut all : Array Token := #[]
   let mut last : Pos := ⟨1, 1⟩
@@ -1216,7 +1222,7 @@ def Tables.publicKeys (t : Tables) : Except String (List (String × String)) := 
 def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let (segs, mode) := segments src
   let opts := if mode == "package" then { opts with wholePackage := true } else opts
-  let (files, toks) ← parseFilesToks segs
+  let (files, toks) ← parseFilesToks segs opts.parsed
   let rootPkg := files[0]!.seg.pkg
   checkIsolation files rootPkg
   let t ← tables opts files
