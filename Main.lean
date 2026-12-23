@@ -210,6 +210,17 @@ def emitProven (file : String) (out manifest : Option String) (verify : Bool)
       | .ok s => writeText out s
       | .error e => reportError file e
 
+/-- `_exit` once the output is flushed, leaving the heap for the system to take back.
+`keep` stays unreleased. -/
+@[extern "clever_fast_exit"]
+opaque fastExit {α : Type} (code : UInt32) (keep : @& α) : BaseIO Unit
+
+/-- End a one-shot command without releasing `keep` (`CLEVER_CLEAN_EXIT=1` releases, for leak
+and address checkers). -/
+def finish {α : Type} (code : UInt32) (keep : α) : IO UInt32 := do
+  if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then fastExit code keep
+  return code
+
 def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 :=
   withSource file fun src => do
     -- the content-hash cache (`$CLEVER_CACHE`, `Build.Cache`): this exact source checked before
@@ -218,6 +229,9 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
         for w in ws do IO.eprintln w
         IO.println line
         return 0
+    -- one thread unless `CLEVER_CHECK_JOBS` says more: the passes share the whole program, and
+    -- tasks cost more CPU in atomic reference counts and waking than they save in time
+    Par.widthRef.set (((← IO.getEnv "CLEVER_CHECK_JOBS").bind (·.toNat?)).getD 1)
     match Driver.checkSource src with
     | .ok core =>
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
@@ -226,7 +240,7 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
       let line := s!"ok: {core.funcs.length} functions, {core.laws.length} laws{shaders}"
       IO.println line
       if let some d := cache? then Build.Cache.checkStore d file src line ws
-      return 0
+      finish 0 core
     | .error e => reportError file e
 
 /-- `clever c F --check-stack` (SPEC-v3 §2.5): exit 0 when every export's chain is within the

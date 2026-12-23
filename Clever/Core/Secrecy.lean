@@ -104,6 +104,8 @@ def isCpuIntrinsic (f : Func) : Bool := f.hw.any fun n => (Prim.Hw.find? n).isSo
 
 structure Ctx where
   prog    : Program
+  /-- `prog.funcIndex`. -/
+  funcs   : Std.HashMap String Func
   fname   : String := ""
   /-- Inside a claim (`law`, `ensures`) or a `requires` clause: reject nothing, insert no
   barrier. -/
@@ -242,7 +244,7 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
     pure (.intrinsic t op (rs.map (·.1)), norm t l)
   | .call t p callee args =>
     setPos p
-    let some f := (← read).prog.findFunc? callee
+    let some f := (← read).funcs[callee]?
       | throw (p.errorAt s!"Secrecy: unknown function {callee}")
     if isCpuIntrinsic f then
       let (out, l) ← intrinsicCall p f args
@@ -617,13 +619,14 @@ structure FuncReport where
   deriving Repr, Inhabited
 
 /-- Run the pass over one function body. Returns the new function, the `Bool` binders
-whose mask variable was read, and the report. -/
-def runFunc (prog : Program) (f : Func) (hoist : Option (List String)) :
-    Except String (Func × List String × FuncReport) := do
+whose mask variable was read, the report, and whether a mask variable was made that nothing
+read (else a run that makes only the read ones is this run). -/
+def runFunc (prog : Program) (funcs : Std.HashMap String Func) (f : Func) (hoist : Option (List String)) :
+    Except String (Func × List String × FuncReport × Bool) := do
   -- an in-source test (`Syntax.Tests`, only in the program `clever test` builds) is checked
   -- like a law's claim: it may compare secrets, it is never compiled. No source can declare
   -- such a name (`Parser.checkReserved`)
-  let ctx : Ctx := { prog, fname := f.name, retTy := f.ret, retL := norm f.ret f.retLabels,
+  let ctx : Ctx := { prog, funcs, fname := f.name, retTy := f.ret, retL := norm f.ret f.retLabels,
                      bind := f.bindLabels, hoist, lenient := Syntax.Tests.isTestFn f.name }
   let act : M Func := do
     setPos f.pos
@@ -669,16 +672,18 @@ def runFunc (prog : Program) (f : Func) (hoist : Option (List String)) :
     secretParams := (f.params.filter fun q => sec (norm q.ty q.labels)).map (displayName ·.name)
     secretResult := sec (norm f.ret f.retLabels)
     declassify := st.declass, barriers := st.barriers, ctSelects := st.ctSelects }
-  pure (f', st.used, rep)
+  pure (f', st.used, rep, st.mask.keys.any (!st.used.contains ·))
 
-def checkFunc (prog : Program) (f : Func) : Except String (Func × FuncReport) := do
+def checkFunc (prog : Program) (funcs : Std.HashMap String Func) (f : Func) : Except String (Func × FuncReport) := do
   -- first run: every secret `Bool` binder gets a mask variable; keep those that are read
-  let (_, used, _) ← runFunc prog f none
-  let (f', _, rep) ← runFunc prog f (some used)
+  let (f₁, used, rep₁, unread) ← runFunc prog funcs f none
+  unless unread do return (f₁, rep₁)
+  let (f', _, rep, _) ← runFunc prog funcs f (some used)
   pure (f', rep)
 
-def checkLaw (prog : Program) (l : Law) : Except String Law := do
-  let ctx : Ctx := { prog, fname := l.name, lenient := true }
+def checkLaw (prog : Program) (funcs : Std.HashMap String Func) (l : Law) :
+    Except String Law := do
+  let ctx : Ctx := { prog, funcs, fname := l.name, lenient := true }
   let act : M Law := do
     for q in l.params do bind q.name q.ty q.labels
     let (c, _) ← expr l.claim
@@ -732,9 +737,9 @@ def checkConstantTime (p : Program) : Except String Unit := do
     unless (f.ret :: f.params.map (·.ty)).all labelledHere do
       bad "a parameter or result whose labels come from a declaration"
     if f.body.isNone then bad "it has no body"
-    match runFunc p' (secretCopy f) (some []) with
+    match runFunc p' p'.funcIndex (secretCopy f) (some []) with
     | .error e => bad e
-    | .ok (_, _, rep) =>
+    | .ok (_, _, rep, _) =>
       unless rep.declassify.isEmpty do bad "`declassify`"
       unless rep.barriers == 0 && rep.ctSelects == 0 do bad "a `Bool` becomes data"
 
@@ -745,8 +750,9 @@ def checkWithReport (p : Program) : Except String (Program × List FuncReport) :
   checkConstantTime p
   -- every function on its own, in parallel tasks (the first error in program order is the
   -- error, as with `mapM`)
-  let rs := (← Par.parMapE (checkFunc p) p.funcs.toArray).toList
-  let laws ← p.laws.mapM (checkLaw p)
+  let funcs := p.funcIndex
+  let rs := (← Par.parMapE (checkFunc p funcs) p.funcs.toArray).toList
+  let laws ← p.laws.mapM (checkLaw p funcs)
   pure ({ p with funcs := rs.map (·.1), laws }, rs.map (·.2))
 
 def check (p : Program) : Except String Program := do
