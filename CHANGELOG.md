@@ -13,6 +13,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 ### Performance
 
 - **Incremental direct LLVM builds keep their object cache.** A module now holds the functions whose names hash into it, `cleverlibc` has a module of its own, and symbols, data and alias scopes no longer depend on their position, so an edit of one function recompiles one module (64 of 65 cached on the 53k-line compiler; `opt`, `llc` and the link took 0.9 s on a loaded Apple M5 Max).
+- **A clean module is not printed.** Each has a key of what its text depends on, so a build whose object is cached neither writes its IR nor, for `cleverlibc`, lowers it.
 - **No ThinLTO in direct LLVM executables.** It recompiled every module after any edit. A module copies the small functions it calls in other modules, for LLVM to inline; `lld` is no longer used on macOS, and a profile's `lto` setting no longer applies to direct LLVM. The 53k-line compiler built this way ran within 3% of its ThinLTO build.
 - **Fixed:** direct LLVM sharding of a large program with `@secret` entry points left `@clv.stack.scrub` undefined.
 - **Direct LLVM, in process (macOS):** `--dev` and single-module builds compile through libLLVM's C API (loaded at run time: `CLEVER_LIBLLVM`, else the one beside `opt`) in place of running `opt` and `llc`, with the same objects. ThinLTO and Linux builds, and `CLEVER_LLVM_INPROC=0`, run the tools.

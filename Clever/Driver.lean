@@ -2104,6 +2104,22 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
+private partial def hasPar (xs : List Flow.Inst) : Bool :=
+  xs.any fun
+    | .par .. => true
+    | .block _ b | .loop _ b => hasPar b
+    | .ite _ t e => hasPar t || hasPar e
+    | .switch _ _ arms d => arms.any (fun a => hasPar a.2) || hasPar d
+    | _ => false
+
+private partial def externCalls (acc : Std.HashSet String) (xs : List Flow.Inst) : Std.HashSet String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .extern _ name _ => acc.insert name
+    | .block _ b | .loop _ b => externCalls acc b
+    | .ite _ t e => externCalls (externCalls acc t) e
+    | .switch _ _ arms d => externCalls (arms.foldl (fun acc a => externCalls acc a.2) acc) d
+    | _ => acc
+
 /-- What `linuxModules` reads of the program, which with the platform determines the runtime
 and its Flow module. -/
 structure LinuxInputs where
@@ -2116,7 +2132,7 @@ structure LinuxInputs where
   imports : Std.HashSet String
 
 def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
-    (directLLVM := false) : Except String LinuxInputs := do
+    (directLLVM := false) (reached : Option Flow.Module := none) : Except String LinuxInputs := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
@@ -2124,13 +2140,11 @@ def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platfor
   -- Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
   let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
-    f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
-  let app := Backend.C.dropUnreachable m
+    f.name == Flow.Executor.runFn || hasPar f.body
+  let app := reached.getD (Backend.C.dropUnreachable m)
   -- Use actual foreign calls after lowering, not declarations from the prelude.
   let mut imports : Std.HashSet String := {}
-  for f in app.funcs do
-    for i in Backend.C.flatInsts f.body do
-      if let .call .extern _ name _ := i then imports := imports.insert name
+  for f in app.funcs do imports := externCalls imports f.body
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
   return { darwin, sharedHeap, guarded, imports }
 

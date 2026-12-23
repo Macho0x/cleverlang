@@ -2032,18 +2032,15 @@ dead code there: e.g. a `const fun` used only in a constant initializer (v2 §3.
 `clever run` may call any function. -/
 def dropUnreachable (m : Flow.Module) : Flow.Module := Id.run do
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
-  let mut live : Std.HashMap String Unit := {}
-  let mut todo := m.exports.map (·.2.name)
-  -- each function enters `todo`'s head at most once per call site, and is expanded once
-  for _ in [0:m.funcs.length + (m.funcs.map (callees ·.body |>.length)).sum + 1] do
-    match todo with
-    | [] => break
-    | n :: rest =>
-      todo := rest
-      if live.contains n then continue
-      if let some f := byName.get? n then
-        live := live.insert n ()
-        todo := callees f.body ++ todo
+  let mut live : Std.HashSet String := {}
+  let mut todo : Array String := (m.exports.map (·.2.name)).toArray
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if live.contains n then continue
+    if let some f := byName.get? n then
+      live := live.insert n
+      todo := calleesInto todo f.body
   return { m with funcs := m.funcs.filter (live.contains ·.name) }
 
 /-- Is `s` printable inside a C string literal as is (non-empty, printable ASCII, no `"` or
