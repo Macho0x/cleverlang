@@ -1,0 +1,34 @@
+>>> mapField 0
+73930000
+>>> mapField 1
+73930001
+>>> mapField 5
+73930015
+>>> mapField 60
+73931830
+>>> setField 0
+51
+>>> setField 1
+1001
+>>> setField 7
+7061
+>>> setField 40
+40391
+>>> nestedFields 0
+11400000
+>>> nestedFields 3
+11403010
+>>> nestedFields 50
+11530850
+>>> wideField 0
+680000
+>>> wideField 1
+680004
+>>> wideField 20
+682550
+>>> enumField 0
+1
+>>> enumField 1
+42001
+>>> enumField 30
+42030

@@ -1,0 +1,88 @@
+// `Map` and `Set` as fields of records and enums: a field has the size of what the type is in
+// memory, so the fields after it keep their place, copies are complete and drops free it.
+
+data Batch(val n: U64, val m: Map<Bytes, U64>, val flag: U64)
+data Seen(val on: Bool, val s: Set<Bytes>, val last: U32)
+data Pair(val a: Map<U64, U32>, val b: Set<U32>)
+data Outer(val tag: U8, val p: Pair, val end: U64)
+data Item(val name: Bytes, val size: U64)
+data Wide(val x: U32, val items: Map<U64, Item>, val y: U32)
+
+enum Work {
+  Idle,
+  Run(val todo: Map<U32, U64>, val id: U64),
+}
+
+fun flagOf(b: &Batch): U64 = b.flag
+fun at(m: &Map<Bytes, U64>, k: &Bytes): U64 = m.get(k) ?: 0u64
+fun put(s: &mut Set<Bytes>, k: Bytes) { s.add(k) }
+fun has(s: &Set<Bytes>, k: &Bytes): Bool = s.contains(k)
+fun mapSum(m: &Map<U64, U32>): U64 {
+  var t = 0u64
+  for ((k, v) in m) { t = t + k * v.toU64() }
+  t
+}
+fun setLen(s: &Set<U32>): U64 = s.len
+fun sizes(m: &Map<U64, Item>): U64 {
+  var t = 0u64
+  for ((k, v) in m) { t = t + v.size + v.name.len }
+  t
+}
+fun todoLen(m: &Map<U32, U64>): U64 = m.len
+
+export fun mapField(n: U64): U64 {
+  var m = Map<Bytes, U64>()
+  for (i in 0u64 until n) {
+    var k = Bytes(); k.push(i.truncU8())
+    m.set(k, i + 1u64)
+  }
+  var b = Batch(3u64, m, 7u64)
+  val before = flagOf(b) * 10u64 + b.n
+  b.flag = 9u64
+  var sum = 0u64
+  for (i in 0u64 until n) {
+    var k = Bytes(); k.push(i.truncU8())
+    sum = sum + at(b.m, k)
+  }
+  before * 1000000u64 + flagOf(b) * 100000u64 + b.n * 10000u64 + sum
+}
+
+export fun setField(n: U32): U64 {
+  var w = Seen(true, Set<Bytes>(), 5u32)
+  for (i in 0u32 until n) {
+    var k = b"d/"; k.push(i.truncU8())
+    put(w.s, k)
+    w.last = i
+  }
+  var hits = 0u64
+  for (i in 0u32 until n + 3u32) {
+    var k = b"d/"; k.push(i.truncU8())
+    if (has(w.s, k)) { hits = hits + 1u64 }
+  }
+  hits * 1000u64 + w.last.toU64() * 10u64 + (if (w.on) 1u64 else 0u64)
+}
+
+export fun nestedFields(n: U64): U64 {
+  var a = Map<U64, U32>()
+  var s = Set<U32>()
+  for (i in 0u64 until n) { a.set(i, i.truncU32() * 2u32); s.add(i.truncU32() * 3u32) }
+  val o = Outer(4u8, Pair(a, s), 11u64)
+  o.end * 1000000u64 + o.tag.toU64() * 100000u64 + setLen(o.p.b) * 1000u64 + mapSum(o.p.a)
+}
+
+export fun wideField(n: U64): U64 {
+  var items = Map<U64, Item>()
+  for (i in 0u64 until n) { items.set(i, Item(b"item", i * i)) }
+  val w = Wide(6u32, items, 8u32)
+  w.x.toU64() * 100000u64 + w.y.toU64() * 10000u64 + sizes(w.items)
+}
+
+export fun enumField(n: U32): U64 {
+  var todo = Map<U32, U64>()
+  for (i in 0u32 until n) { todo.set(i, 2u64) }
+  val w = if (n == 0u32) Work.Idle else Work.Run(todo, 42u64)
+  when (w) {
+    Work.Idle -> 1u64
+    is Work.Run -> w.id * 1000u64 + todoLen(w.todo)
+  }
+}
