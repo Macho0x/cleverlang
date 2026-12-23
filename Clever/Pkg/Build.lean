@@ -1,5 +1,6 @@
 import Clever.Driver
 import Clever.Flow.Cache
+import Clever.Build.AstCache
 import Clever.Hash.Fast
 import Clever.Proof.Cache
 import Clever.Cli.Runtime
@@ -472,6 +473,61 @@ def readFlowHits (dir : FilePath) (keys : Array String) (jobs : Nat := 8) :
     return out
   return rs.foldl (fun h r => r.foldl (fun h (k, b) => h.insert k b) h) {}
 
+/-! The flow cache's snapshot (`Flow.Cache.Snap`): the previous build's entries as objects,
+in shards by function name, each a `Lean.CompactedRegion` mapped back in. A shard is good only
+for the compiler that wrote it, which the directory's name covers; as in `Build.AstCache`, its
+bytes' hash is beside it and is checked before it is mapped. -/
+
+private structure SnapShard where
+  snaps : Array Flow.Cache.Snap
+
+private unsafe def readShardImpl (path : FilePath) : IO SnapShard :=
+  return (← Lean.CompactedRegion.read (α := SnapShard) path #[]).1
+
+@[implemented_by readShardImpl] private opaque readShard (path : FilePath) : IO SnapShard :=
+  throw (IO.userError "unreachable")
+
+private unsafe def writeShardImpl (path : FilePath) (name : String) (s : SnapShard) : IO Unit := do
+  discard <| Lean.CompactedRegion.save path (.str .anonymous name) s #[] none
+
+@[implemented_by writeShardImpl] private opaque writeShard (path : FilePath) (name : String)
+    (s : SnapShard) : IO Unit
+
+def snapShards (funcs : Nat) : Nat := max 1 (min 64 ((funcs + 31) / 32))
+
+def shardOf (n : Nat) (name : String) : Nat := (hash name).toNat % n
+
+/-- The shards of `dir` that are there and whole (`#[]` for the others). -/
+def readSnap (dir : FilePath) (n jobs : Nat) : IO (Array (Array Flow.Cache.Snap)) :=
+  pool jobs (Array.range n) fun i => do
+    let path := dir / s!"{i}.reg"
+    try
+      let sum ← IO.FS.readFile (dir / s!"{i}.sum")
+      unless sum == toString (Build.AstCache.sum64 (← IO.FS.readBinFile path)) do return #[]
+      return (← readShard path).snaps
+    catch _ => return #[]
+
+/-- Write the shards whose keys changed. `snap` holds the build's entries in module order. -/
+def writeSnap (dir : FilePath) (old : Array (Array Flow.Cache.Snap))
+    (snap : Array Flow.Cache.Snap) (jobs : Nat) : IO Unit := do
+  let n := old.size
+  let mut new : Array (Array Flow.Cache.Snap) := Array.replicate n #[]
+  for s in snap do
+    new := new.modify (shardOf n s.func.name) (·.push s)
+  let dirty := (Array.range n).filter fun i => (old[i]!).map (·.key) != (new[i]!).map (·.key)
+  if dirty.isEmpty then return
+  IO.FS.createDirAll dir
+  let pid ← IO.Process.getPID
+  discard <| pool jobs dirty fun i => do
+    try
+      let tmp := dir / s!"{i}.tmp{pid}"
+      writeShard tmp (Hash.Fast.hexStr s!"{dir} {i}") { snaps := new[i]! }
+      let sum := toString (Build.AstCache.sum64 (← IO.FS.readBinFile tmp))
+      IO.FS.rename tmp (dir / s!"{i}.reg")
+      IO.FS.writeFile tmp sum
+      IO.FS.rename tmp (dir / s!"{i}.sum")
+    catch _ => pure ()
+
 def elapsedMs (t0 : Nat) : IO Nat := do return ((← IO.monoNanosNow) - t0) / 1000000
 
 /-- `CLEVER_BUILD_TIMING=1`: print each phase's time on standard error. -/
@@ -631,23 +687,33 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     | .ok l => pure l
     | .error e => failLate e
   let flowDir := root / "flow"
-  let (m, fst, entries) ← if lw.enabled then do
+  let entryPath_ := ((Pkg.segments rq.src).1.find? (·.isEntry)).map (·.path) |>.getD ""
+  let snapDir := flowDir / "snap" /
+    Hash.Fast.hexStr s!"snap1 {cid}\n{rq.name}\n{entryPath_}\n{reprStr rq.profile}"
+  let (m, fst, entries, snapOld, snapNew) ← if lw.enabled then do
       let prep ← phase timing "flow keys" (IO.lazyPure fun _ =>
         -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),
         -- and their Flow alone does not say which they are
         let secret := "\n".intercalate lw.module.secretFns
         Flow.Cache.prepare lw.module lw.wasmLike lw.opts (cid ++ " secret " ++ Hash.Fast.hexStr secret)
           (sched := lw.opts.sched))
-      let hits ← phase timing "flow cache read" do
-        if rq.useCache then readFlowHits flowDir prep.keys (← cpuCount) else pure {}
+      let (snapOld, snaps, hits) ← phase timing "flow cache read" do
+        if !rq.useCache then pure (#[], {}, {}) else
+        let jobs ← cpuCount
+        let old ← readSnap snapDir (snapShards prep.m.funcs.length) jobs
+        let snaps : Std.HashMap String Flow.Cache.Snap :=
+          old.foldl (fun h a => a.foldl (fun h s => h.insert s.key s) h) {}
+        pure (old, snaps, ← readFlowHits flowDir (prep.keys.filter (!snaps.contains ·)) jobs)
       -- `CLEVER_FLOW_SEQUENTIAL=1`: optimize the misses one after the other (to compare)
       let par := (← IO.getEnv "CLEVER_FLOW_SEQUENTIAL") != some "1"
-      let r ← phase timing "optimize" (IO.lazyPure fun _ => Flow.Cache.optimizeCached prep hits par)
+      let r ← phase timing "optimize" (IO.lazyPure fun _ =>
+        Flow.Cache.optimizeCached prep hits par snaps)
       match r with
       | .error e => failLate e
-      | .ok (m, _, _, st, store) =>
-        pure (m, st, store)
-    else pure (lw.module, {}, #[])
+      | .ok (m, _, _, st, store, snap) =>
+        Runtime.forget prep
+        pure (m, st, store, snapOld, snap)
+    else pure (lw.module, {}, #[], #[], #[])
   let m ← phase timing "sched+legalize" do
     -- the Flow cache's functions are scheduled already (`Flow.Cache`, `sched`)
     let lw' := if lw.enabled then { lw with opts := { lw.opts with sched := false } } else lw
@@ -656,10 +722,19 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     match ← IO.lazyPure (fun _ => Driver.finishStage lw' m rq.optimize legal) with
     | .ok (m, _) => pure m
     | .error e => failLate e
-  -- (only now: an entry says its function passed those checks)
-  if rq.useCache then
-    for (k, b) in entries do
-      try writeAtomic (entryPath (root / "flow") k "") b catch _ => pure ()
+  -- the Flow cache's new entries and snapshot, written beside the back end. Only now: an entry
+  -- says its function passed those checks. A build that found nothing writes no snapshot: it
+  -- costs as much as the entries, and only a tree built a second time reads it.
+  let writes ← IO.asTask (prio := Task.Priority.dedicated) do
+    if rq.useCache then
+      for (k, b) in entries do
+        try writeAtomic (entryPath flowDir k "") b catch _ => pure ()
+      if !snapNew.isEmpty && fst.hits > 0 then
+        writeSnap snapDir snapOld snapNew (← cpuCount)
+  let joinWrites : IO Unit := phase timing "flow cache write (joined)" do
+    discard <| IO.wait writes
+  -- this process ends with the build: freeing the lowered module would only delay it
+  Runtime.forget lw
   let core ← phase timing "front-end checks (joined)" joinFront
   if noabort then
     match Driver.checkNoAbortBuild core m with
@@ -700,6 +775,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         copyFile made rq.out true
         pure r
       store
+      joinWrites
       return .ok { out := rq.out, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
                    flow := fst, ms := ← elapsedMs t0 }
   let entry ← if rq.kind == .exe then
@@ -781,6 +857,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       fail s!"--freestanding: the object of {rq.name} has undefined symbols: {", ".intercalate (undef.map (·.trimAscii.toString))}"
   IO.FS.rename tmpOut rq.out
   store
+  joinWrites
   return .ok { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
                flow := fst, ms := ← elapsedMs t0, singleTU }
 

@@ -27,7 +27,7 @@ private def keyOf (compiler : String) (s : Pkg.Seg) (i : Nat) : String :=
 
 /-- A checksum of `bytes` (`runtime/clever_exit.c`; `Hash.Fast` is ten times the cost here). -/
 @[extern "clever_sum64"]
-private opaque sum64 (bytes : @& ByteArray) : UInt64
+opaque sum64 (bytes : @& ByteArray) : UInt64
 
 private unsafe def readImpl (path : FilePath) : IO Entry :=
   -- (the region is never freed: the entry's objects live in it)
