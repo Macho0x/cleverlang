@@ -296,6 +296,16 @@ where
     | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, foldList total b)) (foldList total d)
     | i => i
 
+/-- Is there, anywhere in `xs`, a chain of `n` `ite`s each in the `else` of the one before?
+(`run`: how many more the chain `xs` continues needs.) Without one of `minTests` no chain of
+tests is that long, and `foldList` returns `xs` as it is. -/
+partial def hasChain (run : Nat) (xs : List Inst) : Bool :=
+  xs.any fun i => match i with
+    | .ite _ t e => run ≤ 1 || hasChain (run - 1) e || hasChain minTests e || hasChain minTests t
+    | .block _ b | .loop _ b => hasChain minTests b
+    | .switch _ _ as d => as.any (fun a => hasChain minTests a.2) || hasChain minTests d
+    | _ => false
+
 /-- `f` with its test chains folded into switches. -/
 def foldFunc (f : Func) : Func :=
   { f with body := foldList (readCounts f.body) f.body }

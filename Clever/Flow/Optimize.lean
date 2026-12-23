@@ -1192,9 +1192,10 @@ structure ParamSets where
   written : Std.HashMap String Nat := {}
 
 def paramSets (m : Module) : ParamSets :=
-  let infos := m.funcs.map fun f => (f.name, keepInfo f)
+  let infos := (Par.parMap (fun f => (f.name, keepInfo f)) m.funcs.toArray).toList
+  let written := Task.spawn fun _ => closeParams infos fun i => i.direct ||| i.writes
   { kept := closeParams infos (·.direct)
-    written := closeParams infos fun i => i.direct ||| i.writes }
+    written := written.get }
 
 /-- For each function of `m`, the parameters whose pointer it may keep (bit `k`). -/
 def keptParams (m : Module) : Std.HashMap String Nat := (paramSets m).kept
@@ -2018,6 +2019,7 @@ if the helper was folded first. The validator then sees the switch on both sides
 def switchFoldModule (opts : Options) (m : Module) : Module × Std.HashSet String := Id.run do
   if !opts.on "switch" then return (m, {})
   let rs := Par.parMap (fun f =>
+    if !SwitchFold.hasChain SwitchFold.minTests f.body then (f, false) else
     let g := SwitchFold.foldFunc f
     (g, g.body != f.body)) m.funcs.toArray
   let changed := rs.foldl (fun s (g, c) => if c then s.insert g.name else s) {}
