@@ -273,9 +273,11 @@ private def stripLoop? (f : Func) (findFunc? : String → Option Func)
   if pushLocals.any (fun id => valWrites.contains id || valReads.contains id || outsideReads.contains id) then
     return none
   if !valInstsSafe f findFunc? allocas escaping ps.cellBase valInsts then return none
-  -- Check `payload` does not read `cellBase`
+  -- Check `payload` does not read `cellBase`, nor a local of the push itself: in the inner
+  -- loop those keep the values of the checked push (`b.push(b.len)` once the two loads of
+  -- the length are one)
   match ps.payload with
-  | .scalar _ (.local vid) => if vid == ps.cellBase then return none
+  | .scalar _ (.local vid) => if vid == ps.cellBase || pushLocals.contains vid then return none
   | .scalar _ (.imm ..) => pure ()
   | .agg src _ =>
     match src.base with
