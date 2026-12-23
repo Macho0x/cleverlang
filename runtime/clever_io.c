@@ -456,7 +456,13 @@ static int clv_socket_cloexec(int domain, int type, int proto) {
 #endif
 }
 
+#include "clever_uring.c"
+
 static uint64_t sysabi_poll(uint64_t fd, bool writing, uint64_t ms) {
+#ifdef CLV_URING
+  uint64_t ready;
+  if ((clv_net_fd_state(fd + 1) & CLV_FD_RING) && clv_ring_poll(fd, writing, ms, &ready)) return ready;
+#endif
   struct pollfd pf = {(int)fd, writing ? POLLOUT : POLLIN, 0};
   return clv_sys_result(poll(&pf, 1, ms == CLV_FAIL ? -1 : (int)ms));
 }
@@ -654,6 +660,10 @@ static uint64_t sysabi_port(uint64_t l) {
 
 static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
   int fd;
+#ifdef CLV_URING
+  uint64_t taken;
+  if ((clv_net_fd_state(l) & CLV_FD_RING) && clv_ring_accept(l, &taken)) return taken;
+#endif
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
     fd = accept4((int)(l - 1), 0, 0, SOCK_CLOEXEC | (want_nb ? SOCK_NONBLOCK : 0));
 #else
@@ -671,8 +681,9 @@ static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
   }
 #endif
   /* On macOS/BSD, accepted sockets inherit O_NONBLOCK and TCP_NODELAY from a listener
-   * that already has them set; on Linux accept4(..., SOCK_NONBLOCK) set O_NONBLOCK. */
-#ifndef __APPLE__
+   * that already has them set; Linux gives them TCP_NODELAY, and accept4 set O_NONBLOCK. */
+#ifdef __linux__
+#elif !defined(__APPLE__)
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (want_nb) {
@@ -712,6 +723,15 @@ static uint64_t sysabi_recv(uint64_t c, uint8_t *buf, uint64_t n, bool oracle) {
     pthread_mutex_unlock(&clv_net_mu);
     return k;
   }
+#ifdef CLV_URING
+  clv_ring *r;
+  clv_usock *s = clv_usock_lock(c, &r);
+  if (s) {
+    uint64_t k = clv_ring_recv(r, s, c, buf, n);
+    clv_ring_unlock(r, (s->fl & US_TODO) != 0);
+    return k;
+  }
+#endif
   return clv_net_result(recv((int)(c - 1), buf, n, 0));
 }
 
@@ -729,10 +749,30 @@ static void sysabi_logEnd(void) {
   pthread_mutex_unlock(&clv_net_mu);
 }
 
+#ifdef CLV_URING
+/* false: `h` is not watched by a ring. `flush`: only what is queued goes, before a call that
+ * writes to the socket itself */
+static bool clv_ring_output(uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn, bool flush, uint64_t *out) {
+  clv_ring *r;
+  clv_usock *s = clv_usock_lock(h, &r);
+  if (!s) return false;
+  *out = flush ? clv_ring_flush(r, s, (uint32_t)(h - 1)) : clv_ring_send(r, s, h, a, an, b, bn);
+  clv_ring_unlock(r, true);
+  return true;
+}
+#endif
 static uint64_t sysabi_send(uint64_t h, uint8_t *p, uint64_t n) {
+#ifdef CLV_URING
+  uint64_t k;
+  if (clv_ring_output(h, p, n, NULL, 0, false, &k)) return k;
+#endif
   return clv_net_result(send((int)(h - 1), p, n, 0));
 }
 static uint64_t sysabi_writev(uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn) {
+#ifdef CLV_URING
+  uint64_t k;
+  if (clv_ring_output(h, a, an, b, bn, false, &k)) return k;
+#endif
   struct iovec vec[2] = {{a, an}, {b, bn}};
   return clv_net_result(writev((int)(h - 1), vec, bn ? 2 : 1));
 }
@@ -742,9 +782,21 @@ static uint64_t sysabi_sendfile(uint64_t h, uint64_t file, uint64_t off, uint64_
   int r = sendfile((int)(file - 1), (int)(h - 1), (off_t)off, &written, NULL, 0);
   if (!r || written > 0) return (uint64_t)written;
 #elif defined(__linux__)
+#ifdef CLV_URING
+  uint64_t k;
+  if (clv_ring_output(h, NULL, 0, NULL, 0, true, &k) && k) return k;
+#endif
   off_t pos = (off_t)off;
   ssize_t r = sendfile((int)(h - 1), (int)(file - 1), &pos, n);
   if (r >= 0) return (uint64_t)r;
+#ifdef CLV_URING
+  if (errno == EAGAIN) {
+    clv_ring *ring;
+    clv_usock *s = clv_usock_lock(h, &ring);
+    if (s) { clv_ring_blocked(ring, s, (uint32_t)(h - 1)); clv_ring_unlock(ring, true); }
+    return CLV_AGAIN;
+  }
+#endif
 #else
   errno = ENOSYS;
 #endif
@@ -756,6 +808,17 @@ uint64_t clever_net_send_file(uint8_t *net, uint64_t h, uint64_t file, uint64_t 
 }
 
 static uint64_t sysabi_shutdown(uint64_t c) {
+#ifdef CLV_URING
+  clv_ring *r;
+  clv_usock *s = clv_usock_lock(c, &r);
+  if (s) {
+    uint64_t k = clv_ring_flush(r, s, (uint32_t)(c - 1));
+    if (k == CLV_AGAIN) s->fl |= US_SHUT; /* once the output is out */
+    else k = k || shutdown((int)(c - 1), SHUT_WR) ? CLV_FAIL : 0;
+    clv_ring_unlock(r, true);
+    return k == CLV_AGAIN ? 0 : k;
+  }
+#endif
   return shutdown((int)(c - 1), SHUT_WR) == 0 ? 0 : CLV_FAIL;
 }
 
@@ -791,9 +854,19 @@ uint64_t clever_net_peer_addr(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n
 }
 
 static uint64_t sysabi_closeSocket(uint64_t h, bool udp) {
+#ifdef CLV_URING
+  uint8_t state = clv_net_fd_state(h);
+  if (!udp && state == (3u | CLV_FD_RING)) {
+    uint64_t k = clv_ring_drop(h); /* while the handle still names it: its number is not free */
+    return k;
+  }
+#endif
   if (udp ? !sysio_changeFlags(h, 0, false) : !clv_fdtbl_clear(clv_net_chunks, h)) return CLV_FAIL;
 #if defined(CLV_TASKS_RUNTIME) && !defined(CLEVER_SIM) && !defined(CLEVER_RT_SEQUENTIAL)
   clv_tasks_fd_closed((int)(h - 1));
+#endif
+#ifdef CLV_URING
+  if ((state & CLV_FD_RING) && clv_ring_close(h)) return 0;
 #endif
   return close((int)(h - 1)) == 0 ? 0 : CLV_FAIL;
 }
@@ -801,6 +874,10 @@ static uint64_t sysabi_closeSocket(uint64_t h, bool udp) {
 /* ---- readiness ---------------------------------------------------------------------- */
 
 static uint64_t sysabi_newPoller(void) {
+#ifdef CLV_URING
+  uint64_t ring = clv_ring_new();
+  if (ring) return ring;
+#endif
 #ifdef __linux__
   int fd = epoll_create1(EPOLL_CLOEXEC);
 #else
@@ -836,6 +913,9 @@ static bool sysabi_setWatch(uint8_t *scratch, uint64_t i, uint64_t p, uint64_t h
   int k = st & CLV_FD_KIND_MASK;
   if ((k != 1 && k != 2 && k != 4) || !clv_net_ensure_nonblock(h, st)) return false;
   int fd = (int)(h - 1);
+#ifdef CLV_URING
+  if (clv_net_fd_state(p) & CLV_FD_RING) return clv_ring_watch(p, h, interest, clv_net_fd_state(h));
+#endif
 #ifdef __linux__
   (void)scratch; (void)i;
   if (!rw) return !epoll_ctl((int)(p - 1), EPOLL_CTL_DEL, fd, NULL) || errno == ENOENT;
@@ -896,6 +976,9 @@ static bool sysabi_stopped(void) {
   return atomic_load_explicit(&clv_net_sig_stopped, memory_order_relaxed) != 0;
 }
 static uint64_t sysabi_events(uint8_t *buf, uint64_t p, uint64_t cap, uint64_t ms) {
+#ifdef CLV_URING
+  if (clv_net_fd_state(p) & CLV_FD_RING) return clv_ring_wait(p, buf, cap, ms);
+#endif
 #ifdef __linux__
   return clv_sys_result(epoll_wait((int)(p - 1), (clv_event *)buf, (int)cap, ms == CLV_FAIL ? -1 : (int)ms));
 #else

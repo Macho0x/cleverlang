@@ -1,0 +1,118 @@
+// The server of bench/net: `server PORT TARGET CLOSE`, one event loop on one `Net.poller`.
+// It answers every request head (up to an empty line) with the same 200. With TARGET > 0 no
+// request is answered before TARGET connections have one waiting (the barrier: that many are
+// open at once); CLOSE = 1 closes a connection after its first answer. SIGTERM ends it, and
+// it reports the largest number of open connections and the requests it answered.
+
+fun decimal(b: &Bytes): U64 {
+  var x = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] >= 48u8 && b[i] <= 57u8) { x = x *% 10u64 +% (b[i] - 48u8).toU64() }
+  }
+  x
+}
+
+// How many heads end in b[0, n), when `st` of the four bytes of an empty line came before:
+// (heads << 2) | the bytes of an unfinished one.
+fun heads(b: &Bytes, n: U64, st0: U64): U64 {
+  var st = st0
+  var k = 0u64
+  for (i in 0u64 until n) {
+    if (i >= b.len) { break }
+    val c = b[i]
+    if (c > 13u8) { st = 0u64 }
+    else if (c == 13u8) { st = if (st == 2u64) 3u64 else 1u64 }
+    else if (c == 10u8 && st == 3u64) { st = 0u64; k = k + 1u64 }
+    else if (c == 10u8 && st == 1u64) { st = 2u64 }
+    else { st = 0u64 }
+  }
+  (k << 2u64) | st
+}
+
+// k answers to c. The client has read the ones before, so they always fit.
+partial fun answer(net: &mut Net, c: U64, out: &Bytes, one: U64, k: U64, close: Bool): Bool {
+  var left = k
+  val most = out.len / one
+  while (left > 0u64) {
+    val now = if (left > most) most else left
+    val n = now * one
+    if (n > out.len || net.send(c, out.sub(0u64, n)) != n) { net.close(c); return false }
+    left = left - now
+  }
+  if (close) { net.close(c); return false }
+  true
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() != 3u64) { err.println(b"usage: server PORT TARGET CLOSE"); return 2u8 }
+  val target = decimal(args.bytes(1u64))
+  val close = decimal(args.bytes(2u64)) == 1u64
+  val l = net.listenOn(b"0.0.0.0", decimal(args.bytes(0u64)))
+  val p = net.poller()
+  if (l == 0u64 || p == 0u64 || net.watch(p, l, 1u64) != 0u64) { err.println(b"cannot listen"); return 1u8 }
+  net.trapSignals()
+  val reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+  val one = reply.len
+  var many = Bytes()
+  for (i in 0u64 until 64u64) { many.append(reply) }
+  var evs = Bytes.zeros(16u64 * 1024u64)
+  var buf = Bytes.zeros(65536u64)
+  var st = Buf<U64>()      // by handle: the bytes of an unfinished empty line
+  var held = Buf<U64>()    // connections with a request before the barrier
+  var released = target == 0u64
+  var open = 0u64
+  var peak = 0u64
+  var done = 0u64
+  while (net.stopped() == 0u64) {
+    val n = net.wait(p, evs, 1000u64)
+    if (n == fsFail) { break }
+    for (i in 0u64 until n) {
+      val h = evs.loadLe64(16u64 * i)
+      if (h == l) {
+        while (true) {
+          val c = net.acceptNonBlock(l)
+          if (c == netAgain || c == 0u64) { break }
+          if (net.watch(p, c, 1u64) != 0u64) { net.close(c) }
+          else {
+            for (j in st.len until c + 1u64) { st.push(0u64) }
+            st[c] = 0u64
+            open = open + 1u64
+            if (open > peak) { peak = open }
+          }
+        }
+      } else if (h < st.len) {
+        val r = net.recv(h, buf)
+        if (r == 0u64 || r == fsFail) {
+          net.close(h)
+          open = open -% 1u64
+        } else if (r != netAgain) {
+          val got = heads(buf, r, st[h])
+          st[h] = got & 3u64
+          val k = got >> 2u64
+          if (k > 0u64) {
+            if (released) {
+              done = done + k
+              if (!answer(net, h, many, one, k, close)) { open = open -% 1u64 }
+            } else {
+              held.push(h)
+              if (held.len >= target) {
+                released = true
+                for (j in 0u64 until held.len) {
+                  done = done + 1u64
+                  if (!answer(net, held[j], many, one, 1u64, close)) { open = open -% 1u64 }
+                }
+                held.clear()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  out.write(b"peak ")
+  out.printU64(peak)
+  out.write(b"answered ")
+  out.printU64(done)
+  0u8
+}
