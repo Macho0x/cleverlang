@@ -71,15 +71,14 @@ def profileFunc (m : Module) (opts : Optimize.Options) (sites : Array Site) (f :
     if open_ "fold" then (Optimize.foldFunc facts f).1 else f
   let mut steps : Array (String × Float) := #[]
   let before := Optimize.cost f.body
-  let ((body, st), t) ← timed fun _ => (Optimize.inlineAlways ix 64 f.body (if open_ "inline" then 2 else 0)).run
-    { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap,
-      keep := opts.inlineKeep }
+  let ((body, st), t) ← timed fun _ => (Optimize.inlineAlways ix 64 f.body).run
+    { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap }
   steps := steps.push ("inlineAlways", t)
   let pre0 := f
   let inlAlways := st.log.toList
   let f := { f with body := st.hoisted ++ body, locals := st.locals }
   let ((body, st), t) ← timed fun _ => if open_ "inline" then (Optimize.inlineBody ix 2 f.body).run
-      { locals := f.locals, next := f.nextLocalId, budget := st.budget, sites := st.sites,
+      { locals := f.locals, next := f.nextLocalId, budget := 4000, sites := st.sites,
         keep := opts.inlineKeep, copied := st.copied }
     else (f.body, { st with log := #[] })
   steps := steps.push ("inline", t)
@@ -128,7 +127,7 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
   progress "lower" tLower
-  let ((m, _), tSwitch) ← timed fun _ => Optimize.switchFoldModule opts m
+  let ((m, _), tSwitch) ← timed fun _ => Optimize.prepareModule opts m
   progress "switch" tSwitch
   let vkept := Validate.paramUse m
   let ix := Optimize.FuncIx.of m

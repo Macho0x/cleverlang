@@ -275,8 +275,8 @@ private partial def loopCount (xs : List Inst) : Nat := xs.foldl (fun n i => n +
   | _ => 0) 0
 
 /-- An `inline fun` with loops, called with constant flags from small functions (SPEC-v1 §4.7):
-no copy of it is left as a call, whoever calls those functions, and each has only the loop its
-flags select. -/
+the unspecialised one is not called, whoever calls those functions, and what is called has only
+the loop its flags select. -/
 private def kernelTests : IO Unit := do
   let src :=
     "inline fun kernel(h: &Slice<U8>, c: U8, fold: Bool, count: Bool): U64 {\n" ++
@@ -293,8 +293,7 @@ private def kernelTests : IO Unit := do
   let .ok raw := Lower.lowerProgram core | throw (IO.userError "raw lowering failed")
   let .ok built := Clever.Driver.buildFlow core .c | throw (IO.userError "C pipeline failed")
   for f in built.module.funcs do
-    if f.inline_ then continue
-    check (!(Optimize.directCallees f.body).any fun c => c == "kernel" || c == "viaInline")
+    check (!(Optimize.directCallees f.body).contains "kernel")
       s!"{f.name} calls a kernel that was to be specialised"
   let loops (n : String) := ((built.module.findFunc? n).map (loopCount ·.body)).getD 99
   let rawLoops := ((raw.findFunc? "kernel").map (loopCount ·.body)).getD 0
@@ -304,9 +303,9 @@ private def kernelTests : IO Unit := do
   for c in [65, 97, 98, 99] do
     check (same (Interp.callFunc raw "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)
       (Interp.callFunc built.module "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)) s!"both({c})"
-  -- the callers of `countPlain` and `findFold` hold specialised copies of both, not calls: the
-  -- facts of a caller reach the checks of a small function that calls a kernel
-  check (loops "both" == 2) s!"both has {loops "both"} loops"
+  for f in built.module.funcs do
+    if f.name != "kernel" then check (loopCount f.body ≤ 1) s!"{f.name} has {loopCount f.body} loops"
+  -- the facts of a caller reach the checks of a small function that calls a kernel
   let src := src ++
     "fun at(h: &Slice<U8>, i: U64): U64 { val q = kernel(h, 97u8, false, true)\n q +% h[i].toU64() }\n" ++
     "fun atHalf(h: &Slice<U8>, i: U64): U64 = at(h, i >> 1)\n" ++
@@ -321,7 +320,10 @@ private def kernelTests : IO Unit := do
   let guarded ← match m.findFunc? "guarded" with
     | some f => pure f
     | none => throw (IO.userError "no guarded")
-  check (Optimize.directCallees guarded.body).isEmpty "guarded calls a function that was to be copied"
+  let calls := Optimize.directCallees guarded.body
+  -- `at` is copied, and its copies share one kernel, whatever their number
+  check (calls.length == 2 && calls.eraseDups.length == 1 && calls.all (·.startsWith "kernel$with$"))
+    s!"guarded calls {calls}"
   -- `--opt-off inline` turns this copying off with the rest of the heuristic inliner
   let off ← build { off := ["inline"] }
   check (((off.findFunc? "guarded").map (Optimize.directCallees ·.body)).getD [] == ["at", "atHalf"])
@@ -625,7 +627,7 @@ private def parallelTests : IO Unit := do
     let .ok (m, es, lg) := Optimize.optimizeFull lw.module wasm
       | throw (IO.userError "parallel test: optimizeFull failed")
     let m0 := if wasm then Optimize.inlineScalars lw.module else lw.module
-    let (m0, folded) := Optimize.switchFoldModule {} m0
+    let (m0, folded) := Optimize.prepareModule {} m0
     check (folded.contains "at") "switchFoldModule left the helper's `when` a chain"
     let (kept, vkept) := (Optimize.paramSets m0, Validate.paramUse m0)
     let mut sites := m0.sites

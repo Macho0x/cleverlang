@@ -33,3 +33,23 @@ export fun callerFactTwice(h: &Slice<U8>, i: U64): U64 =
 
 @noabort(strict)
 export fun resultFact(h: &Slice<U8>, t: &Array<U64, 4>): U64 = t[bucket(h)]
+
+// the same with an array in the kernel: the copy of `atTable` holds a call, not the array
+inline fun table(h: &Slice<U8>, c: U8, count: Bool): U64 {
+  var t: Array<U8, 65536> = [0u8; 65536]
+  var n = 0u64
+  for (i in 0u64 until h.len) {
+    t[i & 65535u64] = h[i]
+    if (h[i] == c) { if (count) { n = n +% 1u64 } else { n = n ^ i } }
+  }
+  n +% t[n & 65535u64].toU64()
+}
+
+fun atTable(h: &Slice<U8>, i: U64): U64 {
+  val q = table(h, 97u8, true)
+  q +% h[i].toU64()
+}
+
+@noabort(strict)
+export fun callerFactTable(h: &Slice<U8>, i: U64): U64 =
+  if (i < h.len) { atTable(h, i) +% atTable(h, i >> 1) } else { 0u64 }

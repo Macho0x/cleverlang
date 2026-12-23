@@ -120,13 +120,11 @@ structure FuncIx where
   fns : Std.HashMap String Func := {}
   /-- The `Mmio.withWindow` instances: `inlineBody` leaves their callers alone. -/
   mmio : List String := []
-  /-- The functions that call a large `inline fun` with constants (`callersOfKernels`).
-  `inlineAlways` copies the small ones, and expands the kernel in the copy; `inlineBody`, which
-  runs after it, leaves them alone. -/
-  kernelCallers : Std.HashSet String := {}
-  /-- The functions that call one of `kernelCallers`: a copy of a small one is made by
-  `inlineAlways` too, since it holds such a call. -/
-  kernelCallers2 : Std.HashSet String := {}
+  /-- The kernels specialised to constants (`specialiseKernels`): `inlineBody` keeps their calls. -/
+  kernels : Std.HashSet String := {}
+
+/-- What the name of a kernel specialised to constants has after the kernel's own. -/
+def kernelMark : String := "$with$"
 
 /-- `inlineBody` copies a callee of at most this many instructions (`cost`), without loops. -/
 def bodyLimit : Nat := 180
@@ -138,20 +136,12 @@ partial def containsLoop (xs : List Inst) : Bool := xs.any fun
   | .switch _ _ as d => as.any (containsLoop ·.2) || containsLoop d
   | _ => false
 
+/-- The functions `xs` calls directly, once per call. -/
 partial def directCallees (xs : List Inst) : List String := xs.flatMap fun
   | .call .direct _ n _ => [n]
   | .block _ b | .loop _ b => directCallees b
   | .ite _ t e => directCallees t ++ directCallees e
   | .switch _ _ as d => as.flatMap (directCallees ·.2) ++ directCallees d
-  | _ => []
-
-/-- The direct calls in `xs`: the callee, and the positions of its constant arguments. -/
-partial def directCalls (xs : List Inst) : List (String × List Nat) := xs.flatMap fun
-  | .call .direct _ n args =>
-    [(n, args.zipIdx.filterMap fun (a, i) => if a matches .imm .. then some i else none)]
-  | .block _ b | .loop _ b => directCalls b
-  | .ite _ t e => directCalls t ++ directCalls e
-  | .switch _ _ as d => as.flatMap (directCalls ·.2) ++ directCalls d
   | _ => []
 
 /-- The parameters of `f` that are the length of a slice (`x_len` after the pointer `x`): a
@@ -161,44 +151,10 @@ def sliceLens (f : Func) : List Nat :=
   (names.zip (names.drop 1)).zipIdx.filterMap fun ((x, y), i) =>
     if y == x ++ "_len" then some (i + 1) else none
 
-/-- The functions of `m` that call, directly or through other `inline fun`s, a kernel with a
-constant argument (`sliceLens` aside). A kernel is an `inline fun` which has a loop or is larger than `bodyLimit`.
-`inlineAlways` puts it into their own bodies, specialised to the constants. A copy of the
-unoptimized body into one of *their* callers, made by `inlineBody` after `inlineAlways` has
-run, would keep the call of the shared kernel instead, with the constants as run-time flags
-tested in its loops. So `inlineAlways` makes that copy: the caller's facts still reach the
-checks of the small function, and the kernel is specialised in the copy as well. -/
-partial def callersOfKernels (fns : Std.HashMap String Func) (m : Module) : Std.HashSet String :=
-  let kernel (g : Func) : Bool := g.inline_ && (containsLoop g.body || cost g.body > bodyLimit)
-  -- for `f`: does it reach a kernel through `inline fun`s, and with a constant on the way?
-  -- memoized; an `inline fun` is never recursive, `seen` cuts the rest
-  let rec go (seen : List String) (f : Func) : StateM (Std.HashMap String (Bool × Bool)) (Bool × Bool) := do
-    if let some r := (← get).get? f.name then return r
-    if seen.contains f.name then return (false, false)
-    let mut reaches := false
-    let mut constant := false
-    for (c, imms) in (directCalls f.body).eraseDups do
-      if let some g := fns.get? c then
-        if g.inline_ && g.hw.isNone && !g.noinline then
-          let (r, k) ← go (f.name :: seen) g
-          if r || kernel g then
-            reaches := true
-            constant := constant || k || (!imms.isEmpty && imms.any (!(sliceLens g).contains ·))
-    modify (·.insert f.name (reaches, constant))
-    return (reaches, constant)
-  if !m.funcs.any kernel then {} else
-  (m.funcs.foldlM (fun (s : Std.HashSet String) f => do
-    pure (if (← go [] f).2 then s.insert f.name else s)) {}).run' {}
-
 def FuncIx.of (m : Module) : FuncIx :=
-  let fns : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
-  let kernelCallers := callersOfKernels fns m
-  { fns
-    kernelCallers
-    kernelCallers2 := if kernelCallers.isEmpty then {} else
-      m.funcs.foldl (fun s f =>
-        if (directCallees f.body).any kernelCallers.contains then s.insert f.name else s) {}
-    mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none }
+  { fns := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
+    mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none
+    kernels := m.funcs.foldl (fun s g => if (g.name.splitOn kernelMark).length > 1 then s.insert g.name else s) {} }
 
 def FuncIx.find? (ix : FuncIx) (n : String) : Option Func := ix.fns.get? n
 
@@ -269,7 +225,7 @@ partial def callsAny (names : List String) : List Inst → Bool
       | _ => false) || callsAny names is
 
 /-- May the heuristic inliner copy `f`, a small function not marked `inline_`, into its caller? -/
-def smallCallee (m : FuncIx) (st : InlineState) (f : Func) : Bool :=
+def smallCallee (m : FuncIx) (keep : List String) (f : Func) : Bool :=
   -- never an intrinsic (v1 §8.1): the C printer replaces its body by the instruction
   -- nor the task lock and dispatch (SPEC-v3 §10.9 C5): the C printer gives the lock the
   -- runtime mutex and hands the dispatch to the runtime
@@ -285,13 +241,13 @@ def smallCallee (m : FuncIx) (st : InlineState) (f : Func) : Bool :=
   -- nor a callee that calls a function of `keep` (`Options.inlineKeep`): the copy
   -- would keep those calls (`inlineAlways` has run), where the callee's own body has
   -- them inlined
-  let keepAll := st.keep ++ m.mmio
+  let keepAll := keep ++ m.mmio
   let partial_ := !keepAll.isEmpty && callsAny keepAll f.body
   -- nor a `@musttail` function (SPEC-v3 §6.13): the handlers of a threaded interpreter
   -- are jump targets, and copying one into another (and its successors into it) only
   -- multiplies the code by the number of handlers per level; LLVM decides as it likes
   f.hw.isNone && !f.noinline && !f.cold && !f.musttail && !lockName && !coldName && !partial_ &&
-    cost f.body ≤ bodyLimit && cost f.body ≤ st.budget && f.paramTys.contains .ptr &&
+    cost f.body ≤ bodyLimit && f.paramTys.contains .ptr &&
     !hasStackOrLoop f.body
 
 /-- Replace every call of a function marked `inline_` by its body (SPEC-v1 §4.7, §6.4):
@@ -299,12 +255,8 @@ def smallCallee (m : FuncIx) (st : InlineState) (f : Func) : Bool :=
 bodies with loops and stack slots included. It runs before interval and fact analysis, so
 constant arguments and the caller's facts reach the body's checks, and a wrapper's
 `requires` guards sit in the caller. Functions are total (no recursion), so this ends;
-`depth` only bounds a malformed module.
-
-`small`: how deep to copy small functions that call a kernel (`callersOfKernels`), by the rule
-and within the budget of `inlineBody`, whose work this is but for the order: the kernel in the
-copy is expanded with its constants only here. -/
-partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) (small : Nat := 0) :
+`depth` only bounds a malformed module. -/
+partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) :
     StateM InlineState (List Inst) := do
   let mut out : Array Inst := #[]
   for i in xs do
@@ -318,11 +270,7 @@ partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) (small : Na
           | some cap => inlinedCost m cap depth f.body > cap &&
               !(f.paramTys.any isVec || f.results.any isVec)
           | none => false
-        let always := f.inline_ && f.hw.isNone && !f.noinline && !capped
-        let copy := !f.inline_ && ((small > 0 && m.kernelCallers.contains name) ||
-          (small > 1 && m.kernelCallers2.contains name)) && smallCallee m (← get) f
-        if depth > 0 && (always || copy) then
-          if copy then modify fun s => { s with budget := s.budget - cost f.body }
+        if f.inline_ && f.hw.isNone && !f.noinline && depth > 0 && !capped then
           let st : InlineState ← get
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }
@@ -337,17 +285,17 @@ partial def inlineAlways (m : FuncIx) (depth : Nat) (xs : List Inst) (small : Na
           let (body, hs) := hoistAllocas (inlineReturns ds exit body)
           modify fun s => { s with hoisted := s.hoisted ++ hs }
           let init := (f.params.zip args).map fun (p, a) => Inst.mov (base + p) a
-          let body ← inlineAlways m (depth - 1) body (if copy then small - 1 else small)
+          let body ← inlineAlways m (depth - 1) body
           out := (out ++ init).push (.block exit body)
           continue
       out := out.push i
-    | .block l b => out := out.push (.block l (← inlineAlways m depth b small))
-    | .loop l b => out := out.push (.loop l (← inlineAlways m depth b small))
-    | .ite c t e => out := out.push (.ite c (← inlineAlways m depth t small) (← inlineAlways m depth e small))
+    | .block l b => out := out.push (.block l (← inlineAlways m depth b))
+    | .loop l b => out := out.push (.loop l (← inlineAlways m depth b))
+    | .ite c t e => out := out.push (.ite c (← inlineAlways m depth t) (← inlineAlways m depth e))
     -- arms in order, then the default: the order `Validate.replayA` visits them
     | .switch c w as d =>
-      let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineAlways m depth b small)
-      out := out.push (.switch c w as (← inlineAlways m depth d small))
+      let as ← as.mapM fun (ks, b) => do pure (ks, ← inlineAlways m depth b)
+      out := out.push (.switch c w as (← inlineAlways m depth d))
     | _ => out := out.push i
   return out.toList
 
@@ -361,8 +309,7 @@ partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
       modify fun s => { s with visits := s.visits + 1 }
       let st : InlineState ← get
       if let some f := m.find? name then
-        -- nor a caller of a kernel: `inlineAlways` has made the copies of it there are to be
-        if depth > 0 && !m.kernelCallers.contains name && smallCallee m st f then
+        if depth > 0 && !m.kernels.contains name && smallCallee m st.keep f && cost f.body ≤ st.budget then
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }
           let locals := st.locals.map fun l =>
@@ -2105,6 +2052,119 @@ def switchFoldModule (opts : Options) (m : Module) : Module × Std.HashSet Strin
   let changed := rs.foldl (fun s (g, c) => if c then s.insert g.name else s) {}
   return ({ m with funcs := rs.toList.map (·.1) }, changed)
 
+/-! ## Inline kernels with constant arguments
+
+A *kernel* is an `inline fun` with a loop or of more than `bodyLimit` instructions.
+`inlineAlways` puts it into a small caller `at(h, i) = kern(h, 97u8, true) +% h[i]` with its
+constants, but the copies `inlineBody` makes of `at` are copies of the body `at` had *before*
+that, and `inlineAlways` has run: they would call the shared kernel, with the constants as
+run-time flags tested in its loops. Expanding the kernel in every copy instead has no bound: its
+code and its stack arrays once per copy.
+
+So the call goes to a function of its own, `kern$with$..(h, c, m) = kern(h, 97u8, true)`, one for each
+kernel and set of constants. It is an `inline fun` too: `inlineAlways` expands both in `at`
+itself, where the facts of `at` reach the kernel, and the kernel with its constants in
+`kern$with$..`; a copy of `at` keeps one call of that specialised kernel, costs what `cost` says and
+adds nothing to the stack frame it goes into. The new function holds a call and nothing else, so
+the translation validator sees every expansion. -/
+
+/-- The name of kernel `g` for the constants `cs` (parameter position, value). -/
+def kernelName (g : String) (cs : List (Nat × Nat)) : String :=
+  g ++ kernelMark ++ "_".intercalate (cs.map fun (i, v) => s!"{i}_{v}")
+
+/-- `kernelName g cs`: `g` with the parameters in `cs` replaced by those constants. The signature
+stays (`sret`, slices and their facts); the constant parameters are not read. -/
+def kernelFor (g : Func) (cs : List (Nat × Operand)) (name : String) : Func :=
+  let base := g.nextLocalId
+  let rs : List Local := g.results.zipIdx.map fun (t, i) => { id := base + i, name := s!"r{i}", ty := t }
+  let args : List Operand := g.params.zipIdx.map fun (p, i) => (cs.lookup i).getD (.local p)
+  { g with
+    name
+    locals := g.locals.filter (fun l => g.params.contains l.id) ++ rs
+    body := [.call .direct (rs.map (·.id)) g.name args, .ret (rs.map (.local ·.id))]
+    export_ := none, loadBounds := [] }
+
+/-- Send the calls of kernels with a constant argument (`sliceLens` aside) in the functions
+`inlineBody` may copy to `kernelFor` the kernel, and add those functions to the module. An
+`inline fun` that calls a kernel is one itself: the constants go through it. -/
+partial def specialiseKernels (opts : Options) (m : Module) : Module := Id.run do
+  let big (g : Func) : Bool := g.inline_ && (containsLoop g.body || cost g.body > bodyLimit)
+  if !opts.on "inline" || !m.funcs.any big then return m
+  let ix := FuncIx.of m
+  let expanded (g : Func) : Bool := g.inline_ && g.hw.isNone && !g.noinline
+  -- memoized; an `inline fun` is never recursive, `seen` cuts the rest
+  let rec kernel (seen : List String) (g : Func) : StateM (Std.HashMap String Bool) Bool := do
+    if !expanded g then return false
+    if let some r := (← get).get? g.name then return r
+    if seen.contains g.name then return false
+    let mut r := big g
+    if !r then
+      for c in directCallees g.body do
+        if let some h := ix.find? c then
+          if ← kernel (g.name :: seen) h then r := true; break
+    modify (·.insert g.name r)
+    return r
+  let called : Std.HashSet String := m.funcs.foldl (fun s f =>
+    (directCallees f.body).foldl (·.insert ·) s) {}
+  let mut memo : Std.HashMap String Bool := {}
+  let mut made : Std.HashSet String := {}
+  let mut fresh : Array Func := #[]
+  let mut secret : List String := []
+  let mut out : Array Func := #[]
+  for f in m.funcs do
+    let mut to : Std.HashSet String := {}
+    if called.contains f.name && smallCallee ix opts.inlineKeep f then
+      for c in directCallees f.body do
+        if let some g := ix.find? c then
+          let (k, memo') := (kernel [] g).run memo
+          memo := memo'
+          if k then to := to.insert c
+    if to.isEmpty then
+      out := out.push f
+      continue
+    let consts (c : String) (args : List Operand) : List (Nat × Operand × Nat) := match ix.find? c with
+      | some g =>
+        let cs := args.zipIdx.filterMap fun (a, i) => match a with
+          | .imm _ v => some (i, a, v)
+          | _ => none
+        if to.contains c && cs.any (!(sliceLens g).contains ·.1) then cs else []
+      | none => []
+    let named (c : String) (cs : List (Nat × Operand × Nat)) : String :=
+      kernelName c (cs.map fun (i, _, v) => (i, v))
+    for (c, args) in callArgs f.body do
+      let cs := consts c args
+      let name := named c cs
+      if let some g := ix.find? c then
+        if !cs.isEmpty && !made.contains name then
+          made := made.insert name
+          fresh := fresh.push (kernelFor g (cs.map fun (i, a, _) => (i, a)) name)
+          if m.secretFns.contains c then secret := name :: secret
+    out := out.push { f with body := redirect (fun c args =>
+      let cs := consts c args
+      if cs.isEmpty then c else named c cs) f.body }
+  if fresh.isEmpty then return m
+  return { m with funcs := (out ++ fresh).toList, secretFns := m.secretFns ++ secret.reverse }
+where
+  callArgs (xs : List Inst) : List (String × List Operand) := xs.flatMap fun
+    | .call .direct _ n args => [(n, args)]
+    | .block _ b | .loop _ b => callArgs b
+    | .ite _ t e => callArgs t ++ callArgs e
+    | .switch _ _ as d => as.flatMap (callArgs ·.2) ++ callArgs d
+    | _ => []
+  redirect (to : String → List Operand → String) (xs : List Inst) : List Inst := xs.map fun
+    | .call .direct ds n args => .call .direct ds (to n args) args
+    | .block l b => .block l (redirect to b)
+    | .loop l b => .loop l (redirect to b)
+    | .ite c t e => .ite c (redirect to t) (redirect to e)
+    | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, redirect to b)) (redirect to d)
+    | i => i
+
+/-- The module the per-function optimizer works on: `switchFoldModule`, then
+`specialiseKernels`; with the functions the former changed. -/
+def prepareModule (opts : Options) (m : Module) : Module × Std.HashSet String :=
+  let (m, folded) := switchFoldModule opts m
+  (specialiseKernels opts m, folded)
+
 /-! ## Strength-reduce constant `U128 % m` for Mersenne and pseudo-Mersenne moduli (PERF-CG-14)
 
 Rewrites `urem .w128 x (.imm .w128 m)` using purely branchless shift/mask/add/`select`
@@ -2970,8 +3030,8 @@ end LoopVersion
 /-- `f` without its ghost blocks (`stripGhost`): the form a backend may print. -/
 def withoutGhost (f : Func) : Func := { f with body := stripGhost f.body }
 
-/-- Optimize one function of `m`, a module `switchFoldModule` has been over (`folded`: the
-functions it changed). -/
+/-- Optimize one function of `m`, a module `prepareModule` has been over (`folded`: the
+functions `switchFoldModule` changed). -/
 def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site) (f : Func)
     (kept : ParamSets := {}) (vkept : Validate.ParamUse := {}) (folded : Std.HashSet String := {})
     (ix : FuncIx := FuncIx.of m) :
@@ -2985,15 +3045,14 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   -- the inputs the validator compares the result with (SPEC-v3 §6.12): before inlining,
   -- and after it
   let pre0 := f
-  let (body, st) := (inlineAlways ix 64 f.body (if opts.on "inline" then 2 else 0)).run
-    { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap,
-      keep := opts.inlineKeep }
+  let (body, st) := (inlineAlways ix 64 f.body).run
+    { locals := f.locals, next := f.nextLocalId, sites, alwaysMax := opts.inlineCap }
   let inlAlways := st.log.toList
   let copied := st.copied
   let f := { f with body := st.hoisted ++ body, locals := st.locals }
   let (body, st, inlBody) := if opts.on "inline" then
       let (b, st') := (inlineBody ix 2 f.body).run
-        { locals := f.locals, next := f.nextLocalId, budget := st.budget, sites := st.sites,
+        { locals := f.locals, next := f.nextLocalId, budget := 4000, sites := st.sites,
           keep := opts.inlineKeep, copied }
       (b, st', st'.log.toList)
     else (f.body, st, [])
@@ -3073,7 +3132,7 @@ with the function it was in and the justification. -/
 def optimizeFull (m : Module) (wasm : Bool := false) (opts : Options := {}) :
     Except String (Module × List Elision × LinearLog) := do
   let m := if wasm then inlineScalars m else m
-  let (m, folded) := switchFoldModule opts m
+  let (m, folded) := prepareModule opts m
   -- which parameters each function may keep a pointer to: once per module, for the pass
   -- (`shadowCert`) and, computed by the validator itself, for its check of it
   let kept : ParamSets := if opts.on "shadow" then paramSets m else {}

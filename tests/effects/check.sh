@@ -77,6 +77,8 @@ expect_exit 1 wasm tests/effects/noabort_partial_recursion.clvr --require-noabor
 expect_exit 0 c tests/effects/noabort_kernel_caller.clvr --require-noabort -o "$OUT/nk.c"
 expect_exit 0 wasm tests/effects/noabort_kernel_caller.clvr --require-noabort -o "$OUT/nk.wasm"
 expect_exit 0 wasm --direct tests/effects/noabort_kernel_caller.clvr --require-noabort -o "$OUT/nk.wasm"
+# the copies of kernel callers leave the inliner's budget to the helper called beside them
+expect_exit 0 c tests/effects/noabort_kernel_budget.clvr --require-noabort -o "$OUT/nb.c"
 # the arithmetic `ensures` of noabort_ensures_expr is assumed at the call site
 expect_exit 0 c tests/effects/noabort_ensures_expr.clvr --use-proofs "$OUT/noabort_ensures_expr.proofs.json" --require-noabort -o "$OUT/nx.c"
 expect_exit 1 c tests/effects/noabort_ensures_expr.clvr --require-noabort -o "$OUT/nx.c"
