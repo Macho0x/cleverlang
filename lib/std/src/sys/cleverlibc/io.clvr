@@ -77,14 +77,18 @@ unsafe fun sysabi_fault(k: U64): U64 = sysabi_load(faultWord(k), relaxed)
 unsafe fun sysabi_ended(): U64 = wordAt(sysabi_stdout(), 24)
 unsafe fun noteFault(k: U64, why: U64) { sysabi_cas(faultWord(k), 0, why, relaxed) }
 unsafe fun sysabi_report(p: RawPtr, n: U64) { writeAll(2, p, n) }
-// r, the failure of an operation on an open file, when it means that data was
-// lost: EIO, EFBIG, ENOSPC, EDQUOT, ESTALE. Others say that the file cannot do
-// this at all (a pipe has no offsets); the program asked, and has its answer.
-unsafe fun fileFault(r: U64) {
+// Note r, the failure of an operation on an open file, for data may be lost.
+// Not the errors that say that the file cannot do this at all (a pipe has no
+// offsets), or not now; the program asked, and has its answer: EINTR, EBADF,
+// EISDIR, ESPIPE, EPIPE, EAGAIN. `whole`: the operation is on the file and not
+// on bytes of it (truncate, sync), where a file of the wrong kind is EINVAL,
+// ENOTSUP, EOPNOTSUPP or EROFS. As clv_file_result of runtime/clever_sys.c.
+unsafe fun fileFault(r: U64, whole: Bool) {
   val why = 0u64 -% r
   val mac = targetOs() == "darwin"
-  if (why == 5 || why == 27 || why == 28 || why == (if (mac) 69u64 else 122u64) ||
-      why == (if (mac) 70u64 else 116u64)) { noteFault(3, why) }
+  if (why == 4 || why == 9 || why == 21 || why == 29 || why == 32 || r == wouldBlock) { return }
+  if (whole && (why == 22 || why == 30 || why == (if (mac) 45u64 else 95u64) || (mac && why == 102))) { return }
+  noteFault(3, why)
 }
 unsafe fun clever_fs_take_error(fs: RawPtr): U64 {
   advance(fs, 16, 1)

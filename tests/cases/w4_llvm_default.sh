@@ -198,6 +198,11 @@ fi
 L=tests/cases/vec_compress.clvr
 "$C" c $L -o "$T/lib.c" > "$T/log" 2>&1; grep -q "#include" "$T/lib.c" && ok "without --exe: C" || no "without --exe" "$(cat "$T/log")"
 "$C" c $L --backend llvm -o "$T/lib.ll" > "$T/log" 2>&1; grep -q "^target triple" "$T/lib.ll" && ok "--backend llvm: IR" || no "IR" "$(cat "$T/log")"
+# x86-64's coldcc restores RDX and XMM0, so only one integer may come back by it
+"$C" c tests/cases/cold_results.clvr --llvm --platform linux-x86_64 -o "$T/cold.ll" > "$T/log" 2>&1
+cold=$(grep -oE '^define internal coldcc .*@' "$T/cold.ll" | sed 's/^define internal coldcc //; s/ @$//')
+if grep -qw i64 <<< "$cold" && ! grep -vqE '^(void|i1|i8|i16|i32|i64)$' <<< "$cold"; then ok "x86-64: coldcc only for results in RAX"
+else no "x86-64: coldcc with the results" "$cold$(cat "$T/log")"; fi
 
 # 7
 "$C" c tests/io/echo_server.clvr --exe -o "$T/echo" > /dev/null 2>&1

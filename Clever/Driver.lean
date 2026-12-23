@@ -2064,14 +2064,17 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
       let input := w.input ++ b
       w := { w with input, inputError, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
       continue
-    let finish (status : UInt32) := finishRun status r.world.inFault ((w.outFault.map (·.2)).getD 0)
+    let finish (status : UInt32) (output := w.outFault) :=
+      finishRun status r.world.inFault ((output.map (·.2)).getD 0)
     if let some d := root then syncTree d tree.files tree.dirs r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status
     | .ok (.uint .w8 c) => return .ok (← finish c.toUInt32)
     | .ok v =>
-      if v != Core.Value.unit then IO.println (Core.Value.render v)
-      return .ok (← finish 0)
+      -- the result is output like the program's own
+      let output ← if v == Core.Value.unit then pure w.outFault
+        else publish 1 (Core.Value.render v ++ "\n").toUTF8 0 w.outFault
+      return .ok (← finish 0 output)
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
 /-- The private implementation is typechecked apart from all user declarations.
@@ -2096,7 +2099,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 29). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 35). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"

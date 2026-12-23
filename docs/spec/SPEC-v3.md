@@ -2864,12 +2864,15 @@ walker, Lower and the backends are right.
   | a write to standard output | `error: cannot write standard output: REASON` | 1 |
   | the same, because nobody reads the pipe (`EPIPE`) | none | 141 |
   | a read of standard input | `error: cannot read standard input: REASON` | 1 |
-  | a read, write, `truncate`, `sync` or `close` of an open file, for lack of space or quota, at the file's size limit, or because the device or a network file system failed | `error: a file operation failed: REASON` | 1 |
+  | a read, write, `truncate`, `sync` or `close` of an open file, or a read of a mapped one, for any reason but those below | `error: a file operation failed: REASON` | 1 |
 
   There is one line for each kind, for its first error, in this order: input, output, files.
   A status other than 0 that `main` chose stays. `REASON` is `input/output error`, `bad file
   descriptor`, `is a directory`, `file too large`, `no space left on device`, or `error
-  number N`. Up to 0.4.2 the native and simulated programs ended with status 0 and no
+  number N`. A file operation is not reported when the error says that the file cannot do this at
+  all, or not now: `EINTR`, `EAGAIN`, `EBADF`, `EISDIR`, `ESPIPE` (a pipe has no offsets) and
+  `EPIPE`, and for `truncate` and `sync` also `EINVAL`, `ENOTSUP`, `EOPNOTSUPP` and `EROFS`.
+  Every other error is. Up to 0.4.2 the native and simulated programs ended with status 0 and no
   message, and a failed read looked like the end of the input.
   - **Closed pipes** end a program quietly, as for other command-line tools: `SIGPIPE` keeps
     its default action, so the signal ends the program. Where it is ignored (by the parent
@@ -2902,6 +2905,9 @@ walker, Lower and the backends are right.
     input; when that fails before an `Out.error`, it replays the run with the answer. Lean and
     Node open `/dev/null` or fail differently on standard descriptors that are closed at the
     start, so a closed one is a tested error only for native programs.
+  - The compiler keeps the same rule for its own output (`clever c F`, `clever fmt --stdout`, the
+    value of `main` in `clever run` and `clever script`): it checks the last write too, and exits
+    with 1 and a message when it failed.
   - Tested by `tests/io/faults.py` on the interpreter, direct LLVM, cleverlibc through C, libc
     through C, and wasm through clang and `--direct`.
 
@@ -4807,8 +4813,8 @@ Owner: `script`.
   `--root`, the network oracle, the arguments), prints what it writes, then its value unless
   it is `Unit`; `--native` builds the `main(io: Io)` executable (`clever c --exe`) and runs it
   with `CLEVER_ROOT`/`CLEVER_NET` (its `main` must return `Unit`; as built, `main(io: Io)`
-  may also return a `U8`: the interpreted run exits with that status, and the `--native` run
-  exits 0 when it is 0 and 3, the trap status, otherwise); `clever promote` writes
+  may also return a `U8`: the run exits with that status, interpreted or `--native`, and with 3
+  after a trap); `clever promote` writes
   `fun main(io: Io)` (stream `lang-effects`, 2026-11-12; `tests/script/io.clvs`). Relaxed
   ownership is share insertion during Elab: a by-value read of a heap variable becomes
   `x.share()` when the variable's name occurs again later in the script or the read is in

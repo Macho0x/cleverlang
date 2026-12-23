@@ -46,6 +46,19 @@ partial fun main(io: Io): U8 {
     for (i in 0u64 until 10u64) { fs.write(h, block) }
     fs.close(h)
     out.println(b"done")
+  } else if (mode == b"pipe") {
+    val h = fs.open(b"pipe", 3u64)
+    var buf = Bytes.zeros(4)
+    fs.readAt(h, 1u64, buf)
+    fs.sync(h)
+    fs.truncate(h, 0u64)
+    fs.close(h)
+    out.println(b"done")
+  } else if (mode == b"map") {
+    when (fs.withMappedFile(b"speed") { b -> b.len }) {
+      is FileMapping.Failed -> out.println(b"failed")
+      else -> out.println(b"mapped")
+    }
   } else { return 99u8 }
   0u8
 }

@@ -169,6 +169,17 @@ def unlooked(route, cmd):
             say("file", run(cmd, ["file"], root=d), (0, b"done\n", b""))
             say("file at its limit", run(cmd, ["file"], root=d, limit=8192),
                 (1, b"done\n", b"error: a file operation failed: file too large\n"))
+            # a pipe has no offsets and cannot be synced: the program has its answers
+            os.mkfifo(f"{d}/pipe")
+            say("what a pipe cannot do", run(cmd, ["pipe"], root=d), (0, b"done\n", b""))
+        # a regular file of Linux that can be neither mapped nor read, for a reason without a text
+        speed = "/sys/class/net/lo/speed"
+        if route in NATIVE and os.path.exists(speed):
+            try:
+                with open(speed) as f: f.read()
+            except OSError as e:
+                say("mapped file that cannot be read", run(cmd, ["map"], root=os.path.dirname(speed)),
+                    (1, b"failed\n", f"error: a file operation failed: error number {e.errno}\n".encode()))
     os.close(readonly)
 
 
@@ -205,9 +216,51 @@ def looked(route, cmd):
     os.close(readonly)
 
 
+def tool():
+    """the compiler's own output, and the value of `main` (SPEC-v3 §4.4): every case is run"""
+    message = b"error: cannot write standard output"
+    with tempfile.TemporaryDirectory(dir=OUT) as d:
+        def put(name, text):
+            with open(f"{d}/{name}", "w") as f: f.write(text)
+        put("u.clvr", "export fun f(x: U64): U64 = x +% 1u64\nfun main(): U64 = 42u64\n")
+        put("v.clvr", 'fun main(io: Io): U64 {\n  io.out.println(b"text")\n  42u64\n}\n')
+        put("s.clvs", "val x = 41u64\nx + 1u64\n")
+        put("t.clvs", 'io.out.println(b"text")\n')
+        os.environ["CLEVER_CACHE"] = f"{d}/cache"
+        cmd = lambda root, args: [CLEVER, *args]
+        # None: any text, but some
+        for args, text in ((["c", "u.clvr"], None), (["fmt", "--stdout", "u.clvr"], None),
+                           (["run", "u.clvr", "main"], b"42\n"),
+                           (["run", "v.clvr", "main"], b"text\n42\n"),
+                           (["script", "s.clvs"], b"42\n"),
+                           (["script", "--native", "s.clvs"], b"42\n"),
+                           (["script", "--native", "t.clvs"], b"text\n")):
+            name = "compiler: " + " ".join(args)
+            got = run(cmd, args, root=d)
+            check(name, got, (0, text, b""))
+            check(f"{name} prints something", (0, bool(got[1])), (0, True))
+            # a status that is not 0, and the message
+            failed = lambda got: (got[0], None, got[2].startswith(message))
+            readonly = os.open("/dev/null", os.O_RDONLY)
+            check(f"{name} to a read-only descriptor", failed(run(cmd, args, root=d, stdout=readonly)),
+                  (1, None, True))
+            os.close(readonly)
+            # all but the last byte fits (a --native executable is in the cache by now)
+            with open(f"{d}/cut", "wb") as f:
+                got = run(cmd, args, root=d, stdout=f, limit=len(got[1]) - 1)
+            check(f"{name} to a file at its limit", failed(got), (1, None, True))
+            r, w = os.pipe(); os.close(r)
+            check(f"{name} to a closed pipe", run(cmd, args, root=d, stdout=w),
+                  ((-signal.SIGPIPE, 128 + signal.SIGPIPE), None, b""))
+            os.close(w)
+        del os.environ["CLEVER_CACHE"]
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     routes = sys.argv[1:] or ROUTES
+    if "interp" in routes and not os.environ.get("FAULTS_BUILD"):
+        tool()
     if os.environ.get("FAULTS_BUILD"):
         for route in routes:
             for name in ("faults", "faults_seen") + (("faults_large",) if route in NATIVE else ()):

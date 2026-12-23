@@ -26,7 +26,7 @@ const st = (p, v) => dv().setBigUint64(p, BigInt.asUintN(64, v), true);
 // and of a file operation that lost data 3. finish() reports them, as sysio_finish of
 // lib/std/src/sys/console.clvr does.
 const faults = [0, 0, 0, 0];
-const note = (k, e) => { faults[k] ||= Math.abs(e.errno) || 5; };
+const note = (k, e) => { faults[k] ||= Math.abs(e.errno) || (e.code === "ERR_OUT_OF_RANGE" ? 22 : 5); };
 // whether to repeat a transfer that threw `e`: interrupted, or the descriptor is not ready
 // (Node cannot poll one, so look again a little later)
 const again = (e) => {
@@ -118,9 +118,12 @@ const selfOrPath = (o, p, n) => {
   if (raw.length === 1 && raw[0] === 46) return dirOf(ld(o));
   return relPath(ld(o), p, n);
 };
-// an error of an operation on an open file: noted when it means that data was lost
-const fileFault = (e) => {
-  if (["EIO", "EFBIG", "ENOSPC", "EDQUOT", "ESTALE"].includes(e.code)) note(3, e);
+// an error of an operation on an open file: noted, unless the file cannot do this at all or not
+// now. `whole`: truncate and sync, where a file of the wrong kind is EINVAL
+const fileFault = (e, whole = false) => {
+  if (["EINTR", "EAGAIN", "EBADF", "EISDIR", "ESPIPE", "EPIPE"].includes(e.code)) return;
+  if (whole && ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS"].includes(e.code)) return;
+  note(3, e);
 };
 // `step(done)` transfers more after `done` bytes, until `n` are there or it answers 0: how
 // many, or -1 when the first one failed
@@ -287,13 +290,13 @@ const imports = { env: {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined || f.mode === 0) return FAIL;
-    try { fs.ftruncateSync(f.fd, Number(len)); return 0n; } catch { return FAIL; }
+    try { fs.ftruncateSync(f.fd, Number(len)); return 0n; } catch (e) { fileFault(e, true); return FAIL; }
   },
   clever_fs_sync: (o, h) => {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined) return FAIL;
-    try { fs.fsyncSync(f.fd); return 0n; } catch (e) { fileFault(e); return FAIL; }
+    try { fs.fsyncSync(f.fd); return 0n; } catch (e) { fileFault(e, true); return FAIL; }
   },
   clever_fs_sync_dir: (o, p, n) => {
     fsOp(o);

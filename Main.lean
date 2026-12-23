@@ -958,7 +958,7 @@ def runNative (mode file : String) (rest : List String) : IO UInt32 := do
     let child ← IO.Process.spawn { cmd, args }
     child.wait
 
-def main (argv0 : List String) : IO UInt32 := do
+def runCommand (argv0 : List String) : IO UInt32 := do
   if let "run" :: mode :: file :: rest := argv0 then
     if ["--jit", "--natir", "--clang"].contains mode then
       return ← runNative mode file rest
@@ -1042,3 +1042,16 @@ def main (argv0 : List String) : IO UInt32 := do
       -- `--trust-report R` (SPEC-v3 §6.1): the report of the build just made
       if argv.contains "--trust-report" then Cli.Trust.withReport argv compile
       else compile argv
+
+/-- A command, then what is still buffered of standard output: the process's exit would drop
+an error of that last write (SPEC-v3 §4.4, "I/O errors"). -/
+def main (argv : List String) : IO UInt32 := do
+  let code ← runCommand argv
+  try
+    (← IO.getStdout).flush
+    return code
+  catch e =>
+    -- nobody reads the pipe any more: quiet, as for other command-line tools
+    if e matches .resourceVanished .. then return if code != 0 then code else 141
+    try IO.eprintln s!"error: cannot write standard output: {e}" catch _ => pure ()
+    return if code != 0 then code else 1

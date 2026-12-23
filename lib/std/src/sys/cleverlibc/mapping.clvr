@@ -73,9 +73,10 @@ unsafe partial fun clever_fs_map_read(fs: RawPtr, id: U64, buf: RawPtr, len: U64
   if (clever_fs_map_len(fs, id) != len || len > sysMax) { return sysFail }
   var done = 0u64
   while (done < len) {
-    val r = kernel(nr(67, 17), id -% 1, addr(buf) +% done, len -% done, done, 0, 0)
+    val r = kernel(nr(67, 17), id -% 1, addr(buf) +% done, smaller(len -% done, ioChunk), done, 0, 0)
     if (r != interrupted) {
-      if (r == 0 || failed(r)) { return done }
+      if (failed(r)) { fileFault(r, false); return sysFail }
+      if (r == 0) { return done }
       done = done +% r
     }
   }
