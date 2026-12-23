@@ -40,11 +40,14 @@ def moduleWeight (m : Flow.Module) : Nat :=
   (Par.parMap (fun f => max 1 (countBody f.body)) m.funcs.toArray (minChunk := 64)).foldl (· + ·) 0
 
 /-- Automatic module count: `1` for small programs (`< 4000` instructions), else the runtime
-module and a power of two of application modules, about 24 functions each, at most 64. A power
-of two so that the count, which decides where every function goes, rarely changes. -/
+module and a power of two of application modules, about 24 functions each and at most 64; past
+1024 functions, 128. An edit recompiles one module, and on a program that size halving them
+halves that for a few milliseconds of linking. A power of two so that the count, which decides
+where every function goes, rarely changes. -/
 def autoShards (m : Flow.Module) : Nat := Id.run do
   if moduleWeight m < 4000 then return 1
   let n := m.funcs.length
+  if n > 1024 then return 129
   let mut k := 4
   while k < 64 && k * 24 < n do k := 2 * k
   return k + 1
