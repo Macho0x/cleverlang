@@ -59,6 +59,9 @@ for d in tests/packages/errors/*; do
 done
 echo "package errors: $n fixtures"
 
+got=$("$C" run tests/packages/unroll/main.clvr squares 10 2>&1) || true
+[[ "$got" == 60 ]] || { echo "FAIL unroll: two files with \`@unroll\` gave $got, want 60"; fail=1; }
+
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 L=tests/packages/lockws

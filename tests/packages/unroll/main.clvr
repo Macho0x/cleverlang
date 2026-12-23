@@ -1,0 +1,8 @@
+package unroll
+
+// `@unroll` in two files of one package: a hint is not a name of the module.
+export fun squares(n: U64): U64 {
+  var s = n
+  @unroll for (i in 0u64 until 4) { s = s +% i * i }
+  s +% cubes()
+}
