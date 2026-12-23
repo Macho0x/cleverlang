@@ -236,6 +236,54 @@ grep -q 'scale(x: U64, k: U64)' "$T/s6/lib6/lib.clvr" && grep -q '= x / y' "$T/s
 ok "invalidation ($B): signature, effect, generic, line shift: cached = --no-cache; repeated --no-cache builds identical"
 done
 
+# ---- 7. the Flow cache keys a function on the callees it may copy, and only on a summary of
+#      the others: editing a body no caller copies misses that function alone, and every cached
+#      build writes exactly the modules of a --no-cache one
+mkdir -p "$T/cone"
+printf '[package]\nname = "cone"\n\n[[bin]]\nname = "cone"\nentry = "cone.clvr"\n' > "$T/cone/clever.toml"
+cat > "$T/cone/cone.clvr" <<'EOF'
+package cone
+
+fun sum(xs: &Buf<U64>, k: U64): U64 {
+  var acc = 0u64
+  var i = 0u64
+  while (i < xs.len) decreases (xs.len - i) { acc = acc +% (xs[i] *% k); i = i +% 1u64 }
+  acc
+}
+
+private inline fun twice(x: U64): U64 = x *% 2u64
+
+fun middle(xs: &Buf<U64>): U64 = sum(xs, 3u64) +% twice(xs.len)
+
+fun main(io: Io) {
+  var xs = Buf<U64>()
+  var i = 0u64
+  while (i < 10u64) decreases (10u64 - i) { xs.push(i); i = i +% 1u64 }
+  io.out.printU64(middle(xs))
+}
+EOF
+export CLEVER_BUILD_CACHE="$T/cache-cone"
+# conebuild NAME WANT: the cached build's modules are the --no-cache build's; it prints WANT
+conebuild() {
+  rm -rf "$T/c7" "$T/n7"
+  CLEVER_BUILD_DUMP="$T/c7" "$C" build "$T/cone" --release --no-lock > "$T/i.log" 2>&1 || { bad "$1: cached build"; cat "$T/i.log"; return; }
+  local got
+  got=$("$T/cone/build/cone")
+  CLEVER_BUILD_DUMP="$T/n7" "$C" build "$T/cone" --release --no-lock --no-cache > /dev/null 2>&1 || bad "$1: --no-cache build"
+  diff -r "$T/c7" "$T/n7" > /dev/null || bad "$1: cached and --no-cache modules differ"
+  [[ "$got" == "$2" ]] || bad "$1: printed '$got', want '$2'"
+}
+# misses of the last cached build
+misses() { sed -nE 's/.*Flow cache ([0-9]+)\/([0-9]+) hits.*/\1 \2/p' "$T/i.log" | awk '{print $2 - $1}'; }
+conebuild "cone: cold" 155
+sed -i.bak 's/(xs\[i\] \*% k)/(xs[i] *% k +% 1u64)/' "$T/cone/cone.clvr"
+conebuild "cone: a body no caller copies" 165
+[[ "$(misses)" == 1 ]] || bad "cone: editing an uncopied callee missed $(misses) functions"
+sed -i.bak 's/x \*% 2u64/x *% 5u64/' "$T/cone/cone.clvr"
+conebuild "cone: an inline callee" 195
+[[ "$(misses)" -ge 2 ]] || bad "cone: editing an inline callee missed only $(misses)"
+ok "cone: an edit no caller copies misses 1 function; cached = --no-cache after each edit"
+
 # ---- freestanding: a relocatable object with no undefined symbol
 mkdir -p "$T/fs"
 cat > "$T/fs/clever.toml" <<'EOF'

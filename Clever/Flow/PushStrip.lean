@@ -87,7 +87,7 @@ private partial def isPureInsts (xs : List Inst) : Bool :=
     | .switch _ _ as d => as.all (isPureInsts ·.2) && isPureInsts d
     | _ => false
 
-private def isPureFunc (findFunc? : String → Option Func) (name : String) : Bool :=
+def isPureFunc (findFunc? : String → Option Func) (name : String) : Bool :=
   match findFunc? name with
   | some g =>
     g.hw.isNone && !g.sret &&
