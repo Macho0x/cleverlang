@@ -99,6 +99,9 @@ extern fun sysabi_darwin_sendto(fd: U64, buf: U64, n: U64, flags: U64, peer: U64
 extern fun sysabi_darwin_recvfrom(fd: U64, buf: U64, n: U64, flags: U64, peer: U64, len: U64): U64
 extern fun sysabi_darwin_shutdown(fd: U64, how: U64): U32
 extern fun sysabi_darwin_sendmsg(fd: U64, msg: U64, flags: U64): U64
+// Undocumented, exported by libSystem: msghdr_x arrays, see batchMsg in net.clvr.
+extern fun sysabi_darwin_sendmsg_x(fd: U64, msgs: U64, count: U64, flags: U64): U64
+extern fun sysabi_darwin_recvmsg_x(fd: U64, msgs: U64, count: U64, flags: U64): U64
 extern fun sysabi_darwin_sendfile(file: U64, socket: U64, off: U64, len: RawPtr, headers: U64, flags: U64): U32
 
 unsafe fun sockaddrOut(p: U64, n: U64) {
@@ -162,6 +165,8 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   if (id == 209) { return result32(sysabi_darwin_getsockopt(a, 65535, 0x1007, d, e)) }
   if (id == 210) { return result32(sysabi_darwin_shutdown(a, b)) }
   if (id == 211) { return result64(sysabi_darwin_sendmsg(a, b, messageFlags(c))) }
+  if (id == 269) { return result64(sysabi_darwin_sendmsg_x(a, b, c, messageFlags(d))) }
+  if (id == 243) { return result64(sysabi_darwin_recvmsg_x(a, b, c, messageFlags(d))) }
   if (id == 71) {
     if (d == 0) { return 0 }
     val len = tls(1416)

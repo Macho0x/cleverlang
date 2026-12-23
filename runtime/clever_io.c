@@ -300,10 +300,16 @@ static size_t clv_net_nhs;
 /* Tracked non-oracle descriptors (lock-free atomic chunk table):
  * bits 0..3: kind (0 untracked, 1 connection, 2 listener, 3 poller, 4 udp)
  * bit  4 (0x10): O_NONBLOCK already set on this fd
- * bit  5 (0x20): non-blocking connect() still in progress */
+ * bit  5 (0x20): non-blocking connect() still in progress
+ * bit  6 (0x40): CLV_FD_RING, see clever_uring.c
+ * bit  7 (0x80): an epoll set was given it: `watch` tries MOD first, else ADD (a hint: the
+ *                other one follows when it is wrong)
+ * bit  8 (0x100): TCP_NODELAY is on and nothing has turned it off */
 #define CLV_FD_KIND_MASK  0x0Fu
 #define CLV_FD_NONBLOCK   0x10u
 #define CLV_FD_CONNECTING 0x20u
+#define CLV_FD_WATCHED    0x80u
+#define CLV_FD_NODELAY    0x100u
 
 static _Atomic(clv_fd_chunk_t *) clv_net_chunks[CLV_FD_MAX_CHUNKS];
 
@@ -314,11 +320,11 @@ static void clv_net_sig_handler(int sig) {
   atomic_store_explicit(&clv_net_sig_stopped, 1, memory_order_relaxed);
 }
 
-static int clv_net_track_fd(int fd, uint8_t state) {
+static int clv_net_track_fd(int fd, uint16_t state) {
   return clv_fdtbl_set(clv_net_chunks, &clv_net_mu, fd, state);
 }
 
-static inline uint8_t clv_net_fd_state(uint64_t h) {
+static inline uint16_t clv_net_fd_state(uint64_t h) {
   return clv_fdtbl_get(clv_net_chunks, h);
 }
 
@@ -333,16 +339,16 @@ static uint8_t *sysabi_slot(uint64_t h) {
   return ch ? (uint8_t *)&ch->entries[idx & CLV_FD_CHUNK_MASK] : NULL;
 }
 static uint64_t sysabi_flags(uint8_t *p) {
-  return atomic_load_explicit((_Atomic uint8_t *)p, memory_order_acquire);
+  return atomic_load_explicit((_Atomic uint16_t *)p, memory_order_acquire);
 }
 static bool sysabi_setFlags(uint8_t *p, uint64_t old, uint64_t next) {
-  uint8_t expected = (uint8_t)old;
-  return atomic_compare_exchange_weak_explicit((_Atomic uint8_t *)p, &expected, (uint8_t)next,
+  uint16_t expected = (uint16_t)old;
+  return atomic_compare_exchange_weak_explicit((_Atomic uint16_t *)p, &expected, (uint16_t)next,
                                                memory_order_acq_rel, memory_order_acquire);
 }
 
 /* Ensure fd of tracked handle `h` has O_NONBLOCK set, skipping fcntl when already tracked. */
-static int clv_net_ensure_nonblock(uint64_t h, uint8_t st) {
+static int clv_net_ensure_nonblock(uint64_t h, uint16_t st) {
   if (st & CLV_FD_NONBLOCK) return 1;
   int fd = (int)(h - 1);
   int fl = fcntl(fd, F_GETFL, 0);
@@ -434,7 +440,7 @@ static void sysabi_markClosed(uint64_t id, bool shut) {
   else h->open = 0;
 }
 static bool sysabi_nonblock(uint64_t h, uint64_t state) {
-  return clv_net_ensure_nonblock(h, (uint8_t)state);
+  return clv_net_ensure_nonblock(h, (uint16_t)state);
 }
 static uint64_t sysabi_socket(uint64_t h) { return clv_net_fd_state(h); }
 static uint64_t sysabi_nowMs(void) {
@@ -456,7 +462,13 @@ static int clv_socket_cloexec(int domain, int type, int proto) {
 #endif
 }
 
+#include "clever_uring.c"
+
 static uint64_t sysabi_poll(uint64_t fd, bool writing, uint64_t ms) {
+#ifdef CLV_URING
+  uint64_t ready;
+  if ((clv_net_fd_state(fd + 1) & CLV_FD_RING) && clv_ring_poll(fd, writing, ms, &ready)) return ready;
+#endif
   struct pollfd pf = {(int)fd, writing ? POLLOUT : POLLIN, 0};
   return clv_sys_result(poll(&pf, 1, ms == CLV_FAIL ? -1 : (int)ms));
 }
@@ -574,9 +586,9 @@ static uint64_t sysabi_start(uint8_t *host, uint64_t n, uint64_t port) {
 #endif
   if (fd < 0) return 0;
   int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  bool nodelay = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) == 0;
   int r = connect(fd, (const struct sockaddr *)&ss, sl);
-  uint8_t state = 1u | CLV_FD_NONBLOCK;
+  uint16_t state = 1u | CLV_FD_NONBLOCK | (nodelay ? CLV_FD_NODELAY : 0u);
   if (r != 0) {
     if (errno == EINPROGRESS || errno == EINTR) {
       state |= CLV_FD_CONNECTING;
@@ -618,7 +630,8 @@ static uint64_t sysabi_bind(uint8_t *addr, uint64_t n, uint64_t port, bool reuse
   int fd = clv_socket_cloexec(ss.ss_family, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
   if (fd < 0) return 0;
   int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  // TCP only: on a UDP socket it lets another one bind the same port and take its datagrams
+  if (!udp) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (reuseport) {
 #ifdef SO_REUSEPORT
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
@@ -654,6 +667,10 @@ static uint64_t sysabi_port(uint64_t l) {
 
 static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
   int fd;
+#ifdef CLV_URING
+  uint64_t taken;
+  if ((clv_net_fd_state(l) & CLV_FD_RING) && clv_ring_accept(l, &taken)) return taken;
+#endif
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
     fd = accept4((int)(l - 1), 0, 0, SOCK_CLOEXEC | (want_nb ? SOCK_NONBLOCK : 0));
 #else
@@ -671,8 +688,9 @@ static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
   }
 #endif
   /* On macOS/BSD, accepted sockets inherit O_NONBLOCK and TCP_NODELAY from a listener
-   * that already has them set; on Linux accept4(..., SOCK_NONBLOCK) set O_NONBLOCK. */
-#ifndef __APPLE__
+   * that already has them set; Linux gives them TCP_NODELAY, and accept4 set O_NONBLOCK. */
+#ifdef __linux__
+#elif !defined(__APPLE__)
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (want_nb) {
@@ -687,7 +705,7 @@ static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   }
 #endif
-  uint8_t state = 1u | (want_nb ? CLV_FD_NONBLOCK : 0u);
+  uint16_t state = 1u | CLV_FD_NODELAY | (want_nb ? CLV_FD_NONBLOCK : 0u);
   if (!clv_net_track_fd(fd, state)) {
     close(fd);
     return 0;
@@ -712,6 +730,15 @@ static uint64_t sysabi_recv(uint64_t c, uint8_t *buf, uint64_t n, bool oracle) {
     pthread_mutex_unlock(&clv_net_mu);
     return k;
   }
+#ifdef CLV_URING
+  clv_ring *r;
+  clv_usock *s = clv_usock_lock(c, &r);
+  if (s) {
+    uint64_t k = clv_ring_recv(r, s, c, buf, n);
+    clv_ring_unlock(r, (s->fl & US_TODO) != 0);
+    return k;
+  }
+#endif
   return clv_net_result(recv((int)(c - 1), buf, n, 0));
 }
 
@@ -729,10 +756,30 @@ static void sysabi_logEnd(void) {
   pthread_mutex_unlock(&clv_net_mu);
 }
 
+#ifdef CLV_URING
+/* false: `h` is not watched by a ring. `flush`: only what is queued goes, before a call that
+ * writes to the socket itself */
+static bool clv_ring_output(uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn, bool flush, uint64_t *out) {
+  clv_ring *r;
+  clv_usock *s = clv_usock_lock(h, &r);
+  if (!s) return false;
+  *out = flush ? clv_ring_flush(r, s, (uint32_t)(h - 1)) : clv_ring_send(r, s, h, a, an, b, bn);
+  clv_ring_unlock(r, true);
+  return true;
+}
+#endif
 static uint64_t sysabi_send(uint64_t h, uint8_t *p, uint64_t n) {
+#ifdef CLV_URING
+  uint64_t k;
+  if (clv_ring_output(h, p, n, NULL, 0, false, &k)) return k;
+#endif
   return clv_net_result(send((int)(h - 1), p, n, 0));
 }
 static uint64_t sysabi_writev(uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn) {
+#ifdef CLV_URING
+  uint64_t k;
+  if (clv_ring_output(h, a, an, b, bn, false, &k)) return k;
+#endif
   struct iovec vec[2] = {{a, an}, {b, bn}};
   return clv_net_result(writev((int)(h - 1), vec, bn ? 2 : 1));
 }
@@ -742,9 +789,21 @@ static uint64_t sysabi_sendfile(uint64_t h, uint64_t file, uint64_t off, uint64_
   int r = sendfile((int)(file - 1), (int)(h - 1), (off_t)off, &written, NULL, 0);
   if (!r || written > 0) return (uint64_t)written;
 #elif defined(__linux__)
+#ifdef CLV_URING
+  uint64_t k;
+  if (clv_ring_output(h, NULL, 0, NULL, 0, true, &k) && k) return k;
+#endif
   off_t pos = (off_t)off;
   ssize_t r = sendfile((int)(h - 1), (int)(file - 1), &pos, n);
   if (r >= 0) return (uint64_t)r;
+#ifdef CLV_URING
+  if (errno == EAGAIN) {
+    clv_ring *ring;
+    clv_usock *s = clv_usock_lock(h, &ring);
+    if (s) { clv_ring_blocked(ring, s, (uint32_t)(h - 1)); clv_ring_unlock(ring, true); }
+    return CLV_AGAIN;
+  }
+#endif
 #else
   errno = ENOSYS;
 #endif
@@ -756,11 +815,26 @@ uint64_t clever_net_send_file(uint8_t *net, uint64_t h, uint64_t file, uint64_t 
 }
 
 static uint64_t sysabi_shutdown(uint64_t c) {
+#ifdef CLV_URING
+  clv_ring *r;
+  clv_usock *s = clv_usock_lock(c, &r);
+  if (s) {
+    uint64_t k = clv_ring_flush(r, s, (uint32_t)(c - 1));
+    if (k == CLV_AGAIN) s->fl |= US_SHUT; /* once the output is out */
+    else k = k || shutdown((int)(c - 1), SHUT_WR) ? CLV_FAIL : 0;
+    clv_ring_unlock(r, true);
+    return k == CLV_AGAIN ? 0 : k;
+  }
+#endif
   return shutdown((int)(c - 1), SHUT_WR) == 0 ? 0 : CLV_FAIL;
 }
 
 static uint64_t sysabi_nodelay(uint64_t c, uint64_t on) {
   int v = (int)on;
+  /* Only a socket's creation sets the bit, so that it cannot come back after a call that
+   * turned the option off. */
+  if (on) { if (clv_net_fd_state(c) & CLV_FD_NODELAY) return 0; }
+  else sysio_changeFlags(c, CLV_FD_NODELAY, false);
   return setsockopt((int)(c - 1), IPPROTO_TCP, TCP_NODELAY, &v, sizeof v) == 0 ? 0 : CLV_FAIL;
 }
 
@@ -791,9 +865,19 @@ uint64_t clever_net_peer_addr(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n
 }
 
 static uint64_t sysabi_closeSocket(uint64_t h, bool udp) {
+#ifdef CLV_URING
+  uint16_t state = clv_net_fd_state(h);
+  if (!udp && state == (3u | CLV_FD_RING)) {
+    uint64_t k = clv_ring_drop(h); /* while the handle still names it: its number is not free */
+    return k;
+  }
+#endif
   if (udp ? !sysio_changeFlags(h, 0, false) : !clv_fdtbl_clear(clv_net_chunks, h)) return CLV_FAIL;
 #if defined(CLV_TASKS_RUNTIME) && !defined(CLEVER_SIM) && !defined(CLEVER_RT_SEQUENTIAL)
   clv_tasks_fd_closed((int)(h - 1));
+#endif
+#ifdef CLV_URING
+  if ((state & CLV_FD_RING) && clv_ring_close(h)) return 0;
 #endif
   return close((int)(h - 1)) == 0 ? 0 : CLV_FAIL;
 }
@@ -801,6 +885,10 @@ static uint64_t sysabi_closeSocket(uint64_t h, bool udp) {
 /* ---- readiness ---------------------------------------------------------------------- */
 
 static uint64_t sysabi_newPoller(void) {
+#ifdef CLV_URING
+  uint64_t ring = clv_ring_new();
+  if (ring) return ring;
+#endif
 #ifdef __linux__
   int fd = epoll_create1(EPOLL_CLOEXEC);
 #else
@@ -832,18 +920,29 @@ static bool sysabi_setWatch(uint8_t *scratch, uint64_t i, uint64_t p, uint64_t h
     sysio_subscribe((uint8_t *)y->subscription, p, interest);
     return true;
   }
-  uint8_t st = clv_net_fd_state(h);
+  uint16_t st = clv_net_fd_state(h);
   int k = st & CLV_FD_KIND_MASK;
   if ((k != 1 && k != 2 && k != 4) || !clv_net_ensure_nonblock(h, st)) return false;
   int fd = (int)(h - 1);
+#ifdef CLV_URING
+  if (clv_net_fd_state(p) & CLV_FD_RING) return clv_ring_watch(p, h, interest, clv_net_fd_state(h));
+#endif
 #ifdef __linux__
   (void)scratch; (void)i;
-  if (!rw) return !epoll_ctl((int)(p - 1), EPOLL_CTL_DEL, fd, NULL) || errno == ENOENT;
+  if (!rw) {
+    sysio_changeFlags(h, CLV_FD_WATCHED, false);
+    return !epoll_ctl((int)(p - 1), EPOLL_CTL_DEL, fd, NULL) || errno == ENOENT;
+  }
   clv_event ev = {0};
   ev.data.u64 = h;
   ev.events = (rw & 1 ? EPOLLIN | EPOLLRDHUP : 0) | (rw & 2 ? EPOLLOUT : 0) | (interest & 4 ? EPOLLET : 0);
-  return !epoll_ctl((int)(p - 1), EPOLL_CTL_MOD, fd, &ev) ||
-    (errno == ENOENT && !epoll_ctl((int)(p - 1), EPOLL_CTL_ADD, fd, &ev));
+  if (st & CLV_FD_WATCHED)
+    return !epoll_ctl((int)(p - 1), EPOLL_CTL_MOD, fd, &ev) ||
+      (errno == ENOENT && !epoll_ctl((int)(p - 1), EPOLL_CTL_ADD, fd, &ev));
+  if (epoll_ctl((int)(p - 1), EPOLL_CTL_ADD, fd, &ev) &&
+      (errno != EEXIST || epoll_ctl((int)(p - 1), EPOLL_CTL_MOD, fd, &ev))) return false;
+  sysio_changeFlags(h, CLV_FD_WATCHED, true);
+  return true;
 #else
   clv_event *ch = (clv_event *)scratch + 2 * i;
   unsigned short flags = EV_ADD | (interest & 4 ? EV_CLEAR : 0);
@@ -896,6 +995,9 @@ static bool sysabi_stopped(void) {
   return atomic_load_explicit(&clv_net_sig_stopped, memory_order_relaxed) != 0;
 }
 static uint64_t sysabi_events(uint8_t *buf, uint64_t p, uint64_t cap, uint64_t ms) {
+#ifdef CLV_URING
+  if (clv_net_fd_state(p) & CLV_FD_RING) return clv_ring_wait(p, buf, cap, ms);
+#endif
 #ifdef __linux__
   return clv_sys_result(epoll_wait((int)(p - 1), (clv_event *)buf, (int)cap, ms == CLV_FAIL ? -1 : (int)ms));
 #else
@@ -1018,6 +1120,212 @@ static uint64_t sysabi_recvFrom(uint64_t s, uint8_t *buf, uint64_t bn, uint8_t *
   if (pn) {
     memset(peer, 0, (size_t)pn);
     clv_address(&from, peer, pn);
+  }
+  return (uint64_t)r;
+}
+
+/* Batches of datagrams: the records are described at `Net.udpSendBatch` (Clever/Prelude/io.clvr). */
+#define CLV_UDP_BATCH 64u
+#ifdef __linux__
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+typedef struct mmsghdr clv_mmsg;
+#elif defined(__APPLE__)
+/* xnu's bsd/sys/socket_private.h: no public header has them, libSystem exports them */
+typedef struct { struct msghdr msg_hdr; size_t msg_len; } clv_mmsg;
+extern ssize_t sendmsg_x(int, const clv_mmsg *, unsigned, int) __attribute__((weak_import));
+extern ssize_t recvmsg_x(int, clv_mmsg *, unsigned, int) __attribute__((weak_import));
+#else
+typedef struct { struct msghdr msg_hdr; size_t msg_len; } clv_mmsg;
+#endif
+
+typedef struct { const uint8_t *name; uint64_t port, scope, seg, off, len; } clv_udp_rec;
+static const uint8_t clv_udp_v4[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+static bool clv_udp_get(uint8_t *msgs, uint64_t i, uint64_t n, clv_udp_rec *q) {
+  uint64_t a, b;
+  memcpy(&a, msgs + 32 * i + 16, 8);
+  memcpy(&b, msgs + 32 * i + 24, 8);
+  *q = (clv_udp_rec){msgs + 32 * i, a & 0xffff, a >> 16 & 0xffff, a >> 32, b & 0xffffffffu, b >> 32};
+  return q->off <= n && q->len <= n - q->off;
+}
+/* the datagram of the record that begins `at` bytes into its payload */
+static uint64_t clv_udp_part(const clv_udp_rec *q, uint64_t at) {
+  return q->seg && q->seg < q->len - at ? q->seg : q->len - at;
+}
+static void clv_udp_put(uint8_t *rec, const uint8_t *v6, const uint8_t *v4, uint64_t port, uint64_t scope, uint64_t off, uint64_t len) {
+  if (v4) { memcpy(rec, clv_udp_v4, 12); memcpy(rec + 12, v4, 4); }
+  else memcpy(rec, v6, 16);
+  uint64_t a = port | (scope & 0xffff) << 16, b = off | len << 32;
+  memcpy(rec + 16, &a, 8);
+  memcpy(rec + 24, &b, 8);
+}
+
+static uint64_t clv_udp_log(uint64_t s, uint8_t *msgs, uint64_t mn, uint8_t *data, uint64_t n) {
+  uint64_t done = 0;
+  for (uint64_t i = 0; i < mn / 32; i++) {
+    clv_udp_rec q;
+    if (!clv_udp_get(msgs, i, n, &q)) return done ? done : CLV_FAIL;
+    char name[48];
+    const uint8_t *a = q.name;
+    if (!memcmp(a, clv_udp_v4, 12)) snprintf(name, sizeof name, "%u.%u.%u.%u", a[12], a[13], a[14], a[15]);
+    else
+      for (int k = 0, at = 0; k < 8; k++)
+        at += snprintf(name + at, sizeof name - (size_t)at, k ? ":%x" : "%x", (unsigned)(a[2 * k] << 8 | a[2 * k + 1]));
+    uint64_t at = 0;
+    do {
+      uint64_t k = clv_udp_part(&q, at);
+      sysabi_logUdp(s, (uint8_t *)name, strlen(name), q.port);
+      sysio_log(data + q.off + at, k);
+      sysabi_put(10);
+      at += k;
+      done++;
+    } while (at < q.len);
+  }
+  return done;
+}
+
+static uint64_t sysabi_sendBatch(uint64_t s, uint8_t *msgs, uint64_t mn, uint8_t *data, uint64_t n, bool oracle) {
+  if (oracle) return clv_udp_log(s, msgs, mn, data, n);
+  struct sockaddr_storage to[CLV_UDP_BATCH];
+  struct iovec v[CLV_UDP_BATCH];
+  clv_mmsg m[CLV_UDP_BATCH];
+  uint32_t parts[CLV_UDP_BATCH]; /* datagrams in each message */
+#ifdef __linux__
+  _Alignas(struct cmsghdr) uint8_t ctl[CLV_UDP_BATCH][CMSG_SPACE(sizeof(uint16_t))];
+#endif
+  bool offload = true;
+  uint64_t done = 0, i = 0, at = 0; /* the next datagram: record, bytes into its payload */
+  while (i < mn / 32) {
+    uint32_t k = 0;
+    clv_udp_rec q;
+    for (uint64_t bi = i, bat = at; k < CLV_UDP_BATCH && bi < mn / 32 && clv_udp_get(msgs, bi, n, &q); k++) {
+      uint64_t len = clv_udp_part(&q, bat);
+      parts[k] = 1;
+      memset(&m[k], 0, sizeof m[k]);
+      struct msghdr *h = &m[k].msg_hdr;
+#ifdef __linux__
+      if (offload && len < q.len - bat && q.seg <= 32000) {
+        /* the kernel takes 64 segments and an IP packet's length at most */
+        uint64_t most = 65000 / q.seg < 64 ? 65000 / q.seg : 64, left = q.len - bat;
+        len = left < most * q.seg ? left : most * q.seg;
+        parts[k] = (uint32_t)((len + q.seg - 1) / q.seg);
+        h->msg_control = ctl[k];
+        h->msg_controllen = sizeof ctl[k];
+        memset(ctl[k], 0, sizeof ctl[k]);
+        struct cmsghdr *c = CMSG_FIRSTHDR(h);
+        c->cmsg_level = SOL_UDP;
+        c->cmsg_type = UDP_SEGMENT;
+        c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+        uint16_t seg = (uint16_t)q.seg;
+        memcpy(CMSG_DATA(c), &seg, sizeof seg);
+      }
+#endif
+      memset(&to[k], 0, sizeof to[k]);
+      if (!memcmp(q.name, clv_udp_v4, 12)) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&to[k];
+        a->sin_family = AF_INET;
+        a->sin_port = htons((uint16_t)q.port);
+        memcpy(&a->sin_addr, q.name + 12, 4);
+        h->msg_namelen = sizeof *a;
+      } else {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&to[k];
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons((uint16_t)q.port);
+        memcpy(&a->sin6_addr, q.name, 16);
+        a->sin6_scope_id = (uint32_t)q.scope;
+        h->msg_namelen = sizeof *a;
+      }
+      h->msg_name = &to[k];
+      v[k] = (struct iovec){data ? data + q.off + bat : (uint8_t *)to, (size_t)len};
+      h->msg_iov = &v[k];
+      h->msg_iovlen = 1;
+      bat += len;
+      if (bat >= q.len) { bi++; bat = 0; }
+    }
+    if (!k) return done ? done : CLV_FAIL; /* a wrong record */
+    ssize_t r = -1;
+#ifdef __linux__
+    /* not sendmmsg(): musl's is a loop of sendmsg. Its padding in these structs is zero here. */
+    r = syscall(SYS_sendmmsg, (int)(s - 1), m, k, 0);
+#else
+    errno = ENOSYS;
+#ifdef __APPLE__
+    if (offload && sendmsg_x) r = sendmsg_x((int)(s - 1), m, k, 0);
+#endif
+    if (r < 0 && errno != EAGAIN && errno != EINTR && errno != ENOBUFS) {
+      offload = false; /* not in this system: one at a time */
+      r = sendmsg((int)(s - 1), &m[0].msg_hdr, 0) < 0 ? -1 : 1;
+    }
+#endif
+    if (r <= 0) {
+      if (r < 0 && errno == EINTR) continue;
+#ifdef __linux__
+      /* a device without checksum offload, or a segment over the MTU: as plain datagrams */
+      if (r < 0 && errno != EAGAIN && offload && parts[0] > 1) { offload = false; continue; }
+#endif
+      return done ? done : r < 0 ? clv_net_result(r) : CLV_FAIL;
+    }
+    for (ssize_t j = 0; j < r; j++) {
+      done += parts[j];
+      at += v[j].iov_len;
+      if (!clv_udp_get(msgs, i, n, &q) || at >= q.len) { i++; at = 0; }
+    }
+  }
+  return done;
+}
+
+static uint64_t sysabi_datagram(uint64_t s, uint8_t *buf, uint64_t bn, uint8_t *peer, uint64_t pn);
+static uint64_t sysabi_recvBatch(uint64_t s, uint8_t *msgs, uint64_t mn, uint8_t *buf, uint64_t n, bool oracle) {
+  uint64_t stride = n / (mn / 32), most = mn / 32 < CLV_UDP_BATCH ? mn / 32 : CLV_UDP_BATCH;
+  if (stride > 65535) stride = 65535;
+  if (oracle) {
+    uint64_t k = 0;
+    for (; k < most; k++) {
+      uint64_t port = 50000 + clv_net_next, len = sysabi_datagram(s, buf + k * stride, stride, NULL, 0);
+      if (len == CLV_AGAIN) return k ? k : CLV_AGAIN;
+      clv_udp_put(msgs + 32 * k, NULL, (const uint8_t[]){127, 0, 0, 1}, port, 0, k * stride, len);
+    }
+    return k;
+  }
+  struct sockaddr_storage from[CLV_UDP_BATCH];
+  struct iovec v[CLV_UDP_BATCH];
+  clv_mmsg m[CLV_UDP_BATCH];
+  for (uint64_t k = 0; k < most; k++) {
+    v[k] = (struct iovec){buf + k * stride, (size_t)stride};
+    memset(&m[k], 0, sizeof m[k]);
+    m[k].msg_hdr.msg_name = &from[k];
+    m[k].msg_hdr.msg_namelen = sizeof from[k];
+    m[k].msg_hdr.msg_iov = &v[k];
+    m[k].msg_hdr.msg_iovlen = 1;
+  }
+  ssize_t r;
+  do {
+#ifdef __linux__
+    r = recvmmsg((int)(s - 1), m, (unsigned)most, MSG_WAITFORONE, NULL);
+#else
+    r = -1;
+    errno = ENOSYS;
+#ifdef __APPLE__
+    if (recvmsg_x) r = recvmsg_x((int)(s - 1), m, (unsigned)most, 0);
+#endif
+    if (r < 0 && errno != EAGAIN && errno != EINTR) {
+      ssize_t len = recvmsg((int)(s - 1), &m[0].msg_hdr, 0);
+      r = len < 0 ? -1 : 1;
+      if (len >= 0) m[0].msg_len = (size_t)len;
+    }
+#endif
+  } while (r < 0 && errno == EINTR);
+  if (r < 0) return clv_net_result(r);
+  for (ssize_t k = 0; k < r; k++) {
+    bool v6 = from[k].ss_family == AF_INET6;
+    struct sockaddr_in *a4 = (struct sockaddr_in *)&from[k];
+    struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&from[k];
+    clv_udp_put(msgs + 32 * k, v6 ? (uint8_t *)&a6->sin6_addr : NULL, v6 ? NULL : (uint8_t *)&a4->sin_addr,
+                ntohs(v6 ? a6->sin6_port : a4->sin_port), v6 ? a6->sin6_scope_id : 0, (uint64_t)k * stride, m[k].msg_len);
   }
   return (uint64_t)r;
 }

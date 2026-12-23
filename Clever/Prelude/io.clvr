@@ -618,6 +618,17 @@ fun NetAt.udpRecvFrom(&mut this, s: U64, buf: &mut Bytes, peer: &mut Bytes): U64
   this = NetAt(this.stream, this.ops + 1)
   r
 }
+fun NetAt.udpBindReusePort(&mut this, addr: &Bytes, port: U64): U64 = this.answer()
+fun NetAt.udpSendBatch(&mut this, s: U64, msgs: &Bytes, src: &Bytes): U64 = this.answer()
+fun NetAt.udpRecvBatch(&mut this, s: U64, msgs: &mut Bytes, buf: &mut Bytes): U64 {
+  val r = ioNetAnswer(this.stream, this.ops)
+  for (k in 0u64 until buf.len) { buf[k] = ioNetByte(this.stream, this.ops, k).truncU8() }
+  for (k in 0u64 until msgs.len) {
+    msgs[k] = ioNetByte(this.stream, this.ops, buf.len +% k).truncU8()
+  }
+  this = NetAt(this.stream, this.ops + 1)
+  r
+}
 fun NetAt.udpPort(&mut this, s: U64): U64 = this.answer()
 fun NetAt.udpClose(&mut this, s: U64): U64 = this.answer()
 fun NetAt.listenReusePort(&mut this, addr: &Bytes, port: U64): U64 = this.answer()
@@ -697,6 +708,29 @@ cap class Net models NetAt {
   // non-blocking and empty, or `fsFail` on error
   extern fun udpRecvFrom(&mut this, s: U64, buf: &mut Bytes, peer: &mut Bytes): U64 =
     "clever_net_udp_recv_from"
+  // `udpBind` with `SO_REUSEPORT`: several sockets, one for each worker, on one address and
+  // port. Linux gives every datagram of one peer address to the same socket; macOS does not
+  // spread them. All of the sockets must be bound this way.
+  extern fun udpBindReusePort(&mut this, addr: &Bytes, port: U64): U64 =
+    "clever_net_udp_bind_reuseport"
+  // Many datagrams in one system call (`sendmmsg` with segmentation offload on Linux,
+  // `sendmsg_x` on macOS). `msgs` holds 32-byte records of four little-endian words:
+  //   0, 8  the peer's address, 16 bytes in network order (IPv4 as `::ffff:a.b.c.d`)
+  //   16    its port | an IPv6 scope id << 16 | segment << 32
+  //   24    where the payload begins in `src` | its length << 32
+  // With `segment` not 0 the payload is sent as datagrams of that many bytes, the last one
+  // possibly shorter: one record for all that goes to one peer is the fastest form on Linux.
+  // How many datagrams were sent, counted through the records in order: fewer than asked when
+  // the socket would block, or at a record that is wrong or refused. With none sent:
+  // `netAgain`, `fsFail`, or 0 for no records.
+  extern fun udpSendBatch(&mut this, s: U64, msgs: &Bytes, src: &Bytes): U64 =
+    "clever_net_udp_send_batch"
+  // Up to `msgs.len / 32` datagrams (64 at most in one call) in one system call. `buf` is
+  // divided evenly among the records of `msgs`, a longer datagram is cut; each datagram
+  // writes a record as above, with segment 0, that can be sent back as it is. How many came;
+  // a blocking socket waits for the first only. `netAgain` or `fsFail` when none did.
+  extern fun udpRecvBatch(&mut this, s: U64, msgs: &mut Bytes, buf: &mut Bytes): U64 =
+    "clever_net_udp_recv_batch"
   // the port a UDP socket is bound to (0 on failure)
   extern fun udpPort(&mut this, s: U64): U64 = "clever_net_udp_port"
   // closes a UDP socket (0 on success, `fsFail` on error)

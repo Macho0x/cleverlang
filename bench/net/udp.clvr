@@ -1,0 +1,67 @@
+// udp: nanoseconds per 1200-byte datagram over loopback, 32 at a time. Sending goes to a
+// socket nobody reads (its full buffer drops, as in a send-only test); receiving is timed on
+// batches that were queued before the clock started.
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val s = net.udpBind(b"127.0.0.1", 0u64)
+  val sink = net.udpBind(b"127.0.0.1", 0u64)
+  val r = net.udpBind(b"127.0.0.1", 0u64)
+  val p = net.poller()
+  net.watch(p, r, 1u64)
+  val to = net.udpPort(sink)
+  val rp = net.udpPort(r)
+  var src = Bytes.zeros(38400u64)
+  var m = Bytes.zeros(1024u64)
+  var q = Bytes.zeros(1024u64)
+  for (i in 0u64 until 32u64) {
+    m.storeLe64(32u64 * i + 8u64, 0x0100007fffff0000u64)
+    m.storeLe64(32u64 * i + 16u64, to)
+    m.storeLe64(32u64 * i + 24u64, (1200u64 * i) | (1200u64 << 32u64))
+  }
+  var one = Bytes.zeros(32u64)
+  one.storeLe64(8u64, 0x0100007fffff0000u64)
+  one.storeLe64(16u64, to | (1200u64 << 32u64))
+  one.storeLe64(24u64, 38400u64 << 32u64)
+  var peer = Bytes.zeros(64u64)
+  var bad = 0u64
+  val rounds = 3000u64
+  for (rep in 0u64 until 5u64) {
+    val t0 = clock.now()
+    for (k in 0u64 until rounds) {
+      for (i in 0u64 until 32u64) { if (net.udpSendTo(s, b"127.0.0.1", to, src.sub(1200u64 * i, 1200u64)) != 1200u64) { bad = bad + 1u64 } }
+    }
+    val t1 = clock.now()
+    for (k in 0u64 until rounds) { if (net.udpSendBatch(s, m, src) != 32u64) { bad = bad + 1u64 } }
+    val t2 = clock.now()
+    for (k in 0u64 until rounds) { if (net.udpSendBatch(s, one, src) != 32u64) { bad = bad + 1u64 } }
+    val t3 = clock.now()
+    one.storeLe64(16u64, rp | (1200u64 << 32u64))
+    var a = 0u64
+    var b = 0u64
+    var got = 0u64
+    for (k in 0u64 until rounds / 4u64) {
+      net.udpSendBatch(s, one, src)
+      val u0 = clock.now()
+      for (i in 0u64 until 32u64) { if (net.udpRecvFrom(r, src.sub(1200u64 * i, 1200u64), peer) == 1200u64) { got = got + 1u64 } }
+      val u1 = clock.now()
+      net.udpSendBatch(s, one, src)
+      val u2 = clock.now()
+      val n = net.udpRecvBatch(r, q, src)
+      val u3 = clock.now()
+      if (n <= 32u64) { got = got + n }
+      a = a + (u1 - u0)
+      b = b + (u3 - u2)
+    }
+    one.storeLe64(16u64, to | (1200u64 << 32u64))
+    val d = rounds * 32u64
+    out.write(b"sendTo batch segments recvFrom recvBatch received% wrong\n")
+    out.printU64((t1 - t0) / d)
+    out.printU64((t2 - t1) / d)
+    out.printU64((t3 - t2) / d)
+    out.printU64(a / (d / 4u64))
+    out.printU64(b / (d / 4u64))
+    out.printU64(got * 100u64 / (d / 2u64))
+    out.printU64(bad)
+  }
+  0u8
+}

@@ -620,6 +620,45 @@ const imports = { env: {
     netHs.push({ udp: true, port: port === 0n ? 40000n : port });
     return BigInt(netHs.length);
   },
+  clever_net_udp_bind_reuseport: (o, a, an, port) => imports.env.clever_net_udp_bind(o, a, an, port),
+  clever_net_udp_send_batch: (o, s, m, mn, d, dn) => {
+    netOp(o);
+    const h = netGet(s);
+    if (!h || !h.udp) return FAIL;
+    let done = 0n;
+    for (let i = 0; i < Number(mn / 32n); i++) {
+      const v = new DataView(memory.buffer, m + 32 * i, 32), a = v.getBigUint64(16, true), b = v.getBigUint64(24, true);
+      const seg = Number(a >> 32n), off = Number(b & 0xffffffffn), len = Number(b >> 32n);
+      if (off + len > Number(dn)) return done || FAIL;
+      const r = Buffer.from(bytes(m + 32 * i, 16n));
+      const v4 = r.subarray(0, 12).equals(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255]));
+      const host = v4 ? [...r.subarray(12)].join(".") : [0, 1, 2, 3, 4, 5, 6, 7].map((k) => r.readUInt16BE(2 * k).toString(16)).join(":");
+      let at = 0;
+      do {
+        const k = seg && seg < len - at ? seg : len - at;
+        writeSync(2, `udp ${s} -> ${host}:${a & 0xffffn}: ${escape(bytes(d + off + at, BigInt(k)))}\n`);
+        at += k;
+        done++;
+      } while (at < len);
+    }
+    return done;
+  },
+  clever_net_udp_recv_batch: (o, s, m, mn, b, bn) => {
+    netOp(o);
+    const h = netGet(s);
+    if (!h || !h.udp || mn < 32n || bn < mn / 32n) return FAIL;
+    const stride = Math.min(65535, Number(bn / (mn / 32n))), most = Math.min(64, Number(mn / 32n));
+    let k = 0;
+    for (; k < most && peers && nextPeer < peers.length; k++) {
+      const data = peers[nextPeer], n = Math.min(stride, data.length);
+      bytes(b + k * stride, BigInt(n)).set(data.subarray(0, n));
+      bytes(m + 32 * k, 16n).set([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1]);
+      const v = new DataView(memory.buffer, m + 32 * k, 32);
+      v.setBigUint64(16, BigInt(50000 + nextPeer++), true);
+      v.setBigUint64(24, BigInt(k * stride) | (BigInt(n) << 32n), true);
+    }
+    return k ? BigInt(k) : AGAIN;
+  },
   clever_net_udp_port: (o, s) => {
     netOp(o);
     const h = netGet(s);

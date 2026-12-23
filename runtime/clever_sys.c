@@ -29,10 +29,10 @@ static uint64_t sysabi_cpus(void) {
 #define CLV_FD_MAX_CHUNKS  1024u
 
 typedef struct {
-  _Atomic uint8_t entries[CLV_FD_CHUNK_SIZE];
+  _Atomic uint16_t entries[CLV_FD_CHUNK_SIZE];
 } clv_fd_chunk_t;
 
-static inline uint8_t clv_fdtbl_get(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
+static inline uint16_t clv_fdtbl_get(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
   if (h == 0 || h - 1 > (uint64_t)INT_MAX) return 0;
   size_t idx = (size_t)(h - 1);
   size_t c = idx >> CLV_FD_CHUNK_SHIFT;
@@ -42,7 +42,7 @@ static inline uint8_t clv_fdtbl_get(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t 
   return atomic_load_explicit(&ch->entries[idx & CLV_FD_CHUNK_MASK], memory_order_acquire);
 }
 
-static int clv_fdtbl_set(_Atomic(clv_fd_chunk_t *) *chunks, pthread_mutex_t *mu, int fd, uint8_t val) {
+static int clv_fdtbl_set(_Atomic(clv_fd_chunk_t *) *chunks, pthread_mutex_t *mu, int fd, uint16_t val) {
   if (fd < 0) return 0;
   size_t idx = (size_t)fd;
   size_t c = idx >> CLV_FD_CHUNK_SHIFT;
@@ -65,7 +65,7 @@ static int clv_fdtbl_set(_Atomic(clv_fd_chunk_t *) *chunks, pthread_mutex_t *mu,
   return 1;
 }
 
-static uint8_t clv_fdtbl_clear(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
+static uint16_t clv_fdtbl_clear(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
   if (h == 0 || h - 1 > (uint64_t)INT_MAX) return 0;
   size_t idx = (size_t)(h - 1);
   size_t c = idx >> CLV_FD_CHUNK_SHIFT;

@@ -111,7 +111,7 @@ unsafe partial fun sysio_changeFlags(h: U64, flag: U64, enable: Bool): Bool {
     if (old & 15 == 0) { return false }
     // A zero flag means close only a UDP socket.
     if (flag == 0 && old & 15 != 4) { return false }
-    val updated = if (flag == 0) 0u64 else if (enable) old | flag else old & (255u64 ^ flag)
+    val updated = if (flag == 0) 0u64 else if (enable) old | flag else old & (65535u64 ^ flag)
     if (old == updated || sysabi_setFlags(p, old, updated)) { return true }
   }
   false
