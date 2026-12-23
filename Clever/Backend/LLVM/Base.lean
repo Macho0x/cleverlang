@@ -153,6 +153,15 @@ def weights (firstCold : Bool) : M String := do
 attribute there and use its supported internal calling convention. -/
 def coldCC (arm : Bool) := if arm then "fastcc " else "coldcc "
 
+/-- Whether a function with these results may be `coldcc`. On x86-64 that convention saves and
+restores nearly every register but RAX, also the others a result comes back in: RDX (the second
+word of a pair or of a `U128`), RCX and XMM0 (a float or a vector). LLVM 23 does not object,
+the caller reads what the register held before. So: at most one integer, in RAX. -/
+def coldResults : List VTy → Bool
+  | [] | [.ptr] => true
+  | [.bv w] => w.bits ≤ 64
+  | _ => false
+
 def trap (arm : Bool) : M Unit := do
   declare "declare void @llvm.trap()"
   declare ("define internal " ++ coldCC arm ++ "void @clv.trap() cold noinline noreturn nounwind {\n  call void @llvm.trap()\n  unreachable\n}")
