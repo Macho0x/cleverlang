@@ -100,13 +100,31 @@ unsafe fun sayReason(p: RawPtr, at: U64, why: U64): U64 {
   // input/output error
   if (why == 5) { return sayText(p, at, 0x756f2f7475706e69, 0x7272652074757074, 0x726f, 0, 0, 18) }
   // bad file descriptor
-  if (why == 9) { return sayText(p, at, 0x656c696620646162, 0x7069726373656420, 0x726f74, 0, 0, 19) }
+  if (why == 9) { return sayText(
+    p,
+    at,
+    0x656c696620646162,
+    0x7069726373656420,
+    0x726f74,
+    0,
+    0,
+    19
+  ) }
   // is a directory
   if (why == 21) { return sayText(p, at, 0x7269642061207369, 0x79726f746365, 0, 0, 0, 14) }
   // file too large
   if (why == 27) { return sayText(p, at, 0x6f6f7420656c6966, 0x656772616c20, 0, 0, 0, 14) }
   // no space left on device
-  if (why == 28) { return sayText(p, at, 0x6563617073206f6e, 0x6e6f207466656c20, 0x65636976656420, 0, 0, 23) }
+  if (why == 28) { return sayText(
+    p,
+    at,
+    0x6563617073206f6e,
+    0x6e6f207466656c20,
+    0x65636976656420,
+    0,
+    0,
+    23
+  ) }
   val perm = Perm()
   // error number N
   var k = sayText(p, at, 0x756e20726f727265, 0x207265626d, 0, 0, 0, 13)
@@ -132,9 +150,36 @@ unsafe fun sysio_finish(status: U64, buf: RawPtr): U64 {
         // error: cannot read standard input:
         // error: cannot write standard output:
         // error: a file operation failed:
-        var n = if (k == 0) sayText(buf, 0, 0x63203a726f727265, 0x657220746f6e6e61, 0x646e617473206461, 0x75706e6920647261, 0x203a74, 35)
-          else if (k == 1) sayText(buf, 0, 0x63203a726f727265, 0x727720746f6e6e61, 0x6e61747320657469, 0x74756f2064726164, 0x203a747570, 37)
-          else sayText(buf, 0, 0x61203a726f727265, 0x706f20656c696620, 0x206e6f6974617265, 0x203a64656c696166, 0, 32)
+        var n = if (k == 0) sayText(
+          buf,
+          0,
+          0x63203a726f727265,
+          0x657220746f6e6e61,
+          0x646e617473206461,
+          0x75706e6920647261,
+          0x203a74,
+          35
+        )
+        else if (k == 1) sayText(
+          buf,
+          0,
+          0x63203a726f727265,
+          0x727720746f6e6e61,
+          0x6e61747320657469,
+          0x74756f2064726164,
+          0x203a747570,
+          37
+        )
+        else sayText(
+          buf,
+          0,
+          0x61203a726f727265,
+          0x706f20656c696620,
+          0x206e6f6974617265,
+          0x203a64656c696166,
+          0,
+          32
+        )
         n = sayReason(buf, n, why)
         putWord(buf, n, 10)
         n = n +% 1
