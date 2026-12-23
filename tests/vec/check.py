@@ -212,13 +212,103 @@ def check_native(src, functions, cases):
                         assert matches[0].endswith(f"[{idx}]") or has_ld1r, (name, matches, body)
 
 
+# every x86 arm of the helpers, by the /proc/cpuinfo flag that says this CPU can run it
+X86_LEVELS = [("ssse3", ["-mssse3"], "ssse3"), ("sse4", ["-march=x86-64-v2"], "sse4_2"),
+              ("avx2", ["-march=x86-64-v3"], "avx2"), ("avx512", ["-march=x86-64-v4"], "avx512dq"),
+              ("vbmi", ["-march=icelake-client"], "avx512_vbmi2")]
+
+
 def native_builds():
     yield "default", []
     yield "portable", ["-DCLEVER_NO_HW"]
     if platform.machine() == "x86_64":
-        macros = run(CC, *CFLAGS, "-dM", "-E", "-x", "c", os.devnull)
-        if "#define __AVX512F__ " in macros:
-            yield "avx2", ["-march=x86-64-v3"]
+        info = Path("/proc/cpuinfo")
+        flags = set(info.read_text().split()) if info.exists() else set()
+        for label, options, flag in X86_LEVELS:
+            if flag in flags:
+                yield label, options
+
+
+def lane_functions(rng):
+    """Lane masks, bit masks, table lookups, tests and counts against their scalar definitions."""
+    def fixture(name, size, inputs, body, out_size, vectors, model):
+        source = f"""@noabort(strict)
+export fun {name}(out: &mut Array<U8, {out_size}>, inp: &Array<U8, {size}>) {{
+{inputs}
+  {body}
+}}"""
+        return (name, "", None, source), [(name, data, model(data)) for data in vectors]
+
+    def word(x):
+        return encode([x, 0], 64)
+
+    for width in (128, 256, 512):
+        size = width // 8
+        for bits in (8, 16, 32, 64):
+            n, step = width // bits, bits // 8
+            top = 1 << (bits - 1)
+            lanes = lambda d: [int.from_bytes(d[i:i + step], "little") for i in range(0, size, step)]
+            rows = [[v] * n for v in (0, 1, top - 1, top, 2 * top - 1)]
+            # one lane unlike the others: every lane position on both sides of each test
+            for k in range(n):
+                rows += [[v if i == k else w for i in range(n)]
+                         for v, w in ((top, 0), (1, 0), (0, 2 * top - 1), (top - 1, 2 * top - 1))]
+            rows += [[rng.getrandbits(bits) for _ in range(n)] for _ in range(24)]
+            rows += [[rng.choice((0, 2 * top - 1)) for _ in range(n)] for _ in range(24)]
+            data = [encode(row, bits) for row in rows]
+            load = f"  val v = Vec<U{bits}, {n}>.loadLe(inp, 0)"
+            store = "Vec<U64, 2>({}, 0).storeLe(out, 0)"
+            ops = [("mask", "laneMask(v)", lambda xs, top=top: sum((x >= top) << i for i, x in enumerate(xs))),
+                   ("any", "if (anyNonZero(v)) { 1u64 } else { 0u64 }", lambda xs: int(any(xs))),
+                   ("all", "if (allNonZero(v)) { 1u64 } else { 0u64 }", lambda xs: int(all(xs)))]
+            if bits == 8:
+                ops.append(("bits", "maskBits(v)",
+                            lambda xs: sum((x >> i % 8 & 1) << i for i, x in enumerate(xs))))
+            for op, expr, model in ops:
+                yield fixture(f"{op}{bits}x{n}", size, load, store.format(expr), 16, data,
+                              lambda d, model=model, lanes=lanes: word(model(lanes(d))))
+            yield fixture(f"count{bits}x{n}", size, load, "countBits(v).storeLe(out, 0)", size, data,
+                          lambda d, bits=bits, lanes=lanes: encode([x.bit_count() for x in lanes(d)], bits))
+        for tn in (16, 32, 64):
+            vectors = [bytes(rng.randrange(1, 256) for _ in range(tn)) + bytes((i + j) % 256 for j in range(size))
+                       for i in range(0, 256, size)]
+            vectors += [rng.randbytes(tn + size) for _ in range(16)]
+            vectors += [rng.randbytes(tn) + bytes(rng.randrange(tn) for _ in range(size)) for _ in range(8)]
+            head = f"  val t = Vec<U8, {tn}>.loadLe(inp, 0)\n  val v = Vec<U8, {size}>.loadLe(inp, {tn})"
+            yield fixture(f"lookup{tn}x{size}", tn + size, head, f"lookup{tn}(t, v).storeLe(out, 0)",
+                          size, vectors,
+                          lambda d, tn=tn: bytes(d[i] if i < tn else 0 for i in d[tn:]))
+        # an index the compiler can bound: the helper's bias may be dropped, not the result
+        vectors = [rng.randbytes(16 + size) for _ in range(16)]
+        head = f"  val t = Vec<U8, 16>.loadLe(inp, 0)\n  val v = Vec<U8, {size}>.loadLe(inp, 16)"
+        yield fixture(f"nibble{size}", 16 + size, head,
+                      f"(lookup16(t, v & Vec<U8, {size}>.splat(15)) ^ lookup16(t, v >> 4)).storeLe(out, 0)",
+                      size, vectors, lambda d: bytes(d[i & 15] ^ d[i >> 4] for i in d[16:]))
+
+
+def emit_standalone(c, cases):
+    """One C file with the generated code, the cases and a `main`, to run the same comparison on
+    a machine without the compiler: `check.py --emit`, then build it once per -march level."""
+    rows = "\n".join(f'  {{{name}, {len(want)}, "{"".join(f"\\x{b:02x}" for b in data)}",\n'
+                     f'   "{"".join(f"\\x{b:02x}" for b in want)}"}},' for name, data, want in cases)
+    out = OUT / "standalone.c"
+    out.write_text(c.read_text() + f"""
+#include <stdio.h>
+static const struct {{ void (*f)(uint8_t *, const uint8_t *); int n; const char *in, *want; }} T[] = {{
+{rows}
+}};
+int main(void) {{
+  int bad = 0, n = sizeof T / sizeof *T;
+  for (int i = 0; i < n; i++) {{
+    _Alignas(64) uint8_t out[512] = {{0}};
+    T[i].f(out, (const uint8_t *)T[i].in);
+    if (__builtin_memcmp(out, T[i].want, T[i].n)) bad++, printf("case %d differs\\n", i);
+  }}
+  printf("%d cases, %d differ\\n", n, bad);
+  return bad != 0;
+}}
+""")
+    print(f"wrote {out}")
 
 
 def wide_compaction(bits, width, rng):
@@ -318,6 +408,9 @@ def fixtures():
             fn, batch_cases = wide_sha3(width, rng)
             functions.append(fn)
             cases.extend(batch_cases)
+    for fn, batch_cases in lane_functions(rng):
+        functions.append(fn)
+        cases.extend(batch_cases)
     return functions, cases
 
 
@@ -335,7 +428,12 @@ def main():
         bad.write_text(f"fun f(a: Vec<U16, 8>, b: Vec<U16, 8>, c: Vec<U32, 4>, i: U64): Vec<U16, 8> = {body}\n")
         check = subprocess.run([CLEVER, "check", bad], capture_output=True, text=True)
         assert check.returncode and diagnostic in check.stderr, check.stderr
+    if "--emit" in sys.argv:
+        run(CLEVER, "c", src, "--require-noabort", "-o", OUT / "multiply.c")
+        return emit_standalone(OUT / "multiply.c", cases)
     check_native(src, functions, cases)
+    if "--native" in sys.argv:
+        return
     check_models(src, cases)
     check_wasm(src, cases)
     print(f"vector multiply and compaction: {len(cases)} cases each in reference, Lean, native C and portable C")

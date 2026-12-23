@@ -1489,6 +1489,133 @@ private def wideCompressHelper (l : W) (n : Nat) : List String := Id.run do
      "#else", s!"  *out_count = (uint64_t)__builtin_popcountll({mask});", s!"  {t} packed = \{0};"] ++
     portable ++ ["  return packed;", "#endif", "}"]
 
+private def rangeList (a b : Nat) : String := commas ((List.range (b - a)).map fun k => toString (a + k))
+
+/-- The `k`-th `part`-bit register of `x`, a vector of `total` bits with lanes of `lane` bits. -/
+private def x86Part (x : String) (total lane part k : Nat) : String :=
+  if total == part then s!"(__m{part}i){x}"
+  else
+    let c := part / lane
+    s!"(__m{part}i)__builtin_shufflevector({x}, {x}, {rangeList (c * k) (c * k + c)})"
+
+/-- One arm per x86 register width for a vector of `total` bits: AVX-512 for a 512-bit vector
+(under `features512`), AVX2 for 256 bits or more, else SSE2, which every x86-64 has. `body`
+prints the arm for a register width. -/
+private def x86Arms (total : Nat) (features512 : String) (body : Nat → List String) :
+    List (String × List String) :=
+  (if total == 512 then [(features512, body 512)] else []) ++
+  (if total >= 256 then [("defined(__AVX2__)", body 256)] else []) ++
+  [("defined(__SSE2__)", body 128)]
+
+private def printX86Arms (arms : List (String × List String)) : List String :=
+  arms.flatMap fun (cond, body) => x86Elif cond :: body
+
+/-- `laneMask` on x86: the instructions that collect the top bit of every lane. U16 lanes have
+none below AVX-512BW, so a signed saturating pack to bytes (it keeps the sign) comes first. -/
+private def x86LaneMask (l : W) (n : Nat) : List String :=
+  let total := l.bits * n
+  let join (parts : List String) (lanes : Nat) : List String :=
+    [s!"  return {" | ".intercalate (parts.zipIdx.map fun (p, k) =>
+        if k == 0 then s!"(uint64_t)({p})" else s!"((uint64_t)({p}) << {lanes * k})")};"]
+  let feature := if l.bits < 32 then "defined(__AVX512F__) && defined(__AVX512BW__)"
+    else "defined(__AVX512F__) && defined(__AVX512DQ__)"
+  let part := x86Part "a" total l.bits
+  printX86Arms <| x86Arms total feature fun reg =>
+    let regs := (List.range (total / reg)).map (part reg)
+    let p := if reg == 128 then "_mm" else s!"_mm{reg}"
+    if reg == 512 then join [s!"_mm512_movepi{l.bits}_mask((__m512i)a)"] n
+    else match l with
+      | .w8 => join (regs.map fun r => s!"(uint32_t){p}_movemask_epi8({r})") (reg / 8)
+      | .w16 =>
+        if total == 128 then [s!"  return (uint64_t)((uint32_t)_mm_movemask_epi8(_mm_packs_epi16({part 128 0}, _mm_setzero_si128())));"]
+        else if reg == 256 && total == 512 then
+          ["  __m256i p = _mm256_packs_epi16(" ++ commas regs ++ ");",
+           "  return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_permute4x64_epi64(p, 0xD8));"]
+        else
+          let xs := (List.range (total / 256)).map fun k =>
+            s!"(uint32_t)_mm_movemask_epi8(_mm_packs_epi16({part 128 (2 * k)}, {part 128 (2 * k + 1)}))"
+          join xs 16
+      | _ =>
+        let (suffix, ty) := if l == .w32 then ("ps", "") else ("pd", "d")
+        join (regs.map fun r => s!"(uint32_t){p}_movemask_{suffix}((__m{reg}{ty}){r})") (reg / l.bits)
+
+/-- `maskBits` on x86: a byte equals its weight after the `and` exactly when its bit is set. -/
+private def x86MaskBits (n : Nat) : List String :=
+  let total := 8 * n
+  printX86Arms <| x86Arms total "defined(__AVX512F__) && defined(__AVX512BW__)" fun reg =>
+    let w := "(long long)0x8040201008040201ull"
+    if reg == 512 then
+      [s!"  return (uint64_t)_mm512_test_epi8_mask((__m512i)a, _mm512_set1_epi64({w}));"]
+    else
+      let p := if reg == 128 then "_mm" else "_mm256"
+      let parts := (List.range (total / reg)).map fun k =>
+        let x := s!"(uint64_t)(uint32_t){p}_movemask_epi8({p}_cmpeq_epi8({p}_and_si{reg}({x86Part "a" total 8 reg k}, w), w))"
+        if k == 0 then x else s!"({x} << {reg / 8 * k})"
+      [s!"  const __m{reg}i w = {p}_set1_epi64x({w});", s!"  return {" | ".intercalate parts};"]
+
+/-- Is some lane nonzero (`any`), or every lane (`all`)? On x86 a compare against zero and a
+byte mask: LLVM's own reduction for `all` goes through `PHMINPOSUW`, twice the latency. For
+`any` the registers are or-ed first; for `all` it is the compare results. -/
+private def x86AnyAll (all : Bool) (l : W) (n : Nat) : List String :=
+  let total := l.bits * n
+  let feature := if l.bits < 32 then "defined(__AVX512F__) && defined(__AVX512BW__)"
+    else "defined(__AVX512F__)"
+  printX86Arms <| (x86Arms total feature fun reg =>
+    if reg == 512 then
+      [s!"  return _mm512_test_epi{l.bits}_mask((__m512i)a, (__m512i)a) {if all then s!"== (__mmask{n}){2 ^ n - 1}ull" else "!= 0"};"]
+    else
+      let p := if reg == 128 then "_mm" else "_mm256"
+      let full := if reg == 128 then "0xFFFF" else "-1"
+      -- SSE2 has no 64-bit compare: a U64 lane is zero when both its U32 halves are
+      let cmp (x : String) := if l == .w64 && reg == 128 && all then
+          s!"clv_x86_zero64({x})" else s!"{p}_cmpeq_epi{if all then l.bits else 8}({x}, {p}_setzero_si{reg}())"
+      let regs := (List.range (total / reg)).map (x86Part "a" total l.bits reg)
+      let orAll (xs : List String) := match xs with
+        | [] => ""
+        | x :: xs => xs.foldl (fun a b => s!"{p}_or_si{reg}({a}, {b})") x
+      if all then [s!"  return {p}_movemask_epi8({orAll (regs.map cmp)}) == 0;"]
+      else [s!"  return {p}_movemask_epi8({cmp (orAll regs)}) != {full};"])
+
+/-- `lookupN` for 32 or 64 indices on x86 with registers of 256 or 512 bits: `PSHUFB` looks up
+within each 128-bit part, so every 16 bytes of the table are broadcast to all parts. The index
+bias is that of the 128-bit form. With AVX-512 VBMI a table of 32 or 64 bytes is one `VPERMB`
+under the range mask. -/
+private def x86WideLookup (tn n : Nat) : List String :=
+  let regs := tn / 16
+  let total := 8 * n
+  let rt := cTy .w8 n
+  let vbmi : List (String × List String) := if tn == 16 then [] else
+    let tableV := if tn == 64 then "(__m512i)t" else "_mm512_castsi256_si512((__m256i)t)"
+    let index := if n == 64 then "(__m512i)i" else if n == 32 then "_mm512_castsi256_si512((__m256i)i)"
+      else "_mm512_castsi128_si512((__m128i)i)"
+    let r := s!"_mm512_maskz_permutexvar_epi8(_mm512_cmplt_epu8_mask(x, _mm512_set1_epi8({tn})), x, {tableV})"
+    [("defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VBMI__)",
+      [s!"  const __m512i x = {index};",
+       s!"  return ({rt}){if n == 64 then r else s!"_mm512_castsi512_si{total}({r})"};"])]
+  let wide (reg : Nat) : List String :=
+    let p := s!"_mm{reg}"
+    let bcast := if reg == 256 then "_mm256_broadcastsi128_si256" else "_mm512_broadcast_i32x4"
+    let one (j r : Nat) : String :=
+      let x := if r == 0 then s!"x{j}" else s!"{p}_sub_epi8(x{j}, {p}_set1_epi8({16 * r}))"
+      s!"{p}_shuffle_epi8(q{r}, {p}_adds_epu8({x}, k))"
+    let part (j : Nat) : List String :=
+      let all := (List.range regs).foldl (fun acc r =>
+        if r == 0 then one j 0 else s!"{p}_or_si{reg}({acc}, {one j r})") ""
+      [s!"  const __m{reg}i x{j} = {x86Part "i" total 8 reg j};", s!"  const __m{reg}i p{j} = {all};"]
+    [s!"  const __m{reg}i k = {p}_set1_epi8(0x70);"] ++
+    ((List.range regs).map fun r => s!"  const __m{reg}i q{r} = {bcast}({x86Part "t" (8 * tn) 8 128 r});") ++
+    (List.range (total / reg)).flatMap part ++
+    [if total == reg then s!"  return ({rt})p0;"
+     else s!"  return __builtin_shufflevector(({cTy .w8 32})p0, ({cTy .w8 32})p1, {rangeList 0 64});"]
+  printX86Arms <| vbmi ++
+    (if n == 64 then [("defined(__AVX512F__) && defined(__AVX512BW__)", wide 512)] else []) ++
+    (if n >= 32 then [("defined(__AVX2__)", wide 256)] else [])
+
+/-- Primitives whose helpers have an arm in x86 intrinsics. -/
+def usesX86 : VecPrim → Bool
+  | .maskBits _ | .lookup .. | .reduce .mask .. | .reduce .any .. | .reduce .all .. => true
+  | _ => false
+
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
 C printer, see `cTypes`). -/
 def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List String :=
@@ -1498,7 +1625,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
     | .eor3 n | .rax1 n | .xar n _ | .bcax n => n > 2
     | _ => false
   let incl := if !headers then [] else (if used.any usesNeon then neonInclude else []) ++
-    (if wideX86 || used.any usesNeon then immintrinInclude else []) ++
+    (if wideX86 || used.any (fun p => usesNeon p || usesX86 p) then immintrinInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p matches .compress ..) then
       [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
   let muls := (used.filterMap fun
@@ -1589,7 +1716,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
         if r == 0 then one 0 else s!"_mm_or_si128({acc}, {one r})") ""
       [s!"  const __m128i x{j} = (__m128i){ix};", s!"  {t16} p{j} = ({t16}){all};"]
     [s!"{inl} {rt} clv_lookup{tn}_{n}({cTy .w8 tn} t, {rt} i) \{", neonIf] ++ table ++
-    (List.range (n / 16)).map part ++ join ++
+    (List.range (n / 16)).map part ++ join ++ x86WideLookup tn n ++
     ["#el" ++ ssse3If.drop 1, "  const __m128i k = _mm_set1_epi8(0x70);"] ++ xTable ++
     (List.range (n / 16)).flatMap xPart ++ join ++
     ["#else",
@@ -1634,6 +1761,11 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
       | _ => satS "a - b" "(a ^ b) & (a ^ r)"
     [s!"{inl} {t} {helperName op l n}({t} a, {t} b) \{", builtinIf, builtin, "#else"] ++
     portable ++ ["#endif", "}"]
+  let zero64 := if used.any (· matches .reduce .all .w64 _) then
+    ["#if defined(__x86_64__) && !defined(CLEVER_NO_HW)",
+     s!"{inl} __m128i clv_x86_zero64(__m128i x) \{",
+     "  x = _mm_cmpeq_epi32(x, _mm_setzero_si128());",
+     "  return _mm_and_si128(x, _mm_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1)));", "}", "#endif"] else []
   -- reductions: the builtin (NEON `UMAXV` / `UMINV`; the lane mask through a vector of
   -- `_Bool`, whose bits are the lanes in order), or a loop over the lanes
   let redHelpers := (used.filterMap fun
@@ -1668,6 +1800,11 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
           "  return r;"])
     -- 32 and 64 byte lanes on NEON: the top bits as 0 / 0xFF, each and-ed with its bit of
     -- the byte, then three pairwise adds bring every 8 lanes into one byte
+    let x86Red := match op with
+      | .mask => x86LaneMask l n
+      | .any => x86AnyAll false l n
+      | .all => x86AnyAll true l n
+      | _ => []
     let neonMask : List String :=
       if op == .mask && l == .w8 && (n == 32 || n == 64) then
         let part (j : Nat) : String :=
@@ -1682,8 +1819,9 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
          else
           ["  s = vpaddq_u8(s, s);", "  s = vpaddq_u8(s, s);",
            "  return vgetq_lane_u32((uint32x4_t)s, 0);"]) ++
-        ["#el" ++ builtinIf.drop 1]
-      else [builtinIf]
+        x86Red ++ ["#el" ++ builtinIf.drop 1]
+      else if x86Red.isEmpty then [builtinIf]
+      else ("#" ++ x86Red.head!.drop 3) :: x86Red.tail ++ ["#el" ++ builtinIf.drop 1]
     [s!"{inl} {ret} {redHelperName op l n}({t} a) \{"] ++ neonMask ++ builtin ++ ["#else"] ++
     portable ++ ["#endif", "}"]
   -- `countBits`: the builtin (NEON `CNT` on bytes), or the bit count of every lane
@@ -1693,9 +1831,13 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
     [s!"{inl} {t} clv_popcount_{n}u{l.bits}({t} a) \{",
      "#if defined(__has_builtin) && __has_builtin(__builtin_elementwise_popcount) && !defined(CLEVER_NO_HW)",
      "  return __builtin_elementwise_popcount(a);", "#else",
-     s!"  {t} r;",
-     s!"  for (int k = 0; k < {n}; k++) r[k] = ({cLane l})__builtin_popcountll(a[k]);",
-     "  return r;", "#endif", "}"]
+     -- counts within bit pairs, nibbles, bytes, then the bytes of a lane summed: plain vector
+     -- arithmetic, so a compiler without the builtin still keeps it in registers
+     s!"  {t} r = a - ((a >> 1) & ({cLane l})0x5555555555555555ull);",
+     s!"  r = (r & ({cLane l})0x3333333333333333ull) + ((r >> 2) & ({cLane l})0x3333333333333333ull);",
+     s!"  r = (r + (r >> 4)) & ({cLane l})0x0F0F0F0F0F0F0F0Full;"] ++
+    ([8, 16, 32].filter (· < l.bits)).map (fun k => s!"  r += r >> {k};") ++
+    [if l == .w8 then "  return r;" else s!"  return r & ({cLane l}){2 * l.bits - 1}u;", "#endif", "}"]
   -- `maskBits`: on NEON each byte and-ed with its bit, then pairwise adds bring every 8
   -- lanes into one byte (no test of the top bit: that is the difference from laneMask);
   -- else a loop over the lanes
@@ -1720,7 +1862,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
          "  s = vpaddq_u8(s, u);", "  s = vpaddq_u8(s, s);",
          "  return vgetq_lane_u64((uint64x2_t)s, 0);"]
     [s!"{inl} uint64_t clv_maskbits_{n}({cTy .w8 n} a) \{", neonIf,
-     "  const uint8x16_t w = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};"] ++ neon ++
+     "  const uint8x16_t w = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};"] ++ neon ++ x86MaskBits n ++
     ["#else", "  uint64_t r = 0;",
      s!"  for (int k = 0; k < {n}; k++) r |= (uint64_t)((a[k] >> (k % 8)) & 1u) << k;",
      "  return r;", "#endif", "}"]
@@ -1754,7 +1896,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
   let wide := compacts.flatMap fun (l, n) =>
     if l.bits * n > 128 then wideCompressHelper l n else []
   incl ++ muls ++ wideMuls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++ compressCount ++ compressJoin ++
-    (if used.contains .tbl16 then tbl16Helper else []) ++ binHelpers ++ redHelpers ++ popcounts ++ maskBitsH ++
+    (if used.contains .tbl16 then tbl16Helper else []) ++ binHelpers ++ zero64 ++ redHelpers ++ popcounts ++ maskBitsH ++
     narrow ++ wide
 
 /-! ## Lean model -/
