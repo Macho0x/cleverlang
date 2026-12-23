@@ -22,7 +22,10 @@
  *
  * Differences from epoll that a program can see: a send's error is reported by a later event
  * or call, what `send` and `close` queued leaves at the next `wait` (or at exit), a socket
- * belongs to one such poller until it is closed, and one thread waits on a poller. */
+ * belongs to one such poller until it is closed, and one thread waits on a poller.
+ *
+ * A program whose tasks park on descriptors (`Net.recvAsync` and the like: CLV_FD_TASKS, which
+ * the compiler defines) keeps the epoll poller; see clv_ring_new. */
 #define CLV_FD_RING 0x40u /* fd state: a socket watched by a ring, or the ring itself */
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>)
@@ -571,7 +574,13 @@ static int clv_ring_turn(clv_ring *r, uint64_t ns) {
     r->owner = pthread_self();
     r->enabled = 1;
   }
-  if (!clv_ring_mine(r)) return EEXIST;
+  if (!clv_ring_mine(r)) {
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1))
+      fputs("clever: CLEVER_NET_POLLER=uring: a poller belongs to the thread that first waited on it; "
+            "this program waits from another one and needs the epoll poller\n", stderr);
+    return EEXIST;
+  }
   clv_ring_build(r);
   int err = 0;
   for (bool first = true; first || clv_sq_pending(r); first = false) {
@@ -655,6 +664,16 @@ static bool clv_ring_watch(uint64_t p, uint64_t h, uint64_t interest, uint8_t st
 }
 
 /* false: the kernel is to be asked (nothing of this socket is in its hands) */
+/* A socket whose poller was closed stays with that ring while the ring holds bytes of it; then
+ * it is an unwatched socket again, which another poller may take. */
+static bool clv_usock_release(clv_ring *r, clv_usock *s, uint32_t fd) {
+  if (!r->dead || s->rx_n || s->aq_n || s->tx || (s->fl & US_SENT)) return false;
+  free(s->aq);
+  s->aq = NULL; s->aq_cap = 0; s->fl = 0; s->gen++;
+  sysio_changeFlags((uint64_t)fd + 1, CLV_FD_RING, false);
+  atomic_store_explicit(&s->r, NULL, memory_order_release);
+  return true;
+}
 static bool clv_ring_accept(uint64_t l, uint64_t *out) {
   clv_ring *r;
   clv_usock *s = clv_usock_lock(l, &r);
@@ -670,6 +689,7 @@ static bool clv_ring_accept(uint64_t l, uint64_t *out) {
     ask = true;
   }
   if (!(s->fl & US_ARMED) && s->aq_n < CLV_AQ_HOLD / 2) clv_todo(r, s, (uint32_t)(l - 1));
+  if (r->dead) (void)clv_usock_release(r, s, (uint32_t)(l - 1));
   clv_ring_unlock(r, true);
   if (ask) return false;
   /* the listener gave it TCP_NODELAY, accept_flags the rest */
@@ -707,6 +727,7 @@ static uint64_t clv_ring_recv(clv_ring *r, clv_usock *s, uint64_t h, uint8_t *p,
     if (r->held < r->provided - r->provided / 4) s->fl &= ~(uint32_t)US_DIRECT;
   }
   if (!(s->fl & (US_ARMED | US_EOF)) && s->rx_n < CLV_RX_HOLD / 2) clv_todo(r, s, fd);
+  if (r->dead) (void)clv_usock_release(r, s, fd);
   return res;
 }
 
@@ -733,6 +754,7 @@ static uint64_t clv_ring_direct(clv_ring *r, clv_usock *s, uint32_t fd, uint8_t 
   if (t) { clv_tx_free(r, t); s->tx = NULL; }
   k -= (ssize_t)q;
   if ((uint64_t)k < an + bn) clv_ring_blocked(r, s, fd);
+  if (r->dead) (void)clv_usock_release(r, s, fd);
   return k == 0 && an + bn ? CLV_AGAIN : (uint64_t)k;
 }
 static uint64_t clv_ring_send(clv_ring *r, clv_usock *s, uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uint64_t bn) {
@@ -912,6 +934,12 @@ static void *clv_ring_map(size_t n, int fd, off_t at) {
 }
 /* a ring poller's handle, or 0: use epoll */
 static uint64_t clv_ring_new(void) {
+#ifdef CLV_FD_TASKS
+  /* Tasks of this program park on descriptors, in an epoll set of the task runtime. That set
+   * never hears of a DEFER_TASKRUN ring whose work is still deferred, nor of bytes a RECV took
+   * from a watched socket; and a parked task may resume on a thread the ring refuses. */
+  return 0;
+#endif
   const char *want = getenv("CLEVER_NET_POLLER");
   if (!want || strcmp(want, "uring") != 0) return 0;
   struct io_uring_params p = {0};
@@ -980,12 +1008,9 @@ static uint64_t clv_ring_drop(uint64_t p) {
     clv_usock *s = clv_usock_at(fd, false);
     if (!s || s == me || atomic_load_explicit(&s->r, memory_order_relaxed) != r) continue;
     if (s->tx && !(s->fl & US_SENT)) (void)clv_ring_direct(r, s, fd, NULL, 0, NULL, 0);
+    if (atomic_load_explicit(&s->r, memory_order_relaxed) != r) continue;
     s->fl &= ~(uint32_t)(US_ARMED | US_CANCEL | US_PIN | US_POUT | US_TODO | US_BLOCK);
-    if (s->rx_n || s->aq_n || s->tx || (s->fl & US_SENT)) { keep = true; continue; }
-    free(s->aq);
-    s->aq = NULL; s->aq_cap = 0; s->fl = 0; s->gen++;
-    sysio_changeFlags((uint64_t)fd + 1, CLV_FD_RING, false);
-    atomic_store_explicit(&s->r, NULL, memory_order_release);
+    if (!clv_usock_release(r, s, fd)) keep = true;
   }
   for (uint32_t i = 0; i < r->ndying; i++) {
     if (r->dying[i].tx) { ssize_t k = send(r->dying[i].fd, r->dying[i].tx->data + r->dying[i].tx->off, r->dying[i].tx->len - r->dying[i].tx->off, MSG_NOSIGNAL | MSG_DONTWAIT); (void)k; clv_tx_free(r, r->dying[i].tx); }

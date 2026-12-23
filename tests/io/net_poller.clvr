@@ -246,6 +246,24 @@ suspend fun main(io: Io): U8 {
   net.udpClose(v)
   bad = bad + say(out, b"datagrams", ok)
 
+  // a poller closed under its sockets: they keep their bytes and go on, alone or on another one
+  val p3 = net.poller()
+  val c5 = net.connect(b"127.0.0.1", port)
+  waitFor(net, p, l, 1u64)
+  val s5 = net.acceptNonBlock(l)
+  net.watch(p3, s5, 1u64)
+  net.send(c5, b"before")
+  ok = waitFor(net, p3, s5, 1u64) & 1u64 == 1u64
+  net.send(s5, b"queued")
+  ok = ok && net.close(p3) == 0u64 && net.recv(s5, buf) == 6u64 && buf[0u64] == 98u8
+  ok = ok && net.recvTimeout(c5, buf, 2000u64) == 6u64
+  net.watch(p, s5, 1u64)
+  net.send(c5, b"after")
+  ok = ok && waitFor(net, p, s5, 1u64) & 1u64 == 1u64 && net.recv(s5, buf) == 5u64
+  net.close(c5)
+  net.close(s5)
+  bad = bad + say(out, b"poller closed", ok)
+
   // another thread wakes the loop through a pair, and writes to and closes a watched socket
   val two = net.pair()
   val a = two >> 32u64

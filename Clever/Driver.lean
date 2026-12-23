@@ -2047,13 +2047,19 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c and clever_uring.c (include_str revision 29). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c and clever_uring.c (include_str revision 30). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
   let host := host.replace "#include \"clever_sys.c\"" sys
   let host := host.replace "#include \"clever_uring.c\"" (include_str "../runtime/clever_uring.c")
   return host.replace "#include \"clever_sys.inc\"" (← systemC platform)
+
+/-- Tells clever_uring.c that tasks of the program `c` park on descriptors: a wait key of
+`Flow.Executor` is in it. (A program's own literal of that value only costs it the ring.) -/
+def fdTasksDefine (c : String) : String :=
+  let has (k : Nat) := c.contains s!"UINT64_C(0x{String.ofList (Nat.toDigits 16 k)})"
+  if has Flow.Executor.keyIoRead || has Flow.Executor.keyIoWrite then "#define CLV_FD_TASKS 1\n" else ""
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
 def exeMainCheck (core : Core.Program) (sandbox := false) : Except String Unit := do
@@ -2215,7 +2221,7 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   let c ← Backend.C.emitCWith .native m false host
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
   pure (ioPreamble platform ++ c ++ "
-/* runtime/clever_io.c */
+" ++ fdTasksDefine c ++ "/* runtime/clever_io.c */
 " ++ (← ioRuntimeC platform) ++ "
 ".intercalate entry)
 
@@ -2256,7 +2262,7 @@ def compileCudaExe (src : String) (optimize : Bool := true) (opts : Flow.Optimiz
   let c ← Backend.C.emitC host
   let stubs := if ks.isEmpty then "" else Backend.Cuda.emitStubs ks ++ "\n"
   let entry ← exeEntryLines core
-  pure (ioPreamble platform ++ c ++ stubs ++ "\n/* runtime/clever_io.c */\n" ++
+  pure (ioPreamble platform ++ c ++ stubs ++ "\n" ++ fdTasksDefine c ++ "/* runtime/clever_io.c */\n" ++
     (← ioRuntimeC platform) ++ "\n".intercalate entry)
 
 end Clever.Driver

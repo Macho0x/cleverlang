@@ -10,6 +10,7 @@ if [ -z "${BIN:-}" ]; then
   CLEVER=${CLEVER:-.lake/build/bin/clever}; CC=${CC:-clang}
   rm -rf "$OUT"; mkdir -p "$OUT"
   "$CLEVER" c tests/io/net_poller.clvr --exe --via-c --keep-c -o "$OUT/net_poller" || exit 1
+  "$CLEVER" c tests/io/runtime_gaps.clvr --exe --via-c -o "$OUT/gaps" || exit 1
   "$CLEVER" c tests/io/net_poller.clvr --exe -o "$OUT/net_poller-llvm" || echo "skip net_poller-llvm (no LLVM)"
   for s in address,undefined:asan thread:tsan; do
     "$CC" -std=c11 -O1 -g -w -fsanitize=${s%:*} "$OUT/net_poller.c" runtime/clever_rt.c -o "$OUT/net_poller-${s#*:}" -lpthread -lm &
@@ -17,7 +18,7 @@ if [ -z "${BIN:-}" ]; then
   wait
 fi
 export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 TSAN_OPTIONS=halt_on_error=1
-want="level edge pause writable recvTimeout stream.small stream.mixed stream.large send2 half.close close.after.output unread.connections peer.gone datagrams threads"
+want="level edge pause writable recvTimeout stream.small stream.mixed stream.large send2 half.close close.after.output unread.connections peer.gone datagrams poller.closed threads"
 uring=
 [ "$(uname)" = Linux ] && [ "$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null)" = 0 ] && uring=1
 one() {  # one LABEL BINARY [NAME=VALUE ..]
@@ -39,6 +40,13 @@ done
 bad=0
 for p in "${pids[@]}"; do wait "$p" || bad=1; done
 if [ -n "$uring" ]; then
+  # a program whose tasks park on the poller's descriptor keeps epoll, and does not hang
+  for t in 1 4; do
+    mkdir -p "$OUT/root$t"
+    if CLEVER_ROOT="$OUT/root$t" CLEVER_THREADS=$t CLEVER_NET_POLLER=uring timeout 20 "$OUT/gaps" > "$OUT/gaps.out" 2>&1; then
+      echo "ok   net_poller parked tasks, $t threads"
+    else echo "FAIL net_poller parked tasks, $t threads"; cat "$OUT/gaps.out"; bad=1; fi
+  done
   # the poller really is an io_uring, and what a program queued before it ended still arrives
   python3 - "$OUT" <<'P' || bad=1
 import os, socket, subprocess, sys, hashlib

@@ -17,4 +17,5 @@ for name, text in [("clever_sys.c", (root / "runtime/clever_sys.c").read_text())
                    ("clever_uring.c", (root / "runtime/clever_uring.c").read_text())]:
     assert io.count(f'#include "{name}"') == 1, name
     io = io.replace(f'#include "{name}"', text)
-pathlib.Path(out).write_text(c[:a] + "/* runtime/clever_io.c */\n" + io + "\n" + c[b:])
+tasks = "#define CLV_FD_TASKS 1\n" if any(f"UINT64_C(0x{k}000000000000000)" in c[:a] for k in "56") else ""  # Driver.fdTasksDefine
+pathlib.Path(out).write_text(c[:a] + tasks + "/* runtime/clever_io.c */\n" + io + "\n" + c[b:])
