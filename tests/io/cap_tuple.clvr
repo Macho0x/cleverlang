@@ -1,0 +1,24 @@
+// SPEC-v3 §4.4: a tuple of a capability and heap values is taken apart like any other: the
+// capability moves out, the heap values stay (any order, several of each, `suspend` too)
+fun four(): Bytes {
+  var b = Buf<U8>()
+  b.resize(4u64, 7u8)
+  b
+}
+
+fun f(s: Fs): (Fs, Bytes) = (s, four())
+
+fun g(s: Fs, o: Out): (Bytes, Fs, U64, Bytes, Out) = (four(), s, 9u64, four(), o)
+
+suspend fun h(s: Fs): (Fs, Bytes) = (s, four())
+
+suspend fun main(io: Io): U8 {
+  val (out0, _, _, fs, _, _, _, _) = io
+  val (s1, r1) = f(fs)
+  val (r2, s2, n, r3, out) = g(s1, out0)
+  val s4 = s2
+  val (s3, r4) = h(s4)
+  val (_, r5) = f(s3)
+  out.println("${r1.len} ${r2.len} ${n} ${r3.len} ${r4.len} ${r5[3]}")
+  0u8
+}

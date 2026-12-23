@@ -276,6 +276,14 @@ def use (p : Pos) (n : String) : MM Unit := do
         err p s!"`{displayName n}` was moved at {q.line}:{q.col}{what}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
       err p s!"`{displayName n}` was moved at {q.line}:{q.col}; write `{displayName n}.share()` before the move to keep a second reference"
 
+/-- Capabilities only: field `f` of the variable `n` is read or borrowed in place. It is there
+unless `n` or this field was moved: destructuring moves the capability fields out one by one,
+and the others stay (`val (fs, bytes) = f(fs0)` moves `fs` out, then shares `bytes`). -/
+def useField (p : Pos) (n f : String) : MM Unit := do
+  if let some ms := (← get).cur then
+    if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
+      err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+
 def move (p : Pos) (n : String) : MM Unit := do
   use p n
   modify fun s => { s with cur := s.cur.map fun ms => ms ++ [(n, p)] }
@@ -319,9 +327,7 @@ partial def expr (p : Pos) : Expr → MM Unit
       if (← read).caps then
         match a with
         | .var _ n .own =>
-          if let some ms := (← get).cur then
-            if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
-              err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+          useField p n f
           modify fun s => { s with cur := s.cur.map fun ms => ms ++ [(n ++ "." ++ f, p)] }
           return
         | _ => err p s!"cannot move capability field `{f}` out of its record; borrow it (`&mut r.{f}`) or destructure the record (`val (..) = r`)"
@@ -329,9 +335,7 @@ partial def expr (p : Pos) : Expr → MM Unit
     -- a plain field of a record whose capabilities were destructured is still there
     if (← read).caps then
       if let .var _ n _ := a then
-        if let some ms := (← get).cur then
-          if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
-            err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+        useField p n f
         return
     recv p a
   | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => expr p a
@@ -415,7 +419,11 @@ partial def expr (p : Pos) : Expr → MM Unit
 /-- The receiver of a field read: a variable or a field of one is used in place, not moved. -/
 partial def recv (p : Pos) : Expr → MM Unit
   | .var t n _ => do if (← read).env t then use p n
-  | .field _ a .. | .variantField _ a _ _ => recv p a
+  | .field _ a _ f _ => do
+    if (← read).caps then
+      if let .var _ n _ := a then return ← useField p n f
+    recv p a
+  | .variantField _ a _ _ => recv p a
   | e => expr p e
 
 partial def place (p : Pos) (pl : Place) : MM Unit := do
@@ -424,7 +432,11 @@ partial def place (p : Pos) (pl : Place) : MM Unit := do
   | .var t n _ => if (← read).env t then use p n
   | .const .. => pure ()
   | .index _ q b i _ => do place (pick q p) b; expr (pick q p) i
-  | .field _ b .. | .variantField _ b _ _ => place p b
+  | .field _ b _ f _ => do
+    if (← read).caps then
+      if let .var _ n _ := b then return ← useField p n f
+    place p b
+  | .variantField _ b _ _ => place p b
   | .sub _ q b o n _ | .records _ q b o n _ => do place (pick q p) b; expr (pick q p) o; expr (pick q p) n
 
 partial def call (p : Pos) (args : List CallArg) : MM Unit := do
