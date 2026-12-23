@@ -261,7 +261,7 @@ def stem (path : String) : String :=
 /-- Is this a declaration with a name of its own in the namespace (not an extension function
 or operator `R$m`, not an `impl` or `@limits`)? -/
 def namedDecl : Decl → Bool
-  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => false
+  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => false
   | .func f => !f.name.contains '$'
   | _ => true
 

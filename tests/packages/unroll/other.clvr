@@ -1,7 +1,0 @@
-package unroll
-
-internal fun cubes(): U64 {
-  var s = 0u64
-  @unroll for (i in 0u64 until 4) { s = s +% i * i * i }
-  s
-}
