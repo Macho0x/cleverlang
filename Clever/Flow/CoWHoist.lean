@@ -339,7 +339,9 @@ private def cloneInsts (iv : LocalId) (keepLocals : Std.HashSet LocalId)
   for w in ws do
     if w != iv && !keepLocals.contains w then
       let some l := s0.locals.find? (·.id == w) | continue
-      let nid ← freshLocal l.ty l.name l.mutable
+      -- a slot keeps its name: its value enters the loop, goes around it and leaves it
+      if l.mutable then continue
+      let nid ← freshLocal l.ty l.name false
       idMap := idMap.insert w nid
       if let some hi := lbMap.get? w then
         modify fun st => { st with loadBounds := st.loadBounds.push (nid, hi) }

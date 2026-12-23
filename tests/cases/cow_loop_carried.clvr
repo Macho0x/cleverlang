@@ -1,0 +1,66 @@
+// Flow CoW hoisting versions a loop: a fast copy without bounds checks and the loop as written.
+// A `var` that goes from one iteration to the next, or is read after the loop, must be the same
+// variable in both.
+
+// A running total that is stored, updated and returned (prefix sums).
+fun offsets(off: &mut Buf<U64>, cnt: &Buf<U64>, n: U64): U64 {
+  var cur = 0u64
+  for (i in 0u64 until n) {
+    off[i] = cur
+    cur = cur + cnt[i]
+  }
+  cur
+}
+
+// Two of them, one with a start value that is not 0; `last` is only written in the loop.
+fun fib(out: &mut Buf<U64>, a0: U64): U64 {
+  var a = a0
+  var b = 1u64
+  var last = 7u64
+  for (i in 0u64 until out.len) {
+    out[i] = a
+    last = a
+    val t = a +% b
+    a = b
+    b = t
+  }
+  last +% a *% 1000u64
+}
+
+// The inner loop is versioned; its variable goes from one round of the outer loop to the next.
+fun rounds(out: &mut Buf<U64>, n: U64): U64 {
+  var x = 1u64
+  for (r in 0u64 until n) {
+    for (i in 0u64 until out.len) {
+      out[i] = out[i] +% x
+      x = x +% 2u64
+    }
+  }
+  x
+}
+
+export fun prefix(n: U64, k: U64): U64 {
+  var off = Buf<U64>.zeros(n)
+  var cnt = Buf<U64>.zeros(n)
+  for (i in 0u64 until n) { cnt[i] = i +% k }
+  val total = offsets(off, cnt, n)
+  var h = 0u64
+  for (i in 0u64 until n) { h = h *% 31u64 +% off[i] }
+  h *% 31u64 +% total
+}
+
+export fun fibs(n: U64, a0: U64): U64 {
+  var out = Buf<U64>.zeros(n)
+  val end = fib(out, a0)
+  var h = 0u64
+  for (i in 0u64 until n) { h = h *% 31u64 +% out[i] }
+  h *% 31u64 +% end
+}
+
+export fun nested(len: U64, n: U64): U64 {
+  var out = Buf<U64>.zeros(len)
+  val x = rounds(out, n)
+  var h = 0u64
+  for (i in 0u64 until len) { h = h *% 31u64 +% out[i] }
+  h *% 31u64 +% x
+}
