@@ -1,0 +1,51 @@
+// Programs that never look at an I/O error (SPEC-v3 §4.4, "I/O errors"). The runtime must
+// notice for them: faults.py checks the exit status and the message on every route.
+import std.io.*
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  if (mode == b"print") {
+    // more than one pipe and one stdout buffer
+    for (i in 0u64 until 20000u64) { out.printU64(i) }
+  } else if (mode == b"short") { out.println(b"one line") }
+  else if (mode == b"status") {
+    out.println(b"one line")
+    return 7u8
+  } else if (mode == b"err") { err.println(b"one line") }
+  else if (mode == b"some") {
+    var buf = Bytes.zeros(4096)
+    var n = inp.readSome(buf)
+    while (n != 0u64) {
+      out.write(buf.sub(0u64, n))
+      n = inp.readSome(buf)
+    }
+    out.println(b"end")
+  } else if (mode == b"full") {
+    var buf = Bytes.zeros(300000)
+    val n = inp.read(buf)
+    out.write(buf.sub(0u64, n))
+    out.println(b"end")
+  } else if (mode == b"byte") {
+    var b = inp.readByte()
+    var n = 0u64
+    while (b < 256u64) {
+      n = n + 1u64
+      b = inp.readByte()
+    }
+    out.printU64(n)
+  } else if (mode == b"lines") {
+    var reader = lineReader()
+    var writer = stdoutWriter()
+    var line = Bytes()
+    while (reader.next(inp, line)) { writer.write(out, line) }
+    writer.flush(out)
+  } else if (mode == b"file") {
+    val h = fs.open(b"faults.out", 1u64)
+    val block = Bytes.zeros(3000)
+    for (i in 0u64 until 10u64) { fs.write(h, block) }
+    fs.close(h)
+    out.println(b"done")
+  } else { return 99u8 }
+  0u8
+}

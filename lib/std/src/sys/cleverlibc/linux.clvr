@@ -347,8 +347,9 @@ unsafe fun sysio_boot(stack: RawPtr) {
   putWord(t, 32, stackFloor(stack))
   initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
-  val code = sysabi_main()
+  var code = sysabi_main()
   sysio_flush()
+  code = sysio_finish(code, tls(3584))
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   die(code)
 }

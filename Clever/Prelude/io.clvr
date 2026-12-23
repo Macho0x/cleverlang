@@ -30,6 +30,11 @@ fun ioDigits(x: U64): U64 {
   n
 }
 
+// the reason output stream `stream` has failed by the time `bytes` bytes were written to it: 0
+// while it has not, else the host's error number
+pure extern fun ioOutError(stream: U64, bytes: U64): U64
+
+fun OutLog.error(&mut this): U64 = ioOutError(this.stream, this.bytes)
 // the model's output is not a terminal
 fun OutLog.term(&mut this): U64 = 0u64
 fun OutLog.write(&mut this, b: &Bytes) {
@@ -55,6 +60,11 @@ cap class Out models OutLog {
   // `x` in decimal and a line break
   @symbol("clever_io_print_u64")
   extern fun printU64(&mut this, x: U64)
+  // Everything written so far is handed to the system; then 0, or, once a write to this stream
+  // has failed, why the first one did: the system's error number (`ioNoSpace`, ..). A program
+  // need not ask: when a write to standard output failed, a normal end of the program says so
+  // on standard error and its exit status is not 0 (SPEC-v3 §4.4, "I/O errors").
+  extern fun error(&mut this): U64 = "clever_io_out_error"
   // the terminal this stream writes to: rows << 32 | columns, or 0 when it is not a terminal
   extern fun term(&mut this): U64 = "clever_io_term"
   // whether this stream writes to a terminal (`isatty` of its descriptor, 1 or 2); never
@@ -62,20 +72,35 @@ cap class Out models OutLog {
   fun isTty(&mut this): Bool = this.term() != 0u64
 }
 
+// Error numbers of `Out.error`, `In.error` and `Fs.takeError` that macOS and Linux share (they
+// are the system's `errno`; others differ between systems).
+const ioFailed: U64 = 5u64      // EIO: the device failed
+const ioBadHandle: U64 = 9u64   // EBADF: the descriptor is closed, or open the other way
+const ioIsDir: U64 = 21u64      // EISDIR: the input is a directory
+const ioTooLarge: U64 = 27u64   // EFBIG: the file may not grow further
+const ioNoSpace: U64 = 28u64    // ENOSPC: the disk is full
+const ioClosedPipe: U64 = 32u64 // EPIPE: nobody reads the other end
+
 // ---- input ----------------------------------------------------------------------------
 
 // the world's input: the byte at position `pos` of input stream `stream`, or 256 when the
 // stream has ended there
 pure extern fun ioInput(stream: U64, pos: U64): U64
 
-// an input stream (0 standard input), and how many bytes were read from it
-data InPos(val stream: U64, val pos: U64)
+// why input stream `stream` ended at position `pos`: 0 at its real end, else the host's error
+// number of the read that failed there
+pure extern fun ioInputError(stream: U64, pos: U64): U64
+
+// an input stream (0 standard input), how many bytes were read from it, and why the last read
+// that found nothing did (0: the end of the input, or no such read yet)
+data InPos(val stream: U64, val pos: U64, val fault: U64)
 
 // the model's input is not a terminal
 fun InPos.raw(&mut this, on: U64): U64 = 0xffffffffffffffffu64
 fun InPos.readByte(&mut this): U64 {
   val b = ioInput(this.stream, this.pos)
-  if (b < 256) { this = InPos(this.stream, this.pos + 1) }
+  this = if (b < 256) { InPos(this.stream, this.pos + 1, this.fault) }
+    else { InPos(this.stream, this.pos, ioInputError(this.stream, this.pos)) }
   b
 }
 
@@ -94,16 +119,23 @@ fun InPos.read(&mut this, buf: &mut Bytes): U64 {
     }
   }
   val n = p - this.pos
-  this = InPos(this.stream, p)
+  this = InPos(this.stream, p, if (ended) { ioInputError(this.stream, p) } else { this.fault })
   n
 }
 
 // A closed snapshot has its entire remaining prefix available immediately.
-fun InPos.readSome(&mut this, buf: &mut Bytes): U64 = this.read(buf)
+// A chunk that is not empty says nothing yet about why the input ends after it.
+fun InPos.readSome(&mut this, buf: &mut Bytes): U64 {
+  val fault = this.fault
+  val n = this.read(buf)
+  if (n != 0) { this = InPos(this.stream, this.pos, fault) }
+  n
+}
 
 @world
 cap class In models InPos {
-  // the next byte, or 256 at the end of the input
+  // the next byte, or 256 when there is none: at the end of the input, or because the read
+  // failed, which `error` tells apart (so for `read` and `readSome`, which answer 0 then)
   @symbol("clever_io_read_byte")
   extern fun readByte(&mut this): U64
   // standard input as a stream: `buf` filled from it, as far as the input goes; how many
@@ -111,6 +143,11 @@ cap class In models InPos {
   extern fun read(&mut this, buf: &mut Bytes): U64 = "clever_io_read"
   // One available chunk. May return short before EOF. An empty buffer consumes nothing.
   extern fun readSome(&mut this, buf: &mut Bytes): U64 = "clever_io_read_some"
+  // Why the last read that found nothing did: 0 at the end of the input (or when every read
+  // so far found something), else the system's error number (`ioIsDir`, ..). A program need
+  // not ask: after a failed read, a normal end of the program says so on standard error and
+  // its exit status is not 0 (SPEC-v3 §4.4, "I/O errors").
+  fun error(&this): U64 = this.fault
   // `on` != 0: keys arrive one at a time, unechoed (a terminal's raw mode); 0: as before.
   // Restored at exit. fsFail when the input is not a terminal.
   extern fun raw(&mut this, on: U64): U64 = "clever_io_raw"
@@ -266,6 +303,7 @@ fun FsAt.open(&mut this, path: &Bytes, mode: U64): U64 = this.answer()
 fun FsAt.read(&mut this, h: U64, buf: &mut Bytes): U64 = this.answerInto(buf)
 fun FsAt.write(&mut this, h: U64, src: &Bytes): U64 = this.answer()
 fun FsAt.close(&mut this, h: U64): U64 = this.answer()
+fun FsAt.takeError(&mut this): U64 = this.answer()
 fun FsAt.size(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.fileSizeCode(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.isDir(&mut this, path: &Bytes): U64 = this.answer()
@@ -329,6 +367,12 @@ cap class Fs models FsAt {
   // `src` at the file's position: how many bytes were written
   extern fun write(&mut this, h: U64, src: &Bytes): U64 = "clever_fs_write"
   extern fun close(&mut this, h: U64): U64 = "clever_fs_close"
+  // Why the first read, write, `truncate`, `sync` or `close` that lost data did, in any view,
+  // since the last call: the system's error number for a full disk or quota, a file at its size
+  // limit or a failed device (0: none did). Taking it makes it the program's to handle. One
+  // nobody took is reported at the normal end of the program, with an exit status that is not
+  // 0 (SPEC-v3 §4.4, "I/O errors").
+  extern fun takeError(&mut this): U64 = "clever_fs_take_error"
   // the size of a file, or fsFail on failure
   extern fun size(&mut this, path: &Bytes): U64 = "clever_fs_size"
   // Host ABI of fileSize. The top two U64 values encode Failed and Missing.

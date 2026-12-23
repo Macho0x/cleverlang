@@ -3,6 +3,14 @@
 // to a pipe or a file; linuxProgram leaves this one out there.
 extern fun sysabi_output(stream: U64, p: RawPtr, n: U64): U64
 extern fun sysabi_input(p: RawPtr, n: U64): U64
+// Both adapters answer 0 when the system refuses a transfer, after they wait for
+// a descriptor that is only not ready. Input also answers 0 at its end:
+// sysabi_ended is the error number behind the last 0 of sysabi_input, 0 at the end.
+extern fun sysabi_ended(): U64
+// The first error number of standard input 0, output 1, error 2, and of a file
+// operation that lost data 3; 0 while there is none.
+extern fun sysabi_fault(k: U64): U64
+extern fun sysabi_report(p: RawPtr, n: U64)
 
 unsafe partial fun output(log: RawPtr, p: RawPtr, n: U64, newline: Bool) {
   val stream = wordAt(log, 0)
@@ -50,6 +58,7 @@ unsafe partial fun clever_io_read_some(log: RawPtr, p: RawPtr, n: U64): U64 {
   if (wordAt(log, 0) != 0 || n == 0) { return 0 }
   var k = sysabi_input(p, n)
   while (k == sysIntr) { k = sysabi_input(p, n) }
+  if (k == 0) { putWord(log, 16, sysabi_ended()) }
   advance(log, 8, k)
   k
 }
@@ -60,8 +69,10 @@ unsafe partial fun clever_io_read(log: RawPtr, p: RawPtr, n: U64): U64 {
   var more = true
   while (more && done < n) {
     val k = sysabi_input(offset(p, done), n -% done)
-    if (k == 0) { more = false }
-    else if (k != sysIntr) { done = done +% k }
+    if (k == 0) {
+      putWord(log, 16, sysabi_ended())
+      more = false
+    } else if (k != sysIntr) { done = done +% k }
   }
   advance(log, 8, done)
   done
@@ -69,3 +80,68 @@ unsafe partial fun clever_io_read(log: RawPtr, p: RawPtr, n: U64): U64 {
 
 unsafe partial fun sysio_readByte(log: RawPtr, buf: RawPtr): U64 =
   if (clever_io_read(log, buf, 1) == 1) byteAt(buf, 0) else 256u64
+
+// ---- the normal end of a program (SPEC-v3 §4.4, "I/O errors") ----
+// An error nobody looked at must not end as success: one line on standard error
+// for each kind, and status 1 unless the program chose a status itself. A reader
+// that left is no error to report: the status is that of a SIGPIPE, 128 + 13.
+const brokenPipe: U64 = 32
+// Text as little-endian words, n bytes of at most five: this unit holds no heap
+// literals. Writes 40 bytes at `at`; returns the end of the text.
+unsafe fun sayText(p: RawPtr, at: U64, a: U64, b: U64, c: U64, d: U64, e: U64, n: U64): U64 {
+  putWord(p, at, a)
+  putWord(p, at +% 8, b)
+  putWord(p, at +% 16, c)
+  putWord(p, at +% 24, d)
+  putWord(p, at +% 32, e)
+  at +% n
+}
+unsafe fun sayReason(p: RawPtr, at: U64, why: U64): U64 {
+  // input/output error
+  if (why == 5) { return sayText(p, at, 0x756f2f7475706e69, 0x7272652074757074, 0x726f, 0, 0, 18) }
+  // bad file descriptor
+  if (why == 9) { return sayText(p, at, 0x656c696620646162, 0x7069726373656420, 0x726f74, 0, 0, 19) }
+  // is a directory
+  if (why == 21) { return sayText(p, at, 0x7269642061207369, 0x79726f746365, 0, 0, 0, 14) }
+  // file too large
+  if (why == 27) { return sayText(p, at, 0x6f6f7420656c6966, 0x656772616c20, 0, 0, 0, 14) }
+  // no space left on device
+  if (why == 28) { return sayText(p, at, 0x6563617073206f6e, 0x6e6f207466656c20, 0x65636976656420, 0, 0, 23) }
+  val perm = Perm()
+  // error number N
+  var k = sayText(p, at, 0x756e20726f727265, 0x207265626d, 0, 0, 0, 13)
+  var unit = 100u64
+  for (i in 0u64 until 3u64) {
+    if (why >= unit || unit == 1) {
+      store<U8>(p, k, (48u64 +% why / unit % 10).truncU8(), perm)
+      k = k +% 1
+    }
+    unit = if (unit == 100) 10u64 else 1u64
+  }
+  k
+}
+// The caller lends 128 bytes.
+unsafe fun sysio_finish(status: U64, buf: RawPtr): U64 {
+  var code = status
+  for (i in 0u64 until 3u64) {
+    val k = if (i == 2) 3u64 else i
+    val why = sysabi_fault(k)
+    if (why != 0) {
+      if (k == 1 && why == brokenPipe) { if (code == 0) { code = 141 } }
+      else {
+        // error: cannot read standard input:
+        // error: cannot write standard output:
+        // error: a file operation failed:
+        var n = if (k == 0) sayText(buf, 0, 0x63203a726f727265, 0x657220746f6e6e61, 0x646e617473206461, 0x75706e6920647261, 0x203a74, 35)
+          else if (k == 1) sayText(buf, 0, 0x63203a726f727265, 0x727720746f6e6e61, 0x6e61747320657469, 0x74756f2064726164, 0x203a747570, 37)
+          else sayText(buf, 0, 0x61203a726f727265, 0x706f20656c696620, 0x206e6f6974617265, 0x203a64656c696166, 0, 32)
+        n = sayReason(buf, n, why)
+        putWord(buf, n, 10)
+        n = n +% 1
+        sysabi_report(buf, n)
+        if (code == 0 || code == 141 && status == 0) { code = 1 }
+      }
+    }
+  }
+  code
+}

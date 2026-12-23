@@ -605,22 +605,35 @@ static uint64_t sysabi_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) 
 static uint64_t clv_sys_result(ssize_t r) {
   return r >= 0 ? (uint64_t)r : errno == EINTR ? CLV_FAIL - 2 : CLV_FAIL;
 }
+/* the result of an operation on an open file; an error that means that data was lost is noted.
+ * Others say that the file cannot do this at all (a pipe has no offsets): the program asked,
+ * and has its answer. */
+static uint64_t clv_file_result(ssize_t r) {
+  if (r < 0 && (errno == EIO || errno == EFBIG || errno == ENOSPC || errno == EDQUOT || errno == ESTALE))
+    clv_io_note(3, errno);
+  return clv_sys_result(r);
+}
+uint64_t clever_fs_take_error(uint8_t *fs) {
+  sysio_fsOp(fs);
+  return (uint64_t)atomic_exchange_explicit(&clv_io_fault[3], 0, memory_order_relaxed);
+}
 static uint64_t sysabi_transfer(uint64_t h, uint8_t *p, uint64_t n, uint64_t off, bool writing, bool positioned) {
   int fd = (int)(h - 1);
-  if (writing) return clv_sys_result(positioned ? pwrite(fd, p, n, (off_t)off) : write(fd, p, n));
-  return clv_sys_result(positioned ? pread(fd, p, n, (off_t)off) : read(fd, p, n));
+  size_t k = clv_io_chunk(n);
+  if (writing) return clv_file_result(positioned ? pwrite(fd, p, k, (off_t)off) : write(fd, p, k));
+  return clv_file_result(positioned ? pread(fd, p, k, (off_t)off) : read(fd, p, k));
 }
 static uint64_t sysabi_seek(uint64_t h, uint64_t off) {
   return clv_sys_result(lseek((int)(h - 1), (off_t)off, SEEK_SET));
 }
 static uint64_t sysabi_truncate(uint64_t h, uint64_t n) {
-  return clv_sys_result(ftruncate((int)(h - 1), (off_t)n));
+  return clv_file_result(ftruncate((int)(h - 1), (off_t)n));
 }
 static uint64_t sysabi_sync(uint64_t fd) {
 #ifdef F_FULLFSYNC
   if (fcntl((int)fd, F_FULLFSYNC) == 0) return 0;
 #endif
-  return clv_sys_result(fsync((int)fd));
+  return clv_file_result(fsync((int)fd));
 }
 
 uint64_t clever_fs_sync_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
@@ -777,7 +790,7 @@ uint64_t clever_fs_close(uint8_t *fs, uint64_t h) {
   uint8_t m = clv_fdtbl_clear(clv_fs_mode_chunks, h);
   if (!m) return CLV_FAIL;
   if (m > 1) atomic_fetch_sub_explicit(&clv_fs_writers, 1, memory_order_relaxed);
-  return close((int)(h - 1)) == 0 ? 0 : CLV_FAIL;
+  return clv_file_result(close((int)(h - 1))) == 0 ? 0 : CLV_FAIL;
 }
 
 static void clv_map_release(clv_map_t *m) {
