@@ -3134,7 +3134,9 @@ Landed by stream `lang-effects` (2026-11-12):
   (`Core/Moves.lean`) in its capability mode before the model is substituted, so a use after a
   move (on any path, loops to a fixed point) is ``x was moved at L:C: a capability is affine, so
   it cannot be used after a move``; moving a capability out of a borrow (`&`/`&mut` parameter)
-  or out of a field or an element is refused. A binding that owns a capability (a `val`, a
+  or out of a field or an element is refused. One call cannot borrow a capability, or a field
+  that holds one, and move it in another argument (`f(io.fs, io.fs)`, whatever the order and the
+  borrow); sibling fields are independent (`f(io.out, io.fs)`). A binding that owns a capability (a `val`, a
   by-value parameter, a destructured component) may lend it `&mut` to its members, as §4.1's
   `val (out, ..) = io; out.println(..)` does (Elab binds it as a `var`; it cannot be reassigned
   through a `val` name). There is still no `share()` and no copy.

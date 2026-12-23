@@ -1,0 +1,1 @@
+5:11: `io.fs` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own

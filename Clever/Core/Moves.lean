@@ -96,7 +96,9 @@ partial def movesE (env : Ty → Bool) (r : String) : Expr → Bool
   | .ofPlace _ p => movesP env r p
   | .construct _ _ as => as.any (movesE env r)
   | .cases _ sc arms d => movesRecv env r sc || arms.any (movesE env r ·.body) || d.any (movesE env r)
-  | .variantField _ e _ _ => movesRecv env r e
+  -- a heap payload taken out of a variable (`x!!`, `x ?: y`) moves the variable (`expr`)
+  | .variantField ft e _ _ =>
+    (env ft && match e with | .var _ n .own => n == r | _ => false) || movesRecv env r e
   | .lit .. | .boolLit .. | .unit _ | .var _ _ .ref | .var _ _ .refMut
   | .const .. | .unreachable _ | .unwrapFail .. => false
 
@@ -169,6 +171,23 @@ partial def movedByValRecv (env : Ty → Bool) (r : String) : Expr → Bool
   | .field _ a .. | .variantField _ a _ _ => movedByValRecv env r a
   | e => movedByVal env r e
 end
+
+/-- The field of the root variable a place goes through first (`fs` in `io.fs`); `none`: the
+place is the variable itself, or an element or a view of it. -/
+partial def rootField? : Place → Option String
+  | .field _ (.var ..) _ f _ => some f
+  | .var .. | .const .. => none
+  | .index _ _ b _ _ | .field _ b _ _ _ | .sub _ _ b _ _ _ | .records _ _ b _ _ _
+  | .variantField _ b _ _ => rootField? b
+
+/-- Capabilities only: does evaluating `e` move a field of variable `r` that the borrowed place
+`pl`, rooted at `r`, overlaps? Reading a capability field of a variable moves that field alone
+(`expr`), so `f(io.out, io.fs)` lends one and moves another. -/
+def movesFieldOf (env : Ty → Bool) (r : String) (pl : Place) (e : Expr) : Bool :=
+  Core.foldExpr (fun b x => b || match x with
+    | .field ft (.var _ n .own) _ f _ =>
+      env ft && n == r && (match rootField? pl with | some g => g == f | none => true)
+    | _ => false) false e
 
 /-- Writes, moves or shares `r` (anything that may change or free its block). -/
 def touchesE (env : Ty → Bool) (r : String) (e : Expr) : Bool :=
@@ -450,19 +469,24 @@ partial def place (p : Pos) (pl : Place) : MM Unit := do
   | .sub _ q b o n _ | .records _ q b o n _ => do place (pick q p) b; expr (pick q p) o; expr (pick q p) n
 
 partial def call (p : Pos) (args : List CallArg) : MM Unit := do
-  -- a variable borrowed by one argument is not moved or shared by another
+  -- a variable borrowed by one argument is not moved or shared by another, nor is a
+  -- capability field of it
   let indexed := (List.range args.length).zip args
   let env := (← read).env
+  let caps := (← read).caps
   for (i, a) in indexed do
     let root? := match a with
-      | .ref pl | .refMut pl => heapRoot? env pl
+      | .ref pl | .refMut pl => (heapRoot? env pl).map (·, pl)
       | _ => none
-    if let some r := root? then
+    if let some (r, pl) := root? then
       for (j, b) in indexed do
         if i != j then
           let bad := match b with
-            | .val e | .refTemp e => movesE env r e
-            | .ref q | .refMut q => movesP env r q
+            | .val e | .refTemp e => movesE env r e || (caps && movesFieldOf env r pl e)
+            | .ref q | .refMut q => movesP env r q || (caps && movesFieldOf env r pl (.ofPlace q.ty q))
+          if caps && bad then
+            let what := match rootField? pl with | some f => s!"{displayName r}.{f}" | none => displayName r
+            err p s!"`{what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
           if bad then
             err p s!"`{displayName r}` is borrowed by this call and moved or shared by another of its arguments; move or share it before the call"
   for a in args do
