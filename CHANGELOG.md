@@ -12,6 +12,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ### Performance
 
+- **`clever build --release --tv=off`** (or `--no-tv`) skips the translation validator while iterating; `--release` alone stays `strict`, and so should the last build before shipping.
 - **`clever build --dev` by direct LLVM skips the Flow optimizer and the scheduler** (lowering and `Legalize` keep every check). On 53k lines a cold dev build takes 10 CPU-seconds, not 68, and a one-line edit 7, not 16. `[profile.dev]` with a higher `opt-level`, or `require-noabort`, keeps the full pipeline.
 - **Warm builds skip the scheduler** for functions found in the Flow cache, and executables no longer compute a stack reserve they never read.
 - **SSE2, SSSE3, AVX2 and AVX-512 arms in the C route** for `maskBits` (it was a loop over the lanes), `laneMask`, `anyNonZero`, `allNonZero` and 32- and 64-lane `lookup16`/`32`/`64`. JSON parse and walk: twitter **123.5 → 71.3 ms**, citm_catalog **100.3 → 39.6 ms**, canada **141.0 → 88.9 ms**, gsoc-2018 **161.2 → 137.0 ms**. LZ4 and PNG do not change measurably.
