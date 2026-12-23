@@ -2031,16 +2031,20 @@ dead code there: e.g. a `const fun` used only in a constant initializer (v2 §3.
 `requires` already ran at compile time. The interpreter keeps the whole module, since
 `clever run` may call any function. -/
 def dropUnreachable (m : Flow.Module) : Flow.Module := Id.run do
-  let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
-  let mut live : Std.HashSet String := {}
+  let funcs := m.funcs.toArray
+  -- the walk over the bodies in parallel; the search over its results is short
+  let called := Par.parMap (fun f => calleesInto #[] f.body) funcs (minChunk := 64)
+  let mut byName : Std.HashMap String Nat := Std.HashMap.emptyWithCapacity funcs.size
+  for f in funcs, i in [:funcs.size] do byName := byName.insert f.name i
+  let mut live : Std.HashSet String := Std.HashSet.emptyWithCapacity funcs.size
   let mut todo : Array String := (m.exports.map (·.2.name)).toArray
   while !todo.isEmpty do
     let n := todo.back!
     todo := todo.pop
     if live.contains n then continue
-    if let some f := byName.get? n then
+    if let some i := byName.get? n then
       live := live.insert n
-      todo := calleesInto todo f.body
+      todo := todo ++ called[i]!
   return { m with funcs := m.funcs.filter (live.contains ·.name) }
 
 /-- Is `s` printable inside a C string literal as is (non-empty, printable ASCII, no `"` or
@@ -2460,6 +2464,7 @@ those run with the DIT bit (`HostOpts.dit`, where `dit` allows it: native hosted
 secret functions need nothing of their own: their frames lie in the erased region. -/
 def secretEntries (m : Flow.Module) (host : HostOpts) (dit : Bool) :
     Std.HashMap String Nat × Std.HashSet String :=
+  if m.secretFns.isEmpty then ({}, {}) else
   let secret : Std.HashSet String := m.secretFns.foldl (·.insert ·) {}
   let isS (n : String) := isSecretFn secret n
   let fromPublic : Std.HashSet String := m.funcs.foldl (fun h g =>

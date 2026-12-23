@@ -37,7 +37,7 @@ end
 
 /-- Total recursive Flow instruction weight of a module. -/
 def moduleWeight (m : Flow.Module) : Nat :=
-  m.funcs.foldl (fun acc f => acc + max 1 (countBody f.body)) 0
+  (Par.parMap (fun f => max 1 (countBody f.body)) m.funcs.toArray (minChunk := 64)).foldl (· + ·) 0
 
 /-- Automatic module count: `1` for small programs (`< 4000` instructions), else the runtime
 module and a power of two of application modules, about 24 functions each, at most 64. A power
@@ -237,6 +237,9 @@ private partial def renameData (sym : String → String) (xs : List Inst) : List
       .switch x w (arms.map fun (ks, b) => (ks, renameData sym b)) (renameData sym d)
     | i => i
 
+private def tyKey (ts : List VTy) : String :=
+  Hash.Fast.hexBytes (Flow.Serial.pushList .empty ts Flow.Serial.pushTy)
+
 /-! ## Multi-module emission -/
 
 /-- Emit `app` and the `cleverlibc` runtime as `numShards` LLVM IR modules that link into one
@@ -282,11 +285,12 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     funcByName := funcByName.insert f.name (i, f)
   let mut dataMap : Std.HashMap String String := {}
   let mut dataByName : Std.HashMap String DataSeg := {}
-  for d in app.datas do
-    dataMap := dataMap.insert d.name (dataSymbol d)
+  for d in app.datas, sym in Par.parMap dataSymbol app.datas.toArray (minChunk := 64) do
+    dataMap := dataMap.insert d.name sym
     dataByName := dataByName.insert d.name d
   let dataAlign := Std.HashMap.ofList (app.datas.map fun d => (d.name, max 1 d.align))
-  let thunks := Std.HashSet.ofList ("clv$dispatch" :: app.funcs.flatMap (callbacks ·.body))
+  let thunks := Std.HashSet.ofList
+    ("clv$dispatch" :: (Par.parMap (fun f => callbacks f.body) funcs (minChunk := 64)).toList.flatten)
   let secretFns := Std.HashSet.ofList app.secretFns
   let isSecret (nm : String) := secretFns.contains nm || secretFns.contains (nm.splitOn "$").head!
   let secretBodies := Std.HashMap.ofList (app.funcs.filterMap fun f =>
@@ -515,8 +519,9 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
       let flags := [coldFns.contains name, recs.contains name, isSecret name, freshFns.contains name,
         leaves.contains name, crossShard.contains name, crossShard.contains (name ++ ".secret"),
         crossShard.contains (name ++ ".hw")]
-      s!"{name} {names.getD name ""} {cc.getD name ""}|{flags} {opts.scrub.get? name} {group} {export_} {reprStr f.paramTys} {reprStr f.results} {shardOf[i]!}"
-  let factsOf : Std.HashMap String String := funcs.foldl (fun h f => h.insert f.name (facts f.name)) {}
+      s!"{name} {names.getD name ""} {cc.getD name ""}|{flags} {opts.scrub.get? name} {group} {export_} {tyKey f.paramTys} {tyKey f.results} {shardOf[i]!}"
+  let factsOf : Std.HashMap String String := (Par.parMap (fun f => (f.name, facts f.name)) funcs
+    (minChunk := 64)).foldl (fun h (name, x) => h.insert name x) (Std.HashMap.emptyWithCapacity n)
   let keyOf (k : Nat) : String := Id.run do
     let needs := shardNeeds[k]!
     let datas := (needs.datas.toList.filterMap dataByName.get?).map fun d =>

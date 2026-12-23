@@ -218,7 +218,7 @@ def llFile (out : String) (count i : Nat) : FilePath :=
   if count == 1 then out ++ ".ll" else out ++ s!".cgu{i}.ll"
 
 /-- The tools of a build and what of them and the settings an object depends on. -/
-private structure Toolchain where
+structure Toolchain where
   opt : String
   llc : String
   triple : String
@@ -229,7 +229,7 @@ private structure Toolchain where
   /-- The start of every object's key. -/
   stamp : String
 
-private def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain := do
+def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain := do
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let some opt ← locate "opt" | throw (IO.userError "opt required for LLVM builds")
@@ -254,9 +254,8 @@ private def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain :=
 
 /-- Where each module's object is cached, printing those that are not there (all of them with
 `all`), in parallel. An error is one of printing: a limit of the backend. -/
-def prepare (parts : Array CGU.Part) (platform : Core.Platform) (cfg : Level)
-    (useCache all : Bool) : IO (Except String (Array Pkg.Build.CodeUnit)) := do
-  let tc ← toolchain platform cfg
+def prepare (parts : Array CGU.Part) (tc : Toolchain) (useCache all : Bool) :
+    IO (Except String (Array Pkg.Build.CodeUnit)) := do
   let objDir := (← Pkg.Build.cacheRoot) / "llvm-obj"
   let path (key : String) : FilePath :=
     Pkg.Build.entryPath objDir (Hash.Fast.hexStr (tc.stamp ++ key)) ".o"
@@ -355,7 +354,7 @@ def buildShards (parts : Array CGU.Part) (out : String) (platform : Core.Platfor
     IO UInt32 := do
   try
     let cfg := Level.ofProfile profile
-    match ← prepare parts platform cfg useCache keep with
+    match ← prepare parts (← toolchain platform cfg) useCache keep with
     | .error e => throw (IO.userError e)
     | .ok units => discard <| link units out platform (if keep then some out else none) cfg jobs
     return 0
@@ -379,9 +378,16 @@ def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : Str
     id := s!"llvm v2 {platform} {reprStr cfg} cgu={cgu}\n{← stamp "opt"}\n{← stamp "llc"}\n{system}"
     forced, keep
     emit := fun core m host pf useCache all => do
+      -- loading libLLVM takes as long as planning the units: side by side
+      let tc ← IO.asTask (toolchain pf cfg)
       match ← IO.lazyPure fun _ => emitExe core m host pf cgu (cfg.opt != "-O0") with
       | .error e => return .error e
-      | .ok parts => prepare parts pf cfg useCache all
+      | .ok parts =>
+        let units ← prepare parts (← IO.ofExcept tc.get) useCache all
+        -- a build ends with its process: releasing the program here, reference by reference,
+        -- costs as much as planning the units (`Main.finish`, `CLEVER_CLEAN_EXIT`)
+        if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (core, m, parts)
+        return units
     link := fun units out pf ll jobs => do
       let u ← link units out.toString pf ll cfg jobs
       return (u.cached, u.compiled) }
