@@ -198,6 +198,10 @@ structure Ctx where
   maxQueries : Nat := 2000
   maxBranchQueries : Nat := 1000
   maxPaths : Nat := 8
+  /-- Paths kept after a decided branch, else only their common facts. An open branch nearly
+  always ends in a join that passes `maxPaths` and leaves one path; without this bound the paths
+  of a decided one stayed, and made every later query dearer (lz4 took 16% more instructions). -/
+  maxPathsDecided : Nat := 3
   sliceFacts : Nat := 96
   scanFacts : Nat := 1024
   /-- Inside a ghost block (a `requires` clause, SPEC-v2 §1.3): its guards passed in the
@@ -1187,7 +1191,8 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
       -- arm: with no slot written, the state before it already holds after it, and a slot an
       -- arm wrote holds an atom
       let ws ← (writesOf t ++ writesOf e).filterM isSlot
-      let s' ← if ws.isEmpty && !sa.paths.isEmpty && !leaves dead then pure s else nameSlots sa ws
+      let s' ← if ws.isEmpty && !sa.paths.isEmpty && !leaves dead then pure s else
+        nameSlots (weaken sa (← read).maxPathsDecided) ws
       return (markDecided known (if truth then .ite c a e else .ite c t a), s')
     let st0 ← knowCond s c true
     let se0 ← knowCond s c false
