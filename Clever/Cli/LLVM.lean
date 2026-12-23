@@ -223,13 +223,15 @@ def link (shards : Array String) (out : String) (platform : Core.Platform)
     IO.FS.withTempDir fun dir => do
       let mut inputs : Array String := #[]
       let mut todo : Array (Nat × String × FilePath × FilePath) := #[]
+      -- hashed in parallel: a large program is tens of megabytes of text
+      let hashes := shards.map fun ir => Task.spawn fun _ => Hash.Fast.hexStr ir
       for i in [:shards.size] do
         let ir := shards[i]!
         let llPath : FilePath :=
           match keep with
           | some name => llFile name shards.size i
           | none => dir / s!"cgu{i}.ll"
-        let key := Hash.Fast.hexStr ("clever-llvm-obj v1\n" ++ toolStamp ++ "\n" ++ flagsKey ++ "\n" ++ Hash.Fast.hexStr ir)
+        let key := Hash.Fast.hexStr ("clever-llvm-obj v1\n" ++ toolStamp ++ "\n" ++ flagsKey ++ "\n" ++ hashes[i]!.get)
         let targetPath : FilePath :=
           if useCache then Pkg.Build.entryPath objDir key ".o"
           else dir / s!"cgu{i}.o"
