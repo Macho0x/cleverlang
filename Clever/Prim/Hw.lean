@@ -33,6 +33,17 @@ Owner: Vector.
 
 namespace Clever.Prim.Hw
 
+/-- `#include <hdr>`, one of the x86 intrinsic headers, under the condition `cond`. GCC's and
+clang's `<xmmintrin.h>`, which every one of them includes, includes `<mm_malloc.h>` and that
+`<stdlib.h>`: a libc header Clever's C does not ask for, whose prototypes (`free`, `div`, ...)
+clash with host functions and exports of those names, and which a build without a libc does
+not have. No generated code uses `_mm_malloc`, so the header is skipped by its include guard. -/
+def x86Include (cond hdr : String) : List String :=
+  [s!"#if {cond}",
+   "#ifndef _MM_MALLOC_H_INCLUDED", "#define _MM_MALLOC_H_INCLUDED 1", "#endif",
+   "#ifndef __MM_MALLOC_H", "#define __MM_MALLOC_H", "#endif",
+   s!"#include <{hdr}>", "#endif"]
+
 /-- The instructions of a further instruction set (x86 beside Arm). -/
 structure Arm where
   /-- The C feature macro that must be defined. -/
@@ -86,12 +97,11 @@ def acleInclude : List String :=
 
 /-- `#include <nmmintrin.h>` (SSE4.2: the CRC32 instruction, CRC-32C) under its feature test. -/
 def nmmInclude : List String :=
-  ["#if defined(__SSE4_2__) && !defined(CLEVER_NO_HW)", "#include <nmmintrin.h>", "#endif"]
+  x86Include "defined(__SSE4_2__) && !defined(CLEVER_NO_HW)" "nmmintrin.h"
 
 /-- `#include <wmmintrin.h>` (AES-NI and PCLMULQDQ) under its feature test. -/
 def wmmInclude : List String :=
-  ["#if (defined(__AES__) || defined(__PCLMUL__)) && !defined(CLEVER_NO_HW)",
-   "#include <wmmintrin.h>", "#endif"]
+  x86Include "(defined(__AES__) || defined(__PCLMUL__)) && !defined(CLEVER_NO_HW)" "wmmintrin.h"
 
 def sha256Rounds4 : Intrinsic where
   name := "sha256Rounds4"

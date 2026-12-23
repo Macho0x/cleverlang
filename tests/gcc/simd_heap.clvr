@@ -1,0 +1,50 @@
+// tests/gcc/run.sh: x86 SIMD (256- and 512-bit vectors pull in <immintrin.h>), heap values
+// (Buf, Map) and a host binding of the C library's own `free` and `malloc` in one module.
+// GCC's and clang's <immintrin.h> include <mm_malloc.h>, and that <stdlib.h>, whose
+// `void free(void *)` must not meet the prototype Clever derives from the declaration below.
+
+data HostHeap(val live: U64)
+
+fun HostHeap.reserve(&mut this, n: U64): U64 {
+  this = HostHeap(this.live + 1u64)
+  n
+}
+
+fun HostHeap.free(&mut this, p: U64) {
+  this = HostHeap(this.live - 1u64)
+}
+
+cap class LibcHeap models HostHeap {
+  @symbol("malloc")
+  extern fun reserve(&mut this, n: U64): U64
+
+  @symbol("free")
+  extern fun free(&mut this, p: U64)
+}
+
+// `simd` alone: no heap, so <stdlib.h> comes from nowhere but the intrinsics
+export fun simd(out: &mut Bytes, inp: &Bytes) {
+  val a = Vec<U32, 8>.loadLe(inp, 0)
+  (a +% a).storeLe(out, 0)
+  val b = Vec<U32, 16>.loadLe(inp, 0)
+  (b *% b).storeLe(out, 32)
+}
+
+//HEAP
+export fun heap(n: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(i) }
+  var m = Map<U64, U64>()
+  for (i in 0u64 until n) { m.set(i, b[i] *% 3u64) }
+  var t = b.len + m.len
+  for ((k, v) in m) { t = t + k + v }
+  t
+}
+//END
+
+
+export fun roundTrip(h: &mut LibcHeap, n: U64): Bool {
+  val p = h.reserve(n)
+  h.free(p)
+  p != 0u64
+}

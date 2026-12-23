@@ -346,6 +346,10 @@ tests/caps/run.sh
 inputs: tests/variadic/ Clever/Backend/C.lean Clever/Flow/Lower.lean
 tests/variadic/run.sh
 
+@@ x86 SIMD next to the heap and host imports named free and malloc, with gcc and clang
+inputs: tests/gcc/ Clever/Backend/C.lean Clever/Prim/Vec.lean Clever/Prim/Hw.lean
+tests/gcc/run.sh
+
 @@ hosts that keep serving: --trap=return, clv_reset, wasm --heap=host (SPEC-v3 §2.4)
 inputs: tests/heap/
 tests/heap/reset/run.sh
