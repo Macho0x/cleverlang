@@ -274,6 +274,38 @@ private partial def loopCount (xs : List Inst) : Nat := xs.foldl (fun n i => n +
   | .ite _ t e => loopCount t + loopCount e
   | _ => 0) 0
 
+/-- An `inline fun` with loops, called with constant flags from small functions (SPEC-v1 §4.7):
+no copy of it is left as a call, whoever calls those functions, and each has only the loop its
+flags select. -/
+private def kernelTests : IO Unit := do
+  let src :=
+    "inline fun kernel(h: &Slice<U8>, c: U8, fold: Bool, count: Bool): U64 {\n" ++
+    "  var n = 0u64\n" ++
+    "  if (fold) { for (i in 0u64 until h.len) { if ((h[i] | 32u8) == c) { if (!count) { return i }; n = n +% 1u64 } } }\n" ++
+    "  else { for (i in 0u64 until h.len) { if (h[i] == c) { if (!count) { return i }; n = n +% 1u64 } } }\n" ++
+    "  n\n" ++
+    "}\n" ++
+    "inline fun viaInline(h: &Slice<U8>, c: U8): U64 = kernel(h, c, true, false)\n" ++
+    "fun countPlain(h: &Slice<U8>, c: U8): U64 = kernel(h, c, false, true)\n" ++
+    "fun findFold(h: &Slice<U8>, c: U8): U64 = viaInline(h, c)\n" ++
+    "export fun both(h: &Slice<U8>, c: U8): U64 = countPlain(h, c) +% findFold(h, c)\n"
+  let .ok core := Clever.Driver.frontend src | throw (IO.userError "frontend failed")
+  let .ok raw := Lower.lowerProgram core | throw (IO.userError "raw lowering failed")
+  let .ok built := Clever.Driver.buildFlow core .c | throw (IO.userError "C pipeline failed")
+  for f in built.module.funcs do
+    if f.inline_ then continue
+    check (!(Optimize.directCallees f.body).any fun c => c == "kernel" || c == "viaInline")
+      s!"{f.name} calls a kernel that was to be specialised"
+  let loops (n : String) := ((built.module.findFunc? n).map (loopCount ·.body)).getD 99
+  let rawLoops := ((raw.findFunc? "kernel").map (loopCount ·.body)).getD 0
+  check (rawLoops == 2) s!"the kernel has {rawLoops} loops"
+  check (loops "findFold" == 1) s!"findFold has {loops "findFold"} loops"
+  let mem := ByteArray.mk #[97, 65, 98, 97]
+  for c in [65, 97, 98, 99] do
+    check (same (Interp.callFunc raw "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)
+      (Interp.callFunc built.module "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)) s!"both({c})"
+  IO.println "inline kernels with constant flags: ok"
+
 /-- The expansion cost model (`Flow/ExpandCost.lean`) and the `@unroll` / `@rolled` hints
 (SPEC-v2 §7.2): which loops Lower expands. A loop left in the lowered function shows as a
 `loop` instruction. -/
@@ -628,6 +660,7 @@ def main : IO Unit := do
   pipelineTests
   wasmStepTests
   loopBoundTests
+  kernelTests
   expandTests
   noAbortAndChecksTests
   factsAndProvenEnsuresTests

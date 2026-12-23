@@ -120,10 +120,55 @@ structure FuncIx where
   fns : Std.HashMap String Func := {}
   /-- The `Mmio.withWindow` instances: `inlineBody` leaves their callers alone. -/
   mmio : List String := []
+  /-- The functions that call a large `inline fun` (`callersOfKernels`): `inlineBody` leaves them
+  alone. -/
+  kernelCallers : Std.HashSet String := {}
 
-def FuncIx.of (m : Module) : FuncIx where
-  fns := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
-  mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none
+/-- `inlineBody` copies a callee of at most this many instructions (`cost`), without loops. -/
+def bodyLimit : Nat := 180
+
+partial def containsLoop (xs : List Inst) : Bool := xs.any fun
+  | .loop .. => true
+  | .block _ b => containsLoop b
+  | .ite _ t e => containsLoop t || containsLoop e
+  | .switch _ _ as d => as.any (containsLoop ·.2) || containsLoop d
+  | _ => false
+
+partial def directCallees (xs : List Inst) : List String := xs.flatMap fun
+  | .call .direct _ n _ => [n]
+  | .block _ b | .loop _ b => directCallees b
+  | .ite _ t e => directCallees t ++ directCallees e
+  | .switch _ _ as d => as.flatMap (directCallees ·.2) ++ directCallees d
+  | _ => []
+
+/-- The functions of `m` that call, directly or through other `inline fun`s, an `inline fun`
+which has a loop or is larger than `bodyLimit`: a kernel. `inlineAlways` puts the kernel into
+their own bodies, specialised to its constant arguments. A copy of the unoptimized body into
+one of *their* callers, made by `inlineBody` after `inlineAlways` has run, would keep the call
+of the shared kernel instead, with the constants as run-time flags tested in its loops. -/
+partial def callersOfKernels (fns : Std.HashMap String Func) (m : Module) : Std.HashSet String :=
+  let kernel (g : Func) : Bool := g.inline_ && (containsLoop g.body || cost g.body > bodyLimit)
+  -- does `f` call a kernel? memoized; an `inline fun` is never recursive, `seen` cuts the rest
+  let rec go (seen : List String) (f : Func) : StateM (Std.HashMap String Bool) Bool := do
+    if let some b := (← get).get? f.name then return b
+    if seen.contains f.name then return false
+    let mut hit := false
+    for c in (directCallees f.body).eraseDups do
+      if hit then break
+      if let some g := fns.get? c then
+        if g.inline_ && g.hw.isNone && !g.noinline then
+          hit := kernel g || (← go (f.name :: seen) g)
+    modify (·.insert f.name hit)
+    return hit
+  if !m.funcs.any kernel then {} else
+  (m.funcs.foldlM (fun (s : Std.HashSet String) f => do
+    pure (if ← go [] f then s.insert f.name else s)) {}).run' {}
+
+def FuncIx.of (m : Module) : FuncIx :=
+  let fns : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insertIfNew f.name f) {}
+  { fns
+    mmio := m.funcs.filterMap fun g => if g.name.startsWith "Mmio$withWindow" then some g.name else none
+    kernelCallers := callersOfKernels fns m }
 
 def FuncIx.find? (ix : FuncIx) (n : String) : Option Func := ix.fns.get? n
 
@@ -272,7 +317,8 @@ partial def inlineBody (m : FuncIx) (depth : Nat) (xs : List Inst) :
         -- nor a `@musttail` function (SPEC-v3 §6.13): the handlers of a threaded interpreter
         -- are jump targets, and copying one into another (and its successors into it) only
         -- multiplies the code by the number of handlers per level; LLVM decides as it likes
-        if depth > 0 && f.hw.isNone && !f.noinline && !f.cold && !f.musttail && !lockName && !coldName && !partial_ && cost f.body ≤ 180 &&
+        if depth > 0 && f.hw.isNone && !f.noinline && !f.cold && !f.musttail && !lockName && !coldName && !partial_ &&
+            !m.kernelCallers.contains name && cost f.body ≤ bodyLimit &&
             cost f.body ≤ st.budget && f.paramTys.contains .ptr && !hasStackOrLoop f.body then
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }
@@ -366,13 +412,6 @@ partial def inlineScalarBody (look : String → Option Func) (limit : Nat) (xs :
       out := out.push (.switch c w as (← inlineScalarBody look limit d))
     | _ => out := out.push i
   return out.toList
-
-partial def directCallees (xs : List Inst) : List String := xs.flatMap fun
-  | .call .direct _ n _ => [n]
-  | .block _ b | .loop _ b => directCallees b
-  | .ite _ t e => directCallees t ++ directCallees e
-  | .switch _ _ as d => as.flatMap (directCallees ·.2) ++ directCallees d
-  | _ => []
 
 /-- Callee size limit, in Flow instructions after the callee's own flattening. A helper
 larger than this stays a call (e.g. Poseidon2's `exp7Raw`, four inlined multiplies). -/
