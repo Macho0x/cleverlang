@@ -1,0 +1,30 @@
+>>> sentinel 1 4096
+0
+>>> sentinel 5 4096
+4
+>>> sentinel 17 18446744073709551615
+16
+>>> sentinel 40 1000000
+39
+>>> sentinel 40 20
+20
+>>> mismatch 1 4096
+0
+>>> mismatch 13 4096
+12
+>>> mismatch 33 18446744073709551615
+32
+>>> first 1
+0
+>>> first 15
+0
+>>> first 16
+0
+>>> first 17
+0
+>>> first 31
+0
+>>> first 32
+0
+>>> first 33
+0

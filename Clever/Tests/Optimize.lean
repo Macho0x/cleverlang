@@ -621,8 +621,62 @@ private def switch128FastTest : IO Unit := do
     check (rFast == want) s!"sw128 fast({scrut}): got {rFast}, want {want}"
   IO.println "InterpFast 128-bit immediate switch scrutinee: ok"
 
+/-! ## Loops the passes after the validator must leave alone -/
+
+private def lt (id : Nat) (ty : VTy) (m := false) : Local := { id, name := s!"x{id}", ty, mutable := m }
+
+/-- `for i in 0 until n { b.push(v) }` with `b`'s cell at `%1`; the push's own length is `%5`. -/
+private def pushLoop (v : Operand) : Func :=
+  let l (i : Nat) : Operand := .local i
+  let a (b off : Nat) : Addr := { base := l b, offset := off }
+  { name := "p", params := [0, 1], results := []
+    locals := [lt 0 (.bv .w64), lt 1 .ptr, lt 2 (.bv .w64) true, lt 3 (.bv .w1), lt 4 .ptr, lt 5 (.bv .w64),
+      lt 6 (.bv .w64), lt 7 (.bv .w64), lt 8 (.bv .w64), lt 9 (.bv .w1), lt 10 (.bv .w1), lt 11 (.bv .w1),
+      lt 12 .ptr true]
+    body := [.mov 2 (.imm .w64 0), .block "x" [.loop "l" [
+      .bin 3 .uge .w64 (l 2) (l 0), .brIf (l 3) "x",
+      .load 4 .w64 (a 1 0), .load 5 .w64 (a 4 Heap.offLen), .bin 6 .add .w64 (l 5) (.imm .w64 1),
+      .load 7 .w64 (a 4 Heap.offRc), .load 8 .w64 (a 4 Heap.offCap), .bin 9 .eq .w64 (l 7) (.imm .w64 1),
+      .bin 10 .ule .w64 (l 6) (l 8), .bin 11 .and .w1 (l 9) (l 10),
+      .ite (l 11) [.mov 12 (l 4)] [.call .direct [12] Heap.reserveFn [l 4, l 6, .imm .w64 8, .imm .w64 4]],
+      .store .w64 (a 1 0) (l 12),
+      .store .w64 { base := l 12, index := some (l 5), scale := 8, offset := Heap.offData } v,
+      .store .w64 (a 12 Heap.offLen) (l 6),
+      .bin 2 .add .w64 (l 2) (.imm .w64 1), .br "l"]]] }
+
+/-- `for i in 0 until n { if (p[i] == 0) return i }; return n` over the bytes at `%1 + off`. -/
+private def scanLoop (off : Nat) (extents : List (LocalId × Operand × Nat)) (len : List Inst := [])
+    (loadBounds : List (LocalId × Nat) := []) : Func :=
+  let l (i : Nat) : Operand := .local i
+  { name := "s", params := [0, 1], results := [.bv .w64], extents, loadBounds
+    locals := [lt 0 (.bv .w64), lt 1 .ptr, lt 2 (.bv .w64) true, lt 3 (.bv .w1), lt 4 (.bv .w8), lt 5 (.bv .w1),
+      lt 6 (.bv .w64)]
+    body := len ++ [.mov 2 (.imm .w64 0), .block "x" [.loop "l" [
+      .bin 3 .uge .w64 (l 2) (l 0), .brIf (l 3) "x",
+      .load 4 .w8 { base := l 1, index := some (l 2), scale := 1, offset := off },
+      .bin 5 .eq .w8 (l 4) (.imm .w8 0), .ite (l 5) [.ret [l 2]] [],
+      .bin 2 .add .w64 (l 2) (.imm .w64 1), .br "l"]], .ret [l 0]] }
+
+def loopPassTests : IO Unit := do
+  let need (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError s!"FAIL: {msg}")
+  let strips (v : Operand) : Bool := (PushStrip.runFunc (fun _ => none) (pushLoop v)).2
+  need (strips (.local 2)) "PushStrip: a push of the counter is strip-mined"
+  -- the inner loop would store the length of the checked push again and again
+  need (!strips (.local 5)) "PushStrip: a push of the push's own length must stay"
+  need (!strips (.local 6)) "PushStrip: a push of the push's new length must stay"
+  let vec (f : Func) : Bool := (ByteLoop.runFunc false f).2
+  need (vec (scanLoop 0 [(1, .local 0, 1)])) "ByteLoop: a scan of a slice is vectorized"
+  need (vec (scanLoop Heap.offData [] [.load 6 .w64 { base := .local 1, offset := Heap.offLen }] [(6, Heap.maxCap)]))
+    "ByteLoop: a scan of a Buf is vectorized"
+  -- nothing says how far these bytes go: unsafe code may rely on the byte that ends the scan
+  need (!vec (scanLoop 0 [])) "ByteLoop: a scan at a raw address must stay"
+  need (!vec (scanLoop Heap.offData [])) "ByteLoop: a scan at a raw address + 32 must stay"
+  need (!vec (scanLoop Heap.offData [] [.load 6 .w64 { base := .local 1, offset := Heap.offLen }]))
+    "ByteLoop: a word at + 8 is not a length unless Lower says so"
+
 def main : IO Unit := do
   memoryTests
+  loopPassTests
   shadowTests
   intervalTests
   pipelineTests

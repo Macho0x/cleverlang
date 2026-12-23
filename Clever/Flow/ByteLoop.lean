@@ -14,8 +14,14 @@ Recognizes proven-in-bounds (trap-free) byte scan loops:
 
 Rewrites each into a 16-byte SIMD vector block scan using existing `Prim/Vec`
 operations (`vload`, `splat`, `eq`/`xor`, `anyNonZero`, `laneMask`, `ctz`)
-followed by the original scalar loop for the 0..15 byte tail, with ZERO
-out-of-bounds reads (`limit - iv >= 16`).
+followed by the original scalar loop for the 0..15 byte tail.
+
+**No read out of bounds.** A block reads bytes the original loop may never reach (it returns
+at the first hit), so that its loads were trap-free says nothing about them: a loop of unsafe
+code over a zero-terminated string is bounded by its terminator, not by `limit`. The vector
+loop therefore runs only where the preheader itself shows `limit <= length` for every buffer
+(`Extents.within`): the elements of a slice or array parameter, of a stack array, or of a
+`Buf` block, recognized by the load of its length. Any other base stays scalar.
 
 **Constant-time safety:** Strictly skipped for functions in `Module.secretFns`
 or functions with any `secretParams`.
@@ -23,7 +29,35 @@ or functions with any `secretParams`.
 
 namespace Clever.Flow.ByteLoop
 
+/-- What is known of the storage behind a function's pointers. -/
+structure Extents where
+  /-- Byte slices and arrays: parameter or `alloca` ↦ length. -/
+  bytes   : Std.HashMap LocalId Operand := {}
+  /-- Addresses of `Buf` blocks: the function loads their length. -/
+  handles : Std.HashSet LocalId := {}
+
+/-- The storage of `f`'s pointers. Only `Lower.lenOf` gives a loaded word the bound
+`Heap.maxCap`, so such a load at `offLen` names a `Buf`'s block. -/
+partial def Extents.of (f : Func) : Extents := go f.body
+    { bytes := f.extents.foldl (fun m (p, n, stride) => match n with
+        | .imm _ k => m.insert p (.imm .w64 (k * stride))
+        | n => if stride == 1 then m.insert p n else m) {} }
+where
+  bounds : Std.HashMap LocalId Nat := Std.HashMap.ofList f.loadBounds
+  go (xs : List Inst) (x : Extents) : Extents := xs.foldl (fun x i => match i with
+    | .alloca d n _ => { x with bytes := x.bytes.insert d (.imm .w64 n) }
+    | .load d .w64 { base := .local h, index := none, offset, .. } =>
+      if offset == Heap.offLen && bounds.get? d == some Heap.maxCap then
+        { x with handles := x.handles.insert h }
+      else x
+    | .block _ b | .loop _ b => go b x
+    | .ite _ t e => go e (go t x)
+    | .switch _ _ as d => go d (as.foldl (fun x a => go a.2 x) x)
+    | _ => x) x
+
 private structure Ctx where
+  extents   : Extents
+  loadBounds : Array (LocalId × Nat)
   locals    : Array Local
   nextId    : LocalId
   nextLabel : Nat := 0
@@ -49,6 +83,31 @@ private def freshLabel (pfx : String) : M String := do
 private def isInvariant (iv : LocalId) (ws : Std.HashSet LocalId) : Operand → Bool
   | .imm .. => true
   | .local id => id != iv && !ws.contains id
+
+/-- Code and conditions (all must hold) that show `limit <= length` for the bytes at `a`, whose
+index runs below `limit`; `none`: nothing shows it. -/
+private def within? (limit : Operand) (a : Addr) : M (Option (List Inst × List LocalId)) := do
+  let .local b := a.base | return none
+  let x := (← get).extents
+  let below (pre : List Inst) (len : Operand) : M (Option (List Inst × List LocalId)) := do
+    match limit, len with
+    | .imm _ l, .imm _ n => return if l ≤ n then some (pre, []) else none
+    | _, _ =>
+      if limit == len then return some (pre, [])
+      let ok ← freshLocal (.bv .w1) "bl_in"
+      return some (pre ++ [.bin ok .ule .w64 limit len], [ok])
+  if a.offset == Heap.offData && x.handles.contains b then
+    -- read again here: the block may have shrunk since the program read it
+    let len ← freshLocal (.bv .w64) "bl_len"
+    modify fun s => { s with loadBounds := s.loadBounds.push (len, Heap.maxCap) }
+    return ← below [.load len .w64 { base := a.base, offset := Heap.offLen }] (.local len)
+  if a.offset == 0 then
+    if let some len := x.bytes.get? b then return ← below [] len
+  return none
+
+/-- `vec` in front of `rest`, run only when the conditions `ins` show hold. -/
+private def guarded (ins : List (List Inst × List LocalId)) (vec : List Inst) : List Inst :=
+  (ins.flatMap (·.1)) ++ (ins.flatMap (·.2)).foldr (fun c b => [.ite (.local c) b []]) vec
 
 /-- Check that `off` is a valid byte-slice (0) or `Buf<U8>` (32) base offset. -/
 private def validByteOff (off : Nat) : Bool := off == 0 || off == Heap.offData
@@ -89,6 +148,7 @@ private def matchFindByte? (exit back : String) (zs : List Inst) :
     return none
   let retIsIv := retVal == .local iv
   if !retIsIv && !isInvariant iv ws retVal then return none
+  let some inB ← within? limit addr | return none
   -- Build 16-byte SIMD scan loop before scalar tail
   let hasRem ← freshLocal (.bv .w1) "bl_rem_ok"
   let rem0 ← freshLocal (.bv .w64) "bl_rem"
@@ -137,7 +197,7 @@ private def matchFindByte? (exit back : String) (zs : List Inst) :
   modify fun st => { st with changed := true }
   return some [
     .bin hasRem .ult .w64 (.local iv) limit,
-    .ite (.local hasRem) [
+    .ite (.local hasRem) (guarded [inB] [
       .bin rem0 .sub .w64 limit (.local iv),
       .bin has16 .uge .w64 (.local rem0) (.imm .w64 16),
       .ite (.local has16) [
@@ -145,7 +205,7 @@ private def matchFindByte? (exit back : String) (zs : List Inst) :
         .prim [needle] (.vec (.splat .w8 16)) [target],
         vecLoop
       ] []
-    ] [],
+    ]) [],
     .block exit [.loop back zs]
   ]
 
@@ -187,6 +247,8 @@ private def matchEqBytes? (exit back : String) (zs : List Inst) :
     return none
   let retIsIv := retVal == .local iv
   if !retIsIv && !isInvariant iv ws retVal then return none
+  let some inA ← within? limit addrA | return none
+  let some inB ← within? limit addrB | return none
   -- Build 16-byte SIMD compare loop before scalar tail
   let hasRem ← freshLocal (.bv .w1) "be_rem_ok"
   let rem0 ← freshLocal (.bv .w64) "be_rem"
@@ -226,14 +288,14 @@ private def matchEqBytes? (exit back : String) (zs : List Inst) :
   modify fun st => { st with changed := true }
   return some [
     .bin hasRem .ult .w64 (.local iv) limit,
-    .ite (.local hasRem) [
+    .ite (.local hasRem) (guarded [inA, inB] [
       .bin rem0 .sub .w64 limit (.local iv),
       .bin has16 .uge .w64 (.local rem0) (.imm .w64 16),
       .ite (.local has16) [
         .bin vecLimit .sub .w64 limit (.imm .w64 16),
         vecLoop
       ] []
-    ] [],
+    ]) [],
     .block exit [.loop back zs]
   ]
 
@@ -267,8 +329,10 @@ def runFunc (isSecret : Bool) (f : Func) : Func × Bool :=
     let (body, st) := (walkBody f.body).run {
       locals := f.locals.toArray
       nextId := f.nextLocalId
+      extents := Extents.of f
+      loadBounds := f.loadBounds.toArray
     }
     if !st.changed then (f, false)
-    else ({ f with body, locals := st.locals.toList }, true)
+    else ({ f with body, locals := st.locals.toList, loadBounds := st.loadBounds.toList }, true)
 
 end Clever.Flow.ByteLoop

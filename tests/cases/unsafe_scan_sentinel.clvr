@@ -1,0 +1,53 @@
+// A scan of raw memory that a sentinel ends, not its limit: `max` may be far past the block.
+// The byte-loop vectorizer read 16 bytes at a time up to `max`, past the end of the block
+// (a heap-buffer-overflow under AddressSanitizer).
+
+@cold
+unsafe fun scan(p: RawPtr, max: U64, perm: &Perm): U64 {
+  for (i in 0u64 until max) { if (load<U8>(p, i, perm) == 0u8) { return i } }
+  max
+}
+
+@cold
+unsafe fun differ(p: RawPtr, q: RawPtr, max: U64, perm: &Perm, qerm: &Perm): U64 {
+  for (i in 0u64 until max) { if (load<U8>(p, i, perm) != load<U8>(q, i, qerm)) { return i } }
+  max
+}
+
+// `n - 1` bytes of 7, then a zero
+export fun sentinel(n: U64, max: U64): U64 requires n > 0 = unsafe {
+  val (p, perm) = alloc(n)
+  for (i in 0u64 until n - 1u64) { store<U8>(p, i, 7u8, perm) }
+  val r = scan(p, max, perm)
+  free(p, perm)
+  r
+}
+
+export fun mismatch(n: U64, max: U64): U64 requires n > 0 = unsafe {
+  val (p, perm) = alloc(n)
+  val (q, qerm) = alloc(n)
+  store<U8>(q, n - 1u64, 9u8, qerm)
+  val r = differ(p, q, max, perm, qerm)
+  free(p, perm)
+  free(q, qerm)
+  r
+}
+
+// the same scan of safe memory, vectorized: every length around the block size, a hit in
+// every lane, and the first of two hits
+fun find(b: &Bytes, c: U8): U64 {
+  for (i in 0u64 until b.len) { if (b[i] == c) { return i } }
+  b.len
+}
+
+export fun first(n: U64): U64 {
+  var bad = 0u64
+  for (k in 0u64 until n) {
+    var b = Bytes.zeros(n)
+    b[k] = 5u8
+    b[n - 1u64] = 5u8
+    if (find(b, 5u8) != k) { bad = bad + 1u64 }
+    if (find(b, 6u8) != n) { bad = bad + 1u64 }
+  }
+  bad
+}
