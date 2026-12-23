@@ -13,20 +13,22 @@ Owner: `packages` (build system). On large programs most of `clever c` is
 translation validator). `optimizeFunc` is a function of
 
 * the function itself;
-* the module's functions it may inline or ask about: everything it reaches through `call` /
-  `par` (its *cone*), whole;
+* the functions it may copy into itself (`Optimize.mayCopy`), whole, and theirs in turn;
+* of every other function it or those call, only what the optimizer reads of a callee it does
+  not copy (`summaryBytes`): signature, flags, parameter sets, whether it is pure;
 * the module-wide parameter analyses (`Optimize.paramSets`, `Validate.paramUse`) of those;
 * the trap sites the cone references (inlining clones them), the imports and limits;
 * the options and the compiler itself;
 * and the length of the module's site table when it runs (new sites are appended there).
 
-So a function's **key** is a hash of all of those except the last: the function and its
-cone are hashed as a Merkle DAG over the strongly connected components of the call graph
-(each component's hash covers its members' encodings and the hashes of the components it
-calls), every function's encoding numbers the sites *it* references locally
+So a function's **key** is a hash of all of those except the last: the functions are hashed as
+a Merkle DAG over the strongly connected components of the *copy* graph (the calls of
+functions that may be copied; each component's hash covers its members' encodings, the
+summaries of the other functions they call and the hashes of the components they copy from), every function's encoding numbers the sites *it* references locally
 (`Serial.encodeFunc`), and the compiler binary's hash and the options prefix every key. An
-edit to one function changes the keys of that function and of the functions that reach it,
-and nothing else; a function added elsewhere (which renumbers the module's sites) changes no
+edit to the body of a function that is never copied changes its own key alone (its callers'
+only if its summary changes), one to a function that may be copied also the keys of those
+that could copy it; a function added elsewhere (which renumbers the module's sites) changes no
 key.
 
 An **entry** stores the optimized function with its trap sites split into two kinds: sites
@@ -100,9 +102,7 @@ partial def visit (succ : Std.HashMap String (List String)) (v : String) : State
                  onStack := (v :: comp).foldl (·.erase ·) s.onStack,
                  comps := s.comps.push (v :: comp) }
 
-def sccs (m : Module) : Array (List String) :=
-  let succ : Std.HashMap String (List String) :=
-    m.funcs.foldl (fun h f => h.insert f.name (CallGraph.callees f).eraseDups) {}
+def sccs (m : Module) (succ : Std.HashMap String (List String)) : Array (List String) :=
   let go : StateM TSt Unit := m.funcs.forM fun f => do
     unless (← get).num.contains f.name do visit succ f.name
   (go.run {}).2.comps
@@ -144,6 +144,25 @@ def selfBytes (p : Optimize.ParamSets) (v : Validate.ParamUse) (sites : Array Si
   b := pushNat b (v.written.getD f.name 0)
   return b
 
+/-- What the optimizer reads of a callee `g` it does not copy: the flags `Optimize.mayCopy`
+and the inliners test, the signature, the parameter sets (`shadowCert`, the validator) and
+`PushStrip.isPureFunc`. -/
+def summaryBytes (p : Optimize.ParamSets) (v : Validate.ParamUse) (g : Func) : ByteArray := Id.run do
+  let mut b := pushStr .empty g.name
+  b := pushList b g.paramTys pushTy
+  b := pushList b g.results pushTy
+  b := pushIds b g.params
+  b := pushIds b g.readOnly
+  b := pushIds b g.aliased
+  for x in [g.hw.isSome, g.sret, g.inline_, g.noinline, g.cold, g.alwaysInline, g.musttail,
+      g.preserveNone, PushStrip.isPureFunc (fun _ => some g) g.name] do
+    b := pushBool b x
+  b := pushNat b (p.kept.getD g.name 0)
+  b := pushNat b (p.written.getD g.name 0)
+  b := pushNat b (v.kept.getD g.name 0)
+  b := pushNat b (v.written.getD g.name 0)
+  return b
+
 /-- Keys for every function of `m` (the module `optimizeFull` optimizes, after
 `inlineScalars` for wasm and `switchFoldModule`). `compiler` identifies the compiler binary. -/
 def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String)
@@ -157,15 +176,22 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     if opts.validate then Validate.paramUse m else ({} : Validate.ParamUse)
   let primsT := Task.spawn fun _ => primTable m.funcs
   let ixT := Task.spawn fun _ => Optimize.FuncIx.of m
-  let sccsT := Task.spawn fun _ => sccs m
+  let calls : Std.HashMap String (List String) :=
+    m.funcs.foldl (fun h f => h.insert f.name (CallGraph.callees f).eraseDups) {}
+  let copyable : Std.HashSet String :=
+    m.funcs.foldl (fun h f => if Optimize.mayCopy opts f then h.insert f.name else h) {}
+  let copies : Std.HashMap String (List String) :=
+    calls.fold (fun h f gs => h.insert f (gs.filter copyable.contains)) {}
+  let sccsT := Task.spawn fun _ => sccs m copies
   let kept := keptT.get
   let vkept := vkeptT.get
   -- each function's own hash, in parallel tasks
   let fs := m.funcs.toArray
   let hs := Par.parMap (fun f => Hash.Fast.hexBytes (selfBytes kept vkept m.sites f)) fs
   let selfH : Std.HashMap String String := (fs.zip hs).foldl (fun h (f, x) => h.insert f.name x) {}
-  let calls : Std.HashMap String (List String) :=
-    m.funcs.foldl (fun h f => h.insert f.name (CallGraph.callees f).eraseDups) {}
+  let summary : Std.HashMap String String :=
+    (fs.zip (Par.parMap (fun g => Hash.Fast.hexBytes (summaryBytes kept vkept g)) fs)).foldl
+      (fun h (g, x) => h.insert g.name x) {}
   -- components come callees first, so each one's callees are hashed already
   let mut compOf : Std.HashMap String Nat := {}
   let mut compH : Array String := #[]
@@ -175,15 +201,17 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     let mut ext : Array String := #[]
     for n in c do
       for g in calls.getD n [] do
-        if let some j := compOf.get? g then
-          if j != i then ext := ext.push compH[j]!
+        if copyable.contains g then
+          if let some j := compOf.get? g then
+            if j != i then ext := ext.push compH[j]!
+        else if let some x := summary.get? g then ext := ext.push ("call " ++ x)
     let extL := (ext.qsort (· < ·)).toList.eraseDups
     let text := "\n".intercalate (members.map fun n => n ++ " " ++ selfH.getD n "") ++ "\n--\n" ++
       "\n".intercalate extL
     compH := compH.push (Hash.Fast.hexStr text)
   let hw := if sched then Sched.hwFuncsOf m else {}
   let hwText := "\n".intercalate (m.funcs.filterMap fun f => if hw.contains f.name then some f.name else none)
-  let global := Hash.Fast.hexStr (s!"clever-flow-cache v4\nsched={sched} hw={Hash.Fast.hexStr hwText}\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
+  let global := Hash.Fast.hexStr (s!"clever-flow-cache v5\nsched={sched} hw={Hash.Fast.hexStr hwText}\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))
@@ -206,8 +234,11 @@ def pushSrc (b : ByteArray) : Src → ByteArray
   | .cone fn k => pushNat (pushStr (b.push 1) fn) k
   | .new j => pushNat (b.push 2) j
 
-/-- The functions `f` reaches through calls (not `f` unless it is recursive). -/
-def cone (byName : Std.HashMap String Func) (f : Func) : List Func := Id.run do
+/-- The functions whose bodies `f` could copy, through any depth (`Optimize.mayCopy`; not `f`
+unless it is recursive): the only ones besides `f` whose sites its optimized form can clone,
+and all of them are in `f`'s key. -/
+def cone (opts : Optimize.Options) (byName : Std.HashMap String Func) (f : Func) : List Func :=
+  Id.run do
   let mut seen : Std.HashSet String := {}
   let mut todo : List String := (CallGraph.callees f).eraseDups
   let mut out : Array Func := #[]
@@ -217,6 +248,7 @@ def cone (byName : Std.HashMap String Func) (f : Func) : List Func := Id.run do
     if seen.contains n then continue
     seen := seen.insert n
     if let some g := byName.get? n then
+      unless Optimize.mayCopy opts g do continue
       out := out.push g
       todo := (CallGraph.callees g).eraseDups ++ todo
   return out.toList
@@ -280,7 +312,8 @@ deriving instance Hashable for Pos, TrapReason, Site
 
 /-- The entry of `f` optimized to `g`, with `fresh` the sites appended (from `sites.size`),
 or `none` when some appended site has no derivation. -/
-def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
+def entryOf (opts : Optimize.Options) (byName : Std.HashMap String Func) (sites : Array Site)
+    (f g : Func)
     (fresh : Array Site) : Option ByteArray := Id.run do
   let own := localSites f
   let ownIx := localIndex own
@@ -290,7 +323,7 @@ def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
   for (a, k) in own.zipIdx do
     let t := sites[a]?.getD {}
     unless srcs.contains t do srcs := srcs.insert t (.own k)
-  for h in cone byName f do
+  for h in cone opts byName f do
     for (a, k) in (localSites h).zipIdx do
       let t := sites[a]?.getD {}
       unless srcs.contains t do srcs := srcs.insert t (.cone h.name k)
@@ -337,7 +370,7 @@ def optimizeMiss (p : Prep) (byName : Std.HashMap String Func) (f : Func) : Miss
     | .ok g => (g, none)
     | .error e => (g, some e)
   let entry := if !l.errors.isEmpty || err.isSome then none else
-    match entryOf byName base f g fresh with
+    match entryOf p.opts byName base f g fresh with
     | some bytes => match replay p byName base f bytes with
       | .ok (g', fresh') => if g' == g && fresh' == fresh then some bytes else none
       | .error _ => none
@@ -476,7 +509,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
           sites := sites'
           if l.errors.isEmpty && err.isNone then
             let fresh := sites'.extract base.size sites'.size
-            if let some bytes := entryOf byName base f g fresh then
+            if let some bytes := entryOf p.opts byName base f g fresh then
               -- the entry must reproduce exactly this result
               match replay p byName base f bytes with
               | .ok (g', fresh') =>

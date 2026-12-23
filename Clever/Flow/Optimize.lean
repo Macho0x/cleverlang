@@ -2888,6 +2888,16 @@ end LoopVersion
 /-- `f` without its ghost blocks (`stripGhost`): the form a backend may print. -/
 def withoutGhost (f : Func) : Func := { f with body := stripGhost f.body }
 
+/-- May `inlineAlways` or `inlineBody` copy `g` into a caller? Every condition the two put on
+`g` itself, and none that depends on the caller or the budget, so it is true whenever either
+copies `g`. Where it is false, `optimizeFunc` of a caller reads no more of `g` than its
+signature, its flags, its parameter sets and `PushStrip.isPureFunc` (`Flow.Cache` keys on
+this: a change of a condition here or in the inliners belongs in both). -/
+def mayCopy (opts : Options) (g : Func) : Bool :=
+  g.hw.isNone && !g.noinline &&
+    (g.inline_ || (opts.on "inline" && !g.cold && !g.musttail && g.paramTys.contains .ptr &&
+      !hasStackOrLoop g.body && cost g.body ≤ 180))
+
 /-- Optimize one function of `m`, a module `switchFoldModule` has been over (`folded`: the
 functions it changed). -/
 def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site) (f : Func)
