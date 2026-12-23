@@ -218,7 +218,7 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
         for w in ws do IO.eprintln w
         IO.println line
         return 0
-    match Driver.frontend src with
+    match Driver.checkSource src with
     | .ok core =>
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
       let ws := Driver.frontWarnings file src core
