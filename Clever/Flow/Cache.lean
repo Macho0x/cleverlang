@@ -1,4 +1,5 @@
 import Clever.Flow.Optimize
+import Clever.Flow.Sched
 import Clever.Flow.CallGraph
 import Clever.Flow.Serial
 import Clever.Hash.Fast
@@ -39,6 +40,11 @@ key) are always the current ones, and the result is exactly what `optimizeFunc` 
 Before an entry is written it is decoded again against the same state and compared with the
 function and sites `optimizeFunc` produced; an entry that does not reproduce them exactly is
 not written. A function whose optimization logged an internal error is never cached.
+
+With `sched` the entry holds the function *after* the scheduler (`Flow.Sched`, which the
+caller then leaves out): scheduling reads only the function and the module's `@hw` names
+(part of every key), moves no trap site in or out and never looks at a site's number, so a
+hit skips the scheduler and its validator as well.
 
 What a hit skips: the elision log and the linear engine's log of that function (used by the
 warnings and the trust report, which the cached build paths do not print).
@@ -114,6 +120,9 @@ structure Prep where
   /-- Key of each function, in `m.funcs` order. -/
   keys   : Array String
   prims  : Std.HashMap String Prim
+  /-- Entries hold scheduled functions; `hw` is `Sched.hwFuncsOf m`. -/
+  sched  : Bool := false
+  hw     : Std.HashSet String := {}
 
 def optionsText (o : Optimize.Options) : String :=
   s!"ce={o.checkElisions} lin={o.linear} sched={o.sched} off={o.off} seed={o.seed} cap={o.inlineCap} keep={o.inlineKeep} dbg={o.debugLines} tv={o.validate}/{o.tvStrict}/{o.tvLog}"
@@ -137,7 +146,8 @@ def selfBytes (p : Optimize.ParamSets) (v : Validate.ParamUse) (sites : Array Si
 
 /-- Keys for every function of `m` (the module `optimizeFull` optimizes, after
 `inlineScalars` for wasm and `switchFoldModule`). `compiler` identifies the compiler binary. -/
-def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String) : Prep := Id.run do
+def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String)
+    (sched : Bool := false) : Prep := Id.run do
   let m := if wasm then Optimize.inlineScalars m0 else m0
   let (m, folded) := Optimize.switchFoldModule opts m
   let kept : Optimize.ParamSets := if opts.on "shadow" then Optimize.paramSets m else {}
@@ -163,11 +173,18 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     let text := "\n".intercalate (members.map fun n => n ++ " " ++ selfH.getD n "") ++ "\n--\n" ++
       "\n".intercalate extL
     compH := compH.push (Hash.Fast.hexStr text)
-  let global := Hash.Fast.hexStr (s!"clever-flow-cache v3\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
+  let hw := if sched then Sched.hwFuncsOf m else {}
+  let hwText := "\n".intercalate (m.funcs.filterMap fun f => if hw.contains f.name then some f.name else none)
+  let global := Hash.Fast.hexStr (s!"clever-flow-cache v4\nsched={sched} hw={Hash.Fast.hexStr hwText}\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))
-  return { m, wasm, opts, kept, vkept, folded, ix := Optimize.FuncIx.of m, keys, prims := primTable m.funcs }
+  return { m, wasm, opts, kept, vkept, folded, ix := Optimize.FuncIx.of m, keys, prims := primTable m.funcs,
+           sched, hw }
+
+/-- The steps after `optimizeFunc` that an entry also holds. -/
+def finish (p : Prep) (g : Func) : Except String Func :=
+  if p.sched then (·.1) <$> Sched.schedCheckedWith p.hw g else .ok g
 
 /-! ## Entries -/
 
@@ -252,6 +269,8 @@ def entryFresh (bytes : ByteArray) : Option Nat :=
   | .ok n _ => some n
   | .error _ _ => none
 
+deriving instance Hashable for Pos, TrapReason, Site
+
 /-- The entry of `f` optimized to `g`, with `fresh` the sites appended (from `sites.size`),
 or `none` when some appended site has no derivation. -/
 def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
@@ -259,26 +278,25 @@ def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
   let own := localSites f
   let ownIx := localIndex own
   let base := sites.size
-  -- sources by the text of the site they would become with the callee dropped
-  let mut srcs : Std.HashMap String Src := {}
+  -- sources by the site they would become with the callee dropped
+  let mut srcs : Std.HashMap Site Src := {}
   for (a, k) in own.zipIdx do
-    let t := reprStr (sites[a]?.getD {})
+    let t := sites[a]?.getD {}
     unless srcs.contains t do srcs := srcs.insert t (.own k)
   for h in cone byName f do
     for (a, k) in (localSites h).zipIdx do
-      let t := reprStr (sites[a]?.getD {})
+      let t := sites[a]?.getD {}
       unless srcs.contains t do srcs := srcs.insert t (.cone h.name k)
   let mut b := pushStr .empty "CFC1"
   b := pushNat b own.size
   b := pushNat b fresh.size
   for (s, j) in fresh.zipIdx do
     let some callee := s.inlinedAt.getLast? | return none
-    let t := reprStr { s with inlinedAt := s.inlinedAt.dropLast }
+    let t := { s with inlinedAt := s.inlinedAt.dropLast }
     let some src := srcs.get? t | return none
     b := pushSrc b src
     b := pushStr b callee
-    let t' := reprStr s
-    unless srcs.contains t' do srcs := srcs.insert t' (.new j)
+    unless srcs.contains s do srcs := srcs.insert s (.new j)
   -- the function, its sites as 2k (own) or 2j+1 (appended)
   let mut bad := false
   let site (k : Nat) : Nat :=
@@ -301,18 +319,23 @@ structure Miss where
   res   : (Func × List Elision) × Optimize.LinearLog
   fresh : Array Site
   entry : Option ByteArray
+  /-- The scheduler's validator rejected its output. -/
+  err   : Option String := none
 
 def optimizeMiss (p : Prep) (byName : Std.HashMap String Func) (f : Func) : Miss :=
   let base := p.m.sites
   let (((g, e), l), sites') := Optimize.optimizeFunc p.m p.wasm p.opts base f p.kept p.vkept p.folded p.ix
   let fresh := sites'.extract base.size sites'.size
-  let entry := if !l.errors.isEmpty then none else
+  let (g, err) := match finish p g with
+    | .ok g => (g, none)
+    | .error e => (g, some e)
+  let entry := if !l.errors.isEmpty || err.isSome then none else
     match entryOf byName base f g fresh with
     | some bytes => match replay p byName base f bytes with
       | .ok (g', fresh') => if g' == g && fresh' == fresh then some bytes else none
       | .error _ => none
     | none => none
-  { res := ((g, e), l), fresh, entry }
+  { res := ((g, e), l), fresh, entry, err }
 
 /-- `Optimize.optimizeFull` with the cache: `hits` holds the entries found for the keys of
 `p`. Returns the module, the elisions and linear log of the functions it optimized, the
@@ -390,6 +413,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
   let mut lg : Optimize.LinearLog := {}
   let mut st : Stats := { funcs := m.funcs.length }
   let mut store : Array (String × ByteArray) := #[]
+  let mut schedErr : Option String := none
   if let some (o, si, e, l, s', sto) := fast then
     out := o; sites := si; els := e; lg := l; st := s'; store := sto
   else
@@ -432,12 +456,16 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
           -- in order, exactly as `optimizeFull`
           let base := sites
           let (((g, e), l), sites') := Optimize.optimizeFunc m p.wasm p.opts sites f p.kept p.vkept p.folded p.ix
+          let (g, err) := match finish p g with
+            | .ok g => (g, none)
+            | .error e => (g, some e)
+          if schedErr.isNone then schedErr := err
           out := out.push g
           els := els ++ e.toArray
           lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
                   always := lg.always ++ l.always, tv := lg.tv ++ l.tv }
           sites := sites'
-          if l.errors.isEmpty then
+          if l.errors.isEmpty && err.isNone then
             let fresh := sites'.extract base.size sites'.size
             if let some bytes := entryOf byName base f g fresh then
               -- the entry must reproduce exactly this result
@@ -454,7 +482,9 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
     if let some v := lg.tv.find? (fun v => !v.ok || !v.inlining) then
       let why := if !v.ok then v.why else s!"inlining: {v.inlWhy}"
       throw s!"translation validation: {v.func}: {why}"
-  Legalize.validate none m
+  -- with `sched`, the caller's `Legalize` validates the scheduled module
+  if let some e := schedErr then throw e
+  unless p.sched do Legalize.validate none m
   return (m, els.toList, lg, st, store)
 
 end Clever.Flow.Cache

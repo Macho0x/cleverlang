@@ -35,7 +35,8 @@ are in `llvm-obj/` (`Cli.LLVM.link`).
 Every entry is written to a temporary name and renamed into place, so an interrupted build
 leaves no partial entry. `--no-cache` reads and writes none of them.
 
-Profiles are built in and declarative (no build scripts): `dev` (`-O1`), `release` (`-O3`,
+Profiles are built in and declarative (no build scripts): `dev` (`-O1`; by direct LLVM `llc -O0`
+with no Flow optimizer or scheduler), `release` (`-O3`,
 ThinLTO with clang, the translation validator strict, `@noabort` obligations required when
 `require-noabort` is set), `asan` (`-O1 -g` with AddressSanitizer and
 UndefinedBehaviorSanitizer, any finding fatal), `freestanding` (`-ffreestanding -nostdlib
@@ -626,7 +627,8 @@ private def buildBy (rq : Request) : IO (Except String Result) := do
         -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),
         -- and their Flow alone does not say which they are
         let secret := "\n".intercalate lw.module.secretFns
-        Flow.Cache.prepare lw.module lw.wasmLike lw.opts (cid ++ " secret " ++ Hash.Fast.hexStr secret))
+        Flow.Cache.prepare lw.module lw.wasmLike lw.opts (cid ++ " secret " ++ Hash.Fast.hexStr secret)
+          (sched := lw.opts.sched))
       let hits ← phase timing "flow cache read" do
         if rq.useCache then readFlowHits flowDir prep.keys (← cpuCount) else pure {}
       -- `CLEVER_FLOW_SEQUENTIAL=1`: optimize the misses one after the other (to compare)
@@ -641,7 +643,9 @@ private def buildBy (rq : Request) : IO (Except String Result) := do
         pure (m, st)
     else pure (lw.module, {})
   let m ← phase timing "sched+legalize" do
-    match ← IO.lazyPure (fun _ => Driver.finishStage lw m rq.optimize) with
+    -- the Flow cache's functions are scheduled already (`Flow.Cache`, `sched`)
+    let lw' := if lw.enabled then { lw with opts := { lw.opts with sched := false } } else lw
+    match ← IO.lazyPure (fun _ => Driver.finishStage lw' m rq.optimize) with
     | .ok (m, _) => pure m
     | .error e => failLate e
   let core ← phase timing "front-end checks (joined)" joinFront

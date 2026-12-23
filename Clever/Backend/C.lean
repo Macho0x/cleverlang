@@ -1894,12 +1894,18 @@ def simd128Marker : String := "/* clever: this module uses Vec; compile with -ms
 frame depth exceeds the default 64 KiB (`Driver.wasmCExtraFlags` passes `-Wl,-z,stack-size=N`). -/
 def wasmStackSizePrefix : String := "/* clever:wasm-stack-size="
 
+-- one accumulator: appending the lists of nested bodies is quadratic in the nesting
+partial def flatInstsInto (acc : Array Inst) (is : List Inst) : Array Inst :=
+  is.foldl (init := acc) fun acc i =>
+    let acc := acc.push i
+    match i with
+    | .block _ b | .loop _ b => flatInstsInto acc b
+    | .ite _ t e => flatInstsInto (flatInstsInto acc t) e
+    | .switch _ _ as d => flatInstsInto (as.foldl (fun acc a => flatInstsInto acc a.2) acc) d
+    | _ => acc
+
 /-- Every instruction of a body, nested ones included. -/
-partial def flatInsts (is : List Inst) : List Inst := is.flatMap fun i => match i with
-  | .block _ b | .loop _ b => i :: flatInsts b
-  | .ite _ t e => i :: (flatInsts t ++ flatInsts e)
-  | .switch _ _ as d => i :: flatInsts (as.flatMap (·.2) ++ d)
-  | _ => [i]
+def flatInsts (is : List Inst) : List Inst := (flatInstsInto #[] is).toList
 
 /-- `s` as a JSON string literal (quotes included). -/
 def jsonQuote (s : String) : String :=
@@ -2008,13 +2014,16 @@ partial def dataRefs : List Inst → List String
       | .switch _ _ as d => dataRefs (as.flatMap (·.2) ++ d)
       | _ => []) ++ dataRefs is
 
+partial def calleesInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call _ _ c _ | .par c .. => acc.push c
+    | .block _ b | .loop _ b => calleesInto acc b
+    | .ite _ t e => calleesInto (calleesInto acc t) e
+    | .switch _ _ as d => calleesInto (as.foldl (fun acc a => calleesInto acc a.2) acc) d
+    | _ => acc
+
 /-- Functions named by a `call` or `par` in `xs`. -/
-partial def callees (xs : List Inst) : List String := xs.flatMap fun
-  | .call _ _ c _ | .par c .. => [c]
-  | .block _ b | .loop _ b => callees b
-  | .ite _ t e => callees t ++ callees e
-  | .switch _ _ as d => callees (as.flatMap (·.2) ++ d)
-  | _ => []
+def callees (xs : List Inst) : List String := (calleesInto #[] xs).toList
 
 /-- `m` keeping only the functions an export reaches through `call` / `par`, in their
 order. A printed translation unit is entered through its exports alone, so the others are

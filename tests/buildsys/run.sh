@@ -126,8 +126,17 @@ export CLEVER_BUILD_CACHE="$T/cache$B"  # (the Flow cache is shared by the backe
 rm -rf "$T"/{cold,warm,seq,eqseq,eqpar,edit,editcold,shift,shiftcold,inc,s6,c6,n6,n6b}
 cp -r tests/buildsys/ws "$T/inc"
 node="$T/inc/packages/node"
+# by LLVM the built-in dev level runs no Flow optimizer, so it has no Flow cache: check that it
+# says so and behaves, then raise the level, which brings both back for the checks below
+if [[ $B == --llvm ]]; then
+  "$C" build "$node" $B --no-lock > "$T/i.log" 2>&1 || bad "inc: unoptimized dev build"
+  grep -q 'Flow cache' "$T/i.log" && bad "inc: the dev level ran the Flow optimizer"
+  plain_out=$("$node/build/node")
+  printf '\n[profile.dev]\nopt-level = "2"\n' >> "$node/clever.toml"
+fi
 CLEVER_BUILD_DUMP="$T/cold" "$C" build "$node" $B --no-lock --no-cache > /dev/null 2>&1 || bad "inc: cold --no-cache build"
 cold_out=$("$node/build/node")
+[[ $B != --llvm || "$plain_out" == "$cold_out" ]] || bad "inc: the unoptimized dev build behaves differently"
 CLEVER_BUILD_DUMP="$T/warm" "$C" build "$node" $B --no-lock > "$T/i.log" 2>&1 || bad "inc: cached build"
 diff -r "$T/cold" "$T/warm" > /dev/null || bad "inc: --no-cache and cached C units differ"
 CLEVER_FLOW_SEQUENTIAL=1 CLEVER_BUILD_DUMP="$T/seq" "$C" build "$node" $B --no-lock --no-cache > /dev/null 2>&1 || bad "inc: sequential optimizer build"
