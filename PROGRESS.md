@@ -129,5 +129,6 @@ with 60 descriptors, io_uring refused by injected EPERM, 300 slow readers of pip
 `tests/io/udp.sh` runs `tests/io/udpbatch.clvr`: the oracle on every host, then sockets over IPv4 and
 IPv6. Round 2's final code, 8 at a time: 16,000 of 16,000 runs pass on Linux (both runtimes, epoll and
 io_uring, ASan+UBSan, TSan) and the poller contract passes on Linux and macOS.
-`tests/run.sh` (fast tier): 53 of 54 sections on Round 2's first build; the failure was the UDP batch
-test itself, fixed since, and its section passes. The rerun on the final code is not finished.
+`tests/run.sh` (fast tier) on the final code of `69f41ce6`: 54 of 54 sections pass (targets interp, c,
+wasm and js; the 25 sections of the full tier were not run). It took 2323 s against a budget of 300 s,
+on a Mac that other lanes kept at a load of about 120.
