@@ -3,7 +3,9 @@
 Runs on the Linux host, in the directory of the built servers (see README.md). Each server is
 one event loop pinned to CPU 0; the load runs on the other cores, never on CPU 0's sibling.
 Servers alternate within a repetition; the median of each is printed, every run is in
-results.jsonl. `strace` counts system calls in a run of its own, which is not timed."""
+results.jsonl. A fixed piece of work is timed on CPU 0 before and after each run; a run where
+either was over 1.15 times the best so far had company on the host, and is done again (at most
+twice; `disturbed` stays on what is left). `strace` counts system calls in a run of its own, which is not timed."""
 import argparse, json, os, re, signal, statistics, subprocess, sys, time
 ap = argparse.ArgumentParser()
 ap.add_argument("--reps", type=int, default=3); ap.add_argument("--conns", type=int, default=10000)
@@ -21,9 +23,24 @@ S = {
   # Blood's http.serve, whose reactor is io_uring on Linux: a framework, with no barrier
   "blood-uring": lambda port, t, c: (["./blood-serve", port], {}),
 }
-if A.only: S = {k: S[k] for k in A.only.split(",")}
-if os.path.exists("server-new"): S["clever-uring-new"] = ours("server-new", "uring")
+# clever-uring@COUNTxSIZE[@BINARY]: other buffers, or another build
+def variant(k):
+    bufs, binary = (k.split("@") + ["server"])[1:3]; n, size = bufs.split("x")
+    return lambda port, t, c: ([f"./{binary}", port, t, c], {"CLEVER_NET_POLLER": "uring", "CLEVER_NET_BUFS": n, "CLEVER_NET_BUF_SIZE": size})
+if A.only: S = {k: variant(k) if "@" in k else S[k] for k in A.only.split(",")}
 port = 7300
+def speed():
+    code = "import time;t=time.perf_counter()\nfor i in range(1500000): pass\nprint(time.perf_counter()-t)"
+    return float(subprocess.run(["taskset", "-c", SRV, sys.executable, "-c", code], capture_output=True, text=True).stdout)
+best = min(speed() for _ in range(8))
+def steady(name, suite):
+    global best
+    for tries in range(3):
+        a = speed(); d = run(name, suite); b = speed()
+        best = min(best, a, b); d["slow"] = round(max(a, b) / best, 2); d["tries"] = tries + 1
+        if d["slow"] <= 1.15 or "died" in d: return d
+    d["disturbed"] = True
+    return d
 def fits(name, suite):
     if name == "blood-uring" and suite in ("active", "barrier"): return False
     return not (name == "blood-poll" and suite == "wrk16")
@@ -33,11 +50,12 @@ def run(name, suite):
     target = str(A.conns) if suite in ("active", "barrier") else "0"
     cmd, env = S[name](str(port), target, "1" if suite == "barrier" else "0")
     trace = ["strace", "-f", "-c", "-o", "strace.out"] if suite == "strace" else []
-    p = subprocess.Popen(["taskset", "-c", SRV] + trace + cmd, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    p = subprocess.Popen(["taskset", "-c", SRV] + trace + cmd, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         for _ in range(200):
             if subprocess.run(["ss", "-Hltn", f"sport = :{port}"], capture_output=True, text=True).stdout.strip(): break
             time.sleep(0.02)
+        if p.poll() is not None: return {"ok": False, "died": f"at start: {p.returncode} {p.stdout.read()[:200]}"}
         pid = p.pid
         if trace: pid = int(subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()[0])
         # Not the process's own time: half of a server's cost is softirq (TCP on loopback),
@@ -77,7 +95,7 @@ for suite in A.suite.split(","):
     got = {k: [] for k in S if fits(k, suite)}
     for rep in range(1 if suite == "strace" else A.reps):
         for k in (list(got) if rep % 2 == 0 else list(got)[::-1]):
-            d = run(k, suite); got[k].append(d)
+            d = steady(k, suite); got[k].append(d)
             open(A.out, "a").write(json.dumps({"suite": suite, "server": k, "conns": A.conns if suite in ("active", "barrier") else A.wconns, "rep": rep, **d}) + "\n")
     print(f"== {suite} conns={A.conns if suite in ('active', 'barrier') else A.wconns}")
     keys = ["wall_ms", "after_open_ms", "rps", "p50_us", "p99_us", "cpu_us_per_req", "busy", "rss_mib", "calls_per_req"]
@@ -85,4 +103,4 @@ for suite in A.suite.split(","):
         ok = [d for d in ds if d["ok"]]
         cell = lambda q: (lambda v: f"{q}={statistics.median(v):.6g}")([d[q] for d in ok])
         spread = f"rps[{min(d['rps'] for d in ok):.0f}..{max(d['rps'] for d in ok):.0f}]" if ok else ""
-        print(f"{k:18} ok={len(ok)}/{len(ds)} " + " ".join(cell(q) for q in keys if ok and all(d.get(q) is not None for d in ok)), spread, ds[0].get("top", ""), [d["died"] for d in ds if "died" in d] or "", flush=True)
+        print(f"{k:28} ok={len(ok)}/{len(ds)} " + " ".join(cell(q) for q in keys if ok and all(d.get(q) is not None for d in ok)), spread, ds[0].get("top", ""), [d["died"] for d in ds if "died" in d] or "", f'again={sum(d.get("tries", 1) - 1 for d in ds)} disturbed={sum(d.get("disturbed", False) for d in ds)}', flush=True)
