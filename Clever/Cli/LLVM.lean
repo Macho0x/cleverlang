@@ -26,7 +26,8 @@ private def signature (f : Core.Func) (floats : Bool) : Signature :=
 /-- What the printer needs to know from Core and from the whole module. The erasure of
 nested allocations deeper than the C route's 64 KiB stops at 256 KiB, half of the smallest
 default thread stack. -/
-private def options (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts) : Options := Id.run do
+private def options (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (library : Bool) : Options := Id.run do
   let mut exports := {}
   let mut imports := {}
   for f in core.funcs do
@@ -40,7 +41,9 @@ private def options (core : Core.Program) (m : Flow.Module) (host : Backend.C.Ho
         h.insert n (min 262144 (max bytes ((Backend.C.chainEstimate m f + 4095) / 4096 * 4096)))
     | none => h
   { exports, imports, scrub, zeroize := host.zeroize, x86Level := host.x86Level
-    stackReserve := Backend.C.stackReserve m (Backend.C.stackGuarded m) }
+    -- only the stack check of library IR reads it; an executable has its own, and computing
+    -- it walks every call path
+    stackReserve := if library then Backend.C.stackReserve m (Backend.C.stackGuarded m) else 0 }
 
 /-- Why a program was not lowered. `unsupported` is this backend's own limit (a foreign
 function `cleverlibc` does not have, an `@sandbox(..)` policy): the C backend may still build
@@ -60,7 +63,7 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
-  let facts := options core app host
+  let facts := options core app host (library := false)
   let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
   let args ← Driver.initialCapabilities core
   let sandbox := if host.sandbox then
@@ -92,7 +95,7 @@ def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
     if o.exe then return ← emitExe core m o.host platform o.cgu cores
     let app := Backend.C.dropUnreachable m
     return #[← emitLLVM app (platform.arch == "aarch64") (darwin := platform.os == "darwin")
-      (opts := options core app o.host)]
+      (opts := options core app o.host (library := true))]
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
