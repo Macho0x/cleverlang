@@ -364,14 +364,22 @@ private def sliceInit (e : Env) (p : Path) (goal : List LFact) (scanFacts cap : 
       pending := pending.push x
   sliceExpand e p scanFacts cap { pending }
 
-private def SliceState.toFacts (e : Env) (goal : List LFact) (st : SliceState) : Array LFact := Id.run do
+/-- Was nothing held back for the cap, neither facts nor axioms? A larger cap then gives the same
+slice. -/
+private def SliceState.whole (st : SliceState) : Bool := st.deferred.isEmpty && st.unexpUsers.isEmpty
+
+/-- The slice as a query's facts. Without `upper`, the atoms of 64 bits come without `x ≤ 2^64 - 1`:
+fewer facts refute less, and those rows are the only ones with constants past a machine word. -/
+private def SliceState.toFacts (e : Env) (goal : List LFact) (st : SliceState) (upper : Bool := true) :
+    Array LFact := Id.run do
   let mut out : Array LFact := Array.mkEmpty (goal.length + st.chosen.size + st.axs.size + st.atoms.size * 2)
   for g in goal do out := out.push g
   for f in st.chosen do out := out.push f
   for f in st.axs do out := out.push f
   for x in st.atoms do
     out := out.push (LFact.le (Lin.ofInt 0) (Lin.atom x))
-    out := out.push (LFact.le (Lin.atom x) (Lin.ofInt (maxOf (e.widths[x]?.getD 64))))
+    let w := e.widths[x]?.getD 64
+    if upper || w < 64 then out := out.push (LFact.le (Lin.atom x) (Lin.ofInt (maxOf w)))
   return out
 
 /-- The facts of `path` connected to the atoms of `goal` (nearest first, at most `cap`,
@@ -394,6 +402,29 @@ def refuteSlice (hyps : Array LFact) : WM (Option Nat) := do
     if budget then modify fun e => { e with budgetHit := true }
     pure none
 
+/-- The slice every query tries first. -/
+def tinySlice (ctx : Ctx) : Nat := ctx.sliceFacts / 12
+
+/-- Refute `goal` on path `p`; `st0` is its first slice (`tinySlice`). Most refutations need few
+facts, so that one is tried first, without the ranges that need big numbers. It only comes
+before the others and changes none of them: a slice depends on how it grew, and one grown from
+the tiny slice can miss a proof that these find. -/
+def refutePath (e : Env) (p : Path) (goal : List LFact) (st0 : SliceState) : WM (Option Nat) := do
+  let ctx ← read
+  if let some k ← refuteSlice (st0.toFacts e goal (upper := false)) then return some k
+  -- nothing held back (facts or axioms): a larger slice has the same facts
+  if st0.whole then return ← refuteSlice (st0.toFacts e goal)
+  -- a small slice (Fourier–Motzkin stays small), grown if it was cut off and did not suffice
+  let small := ctx.sliceFacts / 3
+  let mut st := sliceInit e p goal ctx.scanFacts small
+  if let some k ← refuteSlice (st.toFacts e goal) then return some k
+  if st.chosen.size < small then return none
+  for cap in [ctx.sliceFacts / 2, ctx.sliceFacts] do
+    st := sliceExpand e p ctx.scanFacts cap st (resetRounds := true)
+    if let some k ← refuteSlice (st.toFacts e goal) then return some k
+    if st.chosen.size < cap then return none
+  return none
+
 /-- One query (§1.4): is `goal` contradictory on every path of `s`? An exactness query
 (`exact`) whose slices hold no path fact is not run: the ranges were already tried, and it
 would only spend the budget. -/
@@ -401,13 +432,14 @@ def query (s : S) (goal : List LFact) (exact : Bool := false) : WM (Option Nat) 
   if s.paths.isEmpty then return some 0
   let ctx ← read
   let e ← get
-  let small := ctx.sliceFacts / 3
   let mut slices : Array (SliceState × Path) := Array.mkEmpty s.paths.length
   let mut any := false
   for p in s.paths do
-    let st := sliceInit e p goal ctx.scanFacts small
+    let st := sliceInit e p goal ctx.scanFacts (tinySlice ctx)
     slices := slices.push (st, p)
-    any := any || st.chosen.size > 0
+    -- a slice cut off among the axioms may only not have got to a path fact yet
+    any := any || st.chosen.size > 0 || (exact && !st.whole &&
+      (sliceInit e p goal ctx.scanFacts (ctx.sliceFacts / 3)).chosen.size > 0)
   if exact && !any then return none
   if e.queries ≥ ctx.maxQueries then
     set { e with budgetHit := true }
@@ -415,22 +447,8 @@ def query (s : S) (goal : List LFact) (exact : Bool := false) : WM (Option Nat) 
   set { e with queries := e.queries + 1 }
   let mut n := 0
   for (st0, p) in slices do
-    -- a small slice first (fast, and Fourier–Motzkin stays small); grow incrementally if
-    -- the small one was cut off and did not suffice
-    match ← refuteSlice (st0.toFacts e goal) with
-    | some k => n := max n k
-    | none =>
-      if st0.chosen.size < small then return none
-      let mut st := st0
-      let mut done := false
-      for cap in [ctx.sliceFacts / 2, ctx.sliceFacts] do
-        st := sliceExpand e p ctx.scanFacts cap st (resetRounds := true)
-        if let some k ← refuteSlice (st.toFacts e goal) then
-          n := max n k
-          done := true
-          break
-        if st.chosen.size < cap then break
-      unless done do return none
+    let some k ← refutePath e p goal st0 | return none
+    n := max n k
   pure (some n)
 
 def implies (s : S) (f : LFact) (exact : Bool := false) : WM Bool := do
@@ -472,13 +490,34 @@ def eqFacts (x : Lin) (l : Lin) : List LFact := [LFact.le x l, LFact.le l x]
 
 /-! ## Joins -/
 
+/-- Is `f` a fact of `p`? -/
+def Path.has (p : Path) (f : LFact) : Bool := match f.lin.terms with
+  | (x, _) :: _ => (p.byAtom.getD x []).any (·.2 == f)
+  | [] => p.facts.contains f
+
+/-- The facts of `fs` (with their positions, newest first) that `q` has too. Paths that meet
+again were one path up to where they split, so most facts sit at the same position of both:
+`qs`, the facts of `q` from position `n - 1` down, is walked along. -/
+def Path.keep (q : Path) (fs : List (Nat × LFact)) : List (Nat × LFact) := Id.run do
+  let mut qs := q.facts
+  let mut n := q.len
+  let mut out : Array (Nat × LFact) := #[]
+  for (pos, f) in fs do
+    if n > pos + 1 then
+      qs := qs.drop (n - (pos + 1))
+      n := pos + 1
+    let here := n == pos + 1 && (match qs with | g :: _ => g == f | [] => false)
+    if here || q.has f then out := out.push (pos, f)
+  return out.toList
+
 /-- The facts common to all paths. -/
 def common (paths : List Path) : List LFact :=
   match paths with
   | [] => []
+  | [p] => p.facts
   | p :: rest =>
-    let sets : List (Std.HashSet LFact) := rest.map fun q => q.facts.foldl (·.insert ·) {}
-    p.facts.filter fun f => sets.all (·.contains f)
+    let all := (p.facts.foldl (fun (out, n) f => (out.push (n - 1, f), n - 1)) ((#[] : Array (Nat × LFact)), p.len)).1
+    (rest.foldl (fun fs q => q.keep fs) all.toList).map (·.2)
 
 def weaken (s : S) (maxPaths : Nat) : S :=
   if s.paths.length ≤ maxPaths then s
@@ -909,24 +948,10 @@ def queryCond (s : S) (c : Operand) (truth : Bool) (traceSite : Option Nat := no
     modify fun e => { e with budgetHit := true }
     return none
   modify fun e => { e with queries := e.queries + 1 }
-  let small := ctx.sliceFacts / 3
   let mut n := 0
   for (g, p) in pairs do
-    let st0 := sliceInit e p g ctx.scanFacts small
-    match ← refuteSlice (st0.toFacts e g) with
-    | some k => n := max n k
-    | none =>
-      if st0.chosen.size < small then return none
-      let mut st := st0
-      let mut done := false
-      for cap in [ctx.sliceFacts / 2, ctx.sliceFacts] do
-        st := sliceExpand e p ctx.scanFacts cap st (resetRounds := true)
-        if let some k ← refuteSlice (st.toFacts e g) then
-          n := max n k
-          done := true
-          break
-        if st.chosen.size < cap then break
-      unless done do return none
+    let some k ← refutePath e p g (sliceInit e p g ctx.scanFacts (tinySlice ctx)) | return none
+    n := max n k
   pure (some n)
 
 def passGuard (s : S) (c : Operand) (trapWhen : Bool) : WM S := knowCond s c (!trapWhen)
