@@ -5,7 +5,7 @@ faults.clvr never looks at an error, faults_seen.clvr does. Each runs in the int
 native executable (direct LLVM with cleverlibc, C with cleverlibc, C with libc) and as wasm in
 Node (through clang and --direct), with standard streams that fail: a descriptor of the wrong
 direction, a closed one, /dev/full (Linux), a file at its size limit, a directory as standard
-input, a pipe nobody reads, a pipe that is not ready yet. The expected text and status are
+input, a pipe nobody reads, a pipe that is not ready yet. faults_large.clvr asks for 2 GiB at once. The expected text and status are
 written here from the specification.
 
   faults.py [ROUTE..]     routes: interp llvm cleverlibc c wasm direct
@@ -21,7 +21,8 @@ CLEVER = os.path.abspath(os.environ.get("CLEVER", os.path.join(ROOT, ".lake/buil
 NODE = os.environ.get("NODE", "node")
 HOST = os.path.join(ROOT, "tests/io/main.mjs")
 OUT = os.path.join(ROOT, "out/io/faults")
-ROUTES = ["interp", "llvm", "cleverlibc", "c", "wasm", "direct"]
+NATIVE = ["llvm", "cleverlibc", "c"]
+ROUTES = ["interp", *NATIVE, "wasm", "direct"]
 
 BADF = "bad file descriptor"
 bad, ran, wrong = [], 0, 0
@@ -101,7 +102,7 @@ def unlooked(route, cmd):
         if mode == "lines": os.close(r)
     say("the program's own status stays", run(cmd, ["status"], stdout=readonly),
         (7, None, cannot("write", BADF)))
-    if route in ("llvm", "cleverlibc", "c"):  # Lean and Node open something on a closed descriptor
+    if route in NATIVE:  # Lean and Node open something on a closed descriptor
         say("closed output", run(cmd, ["short"], close=[1]), (1, b"", cannot("write", BADF)))
         say("closed input", run(cmd, ["some"], close=[0]), (1, b"end\n", cannot("read", BADF)))
     if os.path.exists("/dev/full"):
@@ -209,12 +210,17 @@ def main():
     routes = sys.argv[1:] or ROUTES
     if os.environ.get("FAULTS_BUILD"):
         for route in routes:
-            build(route, "faults"), build(route, "faults_seen")
+            for name in ("faults", "faults_seen") + (("faults_large",) if route in NATIVE else ()):
+                build(route, name)
         return
     for route in routes:
         unlooked(route, build(route, "faults"))
         if not os.environ.get("FAULTS_UNLOOKED_ONLY"):
             looked(route, build(route, "faults_seen"))
+        if route in NATIVE:
+            r, w = os.pipe(); os.write(w, b"abc"); os.close(w)
+            check(f"{route}: 2 GiB asked for", run(build(route, "faults_large"), [], stdin=r), (0, b"abc", b""))
+            os.close(r)
     for line in bad:
         print("faults:", line, file=sys.stderr)
     print(f"faults: {ran - wrong} of {ran} checks OK ({', '.join(routes)})")
