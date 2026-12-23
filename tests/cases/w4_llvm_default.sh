@@ -79,6 +79,16 @@ for f in "" --dev --release; do
   n=$(ls "$T/cgu$f".*ll | wc -l | tr -d ' ')
   [[ $n == 4 ]] && ok "--cgu 4 $f: four modules" || no "--cgu 4 $f: $n modules"
 done
+# libLLVM in the compiler's process (macOS) writes the executable that opt and llc write
+if [[ $(uname -s) == Darwin ]]; then
+  for f in --dev "--release --cgu 1"; do
+    # shellcheck disable=SC2086
+    mkdir -p "$T/in" "$T/out"; CLEVER_BUILD_CACHE=$T/c-in "$C" c $S --exe $f --no-cache -o "$T/in/x" > "$T/log" 2>&1
+    # shellcheck disable=SC2086
+    CLEVER_LLVM_INPROC=0 CLEVER_BUILD_CACHE=$T/c-out "$C" c $S --exe $f --no-cache -o "$T/out/x" >> "$T/log" 2>&1
+    cmp -s "$T/in/x" "$T/out/x" && ok "in-process LLVM $f: the tools' executable" || no "in-process LLVM $f differs" "$(cat "$T/log")"
+  done
+fi
 exe bl --backend llvm; built "--backend llvm" llvm "$T/bl" "$WANT" $ST
 if [[ $(uname -s) == Darwin ]]; then
   mkdir "$T/root"
