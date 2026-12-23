@@ -257,7 +257,16 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
   let funcs := app.funcs.toArray
   let n := funcs.size
   -- Symbol and data tables, shared by all modules.
-  let (cc, coldFns) := conventions app arm false
+  -- the whole-module analyses, side by side
+  let convTask := Task.spawn fun _ => conventions app arm false
+  let recsTask := Task.spawn fun _ =>
+    let tb := CallGraph.tailBounded app
+    ((CallGraph.recursive app).erase "clv$sched$run").filter (!tb.contains ·)
+  let freshTask := Task.spawn fun _ => Id.run do
+    let mut fresh : Std.HashSet String := {}
+    for _ in [:2] do
+      fresh := app.funcs.foldl (fun h f => if returnsFresh h f then h.insert f.name else h) fresh
+    return fresh
   let mut names : Std.HashMap String String := {}
   let mut funcByName : Std.HashMap String (Nat × Func) := {}
   let taken := Std.HashSet.ofList (app.funcs.filterMap (·.export_))
@@ -277,8 +286,6 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     dataMap := dataMap.insert d.name (dataSymbol d)
     dataByName := dataByName.insert d.name d
   let dataAlign := Std.HashMap.ofList (app.datas.map fun d => (d.name, max 1 d.align))
-  let tb := CallGraph.tailBounded app
-  let recs := ((CallGraph.recursive app).erase "clv$sched$run").filter (!tb.contains ·)
   let thunks := Std.HashSet.ofList ("clv$dispatch" :: app.funcs.flatMap (callbacks ·.body))
   let secretFns := Std.HashSet.ofList app.secretFns
   let isSecret (nm : String) := secretFns.contains nm || secretFns.contains (nm.splitOn "$").head!
@@ -286,10 +293,10 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     if opts.scrub.getD f.name 0 == 0 then none else some (f.name, names.getD f.name "" ++ ".secret"))
   let leaves := if !crypto || darwin then {} else Std.HashMap.ofList (app.funcs.filterMap fun f =>
     if Crypto.supported arm f then some (f.name, names.getD f.name "" ++ ".hw") else none)
-  let mut freshFns : Std.HashSet String := {}
-  for _ in [:2] do
-    freshFns := app.funcs.foldl (fun h f => if returnsFresh h f then h.insert f.name else h) freshFns
   let some (_, main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
+  let (cc, coldFns) := convTask.get
+  let recs := recsTask.get
+  let freshFns := freshTask.get
   -- A function that another module may print: a plain one, printed as one definition.
   let mirrorable (f : Func) : Bool :=
     f.export_.isNone && !f.musttail && !f.noinline && !coldFns.contains f.name &&
@@ -300,17 +307,13 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     countBody f.body ≤ mirrorWeight f && !(directCalls f.body).any leaves.contains
   -- The functions of every module, in the order of their symbols.
   let mut shardFuncs : Array (Array Nat) := Array.replicate eff #[]
-  let order := (Array.range n).qsort fun i j =>
-    names.getD funcs[i]!.name "" < names.getD funcs[j]!.name ""
+  let syms := funcs.map fun f => names.getD f.name ""
+  let order := (Array.range n).qsort fun i j => syms[i]! < syms[j]!
   for i in order do
     let k := shardOf[i]!
     shardFuncs := shardFuncs.set! k (shardFuncs[k]!.push i)
-  -- Scan what each module needs, mirrored bodies included, and what crosses modules.
-  let mut shardMirrors : Array (Array Nat) := Array.mkEmpty eff
-  let mut shardNeeds : Array ShardNeeds := Array.mkEmpty eff
-  let mut crossShard : Std.HashSet String := {}
-  let mut crossSys : Std.HashSet String := {}
-  for k in [:eff] do
+  -- Scan what each module needs, mirrored bodies included.
+  let scanShard (k : Nat) : Array Nat × ShardNeeds := Id.run do
     let scan (needs : ShardNeeds) (i : Nat) : ShardNeeds := Id.run do
       let f := funcs[i]!
       let isSec := isSecret f.name && !f.musttail
@@ -341,8 +344,17 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
                 next := next.push ci
         mirrors := mirrors ++ next
         frontier := next
-    mirrors := mirrors.qsort fun i j => names.getD funcs[i]!.name "" < names.getD funcs[j]!.name ""
+    mirrors := mirrors.qsort fun i j => syms[i]! < syms[j]!
     for i in mirrors do needs := scan needs i
+    return (mirrors, needs)
+  let scans := (Array.range eff).map fun k => Task.spawn fun _ => scanShard k
+  -- What crosses modules.
+  let mut shardMirrors : Array (Array Nat) := Array.mkEmpty eff
+  let mut shardNeeds : Array ShardNeeds := Array.mkEmpty eff
+  let mut crossShard : Std.HashSet String := {}
+  let mut crossSys : Std.HashSet String := {}
+  for k in [:eff] do
+    let (mirrors, needs) := scans[k]!.get
     for callee in needs.funcs.toList do
       if let some (ci, _) := funcByName.get? callee then
         if shardOf[ci]! != k then crossShard := crossShard.insert callee
@@ -410,7 +422,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     -- Each module has its own copy of the data it reads; the linker keeps one.
     let datas := needs.datas.toList.filterMap dataByName.get?
     for ln in (datas.map fun d =>
-        s!"{dataSymbol d} = linkonce_odr hidden unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}").mergeSort.eraseReps do
+        s!"{dataMap.getD d.name ""} = linkonce_odr hidden unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}").mergeSort.eraseReps do
       line ln
     if needs.needsScrub then
       declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
@@ -504,10 +516,11 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
         leaves.contains name, crossShard.contains name, crossShard.contains (name ++ ".secret"),
         crossShard.contains (name ++ ".hw")]
       s!"{name} {names.getD name ""} {cc.getD name ""}|{flags} {opts.scrub.get? name} {group} {export_} {reprStr f.paramTys} {reprStr f.results} {shardOf[i]!}"
+  let factsOf : Std.HashMap String String := funcs.foldl (fun h f => h.insert f.name (facts f.name)) {}
   let keyOf (k : Nat) : String := Id.run do
     let needs := shardNeeds[k]!
     let datas := (needs.datas.toList.filterMap dataByName.get?).map fun d =>
-      s!"{dataSymbol d} {max 1 d.align}"
+      s!"{dataMap.getD d.name ""} {max 1 d.align}"
     let callees := needs.funcs.toList ++ needs.secretBodies.toList ++ needs.hwLeaves.toList
     let mut b : ByteArray := .empty
     let text := [shared, s!"app {k}",
@@ -515,13 +528,13 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
         needs.needsLocal, needs.needsCrypto, needs.needsStackLimit, needs.needsScrub]}",
       sorted needs.externs, sorted needs.rtHooks, "\n".intercalate datas.mergeSort,
       sorted needs.secretBodies, sorted needs.hwLeaves,
-      "\n".intercalate (callees.map facts).mergeSort.eraseReps]
+      "\n".intercalate (callees.map fun c => factsOf.getD c c).mergeSort.eraseReps]
     for t in text do b := Flow.Serial.pushStr b t
     let dataSym (n : String) := dataMap.getD n n
     for (i, copy) in shardFuncs[k]!.map (·, false) ++ shardMirrors[k]!.map (·, true) do
       let f := funcs[i]!
       b := Flow.Serial.pushBool b copy
-      b := Flow.Serial.pushStr b (facts f.name)
+      b := Flow.Serial.pushStr b (factsOf.getD f.name f.name)
       if f.musttail then b := Flow.Serial.pushStr b (" ".intercalate (TailCall.group app f))
       -- local names are only in error messages, and name literals by their number
       b := b.append (Flow.Serial.encodeFunc (fun _ => 0)

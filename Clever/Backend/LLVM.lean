@@ -350,19 +350,25 @@ partial def usesFma (xs : List Inst) : Bool := xs.any fun
   | .switch _ _ arms d => arms.any (fun (_, b) => usesFma b) || usesFma d
   | _ => false
 
-partial def directCalls (xs : List Inst) : List String := xs.flatMap fun
-  | .call .direct _ n _ => [n]
-  | .block _ b | .loop _ b => directCalls b
-  | .ite _ t e => directCalls t ++ directCalls e
-  | .switch _ _ arms d => arms.flatMap (fun (_, b) => directCalls b) ++ directCalls d
-  | _ => []
+private partial def directCallsInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .direct _ n _ => acc.push n
+    | .block _ b | .loop _ b => directCallsInto acc b
+    | .ite _ t e => directCallsInto (directCallsInto acc t) e
+    | .switch _ _ arms d => directCallsInto (arms.foldl (fun acc a => directCallsInto acc a.2) acc) d
+    | _ => acc
 
-partial def foreignCalls (xs : List Inst) : List String := xs.flatMap fun
-  | .call .extern _ n _ => [n]
-  | .block _ b | .loop _ b => foreignCalls b
-  | .ite _ t e => foreignCalls t ++ foreignCalls e
-  | .switch _ _ arms d => foreignCalls d ++ arms.flatMap (fun (_, b) => foreignCalls b)
-  | _ => []
+def directCalls (xs : List Inst) : List String := (directCallsInto #[] xs).toList
+
+private partial def foreignCallsInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .extern _ n _ => acc.push n
+    | .block _ b | .loop _ b => foreignCallsInto acc b
+    | .ite _ t e => foreignCallsInto (foreignCallsInto acc t) e
+    | .switch _ _ arms d => foreignCallsInto (arms.foldl (fun acc a => foreignCallsInto acc a.2) acc) d
+    | _ => acc
+
+def foreignCalls (xs : List Inst) : List String := (foreignCallsInto #[] xs).toList
 
 /-- Does every return of `f` give storage that no other pointer reaches: an allocation made
 here (or by a function of `known`) whose address goes nowhere but the result? The shared
@@ -543,16 +549,19 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
         f.paramTys f.results info.params names (opts.exports.getD f.name {})
         (do if takesLimit then pure ["i64 " ++ (← stackLimitArg c)] else pure [])
 
+private partial def callbacksInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .par n .. => acc.push n
+    | .block _ b | .loop _ b => callbacksInto acc b
+    | .ite _ t e => callbacksInto (callbacksInto acc t) e
+    | .switch _ _ arms d => callbacksInto (arms.foldl (fun acc a => callbacksInto acc a.2) acc) d
+    | _ => acc
+
 /-- Parallel thunks and the coroutine dispatcher escape through raw pointers.
 Their caller uses the platform ABI. cc 21 is preserve_nonecc, in numeric
 syntax so older assemblers can also read the module. An export of the
 application is an internal body behind a wrapper with the platform ABI. -/
-partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
-  | .par n .. => [n]
-  | .block _ b | .loop _ b => callbacks b
-  | .ite _ t e => callbacks t ++ callbacks e
-  | .switch _ _ arms d => (arms.flatMap fun (_, b) => callbacks b) ++ callbacks d
-  | _ => []
+def callbacks (xs : List Inst) : List String := (callbacksInto #[] xs).toList
 
 def conventions (m : Flow.Module) (arm system : Bool) :
     Std.HashMap String String × Std.HashSet String := Id.run do

@@ -66,7 +66,7 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let facts := options core app host (library := false)
-  let inputs ← Driver.linuxInputs core m platform (directLLVM := true)
+  let inputs ← Driver.linuxInputs core m platform (directLLVM := true) (reached := app)
   let args ← Driver.initialCapabilities core
   let sandbox := if host.sandbox then
       let caps := Backend.Sandbox.capsOf m
