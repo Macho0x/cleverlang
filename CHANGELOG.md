@@ -12,6 +12,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ### Performance
 
+- **An edit to a function no caller copies re-optimizes that function alone.** The Flow cache keyed each function on the bodies of everything it could reach; it now keys on what the optimizer may copy and on a summary of the rest, and `Legalize` checks only what was optimized.
 - **Incremental direct LLVM builds keep their object cache.** A module now holds the functions whose names hash into it, `cleverlibc` has a module of its own, and symbols, data and alias scopes no longer depend on their position, so an edit of one function recompiles one module (64 of 65 cached on the 53k-line compiler; `opt`, `llc` and the link took 0.9 s on a loaded Apple M5 Max).
 - **No ThinLTO in direct LLVM executables.** It recompiled every module after any edit. A module copies the small functions it calls in other modules, for LLVM to inline; `lld` is no longer used on macOS, and a profile's `lto` setting no longer applies to direct LLVM. The 53k-line compiler built this way ran within 3% of its ThinLTO build.
 - **Fixed:** direct LLVM sharding of a large program with `@secret` entry points left `@clv.stack.scrub` undefined.
