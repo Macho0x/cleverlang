@@ -4,7 +4,7 @@ target     route                    c (native; C printed for the host's C compil
 checked    trap sites               6 (out of memory 4, deadlock 1, unreachable 1)
            scheduled order          65 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                57 of 57 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 57 of 57; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            heap runtime             refines the model (Flow helpers and allocator; differential and sanitizer builds)
 assumed    extern contracts         5: clv$scopeBegin, clv$scopeEnd, tasks$task0$spawn, tasks$task1$spawn, tasks$task2$spawn
            shared state             0 locked members, 11 atomic operations: clv$locked$lock/unlock exclude and order (acquire/release), the C compiler's __atomic builtins are sequentially consistent (SPEC-v3 §10.12; tested: ThreadSanitizer, tests/sim)

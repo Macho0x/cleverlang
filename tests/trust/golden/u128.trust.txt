@@ -6,7 +6,7 @@ proven     laws                     2 (of which 0 assuming extern axioms, 0 nati
 checked    trap sites               20 (overflow 14, div 4, shift 2)
            scheduled order          8 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                40 of 40 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 40 of 40; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 0 re-derived, 1 assumed from the linear engine's walk (certificate checked, premises not re-derived)
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            LeanModel printer        links "proven about the model" to the code (the model runs every test call)
 trusted    Clever kernel            checks 2 laws (SPEC-v3 §9): Lean's verified bit-blaster and LRAT checker, run compiled
            CoreSem                  the semantics the translation of 2 kernel laws is proven against: tested against the interpreter (clever kernel diff), not proven

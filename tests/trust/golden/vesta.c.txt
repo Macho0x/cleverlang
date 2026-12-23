@@ -5,7 +5,7 @@ proven     removed checks           1398 (overflow 799, bounds 302, shift 120, d
 checked    trap sites               1170 (bounds 251, precondition 160, shift 28, overflow 641, div 32, overlap 58)
            scheduled order          643 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                223 of 223 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 223 of 223; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 536 re-derived, 291 assumed from the linear engine's walk (certificate checked, premises not re-derived)
-tested     passes                   Parser, Elab, Effects, Secrecy, ParOutline, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, ParOutline, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     1 not proven (not checked 1)
            host obligations         12 exports: valid, non-overlapping buffers; discard `&mut` memory (and the wasm instance) after a trap

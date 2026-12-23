@@ -6,7 +6,7 @@ proven     removed checks           23555 (bounds 7643, shift 12, overflow 15886
 checked    trap sites               115 (overflow 91, precondition 7, div 2, bounds 8, unreachable 4, out of memory 3)
            scheduled order          4118 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                647 of 647 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 647 of 647; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 378 re-derived, 73 assumed from the linear engine's walk (certificate checked, premises not re-derived)
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            heap runtime             refines the model (Flow helpers and allocator; differential and sanitizer builds)
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     1 not proven (not checked 1)

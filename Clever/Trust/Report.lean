@@ -838,6 +838,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
       "loop expansion in Lower" ++ (if tv.any (·.switchFold) then ", switch folding" else "") ++
       ": not validated)"] else []) ++
     (if built.sched.isEmpty then [] else ["Sched"]) ++ ["Legalize"] ++
+    (if i.optimize then ["StackSlots"] else []) ++
     [match i.route with
      | .c => "C printer" | .wasmC => "C printer (wasm32)"]
   rs := add { sec := "tested", label := "passes",

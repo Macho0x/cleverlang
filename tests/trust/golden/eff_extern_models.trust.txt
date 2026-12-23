@@ -3,7 +3,7 @@ target     route                    c (native; C printed for the host's C compil
 checked    trap sites               2 (overflow 2)
            scheduled order          2 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                4 of 4 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 4 of 4; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
 assumed    extern contracts         2: hw_popcount models popcountRef, hw_sum4 models sumRef
            host obligations         1 exports: valid, non-overlapping buffers; discard `&mut` memory (and the wasm instance) after a trap
 trusted    C compiler               the host's C compiler (identity left out: --no-env)
