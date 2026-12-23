@@ -1244,10 +1244,19 @@ every backend computes identically:
   strongly connected component of the Core call graph. `frameCost(f) = 32 + alignUp(Σ
   slot(t), 16)` over `f`'s parameters and local bindings (`val`/`var`, tuple components,
   loop variables, chunk bindings; Core types; a heap handle or a borrow is 8, a slice 16, a
-  tuple the sum of its components). `chainCost(f)` for a check point `f` is the maximum,
+  tuple the sum of its components), plus the most bytes of temporaries that hold an array, record
+  or enum at one time (`StackCost.temps`: a call's result lent to another call, the value of an
+  assignment from a call, an enum being built; a by-value argument is a parameter of the callee).
+  `chainCost(f)` for a check point `f` is the maximum,
   over call paths that start at `f` and stop before the next check point, of the sum of
   `frameCost`s on the path (an `extern` costs 0). A program without recursion therefore
   checks once per export, at compile time.
+- An `inline fun` (and an `@inline(always)` function) is code of its caller, so its arrays, records
+  and enums are in the caller's frame while that lives, not only during the call. `held(f)` is the
+  most of them, in bytes, that calls expanded in `f` have at one time (calls one after another
+  share them, see "Shared stack buffers" below). A path that goes from `f`, through expanded calls
+  or none, to a function that is not expanded counts `held(f)` there if that is more than the
+  frames of the expanded functions on the path; the report names them, `f (with k inline) -> g`.
 - `N` is per program (one `@limits`, as for the heap), at least 1 B and at most 1 MiB (the
   default stack). A chain is at least 32 B, so at most 32768 recursive calls fit (65536 Flow
   calls with `requires` wrappers): the abstract check comes before the interpreter's own limit
@@ -1286,6 +1295,15 @@ every backend computes identically:
   The native C build runs on the calling thread's stack, still guarded by the real-stack check
   of recursive functions below; running exports on a thread of `8 × N + 1 MiB` is not built.
   A real stack overflow before the abstract one is a bug (`ERROR`).
+- **Shared stack buffers** (`Clever/Flow/StackSlots.lean`, last on every optimized route but the
+  GPU kernels). `Lower` and the inliner put each stack buffer of a function in its prologue, so a
+  function with twenty calls of an `inline fun` with a table had twenty tables where the costs
+  count one. Buffers whose lifetimes do not meet now share memory: a lifetime goes from the first
+  to the last statement that uses a pointer to the buffer, or, if its address is kept (a `par for`
+  context, a record), over the whole expanded body it belongs to; a buffer is filled with zeros
+  where its lifetime begins if its memory may have been used before. A function in which this
+  would save less than 4 KiB keeps separate buffers, and so does a buffer of less than 256 bytes
+  that is only used at fixed offsets: the C compiler and LLVM turn those into registers.
 - `clever c --check-stack F` prints one line per check point: kind (`export`, `recursive`,
   `recursive export`), `frameCost`, `chainCost` and the deepest chain, `ok` or `EXCEEDS the
   limit by K B` for exports, and exits 1 if an export exceeds `N` or the program has a shape
@@ -1294,7 +1312,9 @@ every backend computes identically:
   check` fails. The trust-report half
   (compiling with `-fstack-usage` and comparing the real frames along each abstract chain with
   the real stack) is not built. Tests: `tests/cases/stack_limit*`, `err_stack_limit_*`,
-  `tests/stack/check_stack.sh` (with `limit_tests.clvr`, `limit_main.clvr`).
+  `tests/stack/check_stack.sh` (with `limit_tests.clvr`, `limit_main.clvr`), and
+  `tests/stack/frames.py`, which runs exports with large arrays on threads of their chain plus
+  48 KiB and compares the buffers in the C and LLVM output with the chain.
 - **Lean model**: resources are not modelled (a law says nothing about runs that trap
   `out of memory` or `stack overflow`). `tools/difftest.py` reports the lean target as
   `skip: resource trap` when the interpreter's result is one of these traps.

@@ -19,7 +19,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Performance
 
 - **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
-- **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the call in the copy is specialised too.
+- **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the copies call one version of it made for those constants (`f$with$..`), not the general one with run-time flags. Neither the caller's code nor its stack grows with the `inline fun`.
+- **Less stack:** arrays of `inline fun` calls that do not run at the same time, and temporaries of arrays and records, share stack memory. Twenty calls of an `inline fun` with a 64 KiB array took 1.3 MB of stack and take 64 KiB (SPEC-v3 §2.5).
+
+### Stack costs
+
+- **`--check-stack` and `@limits(stack = ..)` count what is emitted:** the arrays and records of `inline fun`s are counted in the caller's frame during its other calls, and temporaries that hold an array, record or enum are counted. Costs can only rise, so a program close to its `@limits(stack = ..)` may need a higher limit, and one that recurses with such values may trap `stack overflow` at a smaller depth than before (the same on every target).
 
 ## [0.4.2] — 2026-12-23
 
