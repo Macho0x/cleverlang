@@ -96,6 +96,9 @@ partial fun loopback(net: &mut Net, clock: &mut Clock, out: &mut Out, v6: Bool):
   var m = Bytes.zeros(32u64 * 100u64)
   var bad = 0u64
 
+  // a port in use is taken: a second socket there would get the first one's datagrams
+  bad = bad + say(out, b"own port", net.udpBind(addr, p1) == 0u64 && net.udpBindReusePort(addr, p1) == 0u64)
+
   // more records than one system call takes, to two peers in turn
   for (i in 0u64 until 100u64) { rec(m, i, a, b, if (i % 2u64 == 0u64) p1 else p2, 0u64, 0u64, 40u64) }
   var ok = net.udpSendBatch(s, m, src) == 100u64
@@ -145,8 +148,12 @@ partial fun loopback(net: &mut Net, clock: &mut Clock, out: &mut Out, v6: Bool):
   bad = bad + say(out, b"answers", ok)
 
   // two workers on one port; a socket bound without the option may not join
-  val w1 = net.udpBindReusePort(addr, 0u64)
-  val wp = net.udpPort(w1)
+  // the port comes from a private bind: Linux may answer a shared bind of port 0 with a port that
+  // another process of this user shares already, and the two would split the datagrams
+  val own = net.udpBind(addr, 0u64)
+  val wp = net.udpPort(own)
+  net.udpClose(own)
+  val w1 = net.udpBindReusePort(addr, wp)
   val w2 = net.udpBindReusePort(addr, wp)
   ok = w1 != 0u64 && w2 != 0u64 && net.udpPort(w2) == wp
   net.watch(p, w1, 1u64)

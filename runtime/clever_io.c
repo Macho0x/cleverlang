@@ -630,7 +630,8 @@ static uint64_t sysabi_bind(uint8_t *addr, uint64_t n, uint64_t port, bool reuse
   int fd = clv_socket_cloexec(ss.ss_family, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
   if (fd < 0) return 0;
   int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  // TCP only: on a UDP socket it lets another one bind the same port and take its datagrams
+  if (!udp) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (reuseport) {
 #ifdef SO_REUSEPORT
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
@@ -1248,7 +1249,8 @@ static uint64_t sysabi_sendBatch(uint64_t s, uint8_t *msgs, uint64_t mn, uint8_t
     if (!k) return done ? done : CLV_FAIL; /* a wrong record */
     ssize_t r = -1;
 #ifdef __linux__
-    r = sendmmsg((int)(s - 1), m, k, 0);
+    /* not sendmmsg(): musl's is a loop of sendmsg. Its padding in these structs is zero here. */
+    r = syscall(SYS_sendmmsg, (int)(s - 1), m, k, 0);
 #else
     errno = ENOSYS;
 #ifdef __APPLE__
