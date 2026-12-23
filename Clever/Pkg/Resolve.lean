@@ -259,9 +259,9 @@ def stem (path : String) : String :=
   else base
 
 /-- Is this a declaration with a name of its own in the namespace (not an extension function
-or operator `R$m`, not an `impl` or `@limits`)? -/
+or operator `R$m`, not an `impl` or `@limits`, not the `@unroll` hints of the file's loops)? -/
 def namedDecl : Decl → Bool
-  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => false
+  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => false
   | .func f => !f.name.contains '$'
   | _ => true
 
@@ -1048,10 +1048,11 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
   let (d', st) ← act.run {}
   return (d', st.refs.toList.eraseDups, st.hiddenErrs.toList, st.aliasSrc.toList)
 
-/-- The name a kept-ness test uses for a declaration (`impl` has none). -/
+/-- The name a kept-ness test uses for a declaration (`impl` and the
+loop hints of a file have none). -/
 private def keyOf (d : Decl) : Option String :=
   match d with
-  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => none
+  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => none
   | d => some d.name
 
 /-- The receiver type's gname of an extension function or operator `G$m`. -/
@@ -1256,7 +1257,8 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
         byMeth := byMeth.insert k (i :: byMeth.getD k [])
     if let .impl _ := d then impls := impls ++ [i]
     if let .law _ := d then laws := laws ++ [i]
-  let mut kept : Array Bool := all.map fun (_, _, f) => isRoot opts rootPkg f
+  -- (the `@unroll` / `@rolled` hints of every file: they name loops by position, not by name)
+  let mut kept : Array Bool := all.map fun (d, _, f) => isRoot opts rootPkg f || d matches .loopHints _
   let mut keptNames : Std.HashSet String := {}
   let mut work : List Nat := (List.range all.size).filter (kept[·]!)
   let mut more := true
@@ -1297,7 +1299,7 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let out := (all.zip kept).toList.filterMap fun ((d, _, _), k) => if k then some d else none
   let owner := (all.zip kept).toList.filterMap fun ((d, _, f), k) =>
     if k then (match d with
-      | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => none
+      | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => none
       | d => some (d.name, f.seg.pkg)) else none
   let transparent := t.decls.toList.filterMap fun g => if g.transparent then some g.gname else none
   -- the statement text of every kept law, from its source lines
