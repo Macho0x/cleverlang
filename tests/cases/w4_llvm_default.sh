@@ -65,6 +65,15 @@ a=$(wc -c < "$T/plain"); b=$(wc -c < "$T/viac")
 for f in --dev --release; do exe p$f $f; built "clever c --exe $f" llvm "$T/p$f" "$WANT" $ST; done
 exe kl --keep-ll; built "--keep-ll without --llvm" llvm "$T/kl" "$WANT" $ST
 ls "$T"/kl*.ll > /dev/null 2>&1 && grep -q "^define" "$T"/kl*.ll && ok "it keeps the modules" || no "no kl*.ll" "$(ls "$T")"
+# --cpu: the x86-64 level, in the IR of the program's functions; refused for another machine or by C
+ir() { log=$("$C" c tests/cases/vec_reduce.clvr --llvm "$@" -o "$T/cpu.ll" 2>&1); }
+ir --platform linux-x86_64; grep -q target-cpu "$T/cpu.ll" && no "x86-64 without --cpu names a CPU" || ok "x86-64 without --cpu is the baseline"
+ir --platform linux-x86_64 --cpu x86-64-v3
+defs=$(grep '^define' "$T/cpu.ll" | grep -v '@clv\.')  # (not the runtime's own stubs, such as the trap)
+[[ -n $defs && -z $(grep -v '"target-cpu"="x86-64-v3"' <<<"$defs") ]] && ok "--cpu x86-64-v3 marks every function of the program" || no "--cpu x86-64-v3" "$log"
+ir --platform linux-arm64 --cpu x86-64-v3; want "--cpu x86-64-v3 for arm64" "the program is built for linux-arm64" "$log"
+ir --platform linux-x86_64 --cpu haswell; want "--cpu haswell" "expected x86-64, x86-64-v2" "$log"
+log=$("$C" c $S --exe --via-c --cpu x86-64-v3 -o "$T/cpuc" 2>&1); want "--cpu with --via-c" "choose one backend" "$log"
 for f in "" --dev --release; do
   exe cgu$f --cgu 4 --keep-ll $f; built "--cgu 4 $f" llvm "$T/cgu$f" "$WANT" $ST
   n=$(ls "$T/cgu$f".*ll | wc -l | tr -d ' ')
