@@ -18,6 +18,7 @@ import Clever.Core.Moves
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
 import Clever.Core.StackCost
+import Clever.Flow.StackSlots
 import Clever.Flow.Lower
 import Clever.Flow.Legalize
 import Clever.Flow.Optimize
@@ -589,7 +590,8 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let host ← if optimize then Flow.Optimize.optimize r.host else pure r.host
     -- scheduled like the C path (SPEC-v2 §6), so that a program without a kernel is `clever c`
     let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
-    Flow.Legalize.legalize .c host optimize
+    let host ← Flow.Legalize.legalize .c host optimize
+    pure (if optimize then Flow.StackSlots.run host else host)
   let ks ← r.kernels.mapM fun k => do
     let km ← if optimize then Flow.Optimize.optimize k.module else pure k.module
     let km := if optimize then Flow.CopySplit.run km true else km
@@ -1017,6 +1019,7 @@ def finishStage (lw : Lowered) (m : Flow.Module) (optimize : Bool := true)
     | some l => l m
     | none => Flow.Legalize.legalize t m optimize
   let m ← if enabled && lw.wasmLike then Flow.Optimize.cleanup m else pure m
+  let m := if enabled then Flow.StackSlots.run m else m
   -- `@musttail` self calls are loops on every compiled target (SPEC-v3 §6.13)
   let m := if t == .interp then m else Flow.TailCall.loops m
   pure (m, sched)
@@ -1137,6 +1140,7 @@ def toFlowWasmC (core : Core.Program) (optimize : Bool := true)
   let m ← if optimize then Flow.Optimize.optimize m false opts else pure m
   let m ← Flow.Legalize.legalizeWasmC m
   let m ← if optimize then Flow.Optimize.cleanup m else pure m
+  let m := if optimize then Flow.StackSlots.run m else m
   pure (Flow.TailCall.loops m)
 
 /-- Freestanding wasm32 C for the LLVM wasm route (`Backend.C.emitCWith .wasm32`). -/
@@ -1196,6 +1200,7 @@ def toFlowWasmDirect (core : Core.Program) (optimize : Bool := true)
     let m := if optimize then Flow.CopySplit.run m else m
     let m ← (legal m).mapError direct
     let m ← if optimize then Flow.Optimize.cleanup m else pure m
+    let m := if optimize then Flow.StackSlots.run m else m
     pure (Flow.TailRec.tailRec m)
   else
     let b ← (buildFlow core .wasm optimize proven opts (some legal)).mapError direct
@@ -1322,6 +1327,7 @@ def buildCuda (core : Core.Program) (optimize : Bool := true)
   let host ← if optimize then Flow.Optimize.optimize r.host false opts else pure r.host
   let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
   let host ← Flow.Legalize.legalize .c host optimize
+  let host := if optimize then Flow.StackSlots.run host else host
   let host := Flow.GpuFence.insert host (r.kernels.map (·.name))
   let ks ← r.kernels.mapM fun k => do
     let k ← Flow.GpuWarp.rewrite k

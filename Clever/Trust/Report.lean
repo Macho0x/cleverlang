@@ -90,6 +90,7 @@ def build (core : Core.Program) (r : Route) (optimize : Bool)
     let pre := m
     let m ← Flow.Legalize.legalizeWasmC m
     let m ← if optimize then Flow.Optimize.cleanup m else pure m
+    let m := if optimize then Flow.StackSlots.run m else m
     pure { built := { module := m, notes, elisions, linear }, preLegal := pre }
 
 /-! ## Facts about a module -/
