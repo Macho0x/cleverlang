@@ -472,7 +472,8 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
     | .data dd => dd.derives.any (·.2 == "Codec<Json>")
     | .enum ed => ed.derives.any (·.2 == "Codec<Json>")
     | _ => false
-  unless derives || (identsOf toks).contains "Json" do return (prog, toks)
+  unless derives || toks.any (fun t => match t.tok with | .ident "Json" => true | _ => false) do
+    return (prog, toks)
   if prog.decls.any (·.name == "Json") then return (prog, toks)
   let pt ← Syntax.Lexer.tokenize jsonPrelude
   let pre ← (Syntax.Parser.parseTokens pt).mapError (s!"Clever/Prelude/json.clvr:" ++ ·)
@@ -899,6 +900,12 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
   (do
     let (ast, r?) ← parseResolved src
     sealPackages src (← checkAst ast hostCaps gpu platform) r?).mapError (Pkg.relocate src)
+
+/-- `frontend` without `sealPackages`: what `clever check` needs. Sealing only marks which
+bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
+package build it costs as much as a twentieth of the whole check. -/
+def checkSource (src : String) : Except String Core.Program :=
+  (do checkAst (← parse src)).mapError (Pkg.relocate src)
 
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so

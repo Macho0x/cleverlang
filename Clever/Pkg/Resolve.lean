@@ -1266,15 +1266,16 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       work := work.tail
       let (d, refs, _) := all[i]!
       if let some n := keyOf d then keptNames := keptNames.insert n
-      let mut next : List Nat := []
+      let mut next : List (List Nat) := []
       for r in refs do
-        next := next ++ byName.getD r [] ++ byRecv.getD r [] ++ byMeth.getD r []
-      if let some n := keyOf d then next := next ++ byRecv.getD n []
-      for j in next do
-        if !kept[j]! then
-          match all[j]!.1 with
-          | .law _ => pure ()
-          | _ => kept := kept.set! j true; work := work ++ [j]
+        next := byName.getD r [] :: byRecv.getD r [] :: byMeth.getD r [] :: next
+      if let some n := keyOf d then next := byRecv.getD n [] :: next
+      for js in next do
+        for j in js do
+          if !kept[j]! then
+            match all[j]!.1 with
+            | .law _ => pure ()
+            | _ => kept := kept.set! j true; work := j :: work
     -- an impl whose trait is kept and whose type is kept or built in
     more := false
     for j in impls do
@@ -1287,13 +1288,13 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
         | some h => if globals.contains h then keptNames.contains h else pkgKept
         | none => pkgKept
       if want then
-        kept := kept.set! j true; work := work ++ [j]; more := true
+        kept := kept.set! j true; work := j :: work; more := true
     -- with `depLaws`: a law that mentions a kept declaration
     if opts.depLaws then
       for j in laws do
         if kept[j]! then continue
         if all[j]!.2.1.any keptNames.contains then
-          kept := kept.set! j true; work := work ++ [j]; more := true
+          kept := kept.set! j true; work := j :: work; more := true
   let out := (all.zip kept).toList.filterMap fun ((d, _, _), k) => if k then some d else none
   let owner := (all.zip kept).toList.filterMap fun ((d, _, f), k) =>
     if k then (match d with
