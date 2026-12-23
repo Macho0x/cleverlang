@@ -150,11 +150,16 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     (sched : Bool := false) : Prep := Id.run do
   let m := if wasm then Optimize.inlineScalars m0 else m0
   let (m, folded) := Optimize.switchFoldModule opts m
-  -- the two analyses of the whole module side by side
-  let keptT : Task Optimize.ParamSets :=
-    Task.spawn fun _ => if opts.on "shadow" then Optimize.paramSets m else {}
-  let vkept : Validate.ParamUse := if opts.validate then Validate.paramUse m else {}
+  -- the whole-module analyses, beside each other
+  let keptT := Task.spawn fun _ =>
+    if opts.on "shadow" then Optimize.paramSets m else ({} : Optimize.ParamSets)
+  let vkeptT := Task.spawn fun _ =>
+    if opts.validate then Validate.paramUse m else ({} : Validate.ParamUse)
+  let primsT := Task.spawn fun _ => primTable m.funcs
+  let ixT := Task.spawn fun _ => Optimize.FuncIx.of m
+  let sccsT := Task.spawn fun _ => sccs m
   let kept := keptT.get
+  let vkept := vkeptT.get
   -- each function's own hash, in parallel tasks
   let fs := m.funcs.toArray
   let hs := Par.parMap (fun f => Hash.Fast.hexBytes (selfBytes kept vkept m.sites f)) fs
@@ -164,7 +169,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
   -- components come callees first, so each one's callees are hashed already
   let mut compOf : Std.HashMap String Nat := {}
   let mut compH : Array String := #[]
-  for (c, i) in (sccs m).zipIdx do
+  for (c, i) in sccsT.get.zipIdx do
     for n in c do compOf := compOf.insert n i
     let members := (c.toArray.qsort (· < ·)).toList
     let mut ext : Array String := #[]
@@ -182,8 +187,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))
-  return { m, wasm, opts, kept, vkept, folded, ix := Optimize.FuncIx.of m, keys, prims := primTable m.funcs,
-           sched, hw }
+  return { m, wasm, opts, kept, vkept, folded, ix := ixT.get, keys, prims := primsT.get, sched, hw }
 
 /-- The steps after `optimizeFunc` that an entry also holds. -/
 def finish (p : Prep) (g : Func) : Except String Func :=
@@ -373,7 +377,6 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
     let orig := m.sites
     let mut srcs : Array (ByteArray × Option Miss) := Array.mkEmpty fs.size
     for (f, i) in fs.zipIdx do
-      if (localSites f).any (· ≥ orig.size) then return none
       let key := p.keys[i]!
       match hits.get? key with
       | some b => srcs := srcs.push (b, none)
@@ -388,7 +391,10 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
       let some k := entryFresh b | return none
       bases := bases.push n
       n := n + k
-    let rs := Par.parMap (fun ((f, (b, _)), base) => replay p byName orig f b (some base))
+    let rs := Par.parMap (fun ((f, (b, _)), base) =>
+        -- (a site past the table: left to the loop below)
+        if (localSites f).any (· ≥ orig.size) then Except.error "site out of range"
+        else replay p byName orig f b (some base))
       ((fs.zip srcs).zip bases)
     let mut out : Array Func := Array.mkEmpty fs.size
     let mut fresh : Array Site := #[]

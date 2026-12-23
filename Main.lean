@@ -564,14 +564,35 @@ def cmdExeLLVM (file : String) (o : Opts) (opts : Flow.Optimize.Options) (viaC :
     let opts := if o.profile == some "release" && o.tv.isNone && (← IO.getEnv "CLEVER_TV").isNone then
         { opts with validate := true, tvStrict := true, tvLog := false }
       else opts
+    -- what `compileShards` cannot use is said the same way here
+    let limit (why : String) : IO UInt32 := do
+      -- (`--cleverlibc` through C has the same limits)
+      if o.forcesLLVM || o.cleverlibc then return ← reportError file why
+      Pkg.Build.noteC file why
+      viaC
+    -- with the caches, through `Pkg.Build`, as `clever build`: an edit optimizes and schedules
+    -- only the functions it reaches, and a build with no edit copies the artifact
+    if !o.noCache && !o.debug then
+      let level := Cli.LLVM.Level.ofProfile o.profile
+      let native ← Cli.LLVM.native level o.cgu o.forcesLLVM o.keepLL
+        (o.platform.getD Cross.hostPlatform)
+      let rq : Pkg.Build.Request := {
+        name := file, src := src, out := path, jobs := o.jobs, proven := proven, opts := opts,
+        profile := { name := o.profile.getD "exe", noabort := o.requireNoabort },
+        -- (the dev level runs no Flow optimizer: see `Cli.Pkg.buildTargets`)
+        optimize := o.optimizes && !(o.profile == some "dev" && !o.requireNoabort),
+        host := o.host, platform := o.platform, native := some native,
+        extraKey := s!"clever c --exe --llvm {file}" }
+      try
+        match ← Pkg.Build.buildBy rq with
+        | .ok _ => return 0
+        | .error why => return ← limit why
+      catch e =>
+        return ← reportError file (toString e)
     match Cli.LLVM.compileShards src o opts platform proven with
     | .ok shards => Cli.LLVM.buildShards shards path platform o.keepLL o.profile o.jobs (!o.noCache)
     | .error (.source e) => reportError file e
-    | .error (.unsupported e) =>
-      -- (`--cleverlibc` through C has the same limits)
-      if o.forcesLLVM || o.cleverlibc then return ← reportError file e
-      Pkg.Build.noteC file e
-      viaC
+    | .error (.unsupported e) => limit e
 
 def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
   let name := leanModuleName out
