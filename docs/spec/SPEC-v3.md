@@ -1303,7 +1303,9 @@ every backend computes identically:
   context, a record), over the whole expanded body it belongs to; a buffer is filled with zeros
   where its lifetime begins if its memory may have been used before. A function in which this
   would save less than 4 KiB keeps separate buffers, and so does a buffer of less than 256 bytes
-  that is only used at fixed offsets: the C compiler and LLVM turn those into registers.
+  that is only used at fixed offsets: the C compiler and LLVM turn most of those into registers.
+  By what is left separate, a real frame can be larger than its cost, as it can by scalars and
+  spills. Builds without the optimizer (`--no-opt`) share nothing.
 - `clever c --check-stack F` prints one line per check point: kind (`export`, `recursive`,
   `recursive export`), `frameCost`, `chainCost` and the deepest chain, `ok` or `EXCEEDS the
   limit by K B` for exports, and exits 1 if an export exceeds `N` or the program has a shape
