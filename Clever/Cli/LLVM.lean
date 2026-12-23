@@ -1,6 +1,7 @@
 import Clever.Util.Json
 import Clever.Backend.LLVM
 import Clever.Backend.LLVM.CGU
+import Clever.Backend.LLVM.InProcess
 import Clever.Cli.Opts
 import Clever.Pkg.Build
 import Clever.Cross
@@ -170,6 +171,21 @@ def missing? (platform : String) : IO (Option String) := do
   else if (← locate "ld.lld").isNone then return some "LLVM's `ld.lld` was not found"
   return none
 
+/-- The libLLVM that compiles in this process in place of the tool `opt` (`CLEVER_LIBLLVM`,
+else the library installed beside it), if it loads and is of the same major version.
+`CLEVER_LLVM_INPROC=0` runs the tools. -/
+private def inProcess? (opt : String) : IO (Option FilePath) := do
+  if (← IO.getEnv "CLEVER_LLVM_INPROC") == some "0" then return none
+  let lib ← match ← IO.getEnv "CLEVER_LIBLLVM" with
+    | some path => pure (FilePath.mk path)
+    | none =>
+      let real ← try IO.FS.realPath opt catch _ => pure opt
+      let some prefix_ := real.parent.bind (·.parent) | return none
+      pure (prefix_ / "lib" / "libLLVM.dylib")
+  unless ← lib.pathExists do return none
+  let major := (← InProcess.load lib.toString).toNat
+  return if major != 0 && major == (← toolMajor opt) then some lib else none
+
 /-- How to optimize and link the modules. -/
 structure Level where
   /-- `-O0` (one `llc` run, no `opt`) to `-O3`, `-Os`, `-Oz`. -/
@@ -222,17 +238,23 @@ def link (shards : Array String) (out : String) (platform : Core.Platform)
       if cfg.lto && !dev && shards.size > 1 then
         match ← locate lldName with
         | some lld =>
-          let mOpt ← llvmMajor? opt
-          let mLld ← llvmMajor? lld
-          pure (if mOpt.isSome && mOpt == mLld then some lld else none)
+          let mOpt ← toolMajor opt
+          let mLld ← toolMajor lld
+          pure (if mOpt != 0 && mOpt == mLld then some lld else none)
         | none => pure none
       else pure none
     let useThinLto := thinLtoLinker?.isSome
     let root ← Pkg.Build.cacheRoot
     let objDir := root / (if useThinLto then "llvm-lto" else "llvm-obj")
+    -- libLLVM writes no ThinLTO summaries through its C API, and only for Mach-O is its object
+    -- the one `llc -function-sections -data-sections` writes (which the C API cannot ask for).
+    let lib? ← if darwin && !useThinLto then inProcess? opt else pure none
     let toolStamp := Hash.Fast.hexStr
       ((← try Pkg.Build.fileStamp opt catch _ => pure opt) ++ "\n" ++
-       (← try Pkg.Build.fileStamp llc catch _ => pure llc))
+       (← try Pkg.Build.fileStamp llc catch _ => pure llc) ++
+       (← match lib? with
+          | some lib => do pure ("\n" ++ (← Pkg.Build.fileStamp lib))
+          | none => pure ""))
     let flagsKey := s!"{level}|{triple}|{" ".intercalate archFlags.toList}|thinlto={useThinLto}"
     let nJobs ← if jobs == 0 then Pkg.Build.cpuCount else pure jobs
     IO.FS.withTempDir fun dir => do
@@ -258,10 +280,17 @@ def link (shards : Array String) (out : String) (platform : Core.Platform)
       unless todo.isEmpty do
         let rs ← Pkg.Build.pool nJobs todo fun (i, ir, llPath, targetPath) => do
           try
-            unless keep.isSome do IO.FS.writeFile llPath ir
+            unless keep.isSome || lib?.isSome do IO.FS.writeFile llPath ir
             if let some d := targetPath.parent then IO.FS.createDirAll d
             let tmpOut : FilePath := targetPath.toString ++ (← Pkg.Build.tmpSuffix)
-            if useThinLto then
+            if lib?.isSome then
+              let codegen : UInt32 := match llcLevel with
+                | "-O0" => 0 | "-O1" => 1 | "-O3" => 3 | _ => 2
+              let passes := if dev then "" else s!"default<{level.drop 1}>"
+              let err ← InProcess.compile ir tmpOut.toString triple (if darwin then "apple-m1" else "")
+                (if arm then "-outline-atomics" else "") passes codegen
+              unless err.isEmpty do throw (IO.userError s!"libLLVM: {err}")
+            else if useThinLto then
               run opt (#[level, "--thinlto-bc"] ++ cpu ++ #[llPath.toString, "-o", tmpOut.toString])
             else if dev then
               -- At -O0, invoke llc directly on the textual IR to avoid an extra opt pass.
