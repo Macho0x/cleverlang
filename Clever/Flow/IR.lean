@@ -424,9 +424,8 @@ structure Func where
   both write), borrows of a `Locked<A>` (a member call writes through `&`) and the pointers of
   the runtime helpers. The C printer declares them neither `restrict` nor `const`. -/
   aliased : List LocalId := []
-  /-- Parameters that carry secret data (used by `Legalize.checkExportBools` so only
-  `Secret<Bool>` parameters skip boundary branches on Wasm, not public `Bool` parameters
-  of functions that also take another `Secret` parameter; issue #78). -/
+  /-- Parameters that carry secret data: a function that has any keeps clear of the passes
+  that would branch on data (`ByteLoop`, `SmallAgg`, `Optimize`). -/
   secretParams : List LocalId := []
   /-- Parameter storage as (pointer, element count, stride). A dynamic
   count may be zero. Even a typed slice can be unaligned at the ABI. -/
