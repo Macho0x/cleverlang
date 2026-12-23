@@ -191,7 +191,8 @@ def bool : D Bool := do return (← byte bytes) != 0
 
 def list {α} (f : D α) : D (List α) := do
   let n ← nat bytes
-  let mut acc : Array α := #[]
+  -- every element takes a byte or more, so a damaged count reserves no more than the input
+  let mut acc : Array α := Array.mkEmpty (min n (bytes.size - (← get)))
   for _ in [0:n] do acc := acc.push (← f)
   return acc.toList
 
@@ -328,6 +329,78 @@ def func (site : Nat → Option Nat) (prims : Std.HashMap String Prim) : D Func 
   let preserveNone ← bool bytes
   return { name, params, results, locals, body, export_, sret, hw, readOnly, aliased, extents, loadBounds,
            inline_, noinline, cold, alwaysInline, musttail, preserveNone }
+
+end
+
+/-! ## Whole modules
+
+For a module that does not depend on the program being built (the `cleverlibc` runtime,
+`Cli/LLVM.lean`). Trap sites keep their absolute indices. With no program to take a
+primitive table from, only the scalar primitives of one width decode (`widthPrims`): a
+module that uses another does not round-trip, so its writer (which checks that) stores
+nothing. -/
+
+def widthPrims : Std.HashMap String Prim :=
+  ([W.w1, .w8, .w16, .w32, .w64, .w128].flatMap fun w =>
+    [ScalarPrim.addCarry w, .subBorrow w, .byteSwap w, .ctz w, .clz w]).foldl
+    (fun h p => h.insert (primText (.scalar p)) (.scalar p)) {}
+
+def pushModule (b : ByteArray) (m : Module) : ByteArray :=
+  let b := pushList b m.funcs (encodeFuncInto id primText)
+  let b := pushList b m.imports fun b i =>
+    let b := pushStr (pushStr b i.name) i.module
+    let b := pushList (pushList b i.params pushTy) i.results pushTy
+    pushList (pushOpt b i.fixed pushNat) i.varSigned pushBool
+  let b := pushList b m.datas fun b d =>
+    let b := (pushNat (pushStr b d.name) d.bytes.size).append (ByteArray.mk d.bytes)
+    pushNat b d.align
+  let b := pushOpt b m.target fun b t => pushStr b t.toString
+  let b := pushList b m.sites.toList fun b s =>
+    let b := pushStr (pushNat (pushNat b s.pos.line) s.pos.col) s.text
+    pushList (b.push (trapIdx s.reason).toUInt8) s.inlinedAt pushStr
+  let b := pushNat (pushNat b m.limits.heap) m.limits.stack
+  let b := pushOpt b m.limits.abstractStack pushNat
+  pushList b m.secretFns pushStr
+
+section
+variable (bytes : ByteArray)
+
+def import_ : D Import := do
+  let name ← str bytes
+  let module ← str bytes
+  let params ← list bytes (ty bytes)
+  let results ← list bytes (ty bytes)
+  let fixed ← opt bytes (nat bytes)
+  return { name, module, params, results, fixed, varSigned := ← list bytes (bool bytes) }
+
+def dataSeg : D DataSeg := do
+  let name ← str bytes
+  let n ← nat bytes
+  let p ← get
+  if p + n > bytes.size then throw "truncated data"
+  set (p + n)
+  return { name, bytes := (bytes.extract p (p + n)).data, align := ← nat bytes }
+
+def site : D Site := do
+  let line ← nat bytes
+  let col ← nat bytes
+  let text ← str bytes
+  let some reason := trapReasons[(← byte bytes).toNat]? | throw "bad trap reason"
+  return { pos := { line, col }, text, reason, inlinedAt := ← list bytes (str bytes) }
+
+def module_ : D Module := do
+  let funcs ← list bytes (func bytes some widthPrims)
+  let imports ← list bytes (import_ bytes)
+  let datas ← list bytes (dataSeg bytes)
+  let target ← opt bytes do
+    let some t := Target.ofString? (← str bytes) | throw "bad target"
+    return t
+  let sites ← list bytes (site bytes)
+  let heap ← nat bytes
+  let stack ← nat bytes
+  let abstractStack ← opt bytes (nat bytes)
+  return { funcs, imports, datas, target, sites := sites.toArray,
+           limits := { heap, stack, abstractStack }, secretFns := ← list bytes (str bytes) }
 
 end
 

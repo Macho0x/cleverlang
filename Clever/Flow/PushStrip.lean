@@ -352,9 +352,11 @@ private partial def walkBody (f : Func) (findFunc? : String → Option Func)
   let mut acc := afterReads
   for revIdx in [:arr.size] do
     let k := arr.size - 1 - revIdx
-    suffixReads := suffixReads.set! (k + 1) acc
+    -- only an instruction with nested bodies looks at what is read after it; a snapshot at
+    -- every instruction would copy the whole set at every insert
+    if arr[k]! matches .block .. | .loop .. | .ite .. | .switch .. then
+      suffixReads := suffixReads.set! (k + 1) acc
     for r in reads [arr[k]!] do acc := acc.insert r
-  suffixReads := suffixReads.set! 0 acc
   let mut out : Array Inst := #[]
   for k in [:arr.size] do
     let after := suffixReads[k + 1]!
