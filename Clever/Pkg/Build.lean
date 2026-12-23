@@ -545,6 +545,13 @@ def writeSnap (dir : FilePath) (old : Array (Array Flow.Cache.Snap))
     new := new.modify (shardOf n s.func.name) (·.push s)
   let dirty := (Array.range n).filter fun i => (old[i]!).map (·.key) != (new[i]!).map (·.key)
   if dirty.isEmpty then return
+  -- `dir` is one compiler's: the snapshots other compilers left of this program are tens of
+  -- megabytes each and no build of theirs is likely to come again
+  unless ← dir.pathExists do
+    if let some parent := dir.parent then
+      try
+        for e in ← parent.readDir do IO.FS.removeDirAll e.path
+      catch _ => pure ()
   IO.FS.createDirAll dir
   let pid ← IO.Process.getPID
   discard <| pool jobs dirty fun i => do
@@ -719,8 +726,9 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     | .error e => failLate e
   let flowDir := root / "flow"
   let entryPath_ := ((Pkg.segments rq.src).1.find? (·.isEntry)).map (·.path) |>.getD ""
+  -- one directory per program and profile, one below it per compiler (`writeSnap`)
   let snapDir := flowDir / "snap" /
-    Hash.Fast.hexStr s!"snap1 {cid}\n{rq.name}\n{entryPath_}\n{reprStr rq.profile}"
+    Hash.Fast.hexStr s!"snap1\n{rq.name}\n{entryPath_}\n{reprStr rq.profile}" / Hash.Fast.hexStr cid
   let (m, fst, entries, snapOld, snapNew) ← if lw.enabled then do
       let prep ← phase timing "flow keys" (IO.lazyPure fun _ =>
         -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),

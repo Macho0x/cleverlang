@@ -12,6 +12,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ### Performance
 
+- **A warm build maps the last build's optimized functions instead of decoding them.** The Flow cache keeps a snapshot of the entries it used (`build/flow/snap`, about 120 MB for a 53k-line program, one per program and profile), written beside the back end; a cold build writes none. The cache keys are cheaper to compute, and the build no longer spends time freeing the lowered module.
 - **An edit to a function no caller copies re-optimizes that function alone.** The Flow cache keyed each function on the bodies of everything it could reach; it now keys on what the optimizer may copy and on a summary of the rest, and `Legalize` checks only what was optimized.
 - **`clever check`:** runs on one thread (`CLEVER_CHECK_JOBS=N` for more), and with `--cache` or `$CLEVER_CACHE` keeps each package file's parse, so only edited files are parsed again. On a 53k-line package after a one-line edit, about 1.1 CPU-s instead of 2.6. It exits without releasing its memory (`CLEVER_CLEAN_EXIT=1` releases it).
 
