@@ -1,5 +1,6 @@
 import Clever.Backend.LLVM
 import Clever.Hash.Fast
+import Clever.Flow.Serial
 
 /-!
 # Clever.Backend.LLVM.CGU — Parallel, cache-stable LLVM Codegen Units
@@ -214,16 +215,42 @@ private def dataSymbol (d : DataSeg) : String :=
 /-- A function of at most this weight is printed in the modules that call it. -/
 private def mirrorWeight (f : Func) : Nat := if f.alwaysInline then 200 else 40
 
+/-! ## Module keys
+
+A module is printed only when no object is cached for its key, so the key holds everything
+its text depends on: the compiler's identity (added by the caller) and what `keyOf` writes. -/
+
+/-- One module: its text, printed on demand, and a key of everything that text depends on.
+Without a key, the text itself is the key. -/
+structure Part where
+  key : Option String := none
+  text : Unit → Except String String
+
+/-- `xs` with every data segment named by `sym`: lowering numbers literals in program order. -/
+private partial def renameData (sym : String → String) (xs : List Inst) : List Inst :=
+  xs.map fun
+    | .dataAddr d n => .dataAddr d (sym n)
+    | .block l b => .block l (renameData sym b)
+    | .loop l b => .loop l (renameData sym b)
+    | .ite c t e => .ite c (renameData sym t) (renameData sym e)
+    | .switch x w arms d =>
+      .switch x w (arms.map fun (ks, b) => (ks, renameData sym b)) (renameData sym d)
+    | i => i
+
 /-! ## Multi-module emission -/
 
 /-- Emit `app` and the `cleverlibc` runtime as `numShards` LLVM IR modules that link into one
 executable: the runtime module and `numShards - 1` application modules. When `numShards ≤ 1`
-or `app` has one function, a 1-element array from `emitLLVM`. -/
-def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
+or `app` has one function, a 1-element array from `emitLLVM`.
+
+`runtime` is lowered only if a module is printed that needs it. `envKey` must determine it,
+`single` is its field of that name, and `args` and `sandbox` are its others. -/
+def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except String Runtime))
+    (envKey : String) (single : Bool) (args : List (Array UInt8)) (sandbox : Option Sandbox)
     (darwin := false) (opts : Options := {}) (numShards : Nat := 1) (mirror := true) :
-    Except String (Array String) := do
+    Except String (Array Part) := do
   if numShards ≤ 1 || app.funcs.length ≤ 1 then
-    return #[← emitLLVM app arm (some rt) darwin opts]
+    return #[{ text := fun _ => do emitLLVM app arm (some (← runtime.get)) darwin opts }]
   let eff := min (numShards - 1) app.funcs.length
   let shardOf := partition app eff
   let crypto := app.funcs.any (Crypto.supported arm)
@@ -262,11 +289,6 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
   let mut freshFns : Std.HashSet String := {}
   for _ in [:2] do
     freshFns := app.funcs.foldl (fun h f => if returnsFresh h f then h.insert f.name else h) freshFns
-  -- What the runtime exports, for the declarations of the application modules.
-  let mut sysExports : Std.HashMap String Func := {}
-  for sf in rt.flow.funcs do
-    if let some exp := sf.export_ then
-      sysExports := sysExports.insert exp sf
   let some (_, main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
   -- A function that another module may print: a plain one, printed as one definition.
   let mirrorable (f : Func) : Bool :=
@@ -296,7 +318,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
       let hasHwCopy := !leaves.isEmpty && group.isNone && !recs.contains f.name && !f.musttail
       let mut needs := scanInsts true isSec hasHwCopy secretBodies leaves f.body needs
       needs := scanRuntimeHook true f needs
-      if recs.contains f.name && (rt.single || darwin) then needs := { needs with needsLocal := true }
+      if recs.contains f.name && (single || darwin) then needs := { needs with needsLocal := true }
       if secretBodies.contains f.name then needs := { needs with needsScrub := true }
       if crypto && !darwin then
         if group.isSome || (hasHwCopy && (directCalls f.body).any leaves.contains) then
@@ -346,7 +368,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
     line s!"target triple = \"{triple arm darwin}\""
   let text (st : State) : String :=
     "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
-  let runtimeModule : M Unit := do
+  let runtimeModule (rt : Runtime) : M Unit := do
     header
     if crypto && !darwin then
       let idx ← getTheState (·.out.size)
@@ -373,6 +395,15 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
     let ps := ", ".intercalate (rt.args.map fun _ => "ptr")
     declare s!"declare hidden {resultTy main.results} @clever_main({ps}) nounwind"
   let appModule (k : Nat) : M Unit := do
+    -- What the runtime exports, for the declarations of this module.
+    let mut sysExports : Std.HashMap String Func := {}
+    unless shardNeeds[k]!.externs.isEmpty do
+      let rt ← match runtime.get with
+        | .ok rt => pure rt
+        | .error e => throw e
+      for sf in rt.flow.funcs do
+        if let some exp := sf.export_ then
+          sysExports := sysExports.insert exp sf
     let needs := shardNeeds[k]!
     let mirrored := Std.HashSet.ofList (shardMirrors[k]!.toList.map fun i => funcs[i]!.name)
     header
@@ -385,7 +416,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
       declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
       line scrubber
     if needs.needsLocal then
-      if rt.single then declare "@clv.local = external hidden global ptr, align 8"
+      if single then declare "@clv.local = external hidden global ptr, align 8"
       else declare "@clv.local = external hidden thread_local global ptr, align 8"
     if needs.needsCrypto then
       for g in Crypto.groups do
@@ -457,9 +488,55 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
           nextScope := scope + f.extents.length + 1
           out := s.out.push ("\n".intercalate out.toList),
           decls := st.decls.fold (·.insert ·) s.decls }
-  let renderShard (k : Nat) : Except String String := do
-    let (_, st) ← (if k == 0 then runtimeModule else appModule (k - 1)).run {}
+  -- What the text of a module depends on. Keep in step with `appModule` and `runtimeModule`.
+  let sorted (s : Std.HashSet String) : String := " ".intercalate s.toList.mergeSort
+  let shared := s!"{envKey}|{arm} {darwin} {crypto} {leaves.isEmpty} {single} {opts.zeroize} {opts.x86Level}"
+  let facts (name : String) : String :=
+    match funcByName.get? name with
+    | none => name
+    | some (i, f) =>
+      let group := if crypto then (Crypto.group? arm f).map (·.flag) else none
+      let export_ := if f.export_.isSome then
+          let sig := opts.exports.getD name {}
+          s!"{f.export_} {reprStr sig}"
+        else ""
+      let flags := [coldFns.contains name, recs.contains name, isSecret name, freshFns.contains name,
+        leaves.contains name, crossShard.contains name, crossShard.contains (name ++ ".secret"),
+        crossShard.contains (name ++ ".hw")]
+      s!"{name} {names.getD name ""} {cc.getD name ""}|{flags} {opts.scrub.get? name} {group} {export_} {reprStr f.paramTys} {reprStr f.results} {shardOf[i]!}"
+  let keyOf (k : Nat) : String := Id.run do
+    let needs := shardNeeds[k]!
+    let datas := (needs.datas.toList.filterMap dataByName.get?).map fun d =>
+      s!"{dataSymbol d} {max 1 d.align}"
+    let callees := needs.funcs.toList ++ needs.secretBodies.toList ++ needs.hwLeaves.toList
+    let mut b : ByteArray := .empty
+    let text := [shared, s!"app {k}",
+      s!"{[needs.halloc, needs.hrealloc, needs.hfree, needs.arenaEnter, needs.arenaExit, needs.par,
+        needs.needsLocal, needs.needsCrypto, needs.needsStackLimit, needs.needsScrub]}",
+      sorted needs.externs, sorted needs.rtHooks, "\n".intercalate datas.mergeSort,
+      sorted needs.secretBodies, sorted needs.hwLeaves,
+      "\n".intercalate (callees.map facts).mergeSort.eraseReps]
+    for t in text do b := Flow.Serial.pushStr b t
+    let dataSym (n : String) := dataMap.getD n n
+    for (i, copy) in shardFuncs[k]!.map (·, false) ++ shardMirrors[k]!.map (·, true) do
+      let f := funcs[i]!
+      b := Flow.Serial.pushBool b copy
+      b := Flow.Serial.pushStr b (facts f.name)
+      if f.musttail then b := Flow.Serial.pushStr b (" ".intercalate (TailCall.group app f))
+      -- local names are only in error messages, and name literals by their number
+      b := b.append (Flow.Serial.encodeFunc (fun _ => 0)
+        { f with body := renameData dataSym f.body, locals := f.locals.map ({ · with name := "" }) })
+    return Hash.Fast.hexBytes b
+  let runtimeKey := Hash.Fast.hexStr
+    s!"{shared}|runtime|{sorted crossSys}|{args}|{reprStr main.results}|{sandbox.map fun x => (x.fs, x.net, x.profile)}"
+  -- numbered from 0: the key of a module does not change with the number before it
+  let keys := (Array.range eff).map fun k => Task.spawn fun _ => keyOf k
+  let render (m : M Unit) : Except String String := do
+    let (_, st) ← m.run {}
     return text st
-  Par.parMapE renderShard (Array.range (eff + 1))
+  let runtimePart : Part :=
+    { key := some runtimeKey, text := fun _ => do render (runtimeModule (← runtime.get)) }
+  return #[runtimePart] ++ (Array.range eff).map fun k =>
+    { key := some keys[k]!.get, text := fun _ => render (appModule k) }
 
 end Clever.Backend.LLVM.CGU

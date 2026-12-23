@@ -271,6 +271,13 @@ inductive Kind where
   | object
   deriving BEq, Repr, Inhabited
 
+/-- A module of a native executable: its text, unless its object is already at `obj`, the path
+in the cache for it (none without the caches). -/
+structure CodeUnit where
+  ir : Option String
+  obj : Option FilePath
+  deriving Inhabited
+
 /-- A backend that makes the executable without a C compiler (`Cli.LLVM.native`; it is above
 this module, so a request carries its functions). -/
 structure Native where
@@ -280,11 +287,13 @@ structure Native where
   forced : Bool := false
   /-- `--keep-ll`: keep the modules beside the executable. -/
   keep : Bool := false
-  /-- The modules of the program. An error is a limit of the backend, not of the program. -/
-  emit : Core.Program → Flow.Module → Backend.C.HostOpts → Core.Platform → Except String (Array String)
+  /-- The modules of the program, with the text of those not cached, or of all of them; with
+  the caches or not. An error is a limit of the backend, not of the program. -/
+  emit : Core.Program → Flow.Module → Backend.C.HostOpts → Core.Platform → (useCache : Bool) →
+    (all : Bool) → IO (Except String (Array CodeUnit))
   /-- Compile and link modules into a file, keeping them under a name if one is given, with so
-  many jobs and the caches or not: the objects cached and compiled. -/
-  link : Array String → FilePath → Core.Platform → Option String → Nat → Bool → IO (Nat × Nat)
+  many jobs: the objects cached and compiled. -/
+  link : Array CodeUnit → FilePath → Core.Platform → Option String → Nat → IO (Nat × Nat)
 
 structure Request where
   /-- The artifact's name (for messages). -/
@@ -667,7 +676,8 @@ private def buildBy (rq : Request) : IO (Except String Result) := do
         if let some key := sameKey then writeAtomic sameFile key.toUTF8
       catch _ => pure ()
   if let some nb := rq.native then
-    match ← phase timing "emit LLVM" (IO.lazyPure fun _ => nb.emit core m host platform) with
+    let dump := (← IO.getEnv "CLEVER_BUILD_DUMP").filter (!·.isEmpty)
+    match ← phase timing "emit LLVM" (nb.emit core m host platform rq.useCache (nb.keep || dump.isSome)) with
     | .error e =>
       if nb.forced then fail e
       if rq.useCache then
@@ -675,15 +685,15 @@ private def buildBy (rq : Request) : IO (Except String Result) := do
           try writeAtomic (toC key) e.toUTF8 catch _ => pure ()
       return .error e
     | .ok shards =>
-      if let some d ← IO.getEnv "CLEVER_BUILD_DUMP" then
-        if !d.isEmpty then
-          IO.FS.createDirAll d
-          for (ir, i) in shards.zipIdx do IO.FS.writeFile ((d : FilePath) / s!"cgu{i}.ll") ir
+      if let some d := dump then
+        IO.FS.createDirAll d
+        for (u, i) in shards.zipIdx do
+          IO.FS.writeFile ((d : FilePath) / s!"cgu{i}.ll") (u.ir.getD "")
       -- linked under its own name (the macOS linker signs the name into the file), then moved
       let (cached, compiled) ← IO.FS.withTempDir fun dir => do
         let made := dir / artifactName
         let ll := if nb.keep then some rq.out.toString else none
-        let r ← phase timing "opt, llc, link" <| nb.link shards made platform ll jobs rq.useCache
+        let r ← phase timing "opt, llc, link" <| nb.link shards made platform ll jobs
         copyFile made rq.out true
         pure r
       store

@@ -2104,16 +2104,24 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
-/-- Both native backends share the checked platform module and foreign-call boundary. -/
-def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+/-- What `linuxModules` reads of the program, which with the platform determines the runtime
+and its Flow module. -/
+structure LinuxInputs where
+  darwin : Bool
+  /-- Only specialize the allocator and TLS when both Core and the complete
+  lowered module exclude workers. -/
+  sharedHeap : Bool
+  guarded : Bool
+  /-- Foreign calls of the lowered program. -/
+  imports : Std.HashSet String
+
+def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
+    (directLLVM := false) : Except String LinuxInputs := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
-  let arm := platform.arch == "aarch64"
-  -- Only specialize the allocator and TLS when both Core and the complete
-  -- lowered module exclude workers. Indirect callbacks need not be reachable
+  -- Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
   let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
     f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
@@ -2124,6 +2132,13 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
     for i in Backend.C.flatInsts f.body do
       if let .call .extern _ name _ := i then imports := imports.insert name
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
+  return { darwin, sharedHeap, guarded, imports }
+
+/-- Both native backends share the checked platform module and foreign-call boundary. -/
+def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  let { darwin, sharedHeap, guarded, imports } ← linuxInputs core m platform directLLVM
+  let arm := platform.arch == "aarch64"
   let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)

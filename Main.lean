@@ -812,7 +812,9 @@ def mainCompiler (argv : List String) : IO UInt32 := do
         | .error e => IO.eprintln e; return 1
       match Cli.LLVM.compileShards src o opts platform proven with
       | .error e => reportError file e.text
-      | .ok shards => writeText out shards[0]!
+      | .ok parts => match (parts[0]?.map (·.text ())).getD (.error "no module") with
+        | .ok ir => writeText out ir
+        | .error e => reportError file e
     else if o.checkStack then cmdCheckStack file
     else if o.exe then exeViaC
     else withSource file fun src => do

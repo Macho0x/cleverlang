@@ -60,31 +60,36 @@ def Failure.text : Failure → String
 pipeline (the native Flow target) and the `cleverlibc` runtime, in `cgu` codegen units, else as
 many as the program's size asks for. `mirror`: copy small functions across units for inlining. Every error is a limit of this backend. -/
 def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool) : Except String (Array String) := do
+    (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool) :
+    Except String (Array CGU.Part) := do
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let facts := options core app host (library := false)
-  let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
+  let inputs ← Driver.linuxInputs core m platform (directLLVM := true)
   let args ← Driver.initialCapabilities core
   let sandbox := if host.sandbox then
       let caps := Backend.Sandbox.capsOf m
       some { fs := caps.fs, net := caps.net, profile := Backend.Sandbox.seatbeltParts caps }
     else none
-  let rt : Runtime := {
-    sandbox, single := !u.sharedHeap
-    flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
+  -- lowering `cleverlibc` is a second front end: only for a module that is printed
+  let runtime : Thunk (Except String Runtime) := Thunk.mk fun _ => do
+    let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
+    return { sandbox, single := !u.sharedHeap
+             flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
+  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.imports.toList.mergeSort}"
   let numShards := match cgu with
     | some n => max 1 n
     | none => CGU.autoShards app
-  CGU.emitLLVMShards app arm rt darwin facts numShards mirror
+  CGU.emitLLVMShards app arm runtime envKey (!inputs.sharedHeap) args sandbox darwin facts
+    numShards mirror
 
 /-- Emit one or more LLVM IR modules (CGU shards when `o.exe` and shard count > 1). The native
 Flow target historically named `.c` preserves all scalar and vector widths: no source printer
 or native C toolchain is involved here. -/
 def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
     (platform : Core.Platform) (proven : List (String × Nat × String)) :
-    Except Failure (Array String) := do
+    Except Failure (Array CGU.Part) := do
   let (core, m) ← Except.mapError .source do
     let core ← Driver.frontend src o.host.caps (platform := platform)
     if o.exe then Driver.exeMainCheck core o.host.sandbox
@@ -94,8 +99,9 @@ def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   Except.mapError .unsupported do
     if o.exe then return ← emitExe core m o.host platform o.cgu (o.profile != some "dev")
     let app := Backend.C.dropUnreachable m
-    return #[← emitLLVM app (platform.arch == "aarch64") (darwin := platform.os == "darwin")
-      (opts := options core app o.host (library := true))]
+    let ir ← emitLLVM app (platform.arch == "aarch64") (darwin := platform.os == "darwin")
+      (opts := options core app o.host (library := true))
+    return #[{ text := fun _ => .ok ir }]
 
 private def locate (tool : String) : IO (Option String) := do
   let dirs := ((← IO.getEnv "PATH").getD "").splitOn ":" ++
@@ -211,60 +217,98 @@ structure Units where
 def llFile (out : String) (count i : Nat) : FilePath :=
   if count == 1 then out ++ ".ll" else out ++ s!".cgu{i}.ll"
 
+/-- The tools of a build and what of them and the settings an object depends on. -/
+private structure Toolchain where
+  opt : String
+  llc : String
+  triple : String
+  cpu : Array String
+  archFlags : Array String
+  /-- The libLLVM that stands in for the tools. -/
+  lib? : Option FilePath
+  /-- The start of every object's key. -/
+  stamp : String
+
+private def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain := do
+  let arm := platform.arch == "aarch64"
+  let darwin := platform.os == "darwin"
+  let some opt ← locate "opt" | throw (IO.userError "opt required for LLVM builds")
+  let some llc ← locate "llc" | throw (IO.userError "llc required for LLVM builds")
+  let triple := Backend.LLVM.triple arm darwin
+  -- The oldest arm64 Mac has an M1. Without a CPU, LLVM schedules for a generic core
+  -- and turns predictable searches and sorts into chains of selects.
+  let cpu := if darwin then #["-mcpu=apple-m1"] else #[]
+  let archFlags := cpu ++ (if arm then #["-mattr=-outline-atomics"] else #[])
+  -- Only for Mach-O is libLLVM's object the one `llc -function-sections -data-sections`
+  -- writes (which the C API cannot ask for).
+  let lib? ← if darwin then inProcess? opt else pure none
+  let tools := (← try Pkg.Build.fileStamp opt catch _ => pure opt) ++ "\n" ++
+    (← try Pkg.Build.fileStamp llc catch _ => pure llc) ++
+    (← match lib? with
+      | some lib => do pure ("\n" ++ (← Pkg.Build.fileStamp lib))
+      | none => pure "")
+  -- the compiler's identity: a module's key stands for its text only for the same printer
+  let compiler ← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)
+  let stamp := s!"clever-llvm-obj v2\n{compiler}\n{Hash.Fast.hexStr tools}\n{cfg.opt}|{triple}|{" ".intercalate archFlags.toList}\n"
+  return { opt, llc, triple, cpu, archFlags, lib?, stamp }
+
+/-- Where each module's object is cached, printing those that are not there (all of them with
+`all`), in parallel. An error is one of printing: a limit of the backend. -/
+def prepare (parts : Array CGU.Part) (platform : Core.Platform) (cfg : Level)
+    (useCache all : Bool) : IO (Except String (Array Pkg.Build.CodeUnit)) := do
+  let tc ← toolchain platform cfg
+  let objDir := (← Pkg.Build.cacheRoot) / "llvm-obj"
+  let path (key : String) : FilePath :=
+    Pkg.Build.entryPath objDir (Hash.Fast.hexStr (tc.stamp ++ key)) ".o"
+  let mut jobs := #[]
+  for part in parts do
+    let obj := if useCache then part.key.map path else none
+    let needed ← match obj with
+      | some p => do pure (all || !(← p.pathExists))
+      | none => pure true
+    jobs := jobs.push (obj, if needed then some (Task.spawn fun _ =>
+      -- hashed here too: a module without a key is found by its text
+      (part.text ()).map fun ir =>
+        (ir, if useCache && part.key.isNone then some (Hash.Fast.hexStr ir) else none))
+      else none)
+  let mut units := #[]
+  for (obj, task?) in jobs do
+    match task? with
+    | none => units := units.push { ir := none, obj }
+    | some task => match task.get with
+      | .error e => return .error e
+      | .ok (ir, textKey) => units := units.push { ir := some ir, obj := obj <|> textKey.map path }
+  return .ok units
+
 /-- Position-independent object code for both platform ABIs, with parallel per-unit
 `opt`/`llc`, content-addressed object caching and `-O0` for `--dev`. There is no link-time
 optimization: it recompiles every unit after any edit, so the units copy the small functions
 they inline (`CGU.emitLLVMShards`). Never fall back to a compiler driver when an LLVM tool is
 missing. `keep`: write each module to `llFile` of that name. -/
-def link (shards : Array String) (out : String) (platform : Core.Platform)
-    (keep : Option String) (cfg : Level) (jobs : Nat := 0) (useCache : Bool := true) :
-    IO Units := do
-    let arm := platform.arch == "aarch64"
+def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Platform)
+    (keep : Option String) (cfg : Level) (jobs : Nat := 0) : IO Units := do
     let darwin := platform.os == "darwin"
     let level := cfg.opt
     let dev := level == "-O0"
     -- (`llc` has no size levels)
     let llcLevel := if level == "-Os" || level == "-Oz" then "-O2" else level
-    let some opt ← locate "opt" | throw (IO.userError "opt required for LLVM builds")
-    let some llc ← locate "llc" | throw (IO.userError "llc required for LLVM builds")
-    let triple := Backend.LLVM.triple arm darwin
-    -- The oldest arm64 Mac has an M1. Without a CPU, LLVM schedules for a generic core
-    -- and turns predictable searches and sorts into chains of selects.
-    let cpu := if darwin then #["-mcpu=apple-m1"] else #[]
-    let archFlags := cpu ++ (if arm then #["-mattr=-outline-atomics"] else #[])
-    let root ← Pkg.Build.cacheRoot
-    let objDir := root / "llvm-obj"
-    -- Only for Mach-O is libLLVM's object the one `llc -function-sections -data-sections`
-    -- writes (which the C API cannot ask for).
-    let lib? ← if darwin then inProcess? opt else pure none
-    let toolStamp := Hash.Fast.hexStr
-      ((← try Pkg.Build.fileStamp opt catch _ => pure opt) ++ "\n" ++
-       (← try Pkg.Build.fileStamp llc catch _ => pure llc) ++
-       (← match lib? with
-          | some lib => do pure ("\n" ++ (← Pkg.Build.fileStamp lib))
-          | none => pure ""))
-    let flagsKey := s!"{level}|{triple}|{" ".intercalate archFlags.toList}"
+    let { opt, llc, triple, cpu, archFlags, lib?, .. } ← toolchain platform cfg
+    let arm := platform.arch == "aarch64"
     let nJobs ← if jobs == 0 then Pkg.Build.cpuCount else pure jobs
     IO.FS.withTempDir fun dir => do
       let mut inputs : Array String := #[]
       let mut todo : Array (Nat × String × FilePath × FilePath) := #[]
-      -- hashed in parallel: a large program is tens of megabytes of text
-      let hashes := shards.map fun ir => Task.spawn fun _ => Hash.Fast.hexStr ir
-      for i in [:shards.size] do
-        let ir := shards[i]!
+      for i in [:units.size] do
+        let unit := units[i]!
         let llPath : FilePath :=
           match keep with
-          | some name => llFile name shards.size i
+          | some name => llFile name units.size i
           | none => dir / s!"cgu{i}.ll"
-        let key := Hash.Fast.hexStr ("clever-llvm-obj v1\n" ++ toolStamp ++ "\n" ++ flagsKey ++ "\n" ++ hashes[i]!.get)
-        let targetPath : FilePath :=
-          if useCache then Pkg.Build.entryPath objDir key ".o"
-          else dir / s!"cgu{i}.o"
+        let targetPath : FilePath := unit.obj.getD (dir / s!"cgu{i}.o")
         inputs := inputs.push targetPath.toString
+        let some ir := unit.ir | continue
         if keep.isSome then IO.FS.writeFile llPath ir
-        if useCache && (← targetPath.pathExists) then
-          pure ()
-        else
+        unless unit.obj.isSome && (← targetPath.pathExists) do
           todo := todo.push (i, ir, llPath, targetPath)
       unless todo.isEmpty do
         let rs ← Pkg.Build.pool nJobs todo fun (i, ir, llPath, targetPath) => do
@@ -303,14 +347,17 @@ def link (shards : Array String) (out : String) (platform : Core.Platform)
         run linker (#["--gc-sections", "-static", "-pie", "--no-dynamic-linker", "-z", "noexecstack",
           "-z", "relro", "-z", "now", "-e", "_start"] ++
           (if cfg.strip then #["-s"] else #[]) ++ inputs ++ #["-o", out])
-      return { cached := shards.size - todo.size, compiled := todo.size }
+      return { cached := units.size - todo.size, compiled := todo.size }
 
 /-- `link` for `clever c F --exe`: the exit code, with any error printed. -/
-def buildShards (shards : Array String) (out : String) (platform : Core.Platform)
+def buildShards (parts : Array CGU.Part) (out : String) (platform : Core.Platform)
     (keep : Bool) (profile : Option String) (jobs : Nat := 0) (useCache : Bool := true) :
     IO UInt32 := do
   try
-    discard <| link shards out platform (if keep then some out else none) (.ofProfile profile) jobs useCache
+    let cfg := Level.ofProfile profile
+    match ← prepare parts platform cfg useCache keep with
+    | .error e => throw (IO.userError e)
+    | .ok units => discard <| link units out platform (if keep then some out else none) cfg jobs
     return 0
   catch e =>
     IO.eprintln s!"clever LLVM: {e}"
@@ -331,9 +378,12 @@ def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : Str
   return {
     id := s!"llvm v2 {platform} {reprStr cfg} cgu={cgu}\n{← stamp "opt"}\n{← stamp "llc"}\n{system}"
     forced, keep
-    emit := fun core m host pf => emitExe core m host pf cgu (cfg.opt != "-O0")
-    link := fun shards out pf ll jobs useCache => do
-      let u ← link shards out.toString pf ll cfg jobs useCache
+    emit := fun core m host pf useCache all => do
+      match ← IO.lazyPure fun _ => emitExe core m host pf cgu (cfg.opt != "-O0") with
+      | .error e => return .error e
+      | .ok parts => prepare parts pf cfg useCache all
+    link := fun units out pf ll jobs => do
+      let u ← link units out.toString pf ll cfg jobs
       return (u.cached, u.compiled) }
 
 end Clever.Cli.LLVM
