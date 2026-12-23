@@ -1,0 +1,180 @@
+// Net.udpSendBatch, udpRecvBatch and udpBindReusePort: `udpbatch oracle` on the network oracle,
+// `udpbatch loopback 4|6` over real sockets (tests/io/udp.sh).
+
+fun rec(msgs: &mut Bytes, i: U64, a: U64, b: U64, port: U64, seg: U64, off: U64, len: U64) {
+  msgs.storeLe64(32u64 * i, a)
+  msgs.storeLe64(32u64 * i + 8u64, b)
+  msgs.storeLe64(32u64 * i + 16u64, port | (seg << 32u64))
+  msgs.storeLe64(32u64 * i + 24u64, off | (len << 32u64))
+}
+fun pat(i: U64): U8 = ((i *% 131u64 +% (i >> 8u64) *% 7u64) & 255u64).truncU8()
+
+partial fun oracle(net: &mut Net, out: &mut Out): U8 {
+  val s = net.udpBindReusePort(b"127.0.0.1", 9100u64)
+  out.write(b"port ")
+  out.printU64(net.udpPort(s))
+  var m = Bytes.zeros(96u64)
+  rec(m, 0u64, 0u64, 0x0100007fffff0000u64, 9000u64, 4u64, 0u64, 10u64)
+  rec(m, 1u64, 0xb80d0120u64, 0x0100000000000000u64, 9001u64, 0u64, 3u64, 2u64)
+  rec(m, 2u64, 0u64, 0x0100007fffff0000u64, 9002u64, 0u64, 0u64, 0u64)
+  out.write(b"sent ")
+  out.printU64(net.udpSendBatch(s, m, b"0123456789"))
+  rec(m, 1u64, 0u64, 0u64, 9001u64, 0u64, 9u64, 2u64)
+  out.write(b"cut ")
+  out.printU64(net.udpSendBatch(s, m, b"0123456789"))
+  out.printU64(net.udpSendBatch(s, m.sub(32u64, 64u64), b"0123456789"))
+  var buf = Bytes.zeros(30u64)
+  for (round in 0u64 until 3u64) {
+    val n = net.udpRecvBatch(s, m, buf)
+    if (n == netAgain) { out.println(b"again"); break }
+    out.write(b"got ")
+    out.printU64(n)
+    for (i in 0u64 until n) {
+      val span = m.loadLe64(32u64 * i + 24u64)
+      out.write(buf.sub(span & 0xffffffffu64, span >> 32u64))
+      out.write(b" from ")
+      out.printU64(m.loadLe64(32u64 * i + 16u64))
+    }
+  }
+  out.printU64(net.udpRecvBatch(s, m.sub(0u64, 31u64), buf))
+  0u8
+}
+
+// receives until `want` datagrams came or none did for ~2 s; their bytes are checked against
+// the pattern from `at`, each of the length `seg`, the last of a run of `total` bytes shorter
+partial fun drain(net: &mut Net, p: U64, s: U64, want: U64, seg: U64, total: U64, peer: U64): Bool {
+  var m = Bytes.zeros(32u64 * 20u64)
+  var buf = Bytes.zeros(20u64 * 1500u64)
+  var evs = Bytes.zeros(64u64)
+  var got = 0u64
+  var at = 0u64
+  for (t in 0u64 until 400u64) {
+    if (got == want) { break }
+    val n = net.udpRecvBatch(s, m, buf)
+    if (n == netAgain) { net.wait(p, evs, 5u64) }
+    else if (n == fsFail || n > 20u64) { return false }
+    else {
+      for (i in 0u64 until n) {
+        val span = m.loadLe64(32u64 * i + 24u64)
+        val off = span & 0xffffffffu64
+        val len = span >> 32u64
+        if (at >= total) { at = 0u64 }
+        val left = total - at
+        if (len != (if (left < seg) left else seg) || m.loadLe64(32u64 * i + 16u64) & 0xffffu64 != peer) { return false }
+        for (k in 0u64 until len) { if (buf[off + k] != pat(at + k)) { return false } }
+        at = at + len
+      }
+      got = got + n
+    }
+  }
+  got == want && net.udpRecvBatch(s, m, buf) == netAgain
+}
+
+fun say(out: &mut Out, name: &Bytes, ok: Bool): U64 {
+  out.write(if (ok) b"ok   " else b"FAIL ")
+  out.println(name)
+  if (ok) 0u64 else 1u64
+}
+
+partial fun loopback(net: &mut Net, out: &mut Out, v6: Bool): U8 {
+  val addr = if (v6) b"::1" else b"127.0.0.1"
+  val a = 0u64
+  val b = if (v6) 0x0100000000000000u64 else 0x0100007fffff0000u64
+  val s = net.udpBind(addr, 0u64)
+  val r1 = net.udpBind(addr, 0u64)
+  val r2 = net.udpBind(addr, 0u64)
+  if (s == 0u64 || r1 == 0u64 || r2 == 0u64) { out.println(b"udpBind failed"); return 2u8 }
+  val from = net.udpPort(s)
+  val p1 = net.udpPort(r1)
+  val p2 = net.udpPort(r2)
+  val p = net.poller()
+  net.watch(p, r1, 1u64)
+  net.watch(p, r2, 1u64)
+  var src = Bytes.zeros(70000u64)
+  for (i in 0u64 until src.len) { src[i] = pat(i) }
+  var m = Bytes.zeros(32u64 * 100u64)
+  var bad = 0u64
+
+  // more records than one system call takes, to two peers in turn
+  for (i in 0u64 until 100u64) { rec(m, i, a, b, if (i % 2u64 == 0u64) p1 else p2, 0u64, 0u64, 40u64) }
+  var ok = net.udpSendBatch(s, m, src) == 100u64
+  ok = ok && drain(net, p, r1, 50u64, 40u64, 40u64, from) && drain(net, p, r2, 50u64, 40u64, 40u64, from)
+  bad = bad + say(out, b"many records", ok)
+
+  // one record as segments: a short last one; then more than the kernel takes in one message
+  rec(m, 0u64, a, b, p1, 1200u64, 0u64, 5000u64)
+  ok = net.udpSendBatch(s, m.sub(0u64, 32u64), src) == 5u64 && drain(net, p, r1, 5u64, 1200u64, 5000u64, from)
+  rec(m, 0u64, a, b, p1, 1000u64, 0u64, 69999u64)
+  rec(m, 1u64, a, b, p2, 0u64, 0u64, 700u64)
+  ok = ok && net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 71u64
+  ok = ok && drain(net, p, r1, 70u64, 1000u64, 69999u64, from) && drain(net, p, r2, 1u64, 700u64, 700u64, from)
+  bad = bad + say(out, b"segments", ok)
+
+  // an empty datagram, no records, and records that point outside of the src
+  var one = Bytes.zeros(64u64)
+  var small = Bytes.zeros(20u64)
+  rec(m, 0u64, a, b, p1, 0u64, 70000u64, 0u64)
+  rec(m, 1u64, a, b, p1, 0u64, 69999u64, 2u64)
+  ok = net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 1u64 && net.udpSendBatch(s, m.sub(32u64, 32u64), src) == fsFail
+  ok = ok && net.udpSendBatch(s, m.sub(0u64, 0u64), src) == 0u64 && net.udpSendBatch(p, m, src) == fsFail
+  var evs = Bytes.zeros(64u64)
+  net.wait(p, evs, 2000u64)
+  ok = ok && net.udpRecvBatch(r1, one, small) == 1u64 && one.loadLe64(24u64) == 0u64
+  bad = bad + say(out, b"limits", ok)
+
+  // a datagram longer than its slot is cut; the record received is the address to answer
+  rec(m, 0u64, a, b, p1, 0u64, 0u64, 100u64)
+  rec(m, 1u64, a, b, p1, 0u64, 100u64, 5u64)
+  ok = net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 2u64
+  // one at a time: the second may arrive after the first was seen
+  var n = 0u64
+  for (t in 0u64 until 400u64) {
+    if (n == 2u64) { break }
+    val got = net.udpRecvBatch(r1, one.sub(32u64 * n, 32u64), small.sub(10u64 * n, 10u64))
+    if (got == 1u64) { n = n + 1u64 } else { net.wait(p, evs, 5u64) }
+  }
+  ok = ok && n == 2u64 && one.loadLe64(24u64) == 10u64 << 32u64 && one.loadLe64(56u64) == 5u64 << 32u64
+  one.storeLe64(56u64, 10u64 | (5u64 << 32u64))
+  ok = ok && small[3u64] == pat(3u64) && small[14u64] == pat(104u64)
+  if (!ok || net.udpSendBatch(r1, one, small) != 2u64) { say(out, b"answers", false); return 1u8 }
+  // a blocking socket waits for the first datagram, not for a full batch
+  n = net.udpRecvBatch(s, one, small)
+  if (n == 1u64) { n = n + net.udpRecvBatch(s, one, small) }
+  ok = ok && n == 2u64 && one.loadLe64(16u64) == p1
+  bad = bad + say(out, b"answers", ok)
+
+  // two workers on one port; a socket bound without the option may not join
+  val w1 = net.udpBindReusePort(addr, 0u64)
+  val wp = net.udpPort(w1)
+  val w2 = net.udpBindReusePort(addr, wp)
+  ok = w1 != 0u64 && w2 != 0u64 && net.udpPort(w2) == wp
+  net.watch(p, w1, 1u64)
+  net.watch(p, w2, 1u64)
+  for (i in 0u64 until 40u64) {
+    val c = net.udpBind(addr, 0u64)
+    rec(m, 0u64, a, b, wp, 0u64, 0u64, 9u64)
+    if (net.udpSendBatch(c, m.sub(0u64, 32u64), src) != 1u64) { ok = false }
+    net.udpClose(c)
+  }
+  var c1 = 0u64
+  var c2 = 0u64
+  var big = Bytes.zeros(640u64)
+  for (t in 0u64 until 400u64) {
+    if (c1 + c2 >= 40u64) { break }
+    val x = net.udpRecvBatch(w1, m, big.sub(0u64, 640u64))
+    val y = net.udpRecvBatch(w2, m, big.sub(0u64, 640u64))
+    if (x < 65u64) { c1 = c1 + x }
+    if (y < 65u64) { c2 = c2 + y }
+    if (x == netAgain && y == netAgain) { net.wait(p, evs, 5u64) }
+  }
+  ok = ok && c1 + c2 == 40u64
+  if (targetOs() == "linux") { ok = ok && c1 > 0u64 && c2 > 0u64 }
+  bad = bad + say(out, b"reuseport", ok)
+  if (bad == 0u64) 0u8 else 1u8
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() == 2u64) { return loopback(net, out, args.bytes(1u64) == b"6") }
+  oracle(net, out)
+}

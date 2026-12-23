@@ -636,7 +636,7 @@ static void clv_usock_detach(clv_ring *r, clv_usock *s, uint32_t fd) {
   r->dying[r->ndying++] = d;
 }
 
-static bool clv_ring_watch(uint64_t p, uint64_t h, uint64_t interest, uint8_t state) {
+static bool clv_ring_watch(uint64_t p, uint64_t h, uint64_t interest, uint16_t state) {
   clv_ring *r = NULL;
   uint32_t fd = (uint32_t)(h - 1);
   if (!clv_usock_lock(p, &r)) return false;
@@ -694,7 +694,7 @@ static bool clv_ring_accept(uint64_t l, uint64_t *out) {
   if (ask) return false;
   /* the listener gave it TCP_NODELAY, accept_flags the rest */
   if (fd < 0) *out = CLV_AGAIN;
-  else if (clv_net_track_fd(fd, 1u | CLV_FD_NONBLOCK)) *out = (uint64_t)fd + 1;
+  else if (clv_net_track_fd(fd, 1u | CLV_FD_NONBLOCK | CLV_FD_NODELAY)) *out = (uint64_t)fd + 1;
   else { close(fd); *out = 0; }
   return true;
 }

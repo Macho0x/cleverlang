@@ -23,8 +23,9 @@ S = {
   # Blood's http.serve, whose reactor is io_uring on Linux: a framework, with no barrier
   "blood-uring": lambda port, t, c: (["./blood-serve", port], {}),
 }
-# clever-uring@COUNTxSIZE[@BINARY]: other buffers, or another build
+# clever-uring@COUNTxSIZE[@BINARY]: other buffers, or another build; clever-epoll@BINARY
 def variant(k):
+    if k.startswith("clever-epoll@"): return ours(k.split("@")[1], "epoll")
     bufs, binary = (k.split("@") + ["server"])[1:3]; n, size = bufs.split("x")
     return lambda port, t, c: ([f"./{binary}", port, t, c], {"CLEVER_NET_POLLER": "uring", "CLEVER_NET_BUFS": n, "CLEVER_NET_BUF_SIZE": size})
 if A.only: S = {k: variant(k) if "@" in k else S[k] for k in A.only.split(",")}

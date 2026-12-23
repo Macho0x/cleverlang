@@ -11,14 +11,16 @@ if [ -z "${BIN:-}" ]; then
   rm -rf "$OUT"; mkdir -p "$OUT"
   "$CLEVER" c tests/io/net_poller.clvr --exe --via-c --keep-c -o "$OUT/net_poller" || exit 1
   "$CLEVER" c tests/io/runtime_gaps.clvr --exe --via-c -o "$OUT/gaps" || exit 1
-  "$CLEVER" c tests/io/net_poller.clvr --exe -o "$OUT/net_poller-llvm" || echo "skip net_poller-llvm (no LLVM)"
+  "$CLEVER" c tests/io/net_poller.clvr --exe -o "$OUT/net_poller-llvm" 2>&1 | tee "$OUT/llvm.log"
+  if grep -q "built through C" "$OUT/llvm.log"; then echo "FAIL net_poller-llvm: not a cleverlibc build"; exit 1; fi
+  [ -x "$OUT/net_poller-llvm" ] || echo "skip net_poller-llvm (no LLVM)"
   for s in address,undefined:asan thread:tsan; do
     "$CC" -std=c11 -O1 -g -w -fsanitize=${s%:*} "$OUT/net_poller.c" runtime/clever_rt.c -o "$OUT/net_poller-${s#*:}" -lpthread -lm &
   done
   wait
 fi
 export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 TSAN_OPTIONS=halt_on_error=1
-want="level edge pause writable recvTimeout stream.small stream.mixed stream.large send2 half.close close.after.output unread.connections peer.gone datagrams poller.closed threads"
+want="level edge pause writable recvTimeout stream.small stream.mixed stream.large send2 half.close close.after.output unread.connections peer.gone datagrams two.pollers poller.closed threads"
 uring=
 [ "$(uname)" = Linux ] && [ "$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null)" = 0 ] && uring=1
 one() {  # one LABEL BINARY [NAME=VALUE ..]

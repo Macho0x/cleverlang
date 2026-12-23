@@ -246,6 +246,23 @@ suspend fun main(io: Io): U8 {
   net.udpClose(v)
   bad = bad + say(out, b"datagrams", ok)
 
+  // one socket in two pollers, taken out of the second: the first still has it, and a change of
+  // interest there still works. (An io_uring poller refuses to share a socket.)
+  val p4 = net.poller()
+  val (c6, s6) = link(net, p, l, port)
+  ok = true
+  if (net.watch(p4, s6, 1u64) == 0u64) {
+    ok = net.watch(p4, s6, 0u64) == 0u64 && net.watch(p, s6, 3u64) == 0u64 && waitFor(net, p, s6, 2u64) & 2u64 == 2u64
+    ok = ok && net.watch(p, s6, 1u64) == 0u64 && net.watch(p4, s6, 1u64) == 0u64
+    net.send(c6, b"both")
+    ok = ok && waitFor(net, p, s6, 1u64) & 1u64 == 1u64 && waitFor(net, p4, s6, 1u64) & 1u64 == 1u64
+  }
+  ok = ok && net.setNoDelay(c6, 1u64) == 0u64 && net.setNoDelay(c6, 0u64) == 0u64 && net.setNoDelay(c6, 1u64) == 0u64
+  net.close(c6)
+  net.close(s6)
+  net.close(p4)
+  bad = bad + say(out, b"two pollers", ok)
+
   // a poller closed under its sockets: they keep their bytes and go on, alone or on another one
   val p3 = net.poller()
   val c5 = net.connect(b"127.0.0.1", port)

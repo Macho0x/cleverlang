@@ -1620,7 +1620,8 @@ def netCall (name : String) (args : List Val) (M : Mem)
       let M ← wr M x (bs.extract 0 (min n bs.size))
       ret ws M bs.size
     | _ => ret ws M fsFail
-  | "clever_net_udp_bind", [.ptr _, .bv _ _, .bv _ port] =>
+  | "clever_net_udp_bind", [.ptr _, .bv _ _, .bv _ port]
+  | "clever_net_udp_bind_reuseport", [.ptr _, .bv _ _, .bv _ port] =>
     if port > 65535 then ret ws M 0
     else ret { ws with netH := ws.netH.push (some (.udp (if port == 0 then 40000 else port))) } M (ws.netH.size + 1)
   | "clever_net_udp_port", [.bv _ s] =>
@@ -1653,6 +1654,49 @@ def netCall (name : String) (args : List Val) (M : Mem)
             wr M pp pad
           else pure M
         ret { ws with peer := ws.peer + 1 } M bs.size
+    | _ => ret ws M fsFail
+  | "clever_net_udp_send_batch", [.bv _ s, .ptr mp, .bv _ mn, .ptr dp, .bv _ dn] =>
+    match (ws.netH[s - 1]?).join with
+    | some (.udp _) =>
+      if s == 0 then return ← ret ws M fsFail
+      let ms ← rd mp mn
+      let ds ← rd dp dn
+      let mut log := ""
+      let mut done := 0
+      for i in List.range (mn / 32) do
+        let (a, b) := (le64 ms (32 * i + 16), le64 ms (32 * i + 24))
+        let (seg, off, len) := (a / 2 ^ 32, b % 2 ^ 32, b / 2 ^ 32)
+        if off + len > dn then
+          return ← ret ws { M with err := M.err ++ log.toUTF8 } (if done == 0 then fsFail else done)
+        let g := fun k => (ms.get! (32 * i + k)).toNat
+        let v4 := (List.range 10).all (g · == 0) && g 10 == 255 && g 11 == 255
+        let host := if v4 then ".".intercalate ((List.range 4).map fun k => toString (g (12 + k)))
+          else ":".intercalate ((List.range 8).map fun k =>
+            String.ofList (Nat.toDigits 16 (g (2 * k) * 256 + g (2 * k + 1))))
+        let parts := if seg == 0 || len == 0 then 1 else (len + seg - 1) / seg
+        for j in List.range parts do
+          let lo := j * seg
+          let hi := if seg == 0 then len else min len (lo + seg)
+          log := log ++ s!"udp {s} -> {host}:{a % 65536}: {netEscape (ds.extract (off + lo) (off + hi))}\n"
+        done := done + parts
+      ret ws { M with err := M.err ++ log.toUTF8 } done
+    | _ => ret ws M fsFail
+  | "clever_net_udp_recv_batch", [.bv _ s, .ptr mp, .bv _ mn, .ptr bp, .bv _ bn] =>
+    match (ws.netH[s - 1]?).join with
+    | some (.udp _) =>
+      if s == 0 || mn < 32 || bn < mn / 32 then return ← ret ws M fsFail
+      let stride := min 65535 (bn / (mn / 32))
+      let got := (peers.extract ws.peer (ws.peer + min 64 (mn / 32))).toList
+      if got.isEmpty then return ← ret ws M (fsFail - 1)
+      let mut mem := M
+      let mut recs := ByteArray.empty
+      for (b, k) in got.zipIdx do
+        let bs := b.extract 0 (min b.size stride)
+        if bs.size > 0 then mem ← wr mem (bp + k * stride) bs
+        recs := recs ++ ⟨#[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1]⟩ ++
+          le64Bytes (50000 + ws.peer + k) ++ le64Bytes (k * stride + bs.size * 2 ^ 32)
+      let M ← wr mem mp recs
+      ret { ws with peer := ws.peer + got.length } M got.length
     | _ => ret ws M fsFail
   | "clever_net_udp_close", [.bv _ s] =>
     match (ws.netH[s - 1]?).join with
