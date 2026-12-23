@@ -42,3 +42,7 @@ measurement. The server has CPU 0 to itself and the load never runs on that core
 time is that of CPU 0, softirq included: Linux charges loopback TCP to no process. `busy` near 1
 means the server was the limit; where it is well below 1 (`barrier`), compare wall time.
 `--only clever-uring@1024x4096` runs with other buffers (count x size).
+
+`udp.clvr` prints ns per 1200-byte datagram, 32 at a time: `sendTo`, a batch of records, a batch of
+segments, `recvFrom`, a received batch; then the percentage received and the wrong ones (must be 0).
+`clever c bench/net/udp.clvr --exe --release [--via-c] -o udp && taskset -c 2 ./udp`
