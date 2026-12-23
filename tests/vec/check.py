@@ -219,6 +219,31 @@ X86_LEVELS = [("ssse3", ["-mssse3"], "ssse3"), ("sse4", ["-march=x86-64-v2"], "s
               ("vbmi", ["-march=icelake-client"], "avx512_vbmi2")]
 
 
+def llvm_ir(src, platform_name, ll):
+    run(CLEVER, "c", src, "--backend", "llvm", "--platform", platform_name, "--no-zeroize-secrets", "-o", ll)
+
+
+def check_llvm(src, cases):
+    """The direct LLVM route on this machine, through `opt` and `llc`."""
+    host = {"Darwin": "darwin", "Linux": "linux"}[platform.system()] + ("-arm64" if ARM else "-x86_64")
+    if not (shutil.which("opt") and shutil.which("llc")):
+        print("vector LLVM: skipped (opt or llc unavailable)")
+        return
+    ll, obj, shared = OUT / "multiply.ll", OUT / "multiply.o", OUT / "multiply-llvm.so"
+    llvm_ir(src, host, ll)
+    run("opt", "-O3", ll, "-o", OUT / "multiply.bc")
+    run("llc", "-O3", "-relocation-model=pic", "-filetype=obj", OUT / "multiply.bc", "-o", obj)
+    run(CC, "-shared", obj, "-o", shared)
+    lib = ctypes.CDLL(str(shared.resolve()))
+    for name, data, want in cases:
+        out = ctypes.create_string_buffer(len(want))
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = [ctypes.c_void_p, ctypes.c_void_p], None
+        fn(out, data)
+        assert out.raw == want, ("llvm", name, data.hex(), out.raw.hex(), want.hex())
+    print(f"vector direct LLVM: {len(cases)} cases agree", flush=True)
+
+
 def native_builds():
     yield "default", []
     yield "portable", ["-DCLEVER_NO_HW"]
@@ -310,7 +335,10 @@ def emit_standalone(c, cases):
     rows = "\n".join(f'  {{{name}, {len(want)}, "{"".join(f"\\x{b:02x}" for b in data)}",\n'
                      f'   "{"".join(f"\\x{b:02x}" for b in want)}"}},' for name, data, want in cases)
     out = OUT / "standalone.c"
-    out.write_text(c.read_text() + f"""
+    names = dict.fromkeys(name for name, _, _ in cases)
+    decls = "#include <stdint.h>\n" + "".join(f"void {n}(uint8_t *restrict, const uint8_t *restrict);\n" for n in names)
+    # -DCASES_ONLY: link the cases with the direct LLVM route's object instead
+    out.write_text("#ifndef CASES_ONLY\n" + c.read_text() + "\n#else\n" + decls + "#endif\n" + f"""
 #include <stdio.h>
 static const struct {{ void (*f)(uint8_t *, const uint8_t *); int n; const char *in, *want; }} T[] = {{
 {rows}
@@ -448,8 +476,10 @@ def main():
         assert check.returncode and diagnostic in check.stderr, check.stderr
     if "--emit" in sys.argv:
         run(CLEVER, "c", src, "--require-noabort", "-o", OUT / "multiply.c")
+        llvm_ir(src, "linux-x86_64", OUT / "standalone-x86_64.ll")
         return emit_standalone(OUT / "multiply.c", cases)
     check_native(src, functions, cases)
+    check_llvm(src, cases)
     if "--native" in sys.argv:
         return
     check_models(src, cases)

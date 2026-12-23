@@ -15,6 +15,25 @@ private def shuffle (t x y : String) (idx : List Nat) : M String := do
 private def slice (l : W) (n : Nat) (hi : Bool) (a : String) :=
   shuffle (vec l n) a "poison" ((List.range (n/2)).map (· + (if hi then n/2 else 0)))
 
+/-- A comparison wider than a register, one register at a time with each result behind an empty
+`asm`: see `VecPrim.wideCompareHelper`, whose reason (LLVM keeps the whole as a vector of `i1`
+and then takes it apart lane by lane) is the same here. -/
+private def wideCompare (arm : Bool) (p : String) (l : W) (n : Nat) (a b : String) : M String := do
+  let c := 128 / l.bits
+  let t := vec l c
+  let mut parts ← (List.range (n / c)).mapM fun j => do
+    let half (v : String) := shuffle (vec l n) v "poison" ((List.range c).map (· + c * j))
+    let r ← cast "sext" s!"<{c} x i1>" t (← bindVal s!"icmp {p} {t} {← half a}, {← half b}")
+    bindVal s!"call {t} asm \"\", \"={if arm then "w" else "x"},0\"({t} {r})"
+  let mut lanes := c
+  while lanes < n do
+    let k := lanes
+    let ps := parts
+    parts ← (List.range (ps.length / 2)).mapM fun j =>
+      shuffle (vec l k) ps[2 * j]! ps[2 * j + 1]! (List.range (2 * k))
+    lanes := 2 * lanes
+  return parts[0]!
+
 private def vbin (op : VBin) (l : W) (n : Nat) (a b : String) : M String := do
   let t := vec l n
   match op with
@@ -57,25 +76,33 @@ private def vshift (op : VShift) (l : W) (n k : Nat) (a : String) : M String := 
     let instr := if op == .shl then "shl" else if op == .shr then "lshr" else "ashr"
     bindVal s!"{instr} {t} {a}, {amt}"
 
+/-- The mask of byte lanes that hold 0 or their weight `2^(i%8)` (arm64). Repeated pairwise
+sums pack a group of eight disjoint bits per byte. Consume two registers per step while there
+is a pair. -/
+private def packMask (n : Nat) (y : String) : M String := do
+  let t := vec .w8 16
+  let mut chunks ← (List.range (n/16)).mapM fun i =>
+    shuffle (vec .w8 n) y "poison" ((List.range 16).map (· + 16*i))
+  for _ in [:3] do
+    chunks ← (List.range ((chunks.length+1)/2)).mapM fun i => do
+      let a := chunks[2*i]!
+      intrinsic "aarch64.neon.addp.v16i8" t [(t,a),(t,chunks.getD (2*i+1) a)]
+  let pair ← cast "bitcast" t "<2 x i64>" chunks[0]!
+  let lo ← bindVal s!"extractelement <2 x i64> {pair}, i32 0"
+  if n == 64 then return lo
+  bindVal s!"and i64 {lo}, {2^n-1}"
+
 /-- On the little-endian targets lane zero corresponds to the low bit. -/
 private def mask64 (arm : Bool) (n : Nat) (bits : String) : M String := do
   if arm && [16,32,64].contains n then
-    -- Repeated pairwise sums pack a group of eight disjoint bits per
-    -- byte. Consume two registers per step while there is a pair.
-    let t := vec .w8 16
     let x ← cast "sext" s!"<{n} x i1>" (vec .w8 n) bits
-    let y ← vbin .and .w8 n x (lanes 8 n fun i => 2^(i%8))
-    let mut chunks ← (List.range (n/16)).mapM fun i =>
-      shuffle (vec .w8 n) y "poison" ((List.range 16).map (· + 16*i))
-    for _ in [:3] do
-      chunks ← (List.range ((chunks.length+1)/2)).mapM fun i => do
-        let a := chunks[2*i]!
-        intrinsic "aarch64.neon.addp.v16i8" t [(t,a),(t,chunks.getD (2*i+1) a)]
-    let pair ← cast "bitcast" t "<2 x i64>" chunks[0]!
-    let lo ← bindVal s!"extractelement <2 x i64> {pair}, i32 0"
-    if n == 64 then return lo
-    return ← bindVal s!"and i64 {lo}, {2^n-1}"
+    return ← packMask n (← vbin .and .w8 n x (lanes 8 n fun i => 2^(i%8)))
   resize n 64 (← cast "bitcast" s!"<{n} x i1>" s!"i{n}" bits)
+
+/-- `laneMask` of byte lanes that are 0 or all ones, on arm64: the weights go straight on. -/
+def knownMask (n : Nat) (a : String) : M String := do
+  let y ← vbin .and .w8 n a (lanes 8 n fun i => 2^(i%8))
+  packMask n y
 
 private def reduce (arm : Bool) (op : VRed) (l : W) (n : Nat) (a : String) : M String := do
   let t := vec l n
@@ -184,7 +211,10 @@ def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) :=
   | .splat l n =>
     let x ← bindVal s!"insertelement {vec l n} poison, {l} {a}, i32 0"
     return [← shuffle (vec l n) x "poison" (List.replicate n 0)]
-  | .bin instr l n => return [← vbin instr l n a b]
+  | .bin instr l n =>
+    if (instr == .eq || instr == .lt || instr == .ltS) && l.bits * n > 128 then
+      return [← wideCompare arm (if instr == .eq then "eq" else if instr == .lt then "ult" else "slt") l n a b]
+    return [← vbin instr l n a b]
   | .mulLane rnd l n idx =>
     let y ← shuffle (vec l n) b "poison" (List.replicate n idx)
     return [← vbin (if rnd then .mulHiDblRound else .mul) l n a y]

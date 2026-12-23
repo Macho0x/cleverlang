@@ -286,6 +286,8 @@ structure FCtx where
   /-- Byte minima and maxima whose comparisons with a constant are printed as a lane test
   (`LaneBound`). -/
   laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
+  /-- Vector temps whose lanes are 0 or all ones (`LaneBound.maskVectors`). -/
+  laneMasks : Std.HashSet LocalId := {}
 
 /-- Module-level context. -/
 structure HwPlan where
@@ -877,6 +879,11 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | _ => fail s!"C backend: function {fc.fname}: primitive {p.name} writes several float locals"
     let out := match p with
       | .float fp => fp.emitC fc.wasm ds as_ fltDst ((args.zipIdx).map fun (o, k) => fltAt k o)
+      | .vec (.reduce .mask .w8 n) =>
+        let known := args.any fun | .local v => fc.laneMasks.contains v | _ => false
+        if known && VecPrim.hasKnownMask n then
+          .ok [s!"{ds.head!} = {VecPrim.knownMaskName n}({as_.head!});"]
+        else p.emitC fc.wasm ds as_
       | _ => p.emitC fc.wasm ds as_
     match out with
     | .ok lines => lines.forM fun l => emit s!"{ind}{l}"
@@ -1350,7 +1357,9 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
                      aligned := dataAligned mc f, tailCalls,
                      flt := if mc.wasm then {} else floatLocals f,
                      laneReds := if mc.wasm then {} else
-                       LaneBound.reductions (fun id => (locals.get? id).any (!·.mutable)) f.body }
+                       LaneBound.reductions (fun id => (locals.get? id).any (!·.mutable)) f.body,
+                     laneMasks := if mc.wasm then {} else
+                       LaneBound.maskVectors (fun id => (locals.get? id).any (!·.mutable)) f.body }
   let body : M Unit := do
     if let some k := mc.count.bind (·.get? f.name) then emit s!"  __atomic_fetch_add(&clv_fcnt[{k}], 1, __ATOMIC_RELAXED);"
     insts mc fc "  " [] f.body

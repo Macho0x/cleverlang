@@ -93,6 +93,31 @@ where
       | .switch _ _ as d => go d (as.foldl (fun h (_, b) => go b h) h)
       | _ => h) h
 
+/-- The vector temps of `body` whose every lane is 0 or all ones: comparisons, and what bitwise
+operations and lane moves make of them. `laneMask` of one needs no test of the top bit. A
+definition comes before its uses in the walk; an operand not seen yet counts as unknown. -/
+partial def maskVectors (isTemp : LocalId → Bool) (body : List Inst) : Std.HashSet LocalId :=
+  go body {}
+where
+  isMask (h : Std.HashSet LocalId) : Operand → Bool
+    | .local v => h.contains v
+    | .imm .. => false
+  /-- Is the result of `p` a mask, given which operands are? -/
+  prim (p : VecPrim) (masks : List Bool) : Bool := match p with
+    | .bin op .. => match op with
+      | .eq | .lt | .ltS => true
+      | .and | .or | .xor => masks.all id
+      | _ => false
+    | .not .. | .shuffle .. | .shuffle2 .. | .concat .. | .half .. | .blend .. => masks.all id
+    | _ => false
+  go (xs : List Inst) (h : Std.HashSet LocalId) : Std.HashSet LocalId :=
+    xs.foldl (fun h i => match i with
+      | .prim [d] (.vec p) args => if isTemp d && prim p (args.map (isMask h)) then h.insert d else h
+      | .block _ b | .loop _ b => go b h
+      | .ite _ t e => go e (go t h)
+      | .switch _ _ as d => go d (as.foldl (fun h (_, b) => go b h) h)
+      | _ => h) h
+
 /-- The reduction and test behind the comparison `a op b`, if it is one. -/
 def find? (rs : Std.HashMap LocalId Reduction) (op : BinOp) (a b : Operand) :
     Option (Reduction × Test) := do

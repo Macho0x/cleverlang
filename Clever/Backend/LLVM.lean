@@ -129,6 +129,10 @@ private def primitive (c : Context) (ds : List LocalId) (p : Prim) (args : List 
   let xs ← args.mapM (value c)
   let values ← match p with
     | .scalar s => scalar s xs
+    | .vec (.reduce .mask .w8 n) =>
+      let known := args.any fun | .local v => c.laneMasks.contains v | _ => false
+      if c.arm && known && [16,32,64].contains n then do pure [← knownMask n xs[0]!]
+      else vector c.arm (.reduce .mask .w8 n) xs
     | .vec v => vector c.arm v xs
     | .ct op => do pure [← secret op xs]
     | .float op => do pure [← floating op xs]
@@ -429,8 +433,10 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
   let c := { ctx with locals, tail }
   let names := f.params.map fun i => s!"%a{i}"
   let info ← borrows c f
+  let isTemp (id : LocalId) : Bool := (locals.get? id).any fun (l : Local) => !l.mutable
+  let c := { c with laneMasks := LaneBound.maskVectors isTemp f.body }
   let c := { c with laneReds := if c.arm then {} else
-    LaneBound.reductions (fun id => (locals.get? id).any fun (l : Local) => !l.mutable) f.body }
+    LaneBound.reductions isTemp f.body }
   let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
   let sym ← target c f.name
   let cc := c.cc.getD f.name ""

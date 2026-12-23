@@ -828,6 +828,8 @@ def cTypedefs (l : W) (n : Nat) : List String :=
 /-- Vector shapes a primitive's C needs beyond the types of the module's locals. -/
 def cTypes : VecPrim → List (W × Nat)
   | .bin .mulHi l n | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => [(l, n), (dbl l, n)]
+  | .bin .eq l n | .bin .lt l n | .bin .ltS l n =>
+    if l.bits * n > 128 then [(l, n), (l, 256 / l.bits), (l, 128 / l.bits)] else []
   | .mulLane true l n _ => [(l, n), (dbl l, n)]
   | .mulWide _ l n | .mulWideS _ _ l n => [(l, n), (dbl l, n / 2)]
   | .cast l n l2 n2 => [(l, n), (l2, n2)]
@@ -861,6 +863,11 @@ private def isBuiltinBin : VBin → Bool
 
 private def redHelperName (op : VRed) (l : W) (n : Nat) : String :=
   s!"clv_{(redName op).toLower}_{n}u{l.bits}"
+
+/-- `laneMask` of a vector whose lanes are 0 or all ones: on NEON the bit weights can be and-ed
+to the lanes as they are. Printed next to the general helper for 32 and 64 byte lanes. -/
+def hasKnownMask (n : Nat) : Bool := n == 32 || n == 64
+def knownMaskName (n : Nat) : String := s!"{redHelperName .mask .w8 n}_known"
 
 /-- The C function that asks whether some byte lane is at least (`isMax`) or below a bound
 (`Clever/Backend/LaneBound.lean`); printed with the reduction it stands for. -/
@@ -960,6 +967,9 @@ private def x86WideSignedProduct (hi : Bool) (l : W) (n : Nat) (a b : String) : 
       s!"__builtin_shufflevector({x}, {x}, {commas ((List.range n).map fun i => toString (start + i / 2))})"
     s!"{p}_mul_epi32({dup a}, {dup b})"
 
+private def wideCompareName (op : VBin) (l : W) (n : Nat) : String :=
+  s!"clv_cmp_{match op with | .eq => "eq" | .lt => "lt" | _ => "lts"}_{n}u{l.bits}"
+
 private def wideCompressName (l : W) (n : Nat) : String :=
   s!"clv_compress_{n}u{l.bits}"
 
@@ -1014,6 +1024,7 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
       | .ltS => s!"{d} = ({t})(({cTyS l n}){a} < ({cTyS l n}){b});"
       | _ => s!"{d} = {helperName op l n}({a}, {b});"
     if bits != 256 && bits != 512 then .ok [portable]
+    else if op == .eq || op == .lt || op == .ltS then .ok [s!"{d} = {wideCompareName op l n}({a}, {b});"]
     else
       let x86 := match op with
         | .add => some (x86WideBin "add" l bits a b)
@@ -1645,6 +1656,41 @@ def usesX86 : VecPrim → Bool
   | .reduce .min .w8 _ | .reduce .max .w8 _ => true
   | _ => false
 
+/-- A comparison of vectors wider than the machine's registers, one register at a time, each
+result behind an empty `asm`. LLVM otherwise keeps the whole result as a vector of `i1` (64
+lanes of it on AVX2 or NEON), and once that reaches a mask, a test or an `and` with another
+comparison it is taken apart lane by lane: over a hundred `VPEXTRB` / `UMOV` per block. Behind
+the `asm` a result is what the instruction gives, bytes in a register. Where one register holds
+the vector the plain comparison is right. -/
+private def wideCompareHelper (op : VBin) (l : W) (n : Nat) : List String :=
+  let total := l.bits * n
+  let t := cTy l n
+  let st (c : Nat) := if op == .ltS then cTyS l c else cTy l c
+  let sym := if op == .eq then "==" else "<"
+  let plain := s!"  return ({t})(({st n})a {sym} ({st n})b);"
+  let split (reg : Nat) (constraint : String) : List String :=
+    let c := reg / l.bits
+    let h := cTy l c
+    let k := total / reg
+    let half (v : String) (j : Nat) :=
+      s!"({st c})__builtin_shufflevector({v}, {v}, {rangeList (c * j) (c * j + c)})"
+    let rec join (fuel : Nat) (xs : List String) (lanes : Nat) : String := match fuel, xs with
+      | _, [x] => x
+      | 0, _ => ""
+      | f + 1, xs =>
+        let m := xs.length / 2
+        s!"__builtin_shufflevector({join f (xs.take m) (lanes / 2)}, {join f (xs.drop m) (lanes / 2)}, {rangeList 0 lanes})"
+    (List.range k).flatMap (fun j =>
+      [s!"  {h} r{j} = ({h})({half "a" j} {sym} {half "b" j});",
+       s!"  __asm__(\"\" : \"+{constraint}\"(r{j}));"]) ++
+    [s!"  return {join 3 ((List.range k).map fun j => s!"r{j}") n};"]
+  let native := "defined(__x86_64__) && " ++ wideFeatures l total
+  [s!"static inline __attribute__((always_inline, unused)) {t} {wideCompareName op l n}({t} a, {t} b) \{",
+   s!"#if defined(CLEVER_NO_HW) || !(defined(__clang__) || defined(__GNUC__)) || ({native})", plain] ++
+  (if total == 512 then ["#elif defined(__x86_64__) && defined(__AVX2__)"] ++ split 256 "x" else []) ++
+  ["#elif defined(__x86_64__)"] ++ split 128 "x" ++
+  ["#elif defined(__aarch64__)"] ++ split 128 "w" ++ ["#else", plain, "#endif", "}"]
+
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
 C printer, see `cTypes`). -/
 def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List String :=
@@ -1834,10 +1880,12 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
       | .any => x86AnyAll false l n
       | .all => x86AnyAll true l n
       | _ => []
-    let neonMask : List String :=
+    let neonMask (known : Bool) : List String :=
       if op == .mask && l == .w8 && (n == 32 || n == 64) then
         let part (j : Nat) : String :=
-          s!"vandq_u8((uint8x16_t)vcltzq_s8((int8x16_t)__builtin_shufflevector(a, a, {range (16 * j) (16 * j + 16)})), w)"
+          let x := s!"__builtin_shufflevector(a, a, {range (16 * j) (16 * j + 16)})"
+          if known then s!"vandq_u8((uint8x16_t){x}, w)"
+          else s!"vandq_u8((uint8x16_t)vcltzq_s8((int8x16_t){x}), w)"
         [neonIf,
          "  const uint8x16_t w = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};",
          s!"  uint8x16_t s = vpaddq_u8({part 0}, {part 1});"] ++
@@ -1851,8 +1899,11 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
         x86Red ++ ["#el" ++ builtinIf.drop 1]
       else if x86Red.isEmpty then [builtinIf]
       else ("#" ++ x86Red.head!.drop 3) :: x86Red.tail ++ ["#el" ++ builtinIf.drop 1]
-    [s!"{inl} {ret} {redHelperName op l n}({t} a) \{"] ++ neonMask ++ builtin ++ ["#else"] ++
-    portable ++ ["#endif", "}"] ++
+    let fn (name : String) (known : Bool) : List String :=
+      [s!"{inl} {ret} {name}({t} a) \{"] ++ neonMask known ++ builtin ++ ["#else"] ++
+      portable ++ ["#endif", "}"]
+    fn (redHelperName op l n) false ++
+    (if op == .mask && l == .w8 && hasKnownMask n then fn (knownMaskName n) true else []) ++
     (if l == .w8 && (op == .min || op == .max) then laneBoundHelper (op == .max) n else [])
   -- `countBits`: the builtin (NEON `CNT` on bytes), or the bit count of every lane
   let popcounts := (used.filterMap fun | .popcount l n => some (l, n) | _ => none).eraseDups.flatMap
@@ -1917,6 +1968,9 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
   let wideMuls := (used.filterMap fun
     | .bin .mul l n => if l.bits * n == 256 || l.bits * n == 512 then some (l, n) else none
     | _ => none).eraseDups.flatMap fun (l, n) => x86WideMul l n
+  let wideCompares := (used.filterMap fun
+    | .bin op l n => if (op == .eq || op == .lt || op == .ltS) && l.bits * n > 128 then some (op, l, n) else none
+    | _ => none).eraseDups.flatMap fun (op, l, n) => wideCompareHelper op l n
   let compacts := (used.filterMap fun
     | .compress n => some (W.w8, n)
     | .compressWide l n => some (l, n)
@@ -1925,7 +1979,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
     if l == .w8 then compressHelper else compressWideHelper l (128 / l.bits)
   let wide := compacts.flatMap fun (l, n) =>
     if l.bits * n > 128 then wideCompressHelper l n else []
-  incl ++ muls ++ wideMuls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++ compressCount ++ compressJoin ++
+  incl ++ muls ++ wideMuls ++ wideCompares ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++ compressCount ++ compressJoin ++
     (if used.contains .tbl16 then tbl16Helper else []) ++ binHelpers ++ zero64 ++ redHelpers ++ popcounts ++ maskBitsH ++
     narrow ++ wide
 

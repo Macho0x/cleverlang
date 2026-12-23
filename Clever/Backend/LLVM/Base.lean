@@ -69,6 +69,8 @@ structure Context where
   labels : List (String × String) := []
   /-- Byte minima and maxima whose comparisons become lane tests (x86-64 only). -/
   laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
+  /-- Vector temps whose lanes are 0 or all ones. -/
+  laneMasks : Std.HashSet LocalId := {}
   tail : List String := []
   exits : Bool := false
   guarded : Bool := false
