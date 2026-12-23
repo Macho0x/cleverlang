@@ -40,16 +40,17 @@ partial fun oracle(net: &mut Net, out: &mut Out): U8 {
   0u8
 }
 
-// receives until `want` datagrams came or none did for ~2 s; their bytes are checked against
+// receives until `want` datagrams came or 10 s passed (by the clock: a wait returns at once while
+// another socket of the poller is readable); their bytes are checked against
 // the pattern from `at`, each of the length `seg`, the last of a run of `total` bytes shorter
-partial fun drain(net: &mut Net, p: U64, s: U64, want: U64, seg: U64, total: U64, peer: U64): Bool {
+partial fun drain(net: &mut Net, clock: &mut Clock, p: U64, s: U64, want: U64, seg: U64, total: U64, peer: U64): Bool {
   var m = Bytes.zeros(32u64 * 20u64)
   var buf = Bytes.zeros(20u64 * 1500u64)
   var evs = Bytes.zeros(64u64)
   var got = 0u64
   var at = 0u64
-  for (t in 0u64 until 400u64) {
-    if (got == want) { break }
+  val end = clock.now() +% 10000000000u64
+  while (got < want && clock.now() < end) {
     val n = net.udpRecvBatch(s, m, buf)
     if (n == netAgain) { net.wait(p, evs, 5u64) }
     else if (n == fsFail || n > 20u64) { return false }
@@ -76,7 +77,7 @@ fun say(out: &mut Out, name: &Bytes, ok: Bool): U64 {
   if (ok) 0u64 else 1u64
 }
 
-partial fun loopback(net: &mut Net, out: &mut Out, v6: Bool): U8 {
+partial fun loopback(net: &mut Net, clock: &mut Clock, out: &mut Out, v6: Bool): U8 {
   val addr = if (v6) b"::1" else b"127.0.0.1"
   val a = 0u64
   val b = if (v6) 0x0100000000000000u64 else 0x0100007fffff0000u64
@@ -98,16 +99,16 @@ partial fun loopback(net: &mut Net, out: &mut Out, v6: Bool): U8 {
   // more records than one system call takes, to two peers in turn
   for (i in 0u64 until 100u64) { rec(m, i, a, b, if (i % 2u64 == 0u64) p1 else p2, 0u64, 0u64, 40u64) }
   var ok = net.udpSendBatch(s, m, src) == 100u64
-  ok = ok && drain(net, p, r1, 50u64, 40u64, 40u64, from) && drain(net, p, r2, 50u64, 40u64, 40u64, from)
+  ok = ok && drain(net, clock, p, r1, 50u64, 40u64, 40u64, from) && drain(net, clock, p, r2, 50u64, 40u64, 40u64, from)
   bad = bad + say(out, b"many records", ok)
 
   // one record as segments: a short last one; then more than the kernel takes in one message
   rec(m, 0u64, a, b, p1, 1200u64, 0u64, 5000u64)
-  ok = net.udpSendBatch(s, m.sub(0u64, 32u64), src) == 5u64 && drain(net, p, r1, 5u64, 1200u64, 5000u64, from)
+  ok = net.udpSendBatch(s, m.sub(0u64, 32u64), src) == 5u64 && drain(net, clock, p, r1, 5u64, 1200u64, 5000u64, from)
   rec(m, 0u64, a, b, p1, 1000u64, 0u64, 69999u64)
   rec(m, 1u64, a, b, p2, 0u64, 0u64, 700u64)
   ok = ok && net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 71u64
-  ok = ok && drain(net, p, r1, 70u64, 1000u64, 69999u64, from) && drain(net, p, r2, 1u64, 700u64, 700u64, from)
+  ok = ok && drain(net, clock, p, r1, 70u64, 1000u64, 69999u64, from) && drain(net, clock, p, r2, 1u64, 700u64, 700u64, from)
   bad = bad + say(out, b"segments", ok)
 
   // an empty datagram, no records, and records that point outside of the src
@@ -128,8 +129,8 @@ partial fun loopback(net: &mut Net, out: &mut Out, v6: Bool): U8 {
   ok = net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 2u64
   // one at a time: the second may arrive after the first was seen
   var n = 0u64
-  for (t in 0u64 until 400u64) {
-    if (n == 2u64) { break }
+  var end = clock.now() +% 10000000000u64
+  while (n < 2u64 && clock.now() < end) {
     val got = net.udpRecvBatch(r1, one.sub(32u64 * n, 32u64), small.sub(10u64 * n, 10u64))
     if (got == 1u64) { n = n + 1u64 } else { net.wait(p, evs, 5u64) }
   }
@@ -159,8 +160,8 @@ partial fun loopback(net: &mut Net, out: &mut Out, v6: Bool): U8 {
   var c1 = 0u64
   var c2 = 0u64
   var big = Bytes.zeros(640u64)
-  for (t in 0u64 until 400u64) {
-    if (c1 + c2 >= 40u64) { break }
+  end = clock.now() +% 10000000000u64
+  while (c1 + c2 < 40u64 && clock.now() < end) {
     val x = net.udpRecvBatch(w1, m, big.sub(0u64, 640u64))
     val y = net.udpRecvBatch(w2, m, big.sub(0u64, 640u64))
     if (x < 65u64) { c1 = c1 + x }
@@ -175,6 +176,6 @@ partial fun loopback(net: &mut Net, out: &mut Out, v6: Bool): U8 {
 
 partial fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net, args) = io
-  if (args.len() == 2u64) { return loopback(net, out, args.bytes(1u64) == b"6") }
+  if (args.len() == 2u64) { return loopback(net, clock, out, args.bytes(1u64) == b"6") }
   oracle(net, out)
 }
