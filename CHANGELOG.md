@@ -37,6 +37,8 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 - **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
 - **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the copies call one version of it made for those constants (`f$with$..`), not the general one with run-time flags. Neither the caller's code nor its stack grows with the `inline fun`.
 - **Less stack:** arrays of `inline fun` calls that do not run at the same time, and temporaries of arrays and records, share stack memory. Twenty calls of an `inline fun` with a 64 KiB array took 1.3 MB of stack and take 64 KiB (SPEC-v3 §2.5).
+- **Branches the linear engine can decide.** A test that the facts at hand already settle (a loop condition that holds a range for the prover, the clamp of an inlined helper) is now removed like a run-time check: a checked certificate refutes the other outcome, and the translation validator checks the rewrite. `--opt-off decide` turns it off.
+- **Linear engine:** a query first tries a slice of a few facts, without the ranges that need big integers, before the slices it tried until now; the facts common to joined paths are found by position.
 
 ### Stack costs
 

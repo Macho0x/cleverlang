@@ -147,6 +147,16 @@ def fragmentTests : IO Unit := do
      .load 3 .w64 { base := o 0 }, .bin 4 .uge .w64 (o 3) (c64 8),
      .ite (o 4) [.trap .outOfBounds 0] []]
   check (removed reload == 0) "a fact about a load survived a call"
+  -- branches: after x < 8, `x < 9` is known and `x < 7` is not; an arm's fact is gone after it
+  let dec (body : List Inst) : Nat := (runFunc (mkFn "dec" [(0, i64)]
+    [(1, b1), (2, b1), (3, i64)] body)).decided
+  let br (n : Nat) : List Inst := [.bin 2 .ult .w64 (o 0) (c64 n), .ite (o 2) [.mov 3 (c64 1)] [.mov 3 (c64 2)]]
+  let lt8 : Inst := .bin 1 .ult .w64 (o 0) (c64 8)
+  check (dec ([lt8, .assume (o 1) "t"] ++ br 9) == 1) "x < 9 was not decided after x < 8"
+  check (dec ([lt8, .assume (o 1) "t"] ++ br 8) == 1) "x < 8 was not decided after x < 8"
+  check (dec ([lt8, .assume (o 1) "t"] ++ br 7) == 0) "x < 7 was decided after x < 8"
+  check (dec ([lt8, .ite (o 1) [.mov 3 (c64 0)] []] ++ br 9) == 0) "an arm's fact decided a branch after it"
+  check (dec ([lt8, .ite (o 1) (br 9) (br 8)] ) == 2) "the arms of x < 8 did not decide x < 9 and x < 8"
   -- a certificate the checker rejects would be an internal error: none here
   check (runFunc g).errors.isEmpty "internal errors"
   IO.println "engine fragments: ok"
@@ -397,8 +407,33 @@ def compoundCondTests : IO Unit := do
       s!"compound {f} {repr args}: optimized result differs"
   IO.println "compound &&/||/! conditions: ok"
 
+/-- Decided branches leave no check that goes without them: a loop of 8 unrolled steps whose last
+exit always runs (what follows it is dead code with a guard in it), with the phase on and off
+(off, the arms that do not run stay, and so must be walked). -/
+def decideTests : IO Unit := do
+  let src :=
+    "export fun matchLen(src: &Bytes, a: U64, b: U64, max: U64): U64 {\n" ++
+    "  if (a >= b || b > src.len || max > src.len - b) { return 0u64 }\n  var k = 0u64\n" ++
+    "  for (it in 0u64 until (max >> 3) + 1u64) {\n" ++
+    "    if (k > max || max - k < 8u64) { break }\n" ++
+    "    val x = src.loadLe64(a + k) ^ src.loadLe64(b + k)\n" ++
+    "    if (x != 0u64) { return k + (ctz(x).toU64() >> 3) }\n    k = k + 8u64\n  }\n" ++
+    "  for (j in 0u64 until 8u64) {\n" ++
+    "    if (k >= max || src[a + k] != src[b + k]) { break }\n    k = k + 1u64\n  }\n  k\n}\n"
+  let core ← match Driver.frontend src with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL: decided branches: {e}")
+  for off in [[], ["decide"]] do
+    match Driver.buildFlow core .c true [] { tvStrict := true, off } with
+    | .ok b =>
+      let left := (b.module.funcs.flatMap fun f => Optimize.trapSites f.body).length
+      check (left == 0) s!"matchLen keeps {left} checks (off: {off})"
+    | .error e => throw (IO.userError s!"FAIL: decided branches: {e}")
+  IO.println "decided branches keep no check: ok"
+
 def main : IO Unit := do
   certTests
+  decideTests
   ruleTests
   fragmentTests
   programTests

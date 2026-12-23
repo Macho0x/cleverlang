@@ -1137,7 +1137,7 @@ ASLR slide against the binary's `nm` table.
 ### 7.2 Phase ablation
 
 `clever c|wasm --opt-off P1,P2,...` disables optimizer phases by name: `inline`, `fold`,
-`facts`, `linear`, `promote`, `shadow` (field shadows, SPEC-v3 §2.13), `expand`, `sched`. Turning a phase off can only keep checks
+`facts`, `linear`, `decide`, `promote`, `shadow` (field shadows, SPEC-v3 §2.13), `expand`, `sched`. Turning a phase off can only keep checks
 that the phase would have removed; it never disables a check. `tools/ablate.py F.clvr
 --driver D.c --phases linear,sched` builds the baseline and one build per phase off, runs
 them alternating in one session with `clever profile`, and prints each phase's effect as a
@@ -1147,7 +1147,8 @@ What each name turns off (`Flow.Optimize.Options.off`; `run --target c|wasm` tak
 `inline` the heuristic inliner (`inline fun`s and `requires` wrappers are still inlined:
 the ghost `requires` code depends on it); `fold` every folding pass (constant and interval
 folding, guard removal by intervals and the fact set); `facts` only the fact-set decisions
-inside folding (SPEC-v1 §6.5); `linear` the §1 engine; `promote` stack-slot promotion;
+inside folding (SPEC-v1 §6.5); `linear` the §1 engine; `decide` only its decided branches
+(docs/guides/OPTIMIZER.md); `promote` stack-slot promotion;
 `expand` the unrolling of small literal loops in Lower (C and both wasm routes); `sched`
 the §6 scheduler on the C path (`Options.sched`). `fold` also covers dropping redundant
 zero fills of stack buffers (docs/guides/OPTIMIZER.md) and finding the always-failing checks

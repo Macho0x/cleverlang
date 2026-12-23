@@ -2012,7 +2012,7 @@ structure Options where
   tvLog : Bool := false
 
 /-- The phase names `--opt-off` accepts (SPEC-v2 §7.2). -/
-def phases : List String := ["switch", "inline", "fold", "facts", "linear", "promote", "shadow", "expand", "sched"]
+def phases : List String := ["switch", "inline", "fold", "facts", "linear", "decide", "promote", "shadow", "expand", "sched"]
 
 /-- Is phase `p` enabled? -/
 def Options.on (o : Options) (p : String) : Bool :=
@@ -3072,22 +3072,49 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let f := prune f
   -- SPEC-v2 §1: the linear fact engine, for the guards interval analysis and the fact set
   -- left; then the ghost `requires` code goes and the folder cleans up after it
-  let (f, ll, lg, linSites) := if opts.linear && opts.on "linear" then
-      let r := Linear.runFunc f opts.checkElisions
-      (r.func, r.removed.map (fun (_, reason, n) =>
-          ({ func := f.name, reason, by_ := s!"linear ({n} facts, certificate checked)" } : Elision)),
-        ({ kept := r.kept.map fun (k, kp) => (f.name, k, kp), errors := r.errors } : LinearLog),
-        r.removed.map (·.1))
-    else (f, [], {}, [])
-  let f := withoutGhost f
-  let ((f, l3), a3) := foldFunc facts f
-  let f := prune f
-  let f := if opts.on "fold" then dropZeroFills f else f
-  let ls := l1 ++ l2 ++ ll ++ l3
+  let engine (branches : Bool) : Linear.Result := if opts.linear && opts.on "linear" then
+      Linear.runFunc f opts.checkElisions (branches := branches)
+    else { func := f, removed := [], kept := [], errors := [] }
+  let clean (f : Func) : (Func × List Elision) × List Nat :=
+    let ((f, l), a) := foldFunc facts (withoutGhost f)
+    let f := prune f
+    ((if opts.on "fold" then dropZeroFills f else f, l), a)
   -- the callees the validator expands again are the ones copied: it needs no other function
   -- (a call its log names that is not among them is an error there)
   let callees : Module := { m with funcs := copied.filterMap ix.find? }
-  let tv := if opts.validate then [{ Validate.verdict pre0 pre f { cert, linSites, module := some callees, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, shadows, shadowHeads } opts.tvLog with switchFold := folded.contains f.name || copied.any folded.contains }] else []
+  let verdict (r : Linear.Result) (g : Func) : Validate.Verdict := { Validate.verdict pre0 pre g { cert, linSites := r.removed.map (·.1), module := some callees, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, shadows, shadowHeads } opts.tvLog with switchFold := folded.contains f.name || copied.any folded.contains }
+  -- the branches the engine decided, each by a checked certificate like a guard it removed. The
+  -- validator checks this step apart from the ones before it: from the function with the
+  -- branches still there, each behind a guard that says what the engine found
+  -- (`Linear.guardDecided`), which counts as a guard removed by the engine. A function it
+  -- rejects keeps its branches, and so does one where the folder needs what a branch says to
+  -- remove a check the engine kept; the engine then walks every arm
+  let r := engine (opts.on "decide")
+  let taken : Option (((Func × List Elision) × List Nat) × List Validate.Verdict) :=
+    if r.decided == 0 || !opts.on "decide" then none else
+      let (d, ks) := Linear.guardDecided sites.size r.func
+      let g := clean (Linear.takeDecided opts.checkElisions d)
+      let left (f : Func) : List Nat := siteIds (clean (Linear.dropDecided f)).1.1.body
+      if !(r.full.all fun f => (siteIds g.1.1.body).all (left f).contains) then none
+      else if !opts.validate then some (g, []) else
+        let v := verdict r (withoutGhost (Linear.dropDecided r.func))
+        let d := withoutGhost (Linear.dropDecided d)
+        let vd := Validate.verdict d d g.1.1 { linSites := ks, kept := vkept.kept, written := vkept.written }
+        if v.ok && v.inlining && vd.ok then
+          let linRechecked := v.linRechecked ++ vd.linRechecked
+          let linAssumed := v.linAssumed ++ vd.linAssumed
+          some (g, [{ v with linRechecked, linAssumed, why := Validate.linearNote linRechecked linAssumed, steps := v.steps + vd.steps }])
+        else none
+  let (r, ((f, l3), a3), tv) := match taken with
+    | some g => (r, g)
+    | none =>
+      let r := if r.decided > 0 && opts.on "decide" then engine false else r
+      let g := clean (Linear.dropDecided r.func)
+      (r, g, if opts.validate then [verdict r g.1.1] else [])
+  let ll : List Elision := r.removed.map fun (_, reason, n) =>
+    { func := f.name, reason, by_ := s!"linear ({n} facts, certificate checked)" }
+  let lg : LinearLog := { kept := r.kept.map fun (k, kp) => (f.name, k, kp), errors := r.errors }
+  let ls := l1 ++ l2 ++ ll ++ l3
   let tvRejected := tv.any fun v => !v.ok || !v.inlining
   if tvRejected && !opts.tvStrict then
     -- `pre0` was taken before any pass, so its ghost code goes here: its `assume`s (a measure

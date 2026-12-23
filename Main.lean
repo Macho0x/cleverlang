@@ -91,7 +91,7 @@ clever expand --derive F       the impls `@derive(...)` generates for F's types,
 ```
 `c`, `wasm`, `wasm-c`, `js` and `flow` run `Flow.Optimize` unless `--no-opt` is given;
 `--no-opt` restores the unoptimized lowering. `--opt-off P1,P2,...` turns off optimizer phases
-(`inline`, `fold`, `facts`, `linear`, `promote`, `expand`, `sched`; SPEC-v2 §7.2): it can keep
+(`inline`, `fold`, `facts`, `linear`, `decide`, `promote`, `expand`, `sched`; SPEC-v2 §7.2): it can keep
 checks a phase would have removed, never drop one. `run` (the reference interpreter) and `lean` never
 optimize; `run --target c|wasm` interprets the optimized Flow of that target, as a check.
 Exit codes: 0 success; 1 compile error; 2 usage / IO error (including a failing clang);
@@ -141,7 +141,7 @@ def usage : String :=
   clever wgsl F [-o out.wgsl] [--emit-reflection FILE] [--no-opt] [--use-proofs M]
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
   clever expand [--derive] F
-    --opt-off phases: switch, inline, fold, facts, linear, promote, shadow, expand, sched (SPEC-v2 §7.2)"
+    --opt-off phases: switch, inline, fold, facts, linear, decide, promote, shadow, expand, sched (SPEC-v2 §7.2)"
 
 def readSource (file : String) : IO (Option String) := do
   try
