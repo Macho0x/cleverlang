@@ -499,7 +499,7 @@ def deadStrip (os : String) : List String × List String :=
 
 /-- One program by one backend: the result, or why `rq.native`, not asked for by name, cannot
 build it. -/
-private def buildBy (rq : Request) : IO (Except String Result) := do
+def buildBy (rq : Request) : IO (Except String Result) := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
