@@ -2,7 +2,7 @@
 -- no command runs: a change to one of them, or to what they are about, would relink the compiler
 -- after minutes of proofs. They are checked by the library target, which `lake build` (without
 -- `clever`) builds too (`defaultTargets` in lakefile.toml).
-import Clever.Build.AstCache
+import Clever.Build.FrontCache
 import Clever.Backend.NatIR
 import Clever.Driver
 import Clever.Build.Cache
@@ -233,15 +233,15 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
     -- one thread unless `CLEVER_CHECK_JOBS` says more: the passes share the whole program, and
     -- tasks cost more CPU in atomic reference counts and waking than they save in time
     Par.widthRef.set (((← IO.getEnv "CLEVER_CHECK_JOBS").bind (·.toNat?)).getD 1)
-    -- under `--cache` / `$CLEVER_CACHE`, the unchanged files of a package are not parsed again
-    let parsed ← match cache? with
+    -- under `--cache` / `$CLEVER_CACHE`, a package's unchanged files and functions are not
+    -- parsed and elaborated again
+    let front ← match cache? with
       | some d =>
-        if Pkg.isCombined src then
-          Build.AstCache.files (d / "ast") (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)) src
-        else pure #[]
-      | none => pure #[]
-    match Driver.checkSource src parsed with
-    | .ok core =>
+        Build.FrontCache.load d (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)) Core.Platform.host src
+      | none => pure {}
+    match Driver.checkSource src front.parsed front.snap front.snapPath.isSome with
+    | .ok (core, snap) =>
+      front.keep snap
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
       let ws := Driver.frontWarnings file src core
       for w in ws do IO.eprintln w

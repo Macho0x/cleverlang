@@ -125,35 +125,34 @@ def entryMarker (pkg : String) (deps : List String) (mode path : String) (mod : 
 def nativeReserved : String :=
   "`@native` is reserved for the compiler's prelude and the standard library (package `std`): its claim, that the alternative computes the reference, is assumed (SPEC-v1 §8.5)"
 
-/-- Do the bytes of `b` from `i` start with `p`? -/
-private def startsAt (b p : ByteArray) (i : Nat) : Bool := Id.run do
-  if i + p.size > b.size then return false
-  for k in [0:p.size] do
-    if b.get! (i + k) != p.get! k then return false
-  return true
+private def matchesAt (b m : ByteArray) (i k : Nat) : Bool :=
+  if h : k < m.size then b.get! (i + k) == m[k] && matchesAt b m i (k + 1) else true
+termination_by m.size - k
 
-/-- The lines of `b` that are marker lines: where each starts and ends (before its line
-break), and its number, from 0. A scan of the bytes: `String.splitOn` decodes a character
-at a time, and a combined source is megabytes. -/
-private def markerLines (b : ByteArray) : Array (Nat × Nat × Nat) := Id.run do
-  let p := markerPrefix.toUTF8
-  let mut out := #[]
-  let mut start := 0
-  let mut line := 0
-  let mut marker := startsAt b p 0
-  for i in [0:b.size] do
-    if b.get! i == 10 then
-      if marker then out := out.push (start, i, line)
-      start := i + 1
-      line := line + 1
-      marker := startsAt b p start
-  if marker then out := out.push (start, b.size, line)
-  return out
+/-- The loop of `markerSpans`: its state is in the arguments, which are not allocated. -/
+private partial def markerScan (b m : ByteArray) (i start line : Nat) (marker : Bool)
+    (out : Array (Nat × Nat × Nat)) : Array (Nat × Nat × Nat) :=
+  if i < b.size then
+    let c := b.get! i
+    let marker := if i == start && c == 47 then i + m.size ≤ b.size && matchesAt b m i 0 else marker
+    if c == 10 then
+      markerScan b m (i + 1) (i + 1) (line + 1) false
+        (if marker then out.push (start, i, line) else out)
+    else markerScan b m (i + 1) start line marker out
+  else if marker && start < b.size then out.push (start, b.size, line) else out
+
+/-- The lines of `src` that start with `markerPrefix`: the bytes they span (without the
+newline) and their line numbers. (A scan of the bytes: `splitOn` over a whole program, several
+times a run, is a measurable part of the front end.) -/
+private def markerSpans (src : String) : Array (Nat × Nat × Nat) :=
+  markerScan src.toUTF8 markerPrefix.toUTF8 0 0 1 false #[]
+
+private def slice (src : String) (a b : Nat) : String :=
+  String.Pos.Raw.extract src ⟨a⟩ ⟨b⟩
 
 def isCombined (src : String) : Bool :=
-  let b := src.toUTF8
-  let p := (markerPrefix ++ "entry ").toUTF8
-  (markerLines b).any fun (a, _, _) => a > 0 && startsAt b p a
+  (markerSpans src).any fun (a, b, line) =>
+    line > 1 && (slice src a b).startsWith (markerPrefix ++ "entry ")
 
 /-- The program marked as consensus code (SPEC-v3 §5.7): `@consensus` added as the last line
 of the program's own text, so no position in the user's text moves. In a combined source
@@ -178,19 +177,16 @@ private def listField (l key : String) : List String :=
 
 /-- The files of a combined source and the build mode (`file` or `package`). -/
 def segments (src : String) : List Seg × String := Id.run do
-  let b := src.toUTF8
-  -- the bytes from `i` to `j`, which start and end at line breaks or ends of `src`
-  let str (i j : Nat) : String := if i < j then (String.fromUTF8? (b.extract i j)).getD "" else ""
   let mut segs : Array Seg := #[]
   let mut curHdr : Option String := none
   -- where the text after the last marker line starts: its byte and its line
-  let mut from_ := 0
   let mut start := 1
+  let mut from_ := 0
   let mut entryText : Option (String × Nat) := none
   let mut mode := "file"
-  for (a, e, i) in markerLines b do
-    let l := str a e
-    let text := str from_ (a - 1)
+  for (a, b, line) in markerSpans src do
+    let l := slice src a b
+    let text := if a ≤ from_ then "" else slice src from_ (a - 1)
     match curHdr with
     | none => entryText := some (text, start)
     | some h =>
@@ -204,8 +200,8 @@ def segments (src : String) : List Seg × String := Id.run do
                   deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
       break
     curHdr := some l
-    from_ := e + 1
-    start := i + 2
+    from_ := b + 1
+    start := line + 1
   return (segs.toList, mode)
 
 /-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when

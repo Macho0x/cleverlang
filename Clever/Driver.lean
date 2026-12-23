@@ -775,13 +775,15 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (hostCaps : Bool := false) (seqPar : Bool := false)
     (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
     (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host)
-    (kernelsLater : Bool := false) :
-    m (Core.Program × Array Core.Index.Entry) := do
+    (kernelsLater : Bool := false)
+    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
+    m (Core.Program × Array Core.Index.Entry × Option Core.Elab.Snapshot) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
   let (ast, shaders) ← stage "shader" fun _ => Gpu.elaborate ast
-  let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script platform
+  let (core, ix, newSnap) ← stage "elab" fun _ =>
+    Core.Elab.elabProgramFrom ast index script platform snap keepSnap
   stage "kernel" fun _ => do
     SystemIO.checkBoundary core
     Core.Kernel.check core
@@ -834,15 +836,17 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let constantParams := ast.decls.flatMap fun
     | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
     | _ => []
-  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix)
+  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix,
+    newSnap)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal)
     (platform : Core.Platform := Core.Platform.host) :
     Except String (Core.Program × Array Core.Index.Entry) :=
-  checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
-    (gpu := gpu) (platform := platform)
+  (fun (core, ix, _) => (core, ix)) <$>
+    checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
+      (gpu := gpu) (platform := platform)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core. -/
 def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
@@ -906,9 +910,14 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
 /-- `frontend` without `sealPackages`: what `clever check` needs. Sealing only marks which
 bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
 package build it costs as much as a twentieth of the whole check. -/
-def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) :
-    Except String Core.Program :=
-  (do checkAst (← parseResolved src (parsed := parsed)).1).mapError (Pkg.relocate src)
+def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
+    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
+    Except String (Core.Program × Option Core.Elab.Snapshot) :=
+  (do
+    let ast := (← parseResolved src (parsed := parsed)).1
+    let (core, _, newSnap) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      (snap := snap) (keepSnap := keepSnap)
+    pure (core, newSnap)).mapError (Pkg.relocate src)
 
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so
@@ -919,7 +928,7 @@ def metalFront (src : String) (optimize : Bool) (proven : List (String × Nat ×
   if optimize && proven.isEmpty then
     let once : Except String _ := do
       let (ast, r?) ← parseResolved src
-      let (core, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      let (core, _, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
         (kernelsLater := true)
       let core ← sealPackages src core r?
       let (host, ks) ← buildMetal core

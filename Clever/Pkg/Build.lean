@@ -1,4 +1,5 @@
 import Clever.Driver
+import Clever.Build.FrontCache
 import Clever.Flow.Cache
 import Clever.Build.AstCache
 import Clever.Hash.Fast
@@ -694,16 +695,21 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let check (name : String) (act : Unit → Except String Unit) : ExceptT String IO Unit := do
     let t := Task.spawn fun _ => act ()
     deferred.modify (·.push (name, t))
+  -- `--platform`: `targetOs()` / `targetArch()` answer for that machine (`Core.Platform`)
+  let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
+  -- the parsed files and elaboration snapshot of the last build of these files
+  let cached ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src)
+    else pure {}
   let front ← phase timing "front end" (do
-      let (ast, r?) ← stage "parse+resolve" fun _ => Driver.parseResolved rq.src
-      -- `--platform`: `targetOs()` / `targetArch()` answer for that machine (`Core.Platform`)
-      let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
-      let (core, _) ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
-        (platform := platform)
-      pure (core, r?)).run
-  let (core0, r?) ← match front with
+      let (ast, r?) ← stage "parse+resolve" fun _ =>
+        Driver.parseResolved rq.src (parsed := cached.parsed)
+      let (core, _, snap) ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
+        (platform := platform) (snap := cached.snap) (keepSnap := cached.snapPath.isSome)
+      pure (core, r?, snap)).run
+  let (core0, r?, snap) ← match front with
     | .ok c => pure c
     | .error e => fail (Pkg.relocate rq.src e)
+  phase timing "  snapshot write" (cached.keep snap)
   let sealT := Task.spawn fun _ => Driver.sealPackages rq.src core0 r?
   let joinFront : IO Core.Program := do
     for (name, t) in ← deferred.get do
