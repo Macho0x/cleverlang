@@ -280,8 +280,10 @@ structure Native where
   forced : Bool := false
   /-- `--keep-ll`: keep the modules beside the executable. -/
   keep : Bool := false
-  /-- The modules of the program. An error is a limit of the backend, not of the program. -/
-  emit : Core.Program → Flow.Module → Backend.C.HostOpts → Core.Platform → Except String (Array String)
+  /-- The modules of the program. An error is a limit of the backend, not of the program.
+  The first argument is the build cache to use, if any, with the compiler's hash. -/
+  emit : Option (FilePath × String) → Core.Program → Flow.Module → Backend.C.HostOpts →
+    Core.Platform → IO (Except String (Array String))
   /-- Compile and link modules into a file, keeping them under a name if one is given, with so
   many jobs and the caches or not: the objects cached and compiled. -/
   link : Array String → FilePath → Core.Platform → Option String → Nat → Bool → IO (Nat × Nat)
@@ -667,7 +669,8 @@ private def buildBy (rq : Request) : IO (Except String Result) := do
         if let some key := sameKey then writeAtomic sameFile key.toUTF8
       catch _ => pure ()
   if let some nb := rq.native then
-    match ← phase timing "emit LLVM" (IO.lazyPure fun _ => nb.emit core m host platform) with
+    let cache? := if rq.useCache then some (root, cid) else none
+    match ← phase timing "emit LLVM" (nb.emit cache? core m host platform) with
     | .error e =>
       if nb.forced then fail e
       if rq.useCache then

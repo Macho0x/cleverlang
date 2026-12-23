@@ -6,6 +6,7 @@ import Clever.Cli.Opts
 import Clever.Pkg.Build
 import Clever.Cross
 import Clever.Hash.Fast
+import Clever.Flow.Serial
 
 namespace Clever.Cli.LLVM
 open System (FilePath)
@@ -56,28 +57,97 @@ inductive Failure where
 def Failure.text : Failure → String
   | .source e | .unsupported e => e
 
+/-- What the executable takes from the `cleverlibc` runtime built for a `RuntimeSpec`. -/
+structure RuntimeImage where
+  sharedHeap : Bool
+  globals : List (String × Nat × Nat)
+  flow : Flow.Module
+  deriving BEq, Inhabited
+
+def buildImage (spec : Driver.RuntimeSpec) : Except String RuntimeImage := do
+  let (u, sm) ← Driver.buildRuntime spec
+  return { sharedHeap := u.sharedHeap, globals := u.globals, flow := sm }
+
+def encodeImage (r : RuntimeImage) : ByteArray :=
+  open Flow.Serial in
+  let b := pushBool (pushStr .empty "CRT1") r.sharedHeap
+  let b := pushList b r.globals fun b (n, size, align) => pushNat (pushNat (pushStr b n) size) align
+  pushModule b r.flow
+
+def decodeImage (bytes : ByteArray) : Option RuntimeImage :=
+  open Flow.Serial in
+  let d : D RuntimeImage := do
+    unless (← str bytes) == "CRT1" do throw "bad magic"
+    let sharedHeap ← bool bytes
+    let globals ← list bytes do
+      let n ← str bytes
+      let size ← nat bytes
+      return (n, size, ← nat bytes)
+    return { sharedHeap, globals, flow := ← module_ bytes }
+  match run d with
+  | .ok (r, stop) => if stop == bytes.size then some r else none
+  | .error _ => none
+
+/-- `buildImage` through the cache: `dir/rt`, keyed by the compiler and the spec (the
+runtime's sources are part of the compiler). Every program with that spec shares the entry,
+which is written only when it decodes to the image it holds. -/
+def cachedImage (cache? : Option (FilePath × String)) (spec : Driver.RuntimeSpec) :
+    IO (Except String RuntimeImage) := do
+  let some (dir, compiler) := cache? | IO.lazyPure fun _ => buildImage spec
+  let key := Hash.Fast.hexStr ("clever-runtime v1\n" ++ compiler ++ "\n" ++ reprStr spec)
+  let entry := Pkg.Build.entryPath (dir / "rt") key ""
+  let found ← try
+      if ← entry.pathExists then pure (decodeImage (← IO.FS.readBinFile entry)) else pure none
+    catch _ => pure none
+  if let some r := found then return .ok r
+  let made ← IO.lazyPure fun _ => buildImage spec
+  if let .ok r := made then
+    let bytes := encodeImage r
+    if decodeImage bytes == some r then
+      try Pkg.Build.writeAtomic entry bytes catch _ => pure ()
+  return made
+
 /-- The IR modules of an executable: `core`'s `main(io: Io)`, its module `m` after the whole C
-pipeline (the native Flow target) and the `cleverlibc` runtime, in `cgu` codegen units, else as
-many as the program's size asks for. `mirror`: copy small functions across units for inlining. Every error is a limit of this backend. -/
-def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool) : Except String (Array String) := do
+pipeline (the native Flow target) and the `cleverlibc` runtime `image`, in `cgu` codegen units,
+else as many as the program's size asks for. `mirror`: copy small functions across units for
+inlining. Every error is a limit of this backend. -/
+def emitExeWith (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool)
+    (imports : Std.HashSet String) (image : RuntimeImage) : Except String (Array String) := do
+  Driver.checkRuntimeImports imports image.flow
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let facts := options core app host (library := false)
-  let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
   let args ← Driver.initialCapabilities core
   let sandbox := if host.sandbox then
       let caps := Backend.Sandbox.capsOf m
       some { fs := caps.fs, net := caps.net, profile := Backend.Sandbox.seatbeltParts caps }
     else none
   let rt : Runtime := {
-    sandbox, single := !u.sharedHeap
-    flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
+    sandbox, single := !image.sharedHeap
+    flow := Backend.C.dropUnreachable image.flow, globals := image.globals, args }
   let numShards := match cgu with
     | some n => max 1 n
     | none => CGU.autoShards app
   CGU.emitLLVMShards app arm rt darwin facts numShards mirror
+
+/-- `emitExeWith`, the runtime built here. -/
+def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool) : Except String (Array String) := do
+  let (spec, imports) ← Driver.runtimeSpec core m platform (directLLVM := true)
+  emitExeWith core m host platform cgu mirror imports (← buildImage spec)
+
+/-- `emitExe`, the runtime from the cache. -/
+def emitExeCached (cache? : Option (FilePath × String)) (core : Core.Program) (m : Flow.Module)
+    (host : Backend.C.HostOpts) (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool) :
+    IO (Except String (Array String)) := do
+  match Driver.runtimeSpec core m platform (directLLVM := true) with
+  | .error e => return .error e
+  | .ok (spec, imports) =>
+    match ← cachedImage cache? spec with
+    | .error e => return .error e
+    | .ok image => IO.lazyPure fun _ => emitExeWith core m host platform cgu mirror imports image
 
 /-- Emit one or more LLVM IR modules (CGU shards when `o.exe` and shard count > 1). The native
 Flow target historically named `.c` preserves all scalar and vector widths: no source printer
@@ -331,7 +401,7 @@ def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : Str
   return {
     id := s!"llvm v2 {platform} {reprStr cfg} cgu={cgu}\n{← stamp "opt"}\n{← stamp "llc"}\n{system}"
     forced, keep
-    emit := fun core m host pf => emitExe core m host pf cgu (cfg.opt != "-O0")
+    emit := fun cache? core m host pf => emitExeCached cache? core m host pf cgu (cfg.opt != "-O0")
     link := fun shards out pf ll jobs useCache => do
       let u ← link shards out.toString pf ll cfg jobs useCache
       return (u.cached, u.compiled) }

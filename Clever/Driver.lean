@@ -2104,14 +2104,25 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
-/-- Both native backends share the checked platform module and foreign-call boundary. -/
-def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+/-- What of a program shapes the `cleverlibc` runtime built for it, and nothing else:
+two programs with equal specs get the same runtime module (`Cli/LLVM.lean` caches it). -/
+structure RuntimeSpec where
+  platform   : Core.Platform
+  heap       : Nat
+  sharedHeap : Bool
+  guarded    : Bool
+  /-- The `clever_jit_*` functions the program calls, sorted: only these are exported. -/
+  jit        : List String
+  deriving Repr
+
+/-- The runtime spec of `core` with its module `m`, and the foreign functions it calls
+(`checkRuntimeImports`). -/
+def runtimeSpec (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
+    (directLLVM := false) : Except String (RuntimeSpec × Std.HashSet String) := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
-  let arm := platform.arch == "aarch64"
   -- Only specialize the allocator and TLS when both Core and the complete
   -- lowered module exclude workers. Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
@@ -2124,21 +2135,37 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
     for i in Backend.C.flatInsts f.body do
       if let .call .extern _ name _ := i then imports := imports.insert name
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
-  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
+  let jit := (imports.toList.filter (·.startsWith "clever_jit_")).toArray.qsort (· < ·)
+  return ({ platform, heap := m.limits.heap, sharedHeap, guarded, jit := jit.toList }, imports)
+
+/-- The runtime of `spec`: `cleverlibc` checked and lowered. -/
+def buildRuntime (spec : RuntimeSpec) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  let platform := spec.platform
+  let darwin := platform.os == "darwin" && platform.arch == "aarch64"
+  let u ← SystemIO.linuxProgram (platform.arch == "aarch64") spec.heap spec.sharedHeap darwin spec.guarded
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
     if f.origin.isSystem && !f.isExtern &&
        (["sysio_", "clever_", "ioArg", "ioEnv", "ioCpu"].any (f.name.startsWith ·)) &&
-       (!f.name.startsWith "clever_jit_" || imports.contains f.name)
+       (!f.name.startsWith "clever_jit_" || spec.jit.contains f.name)
     then { f with isExport := true } else f
-  let sm ← toFlow { sys with funcs } .c
-  -- Check actual foreign call sites after coroutine lowering. Compiler
-  -- generated spawn/await declarations have been resolved by this point.
+  return (u, ← toFlow { sys with funcs } .c)
+
+/-- Check actual foreign call sites after coroutine lowering. Compiler
+generated spawn/await declarations have been resolved by this point. -/
+def checkRuntimeImports (imports : Std.HashSet String) (sm : Flow.Module) : Except String Unit := do
   let roots := sm.funcs.filterMap (·.export_)
   for name in imports do
     unless roots.contains name && !name.startsWith "sysio_" do
       throw s!"cleverlibc: unavailable foreign import {name}"
+
+/-- Both native backends share the checked platform module and foreign-call boundary. -/
+def linuxModules (core : Core.Program) (m : Flow.Module)
+    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  let (spec, imports) ← runtimeSpec core m platform directLLVM
+  let (u, sm) ← buildRuntime spec
+  checkRuntimeImports imports sm
   return (u, sm)
 
 /-- Serialize initial capability records using the same byte layout as Flow. -/
@@ -2151,7 +2178,7 @@ def initialCapabilities (core : Core.Program) : Except String (List (Array UInt8
 
 def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) : Except String String := do
-  let (u, sm) ← linuxModules core m host platform
+  let (u, sm) ← linuxModules core m platform
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true) (darwinBare := darwin)
