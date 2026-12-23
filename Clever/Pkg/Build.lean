@@ -624,7 +624,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     | .ok l => pure l
     | .error e => failLate e
   let flowDir := root / "flow"
-  let (m, fst) ← if lw.enabled then do
+  let (m, fst, entries) ← if lw.enabled then do
       let prep ← phase timing "flow keys" (IO.lazyPure fun _ =>
         -- the optimizer leaves the functions that handle secrets alone (`Module.secretFns`),
         -- and their Flow alone does not say which they are
@@ -639,17 +639,20 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       match r with
       | .error e => failLate e
       | .ok (m, _, _, st, store) =>
-        if rq.useCache then
-          for (k, b) in store do
-            try writeAtomic (entryPath flowDir k "") b catch _ => pure ()
-        pure (m, st)
-    else pure (lw.module, {})
+        pure (m, st, store)
+    else pure (lw.module, {}, #[])
   let m ← phase timing "sched+legalize" do
     -- the Flow cache's functions are scheduled already (`Flow.Cache`, `sched`)
     let lw' := if lw.enabled then { lw with opts := { lw.opts with sched := false } } else lw
-    match ← IO.lazyPure (fun _ => Driver.finishStage lw' m rq.optimize) with
+    -- `Legalize` checks the functions that were not in the cache (`Flow.Cache.legalizeC`)
+    let legal := if lw.enabled then some (Flow.Cache.legalizeC fst.missed) else none
+    match ← IO.lazyPure (fun _ => Driver.finishStage lw' m rq.optimize legal) with
     | .ok (m, _) => pure m
     | .error e => failLate e
+  -- (only now: an entry says its function passed those checks)
+  if rq.useCache then
+    for (k, b) in entries do
+      try writeAtomic (entryPath (root / "flow") k "") b catch _ => pure ()
   let core ← phase timing "front-end checks (joined)" joinFront
   if noabort then
     match Driver.checkNoAbortBuild core m with

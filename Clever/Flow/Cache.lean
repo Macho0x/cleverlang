@@ -63,6 +63,8 @@ structure Stats where
   hits   : Nat := 0
   misses : Nat := 0
   stored : Nat := 0
+  /-- The functions that were optimized (no usable entry). -/
+  missed : Std.HashSet String := {}
   deriving Repr, Inhabited
 
 /-- The trap sites `f` references, ascending: local index `i` is the `i`-th. -/
@@ -442,6 +444,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
       match miss? with
       | none => st := { st with hits := st.hits + 1 }
       | some miss =>
+        st := { st with missed := st.missed.insert (fs[i]!).name }
         let ((_, e), l) := miss.res
         els := els ++ e.toArray
         lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
@@ -472,7 +475,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
         sites := sites ++ fresh
         st := { st with hits := st.hits + 1 }
       | none =>
-        st := { st with misses := st.misses + 1 }
+        st := { st with misses := st.misses + 1, missed := st.missed.insert f.name }
         -- the parallel result, placed by its entry
         let placed : Option (Func × Array Site × Miss × ByteArray) :=
           match (tasks[i]?).bind id with
@@ -528,5 +531,19 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
   if let some e := schedErr then throw e
   unless p.sched do Legalize.validate none m
   return (m, els.toList, lg, st, store)
+
+/-- `Legalize.legalize .c` for the module `optimizeCached` returned, checking only the functions
+in `missed`. An entry is written only after the build that made it passed these checks on it,
+and what they read besides the function (the signatures of its callees, the imports, the
+limits, the data it names) is in its key or comes with it, so they would pass again. -/
+def legalizeC (missed : Std.HashSet String) (m : Module) : Except String Module := do
+  let part := { m with funcs := m.funcs.filter (missed.contains ·.name) }
+  Legalize.checkMulhi part
+  let fix := Legalize.funcsByName m
+  discard <| Par.parMapE (fun f => Legalize.validateFunc m (some .c) true fix f) part.funcs.toArray
+  for i in m.imports do
+    for ty in i.params ++ i.results do
+      unless Target.supports .c ty do throw s!"import {i.name}: type {ty} not supported by {Target.c}"
+  pure { m with target := some .c }
 
 end Clever.Flow.Cache
