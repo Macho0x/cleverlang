@@ -43,15 +43,15 @@ private structure PushSite where
   payload  : PushPayload
 
 /-- Collect all `alloca` local IDs defined in `xs`. -/
-private partial def collectAllocas (xs : List Inst) : Std.HashSet LocalId :=
+private partial def collectAllocas (xs : List Inst) (s : Std.HashSet LocalId := {}) :
+    Std.HashSet LocalId :=
+  -- one set, filled in place: a union per nested body copies the sets again and again
   xs.foldl (fun s i => match i with
     | .alloca d .. => s.insert d
-    | .block _ b | .loop _ b => s.union (collectAllocas b)
-    | .ite _ t e => (s.union (collectAllocas t)).union (collectAllocas e)
-    | .switch _ _ as d =>
-      let s := as.foldl (fun acc (_, b) => acc.union (collectAllocas b)) s
-      s.union (collectAllocas d)
-    | _ => s) {}
+    | .block _ b | .loop _ b => collectAllocas b s
+    | .ite _ t e => collectAllocas e (collectAllocas t s)
+    | .switch _ _ as d => collectAllocas d (as.foldl (fun s (_, b) => collectAllocas b s) s)
+    | _ => s) s
 
 /-- Collect all `alloca` IDs that escape (used other than as direct `base` of load/store/memcpy/memset). -/
 private partial def escapingAllocas (allocas : Std.HashSet LocalId) (xs : List Inst) :
@@ -87,7 +87,7 @@ private partial def isPureInsts (xs : List Inst) : Bool :=
     | .switch _ _ as d => as.all (isPureInsts ·.2) && isPureInsts d
     | _ => false
 
-private def isPureFunc (findFunc? : String → Option Func) (name : String) : Bool :=
+def isPureFunc (findFunc? : String → Option Func) (name : String) : Bool :=
   match findFunc? name with
   | some g =>
     g.hw.isNone && !g.sret &&
@@ -352,9 +352,11 @@ private partial def walkBody (f : Func) (findFunc? : String → Option Func)
   let mut acc := afterReads
   for revIdx in [:arr.size] do
     let k := arr.size - 1 - revIdx
-    suffixReads := suffixReads.set! (k + 1) acc
+    -- only an instruction with nested bodies looks at what is read after it; a snapshot at
+    -- every instruction would copy the whole set at every insert
+    if arr[k]! matches .block .. | .loop .. | .ite .. | .switch .. then
+      suffixReads := suffixReads.set! (k + 1) acc
     for r in reads [arr[k]!] do acc := acc.insert r
-  suffixReads := suffixReads.set! 0 acc
   let mut out : Array Inst := #[]
   for k in [:arr.size] do
     let after := suffixReads[k + 1]!

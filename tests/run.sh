@@ -123,10 +123,11 @@ python3 tests/models/poseidon2_ref.py expect-lazy | diff -q - examples/poseidon2
 python3 tests/models/poseidon2_ref.py check >/dev/null \
   || { echo "tests/models/poseidon2_ref.py disagrees with tests/vectors/poseidon2_perm_vectors.txt"; exit 1; }
 # `clever runtime DIR` writes every runtime file and all of package std, as they are now
-# (not driver_stdin.c and natir_jit.c, which lakefile.toml links into the compiler itself)
+# (not driver_stdin.c, natir_jit.c, clever_llvm_ffi.c and clever_exit.c, which lakefile.toml
+# links into the compiler itself)
 rt=$(mktemp -d)
 .lake/build/bin/clever runtime "$rt" >/dev/null
-stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do [[ $f == runtime/driver_stdin.c || $f == runtime/natir_jit.c ]] || cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
+stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do [[ $f == runtime/driver_stdin.c || $f == runtime/natir_jit.c || $f == runtime/clever_llvm_ffi.c || $f == runtime/clever_exit.c ]] || cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
 rm -rf "$rt"
 [[ -z "$stale" ]] || { echo "clever runtime is out of date (Clever/Cli/Runtime.lean): $stale"; exit 1; }
 python3 tests/models/mont_ref.py | diff -q - examples/mont.expect >/dev/null \

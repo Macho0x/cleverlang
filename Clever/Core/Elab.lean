@@ -10386,24 +10386,108 @@ def checkExtension (f : Syntax.FunDecl) : ElabM Unit := do
       throwAt f.pos s!"extension `{h}.{m}` would hide the built-in method `{m}` of {h}; choose another name"
   | _ => pure ()
 
-/-- Elaborate and type-check a parsed program.
+/-! ## Elaborating again after an edit
 
-Responsibilities:
-* resolve names (declarations may be used before they are defined), reject duplicates;
-* resolve types (`Array` lengths may name integer `const`s), reject recursive records;
-* type-check expressions, infer unsuffixed literal types from context (error if ambiguous),
-  range-check literals;
-* resolve `Name(args)` to call / intrinsic / record construction and `e.m(args)` to casts and
-  `copy`;
-* reject assignment to `val` bindings, `&` parameters and `for` variables;
-* check that non-`Unit` functions return on all paths;
-* fold every `const` to a `Value` (error if folding traps);
-* perform the desugarings and check elisions described in `Core.lean`.
+Elaborating a function changes the state the next one starts from: it may make instances,
+lambdas, tuple records. Nearly every function of a large program makes none of that: it adds
+its own `Func` and call-graph entry, and fills caches that are functions of the declarations
+(`sigs`, `tyMemo`, `capMemo`, `roNames`). Such a function (`Snapshot.apart`) can be edited
+without any other elaborating differently: when the declarations are those of a `Snapshot`
+except for the bodies of functions that are apart, its state is the state after all bodies
+once those are elaborated again in it. Anything else, and any error, takes the whole
+elaboration. -/
 
-Errors are `"line:col: message"`. -/
-def elabProgramWith (prog : Syntax.Program) (index : Bool)
-    (script : Option Script.Info := none) (platform : Platform := Platform.host) :
-    Except String (Program × Array Index.Entry) := do
+/-- The elaboration state after every function body, and what it was made from. -/
+structure Snapshot where
+  /-- The declarations elaborated, after every desugaring. -/
+  decls : List Syntax.Decl
+  /-- The `trait` and `impl` declarations before `Traits.desugar`, and what `Pkg.Resolve`
+  said beside the declarations: the elaborator's other inputs. -/
+  rest : List Syntax.Decl × List (Pos × String × String) × List (Pos × String × String)
+  platform : Platform
+  /-- The state, without what `initSt` and the caller set (`Snapshot.strip`). -/
+  st : St
+  /-- The functions whose bodies no other declaration's elaboration reads or follows from. -/
+  apart : Std.HashSet String
+  deriving Inhabited
+
+private def Snapshot.strip (st : St) : St :=
+  { st with decls := [], declIx := {}, extSfx := {}, opSfx := {}, hiddenErrs := {},
+            aliasSrc := {}, traits := [], impls := [] }
+
+/-- Is `a` what `b` was before elaborating one function, apart from what that function adds of
+its own and the caches? (By identity: `false` says nothing.) -/
+private def onlyOwn (a b : St) : Bool :=
+  samePtr a.fieldRecv b.fieldRecv && samePtr a.consensus b.consensus &&
+  samePtr a.peeking b.peeking && samePtr a.consts b.consts && samePtr a.constIx b.constIx &&
+  samePtr a.cvals b.cvals && samePtr a.constBusy b.constBusy && samePtr a.datas b.datas &&
+  samePtr a.dataBusy b.dataBusy && samePtr a.funBusy b.funBusy && samePtr a.ctFuncs b.ctFuncs &&
+  samePtr a.ctStack b.ctStack && samePtr a.tvars b.tvars && samePtr a.instances b.instances &&
+  samePtr a.tbounds b.tbounds && samePtr a.reduces b.reduces && samePtr a.taskNext b.taskNext &&
+  samePtr a.spawnTbl b.spawnTbl && samePtr a.taskTys b.taskTys &&
+  samePtr a.actorRefs b.actorRefs && samePtr a.chanTys b.chanTys && samePtr a.tsubst b.tsubst &&
+  samePtr a.tplMemo b.tplMemo && samePtr a.genFuncs b.genFuncs &&
+  samePtr a.arrayImpls b.arrayImpls && samePtr a.tplNext b.tplNext &&
+  samePtr a.tplCtx b.tplCtx && samePtr a.tplBusy b.tplBusy && samePtr a.warnings b.warnings &&
+  samePtr a.fnTypes b.fnTypes && samePtr a.fnArms b.fnArms &&
+  samePtr a.extraLoopHints b.extraLoopHints
+
+/-- Elaborate `f`; does `f` stand apart? Its body is read by no other elaboration (it is not a
+template, generic, `const`, `comptime` or macro, and its result type is written or not
+inferred from it), and elaborating it added itself and nothing else. -/
+private def elabApart (f : Syntax.FunDecl) : ElabM Bool := do
+  let a ← get
+  elabFunc f
+  let b ← get
+  return f.tparams.isEmpty && f.bounds.isEmpty && !f.isConst && !f.isComptime && !f.isMacro &&
+    !f.isExtern && f.native.isNone && f.hw.isNone && !isTemplate f &&
+    (f.ret.isSome || !(f.body matches .expr _)) && onlyOwn a b &&
+    b.funcs.size == a.funcs.size + 1 && (b.funcs.back?.map (·.name)) == some f.name
+
+/-- The functions of `decls` to elaborate again in `snap.st`: `none` where `decls` differs
+from the snapshot's in more than the bodies of functions that stand apart. -/
+private def Snapshot.changed? (snap : Snapshot) (decls : List Syntax.Decl)
+    (rest : List Syntax.Decl × List (Pos × String × String) × List (Pos × String × String))
+    (platform : Platform) : Option (List Syntax.FunDecl) :=
+  if platform != snap.platform || rest != snap.rest then none else
+  let rec go : List Syntax.Decl → List Syntax.Decl → List Syntax.FunDecl →
+      Option (List Syntax.FunDecl)
+    | [], [], out => some out.reverse
+    | a :: as, b :: bs, out =>
+      if a == b then go as bs out else
+      match a, b with
+      | .func f, .func g =>
+        if snap.apart.contains f.name && { f with body := g.body } == g &&
+            !(snap.st.ctFuncs.any (·.1 == f.name)) then go as bs (f :: out)
+        else none
+      | _, _ => none
+    | _, _, _ => none
+  go decls snap.decls []
+
+/-- Elaborate `f`, which stands apart, again in the state that holds its old self, in the old
+one's places. Fails where the new one does not stand apart. -/
+private def elabAgain (f : Syntax.FunDecl) : ElabM Unit := do
+  let old ← get
+  let some k := old.funcs.findIdx? (·.name == f.name) | throw "stale"
+  unless (old.callGraph.filter (·.1 == f.name)).length == 1 do throw "stale"
+  set { old with funcs := old.funcs.eraseIdx! k, funcNames := old.funcNames.erase f.name,
+                 callGraph := old.callGraph.filter (·.1 != f.name) }
+  unless (← elabApart f) do throw "stale"
+  let new ← get
+  let some g := new.funcs.back? | throw "stale"
+  let some entry := new.callGraph.find? (·.1 == f.name) | throw "stale"
+  unless new.callGraph.length == old.callGraph.length do throw "stale"
+  set { new with funcs := new.funcs.pop.insertIdx! k g,
+                 callGraph := old.callGraph.map (fun (e : String × List (String × Pos)) =>
+                   if e.1 == f.name then entry else e) }
+
+/-- `elabProgramWith`, starting from `snap` where it serves (`Snapshot`), and the snapshot to
+keep: `none` where `snap` served and is near enough to keep using. `keep`: make one. -/
+def elabProgramFrom (prog : Syntax.Program) (index : Bool)
+    (script : Option Script.Info := none) (platform : Platform := Platform.host)
+    (snap : Option Snapshot := none) (keep : Bool := false) :
+    Except String (Program × Array Index.Entry × Option Snapshot) := do
+  let (hiddenErrList, aliasList) := (prog.hiddenErrs, prog.aliasSrc)
   let hiddenErrs : Std.HashMap (Pos × String) String :=
     prog.hiddenErrs.foldl (fun m (p, k, msg) => m.insert (p, k) msg) {}
   let aliasSrc : Std.HashMap (Pos × String) String :=
@@ -10413,51 +10497,68 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
   let prog ← Actors.desugar prog
   -- derived impls (SPEC-v3 §3.6), then traits and impls become functions (§3.4)
   let prog ← Derive.run prog
+  let rest := (prog.decls.filter (fun d => d matches .trait _ | .impl _), hiddenErrList, aliasList)
   let (prog, traitInfos, implInfos) ← Traits.desugar prog
   let prog := valueNews prog
-  let act : ElabM Program := do
-    -- `@consensus` (SPEC-v3 §5.7)
-    if prog.decls.any (· matches .consensus _) then
-      modify fun s => { s with consensus := true }
-    -- SPEC-v3 §7.10: an error in one declaration does not stop the others; all the errors
-    -- of the declarations are reported together, before the whole-program steps below
+  let act (again : Option (List Syntax.FunDecl)) : ElabM (Program × Option Snapshot) := do
     let mut errs : List String := []
-    -- the first position of each name (a map: `lookup` of a list extended at the end)
-    let mut seen : Std.HashMap String Pos := {}
-    for d in prog.decls do
-      try
-        -- `@consensus` may be stated twice: in the source and by `--consensus` or the
-        -- manifest's `[build] consensus` (`Pkg.markConsensus`); it is a flag, not a name
-        if let some q := seen.get? d.name then
-          if d matches .consensus _ then continue
-          if d.name.contains '$' then
-            throwAt d.pos s!"duplicate extension function `{displayFn d.name}` (first declared at {q})"
-          throwAt d.pos s!"duplicate declaration `{d.name}` (first declared at {q})"
-        if let .func f := d then checkExtension f
-        if reservedNames.contains d.name then
-          throwAt d.pos s!"`{d.name}` is a built-in type name and cannot be redeclared"
-        if (Intrinsic.ofName? d.name).isSome || Prim.names.contains d.name then
-          throwAt d.pos s!"`{d.name}` is a built-in intrinsic and cannot be redeclared"
-        if d.name == "copy" || (convTarget? d.name).isSome then
-          throwAt d.pos s!"`{d.name}` is a built-in method name and cannot be redeclared"
-      catch e => errs := errs ++ Diag.real e
-      unless seen.contains d.name do seen := seen.insert d.name d.pos
-    for d in prog.decls do
-      try
-        if let .data dd := d then let _ ← getData dd.pos dd.name
-        if let .enum ed := d then let _ ← getEnum ed.pos ed.name
-      catch e => errs := errs ++ Diag.real e
-    let posTable := seen
-    if errs.isEmpty then
-      checkRecordCycles (← get).datas fun n => (posTable.get? n).getD {}
-    for d in prog.decls do
-      if let .const c := d then
-        try let _ ← getConst c.pos c.name
+    let mut kept : Option Snapshot := none
+    if let some fs := again then
+      for f in fs do elabAgain f
+      -- (a snapshot this far from the source is made anew)
+      if keep && fs.length > 16 then
+        let apart := (snap.map (·.apart)).getD {}
+        kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get), apart }
+    else
+      -- `@consensus` (SPEC-v3 §5.7)
+      if prog.decls.any (· matches .consensus _) then
+        modify fun s => { s with consensus := true }
+      -- SPEC-v3 §7.10: an error in one declaration does not stop the others; all the errors
+      -- of the declarations are reported together, before the whole-program steps below
+      -- the first position of each name (a map: `lookup` of a list extended at the end)
+      let mut seen : Std.HashMap String Pos := {}
+      for d in prog.decls do
+        try
+          -- `@consensus` may be stated twice: in the source and by `--consensus` or the
+          -- manifest's `[build] consensus` (`Pkg.markConsensus`); it is a flag, not a name
+          if let some q := seen.get? d.name then
+            if d matches .consensus _ then continue
+            if d.name.contains '$' then
+              throwAt d.pos s!"duplicate extension function `{displayFn d.name}` (first declared at {q})"
+            throwAt d.pos s!"duplicate declaration `{d.name}` (first declared at {q})"
+          if let .func f := d then checkExtension f
+          if reservedNames.contains d.name then
+            throwAt d.pos s!"`{d.name}` is a built-in type name and cannot be redeclared"
+          if (Intrinsic.ofName? d.name).isSome || Prim.names.contains d.name then
+            throwAt d.pos s!"`{d.name}` is a built-in intrinsic and cannot be redeclared"
+          if d.name == "copy" || (convTarget? d.name).isSome then
+            throwAt d.pos s!"`{d.name}` is a built-in method name and cannot be redeclared"
         catch e => errs := errs ++ Diag.real e
-    for d in prog.decls do
-      if let .func f := d then
-        try elabFunc f
+        unless seen.contains d.name do seen := seen.insert d.name d.pos
+      for d in prog.decls do
+        try
+          if let .data dd := d then let _ ← getData dd.pos dd.name
+          if let .enum ed := d then let _ ← getEnum ed.pos ed.name
         catch e => errs := errs ++ Diag.real e
+      let posTable := seen
+      if errs.isEmpty then
+        checkRecordCycles (← get).datas fun n => (posTable.get? n).getD {}
+      for d in prog.decls do
+        if let .const c := d then
+          try let _ ← getConst c.pos c.name
+          catch e => errs := errs ++ Diag.real e
+      let mut apart : Std.HashSet String := {}
+      for d in prog.decls do
+        if let .func f := d then
+          if keep then
+            try
+              if ← elabApart f then apart := apart.insert f.name
+            catch e => errs := errs ++ Diag.real e
+          else
+            try elabFunc f
+            catch e => errs := errs ++ Diag.real e
+      if keep && errs.isEmpty then
+        kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get), apart }
     let mut laws : List Law := []
     for d in prog.decls do
       if let .law l := d then
@@ -10626,12 +10727,43 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
       | .ok fs => pure fs
       | .error e => throw e
     -- `String` becomes `Bytes` for everything after elaboration (SPEC-v3 §2.2)
-    pure (Strings.erase { p1 with funcs })
-  let (p, s) ← act.run { initSt prog.decls with
+    pure (Strings.erase { p1 with funcs }, kept)
+  let fresh : St := { initSt prog.decls with
     traits := traitInfos, impls := implInfos,
     index := if index || script.isSome then some #[] else none, script := script,
     hiddenErrs, aliasSrc, platform }
-  pure (p, s.index.getD #[])
+  -- (the position index and scripts are not snapshotted)
+  if !index && script.isNone then
+    if let some c := snap then
+      if let some fs := c.changed? prog.decls rest platform then
+        let st := { c.st with
+          decls := fresh.decls, declIx := fresh.declIx, extSfx := fresh.extSfx,
+          opSfx := fresh.opSfx, hiddenErrs, aliasSrc, traits := traitInfos, impls := implInfos }
+        -- (any failure: the whole elaboration says what is wrong, in its order)
+        if let .ok ((p, kept), s) := (act (some fs)).run st then
+          return (p, s.index.getD #[], kept)
+  let ((p, kept), s) ← (act none).run fresh
+  pure (p, s.index.getD #[], if !index && script.isNone then kept else none)
+
+/-- Elaborate and type-check a parsed program.
+
+Responsibilities:
+* resolve names (declarations may be used before they are defined), reject duplicates;
+* resolve types (`Array` lengths may name integer `const`s), reject recursive records;
+* type-check expressions, infer unsuffixed literal types from context (error if ambiguous),
+  range-check literals;
+* resolve `Name(args)` to call / intrinsic / record construction and `e.m(args)` to casts and
+  `copy`;
+* reject assignment to `val` bindings, `&` parameters and `for` variables;
+* check that non-`Unit` functions return on all paths;
+* fold every `const` to a `Value` (error if folding traps);
+* perform the desugarings and check elisions described in `Core.lean`.
+
+Errors are `"line:col: message"`. -/
+def elabProgramWith (prog : Syntax.Program) (index : Bool)
+    (script : Option Script.Info := none) (platform : Platform := Platform.host) :
+    Except String (Program × Array Index.Entry) :=
+  (fun (p, ix, _) => (p, ix)) <$> elabProgramFrom prog index script platform
 
 def elabProgram (prog : Syntax.Program) : Except String Program :=
   (·.1) <$> elabProgramWith prog false

@@ -125,8 +125,34 @@ def entryMarker (pkg : String) (deps : List String) (mode path : String) (mod : 
 def nativeReserved : String :=
   "`@native` is reserved for the compiler's prelude and the standard library (package `std`): its claim, that the alternative computes the reference, is assumed (SPEC-v1 §8.5)"
 
+private def matchesAt (b m : ByteArray) (i k : Nat) : Bool :=
+  if h : k < m.size then b.get! (i + k) == m[k] && matchesAt b m i (k + 1) else true
+termination_by m.size - k
+
+/-- The loop of `markerSpans`: its state is in the arguments, which are not allocated. -/
+private partial def markerScan (b m : ByteArray) (i start line : Nat) (marker : Bool)
+    (out : Array (Nat × Nat × Nat)) : Array (Nat × Nat × Nat) :=
+  if i < b.size then
+    let c := b.get! i
+    let marker := if i == start && c == 47 then i + m.size ≤ b.size && matchesAt b m i 0 else marker
+    if c == 10 then
+      markerScan b m (i + 1) (i + 1) (line + 1) false
+        (if marker then out.push (start, i, line) else out)
+    else markerScan b m (i + 1) start line marker out
+  else if marker && start < b.size then out.push (start, b.size, line) else out
+
+/-- The lines of `src` that start with `markerPrefix`: the bytes they span (without the
+newline) and their line numbers. (A scan of the bytes: `splitOn` over a whole program, several
+times a run, is a measurable part of the front end.) -/
+private def markerSpans (src : String) : Array (Nat × Nat × Nat) :=
+  markerScan src.toUTF8 markerPrefix.toUTF8 0 0 1 false #[]
+
+private def slice (src : String) (a b : Nat) : String :=
+  String.Pos.Raw.extract src ⟨a⟩ ⟨b⟩
+
 def isCombined (src : String) : Bool :=
-  (src.splitOn ("\n" ++ markerPrefix ++ "entry ")).length > 1
+  (markerSpans src).any fun (a, b, line) =>
+    line > 1 && (slice src a b).startsWith (markerPrefix ++ "entry ")
 
 /-- The program marked as consensus code (SPEC-v3 §5.7): `@consensus` added as the last line
 of the program's own text, so no position in the user's text moves. In a combined source
@@ -151,33 +177,31 @@ private def listField (l key : String) : List String :=
 
 /-- The files of a combined source and the build mode (`file` or `package`). -/
 def segments (src : String) : List Seg × String := Id.run do
-  let lines := (src.splitOn "\n").toArray
   let mut segs : Array Seg := #[]
-  let mut cur : Array String := #[]
   let mut curHdr : Option String := none
+  -- where the text after the last marker line starts: its byte and its line
   let mut start := 1
+  let mut from_ := 0
   let mut entryText : Option (String × Nat) := none
   let mut mode := "file"
-  for i in [0:lines.size] do
-    let l := lines[i]!
-    if l.startsWith markerPrefix then
-      let text := "\n".intercalate cur.toList
-      match curHdr with
-      | none => entryText := some (text, start)
-      | some h =>
-        segs := segs.push { path := field h "path", pkg := field h "pkg", mod := field h "mod",
-                            deps := listField h "deps", start, text, hash := field h "hash" }
-      if l.startsWith (markerPrefix ++ "entry ") then
-        let (t, s) := entryText.getD ("", 1)
-        let pkg := field l "pkg"
-        mode := field l "mode"
-        segs := #[{ path := field l "path", pkg := if pkg == "-" then "" else pkg, mod := field l "mod",
-                    deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
-        break
-      curHdr := some l
-      cur := #[]
-      start := i + 2
-    else cur := cur.push l
+  for (a, b, line) in markerSpans src do
+    let l := slice src a b
+    let text := if a ≤ from_ then "" else slice src from_ (a - 1)
+    match curHdr with
+    | none => entryText := some (text, start)
+    | some h =>
+      segs := segs.push { path := field h "path", pkg := field h "pkg", mod := field h "mod",
+                          deps := listField h "deps", start, text, hash := field h "hash" }
+    if l.startsWith (markerPrefix ++ "entry ") then
+      let (t, s) := entryText.getD ("", 1)
+      let pkg := field l "pkg"
+      mode := field l "mode"
+      segs := #[{ path := field l "path", pkg := if pkg == "-" then "" else pkg, mod := field l "mod",
+                  deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
+      break
+    curHdr := some l
+    from_ := b + 1
+    start := line + 1
   return (segs.toList, mode)
 
 /-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when
@@ -688,6 +712,9 @@ structure Options where
   /-- Keep the laws of non-root files that mention a kept declaration (the lock's surface,
   §8.4); their proofs are dropped. -/
   depLaws : Bool := false
+  /-- What `parseFile` answered for each file, by index, where the caller knows it
+  (`Build.AstCache`). -/
+  parsed : Array (Option (PFile × Array Token)) := #[]
 
 /-- The result of resolution. -/
 structure Resolved where
@@ -749,8 +776,12 @@ def parseFile (s : Seg) (i : Nat) : Except String (PFile × Array Token) := do
 the error, as if they were parsed one after the other. Also the tokens of every file, in file
 order without their `eof`s, and one `eof` at the end: the tokens of the combined source
 (`Driver.finishParse` reads its identifiers instead of lexing the combined text again). -/
-def parseFilesToks (segs : List Seg) : Except String (Array PFile × Array Token) := do
-  let tasks := segs.zipIdx.map fun (s, i) => Task.spawn fun _ => parseFile s i
+def parseFilesToks (segs : List Seg) (parsed : Array (Option (PFile × Array Token)) := #[]) :
+    Except String (Array PFile × Array Token) := do
+  let tasks := segs.zipIdx.map fun (s, i) =>
+    if let some (some r) := parsed[i]? then Task.pure (Except.ok r)
+    else if Par.width segs.length == 1 then Task.pure (parseFile s i)
+    else Task.spawn fun _ => parseFile s i
   let mut out : Array PFile := #[]
   let mut all : Array Token := #[]
   let mut last : Pos := ⟨1, 1⟩
@@ -1215,7 +1246,7 @@ def Tables.publicKeys (t : Tables) : Except String (List (String × String)) := 
 def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let (segs, mode) := segments src
   let opts := if mode == "package" then { opts with wholePackage := true } else opts
-  let (files, toks) ← parseFilesToks segs
+  let (files, toks) ← parseFilesToks segs opts.parsed
   let rootPkg := files[0]!.seg.pkg
   checkIsolation files rootPkg
   let t ← tables opts files
@@ -1266,15 +1297,16 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       work := work.tail
       let (d, refs, _) := all[i]!
       if let some n := keyOf d then keptNames := keptNames.insert n
-      let mut next : List Nat := []
+      let mut next : List (List Nat) := []
       for r in refs do
-        next := next ++ byName.getD r [] ++ byRecv.getD r [] ++ byMeth.getD r []
-      if let some n := keyOf d then next := next ++ byRecv.getD n []
-      for j in next do
-        if !kept[j]! then
-          match all[j]!.1 with
-          | .law _ => pure ()
-          | _ => kept := kept.set! j true; work := work ++ [j]
+        next := byName.getD r [] :: byRecv.getD r [] :: byMeth.getD r [] :: next
+      if let some n := keyOf d then next := byRecv.getD n [] :: next
+      for js in next do
+        for j in js do
+          if !kept[j]! then
+            match all[j]!.1 with
+            | .law _ => pure ()
+            | _ => kept := kept.set! j true; work := j :: work
     -- an impl whose trait is kept and whose type is kept or built in
     more := false
     for j in impls do
@@ -1287,13 +1319,13 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
         | some h => if globals.contains h then keptNames.contains h else pkgKept
         | none => pkgKept
       if want then
-        kept := kept.set! j true; work := work ++ [j]; more := true
+        kept := kept.set! j true; work := j :: work; more := true
     -- with `depLaws`: a law that mentions a kept declaration
     if opts.depLaws then
       for j in laws do
         if kept[j]! then continue
         if all[j]!.2.1.any keptNames.contains then
-          kept := kept.set! j true; work := work ++ [j]; more := true
+          kept := kept.set! j true; work := j :: work; more := true
   let out := (all.zip kept).toList.filterMap fun ((d, _, _), k) => if k then some d else none
   let owner := (all.zip kept).toList.filterMap fun ((d, _, f), k) =>
     if k then (match d with

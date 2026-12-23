@@ -62,7 +62,7 @@ open System (FilePath)
 open Clever.Pkg
 
 def usage : List String :=
-  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64|darwin-arm64] [--llvm|--backend llvm] [--cgu N] [--keep-ll] [--via-c|--backend c]",
+  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--wasm-features=mvp|modern] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64|darwin-arm64] [--llvm|--backend llvm] [--cgu N] [--cpu x86-64-v2|x86-64-v3|x86-64-v4] [--keep-ll] [--via-c|--backend c] [--tv=off|on|strict|log] [--no-tv]",
    "    executables are built by direct LLVM and cleverlibc; --via-c (--backend c) builds through C, as do [link] objects, --asan, --freestanding, --dit, --single-tu, foreign functions and @sandbox(..)",
    "clever test-pkg [DIR] [--dev|--release|--asan] [--jobs N] [--package NAME] [--via-c|--backend c]   (= clever build --tests)",
    "clever lock [DIR] [--accept]",
@@ -380,11 +380,16 @@ structure BuildOpts where
   keepLL : Bool := false
   /-- `--cgu N`: the number of LLVM codegen units. -/
   cgu : Option Nat := none
+  /-- `--cpu C`: the x86-64 level the programs need (`Backend.C.x86Cpus`). -/
+  cpu : Option String := none
+  /-- `--tv=MODE`, `--no-tv`: the translation validator's mode, over `$CLEVER_TV` and the
+  profile's (`release` is `strict`). -/
+  tv : Option String := none
 
 /-- The option that asks for LLVM, if one does (`Opts.forcesLLVM`). -/
 def BuildOpts.llvmFlag? (o : BuildOpts) : Option String :=
   if o.llvm then some "--llvm" else if o.keepLL then some "--keep-ll"
-  else if o.cgu.isSome then some "--cgu" else none
+  else if o.cgu.isSome then some "--cgu" else if o.cpu.isSome then some "--cpu" else none
 
 /-- Is this the legacy `clever build` (one C file of the package, SPEC-v3 §8.3)? -/
 def BuildOpts.legacy (o : BuildOpts) (m : Manifest) : Bool :=
@@ -445,6 +450,7 @@ def nativeFor (m : Manifest) (o : BuildOpts) (prof : Build.Profile) (hasObjects 
     unless needsC.isEmpty do throw (IO.userError ((Cli.llvmConflict flag needsC).drop "clever: ".length).toString)
   unless needsC.isEmpty do return none
   let platform := o.platform.getD Cross.hostPlatform
+  if let some e := Backend.C.cpuError? o.cpu platform then throw (IO.userError e)
   if o.llvmFlag?.isNone then
     if let some why ← Cli.LLVM.missing? platform then
       Build.noteC s!"package `{m.name.getD "pkg"}`" why
@@ -454,7 +460,7 @@ def nativeFor (m : Manifest) (o : BuildOpts) (prof : Build.Profile) (hasObjects 
   -- a level the manifest sets holds; `dev` is `-O0` here, where the C backend takes `-O1`
   let given := ((m.profiles.lookup prof.name).getD []).any (·.1 == "opt-level")
   let level : Cli.LLVM.Level := if prof.name == "dev" && !given then .ofProfile (some "dev")
-    else { opt := prof.opt, lto := prof.lto, strip := prof.name == "release" }
+    else { opt := prof.opt, strip := prof.name == "release" }
   some <$> Cli.LLVM.native level o.cgu o.llvmFlag?.isSome o.keepLL platform
 
 /-- Build the executables (or, with `tests`, the tests) of the package in `dir`; with
@@ -504,7 +510,9 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
     unless ← entry.pathExists do
       throw (IO.userError s!"{← display (dir / manifestFile)}: the entry `{t.entry}` of `{t.name}` does not exist")
     let src ← Pkg.loadSource entry.toString
-    let tv := (← IO.getEnv "CLEVER_TV")
+    let tv ← match o.tv with
+      | some t => pure (some t)
+      | none => IO.getEnv "CLEVER_TV"
     let prof := if tv.isSome then { prof with tv := none } else prof
     let tvMode := tv.getD "on"
     let opts : Flow.Optimize.Options := { validate := tvMode != "off", tvStrict := tvMode == "strict", tvLog := tvMode == "log" }
@@ -513,9 +521,14 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
     let rq : Build.Request := {
       name := t.name, src := src, out := out, kind := if isObj then .object else .exe,
       profile := prof, jobs := o.jobs, useCache := !o.noCache, split := !o.singleTU,
-      opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit,
+      opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit, x86Level := Backend.C.x86LevelOf o.cpu,
                               sandbox := !isObj && (o.sandbox || t.sandbox) },
       links := if isObj then [] else objects,
+      -- the built-in `dev` level by LLVM (`llc -O0`): no Flow optimizer and no scheduler either,
+      -- only lowering and `Legalize`, which keep every check. A manifest that raises its level
+      -- or requires `@noabort` (discharged by the optimizer) gets the full pipeline
+      optimize := !(native.isSome && prof.name == "dev" && prof.opt == "-O1" && !prof.noabort &&
+        !prof.freestanding),
       extraKey := s!"clever build {name} {t.name} {t.entry}", platform := o.platform, native }
     let r ← try Build.build rq catch e =>
       throw (IO.userError (Driver.formatError (← display entry) (Pkg.relocate src (toString e))))
@@ -756,14 +769,21 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
   let (llvm, rest) := flag "--llvm" rest
   let (viaC, rest) := flag "--via-c" rest
   let (keepLL, rest) := flag "--keep-ll" rest
+  let (noTv, rest) := flag "--no-tv" rest
+  let tvArg := rest.findSome? fun a => if a.startsWith "--tv=" then some (a.drop 5).toString else none
+  let rest := rest.filter (!·.startsWith "--tv=")
+  let tv := if noTv then some "off" else tvArg
   let rest := rest.flatMap fun a =>
     if a.startsWith "--backend=" then ["--backend", (a.drop 10).toString]
     else if a.startsWith "--cgu=" then ["--cgu", (a.drop 6).toString] else [a]
   let (backend, rest) := Cli.Core.takeOpt "--backend" rest
   let (cgu, rest) := Cli.Core.takeOpt "--cgu" rest
+  let (cpu, rest) := Cli.Core.takeOpt "--cpu" rest
   let (llvm, viaC) := (llvm || backend == some "llvm", viaC || backend == some "c")
   let profs := (if dev then ["dev"] else []) ++ (if rel then ["release"] else []) ++
     (if asan then ["asan"] else []) ++ (if fs then ["freestanding"] else [])
+  if tv.any (!["off", "on", "strict", "log"].contains ·) then
+    some (do IO.eprintln s!"clever build: --tv={tv.getD ""}: expected off, on, strict or log"; return 2) else
   if profs.length > 1 then some (do IO.eprintln "clever build: give one of --dev, --release, --asan, --freestanding"; return 2) else
   if platform.isSome && (t.isSome && t != some "exe") then
     some (do IO.eprintln s!"clever build: --platform builds executables (--target exe), not --target {t.getD ""}"; return 2) else
@@ -771,6 +791,10 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
     some (do IO.eprintln s!"clever build: --backend {backend.getD ""}: expected llvm or c"; return 2) else
   if cgu.any fun n => (n.toNat?.getD 0) == 0 then
     some (do IO.eprintln "clever build: --cgu takes a positive number"; return 2) else
+  if viaC && cpu.isSome then
+    some (do IO.eprintln "clever build: --cpu is of the LLVM backend; with --via-c set the C compiler's flags"; return 2) else
+  if cpu.isSome && (t.isSome && t != some "exe") then
+    some (do IO.eprintln "clever build: --cpu is an option of executables (--target exe)"; return 2) else
   if viaC && (llvm || keepLL || cgu.isSome) then
     some (do IO.eprintln s!"clever build: choose one backend (--via-c or {if llvm then "--llvm" else if keepLL then "--keep-ll" else "--cgu"})"; return 2) else
   if (llvm || keepLL || cgu.isSome) && (t.isSome && t != some "exe") then
@@ -778,7 +802,7 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
   let o : BuildOpts := { out, target := t, profile := profs.head?, jobs := (jobs.bind (·.toNat?)).getD 0,
                          package := pkg, all, noLock, noCache, singleTU := single, tests := tests || tst,
                          zeroize := !noZ, dit, sandbox := sbx, platform, llvm, viaC, keepLL,
-                         cgu := cgu.bind (·.toNat?) }
+                         cgu := cgu.bind (·.toNat?), cpu, tv }
   match rest with
   | [] => some (cmdBuildWith "." o)
   | [d] => some (cmdBuildWith d o)

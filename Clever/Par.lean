@@ -26,11 +26,21 @@ def chunks {α} (n : Nat) (xs : Array α) : Array (Array α) := Id.run do
 holding up a whole chunk), at least `minChunk` items each. -/
 def chunkSize (size minChunk : Nat) : Nat := max minChunk ((size + 255) / 256)
 
+initialize widthRef : IO.Ref Nat ← IO.mkRef 0
+
+private unsafe def widthImpl (_ : Nat) : Nat := unsafeBaseIO widthRef.get
+
+/-- What `widthRef` holds: the number of tasks `parMapE` may use, 0 for no limit, 1 for none
+(the caller's thread). The result of `parMapE` is the same for every value. -/
+@[implemented_by widthImpl] opaque width (size : Nat) : Nat
+
 /-- `xs.mapM f` (in `Except`), the chunks evaluated in parallel tasks; see the module doc. -/
 def parMapE {ε α β} (f : α → Except ε β) (xs : Array α) (minChunk : Nat := 4) :
     Except ε (Array β) := do
-  if xs.size ≤ minChunk then return ← xs.mapM f
-  let tasks := (chunks (chunkSize xs.size minChunk) xs).map fun c =>
+  let w := width xs.size
+  if xs.size ≤ minChunk || w == 1 then return ← xs.mapM f
+  let size := if w == 0 then chunkSize xs.size minChunk else max minChunk ((xs.size + w - 1) / w)
+  let tasks := (chunks size xs).map fun c =>
     Task.spawn fun _ => c.mapM f
   let mut out : Array β := Array.mkEmpty xs.size
   for t in tasks do

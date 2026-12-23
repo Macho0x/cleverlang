@@ -79,6 +79,7 @@ the cycle runs in one frame. Such a function is no stack check point there: the 
 it no stack check (`Backend.C.stackGuarded`), and `NoAbort` does not count it when the group
 is also total (no `partial fun`). -/
 def tailBounded (m : Module) : Std.HashSet String :=
+  if !m.funcs.any (·.musttail) then {} else
   let succ := edges m
   let go : StateM St Unit := m.funcs.forM fun f => do
     unless (← get).num.contains f.name do visit succ f.name

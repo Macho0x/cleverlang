@@ -472,7 +472,8 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
     | .data dd => dd.derives.any (·.2 == "Codec<Json>")
     | .enum ed => ed.derives.any (·.2 == "Codec<Json>")
     | _ => false
-  unless derives || (identsOf toks).contains "Json" do return (prog, toks)
+  unless derives || toks.any (fun t => match t.tok with | .ident "Json" => true | _ => false) do
+    return (prog, toks)
   if prog.decls.any (·.name == "Json") then return (prog, toks)
   let pt ← Syntax.Lexer.tokenize jsonPrelude
   let pre ← (Syntax.Parser.parseTokens pt).mapError (s!"Clever/Prelude/json.clvr:" ++ ·)
@@ -558,9 +559,11 @@ def finishParse (prog : Syntax.Program) (src : String)
 
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`
 needs it; resolving lexes and parses every file again). -/
-def parseResolved (src : String) (keepTests := false) : Except String (Syntax.Program × Option Pkg.Resolved) := do
+def parseResolved (src : String) (keepTests := false)
+    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) :
+    Except String (Syntax.Program × Option Pkg.Resolved) := do
   if Pkg.isCombined src then
-    let r ← Pkg.resolve src
+    let r ← Pkg.resolve src { parsed }
     pure (← finishParse r.prog src r.toks keepTests, some r)
   else
     let toks ← Syntax.Lexer.tokenize src
@@ -772,13 +775,15 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (hostCaps : Bool := false) (seqPar : Bool := false)
     (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
     (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host)
-    (kernelsLater : Bool := false) :
-    m (Core.Program × Array Core.Index.Entry) := do
+    (kernelsLater : Bool := false)
+    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
+    m (Core.Program × Array Core.Index.Entry × Option Core.Elab.Snapshot) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
   let (ast, shaders) ← stage "shader" fun _ => Gpu.elaborate ast
-  let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script platform
+  let (core, ix, newSnap) ← stage "elab" fun _ =>
+    Core.Elab.elabProgramFrom ast index script platform snap keepSnap
   stage "kernel" fun _ => do
     SystemIO.checkBoundary core
     Core.Kernel.check core
@@ -831,15 +836,17 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let constantParams := ast.decls.flatMap fun
     | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
     | _ => []
-  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix)
+  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix,
+    newSnap)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal)
     (platform : Core.Platform := Core.Platform.host) :
     Except String (Core.Program × Array Core.Index.Entry) :=
-  checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
-    (gpu := gpu) (platform := platform)
+  (fun (core, ix, _) => (core, ix)) <$>
+    checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
+      (gpu := gpu) (platform := platform)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core. -/
 def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
@@ -900,6 +907,18 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
     let (ast, r?) ← parseResolved src
     sealPackages src (← checkAst ast hostCaps gpu platform) r?).mapError (Pkg.relocate src)
 
+/-- `frontend` without `sealPackages`: what `clever check` needs. Sealing only marks which
+bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
+package build it costs as much as a twentieth of the whole check. -/
+def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
+    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
+    Except String (Core.Program × Option Core.Elab.Snapshot) :=
+  (do
+    let ast := (← parseResolved src (parsed := parsed)).1
+    let (core, _, newSnap) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      (snap := snap) (keepSnap := keepSnap)
+    pure (core, newSnap)).mapError (Pkg.relocate src)
+
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so
 they are built once and checked there. A program with an error goes the long way, for the
@@ -909,7 +928,7 @@ def metalFront (src : String) (optimize : Bool) (proven : List (String × Nat ×
   if optimize && proven.isEmpty then
     let once : Except String _ := do
       let (ast, r?) ← parseResolved src
-      let (core, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      let (core, _, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
         (kernelsLater := true)
       let core ← sealPackages src core r?
       let (host, ks) ← buildMetal core
@@ -2097,26 +2116,54 @@ includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
-/-- Both native backends share the checked platform module and foreign-call boundary. -/
-def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+/-- Adds the foreign calls of `xs` to `acc`, and whether it has a `par`. -/
+private partial def externsAndPar (acc : Array String × Bool) (xs : List Flow.Inst) :
+    Array String × Bool :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .extern _ name _ => (acc.1.push name, acc.2)
+    | .par .. => (acc.1, true)
+    | .block _ b | .loop _ b => externsAndPar acc b
+    | .ite _ t e => externsAndPar (externsAndPar acc t) e
+    | .switch _ _ arms d => externsAndPar (arms.foldl (fun acc a => externsAndPar acc a.2) acc) d
+    | _ => acc
+
+/-- What `linuxModules` reads of the program, which with the platform determines the runtime
+and its Flow module. -/
+structure LinuxInputs where
+  darwin : Bool
+  /-- Only specialize the allocator and TLS when both Core and the complete
+  lowered module exclude workers. -/
+  sharedHeap : Bool
+  guarded : Bool
+  /-- Foreign calls of the lowered program. -/
+  imports : Std.HashSet String
+
+def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
+    (directLLVM := false) (reached : Option Flow.Module := none) : Except String LinuxInputs := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
-  let arm := platform.arch == "aarch64"
-  -- Only specialize the allocator and TLS when both Core and the complete
-  -- lowered module exclude workers. Indirect callbacks need not be reachable
+  -- one walk of every body, the unreached ones for their `par`
+  let scans := Par.parMap (fun f => (f.name, externsAndPar (#[], false) f.body)) m.funcs.toArray
+    (minChunk := 64)
+  -- Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
-  let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
-    f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
-  let app := Backend.C.dropUnreachable m
+  let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) ||
+    scans.any fun (name, _, par) => name == Flow.Executor.runFn || par
+  let app := reached.getD (Backend.C.dropUnreachable m)
+  let live : Std.HashSet String := app.funcs.foldl (fun h f => h.insert f.name) {}
   -- Use actual foreign calls after lowering, not declarations from the prelude.
-  let mut imports : Std.HashSet String := {}
-  for f in app.funcs do
-    for i in Backend.C.flatInsts f.body do
-      if let .call .extern _ name _ := i then imports := imports.insert name
+  let imports : Std.HashSet String := scans.foldl (init := {}) fun h (name, externs, _) =>
+    if live.contains name then externs.foldl (·.insert ·) h else h
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
+  return { darwin, sharedHeap, guarded, imports }
+
+/-- Both native backends share the checked platform module and foreign-call boundary. -/
+def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  let { darwin, sharedHeap, guarded, imports } ← linuxInputs core m platform directLLVM
+  let arm := platform.arch == "aarch64"
   let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)

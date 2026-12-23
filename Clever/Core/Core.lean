@@ -993,6 +993,9 @@ namespace Program
 def recordEnv (p : Program) : RecordEnv := p.datas
 
 def findFunc? (p : Program) (n : String) : Option Func := p.funcs.find? (·.name == n)
+/-- `findFunc?` as a table, for a pass that looks up every call. -/
+def funcIndex (p : Program) : Std.HashMap String Func :=
+  p.funcs.foldr (fun f m => m.insert f.name f) {}
 def findConst? (p : Program) (n : String) : Option Const := p.consts.find? (·.name == n)
 def findData? (p : Program) (n : String) : Option DataDef := RecordEnv.find? p.datas n
 def findLaw? (p : Program) (n : String) : Option Law := p.laws.find? (·.name == n)

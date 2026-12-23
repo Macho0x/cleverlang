@@ -129,7 +129,11 @@ private def primitive (c : Context) (ds : List LocalId) (p : Prim) (args : List 
   let xs ← args.mapM (value c)
   let values ← match p with
     | .scalar s => scalar s xs
-    | .vec v => vector c.arm v xs
+    | .vec (.reduce .mask .w8 n) =>
+      let known := args.any fun | .local v => c.laneMasks.contains v | _ => false
+      if c.arm && known && [16,32,64].contains n then do pure [← knownMask n xs[0]!]
+      else vector c.arm c.x86Level (.reduce .mask .w8 n) xs
+    | .vec v => vector c.arm c.x86Level v xs
     | .ct op => do pure [← secret op xs]
     | .float op => do pure [← floating op xs]
   if values.length != ds.length then throw s!"LLVM: result count for {p.name}"
@@ -186,7 +190,10 @@ private def limbPair? (c : Context) (xs : List Inst) :
   none
 
 private def simple (c : Context) : Inst → M Unit
-  | .bin d op w a b => do assign c d (← binary op w (← value c a) (← value c b) c.arm c.secret)
+  | .bin d op w a b => do
+    if let some (r, t) := LaneBound.find? c.laneReds op a b then
+      return ← assign c d (← laneTest r t (← value c (.local r.vector)))
+    assign c d (← binary op w (← value c a) (← value c b) c.arm c.secret)
   | .not d w a => do assign c d (← bindVal s!"xor {w} {← value c a}, -1")
   | .zext d s t a | .trunc d s t a => do assign c d (← resize s.bits t.bits (← value c a))
   | .sext d s t a => do assign c d (← cast "sext" (toString s) (toString t) (← value c a))
@@ -343,19 +350,25 @@ partial def usesFma (xs : List Inst) : Bool := xs.any fun
   | .switch _ _ arms d => arms.any (fun (_, b) => usesFma b) || usesFma d
   | _ => false
 
-partial def directCalls (xs : List Inst) : List String := xs.flatMap fun
-  | .call .direct _ n _ => [n]
-  | .block _ b | .loop _ b => directCalls b
-  | .ite _ t e => directCalls t ++ directCalls e
-  | .switch _ _ arms d => arms.flatMap (fun (_, b) => directCalls b) ++ directCalls d
-  | _ => []
+private partial def directCallsInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .direct _ n _ => acc.push n
+    | .block _ b | .loop _ b => directCallsInto acc b
+    | .ite _ t e => directCallsInto (directCallsInto acc t) e
+    | .switch _ _ arms d => directCallsInto (arms.foldl (fun acc a => directCallsInto acc a.2) acc) d
+    | _ => acc
 
-partial def foreignCalls (xs : List Inst) : List String := xs.flatMap fun
-  | .call .extern _ n _ => [n]
-  | .block _ b | .loop _ b => foreignCalls b
-  | .ite _ t e => foreignCalls t ++ foreignCalls e
-  | .switch _ _ arms d => foreignCalls d ++ arms.flatMap (fun (_, b) => foreignCalls b)
-  | _ => []
+def directCalls (xs : List Inst) : List String := (directCallsInto #[] xs).toList
+
+private partial def foreignCallsInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .extern _ n _ => acc.push n
+    | .block _ b | .loop _ b => foreignCallsInto acc b
+    | .ite _ t e => foreignCallsInto (foreignCallsInto acc t) e
+    | .switch _ _ arms d => foreignCallsInto (arms.foldl (fun acc a => foreignCallsInto acc a.2) acc) d
+    | _ => acc
+
+def foreignCalls (xs : List Inst) : List String := (foreignCallsInto #[] xs).toList
 
 /-- Does every return of `f` give storage that no other pointer reaches: an allocation made
 here (or by a function of `known`) whose address goes nowhere but the result? The shared
@@ -395,6 +408,8 @@ structure Options where
   zeroize : Bool := true
   /-- Bytes a library keeps free below the stack limit of its recursive functions. -/
   stackReserve : Nat := 262144
+  /-- `HostOpts.x86Level`. -/
+  x86Level : Nat := 1
 
 private def libraryStackCheck (limit : String) (c : Context) : M Unit := do
   let frame ← cast "ptrtoint" "ptr" "i64" (← intrinsic "frameaddress.p0" "ptr" [("i32","0")])
@@ -426,12 +441,17 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
   let c := { ctx with locals, tail }
   let names := f.params.map fun i => s!"%a{i}"
   let info ← borrows c f
+  let isTemp (id : LocalId) : Bool := (locals.get? id).any fun (l : Local) => !l.mutable
+  let c := { c with laneMasks := LaneBound.maskVectors isTemp f.body }
+  let c := { c with laneReds := if c.arm then {} else
+    LaneBound.reductions isTemp f.body }
   let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
   let sym ← target c f.name
   let cc := c.cc.getD f.name ""
   let takesLimit := c.limited.contains f.name
   let params := info.params ++ (if takesLimit then ["i64 %clv.sl"] else [])
-  let cpu := if c.darwin then " \"target-cpu\"=\"apple-m1\"" else ""
+  let cpu := if c.darwin then " \"target-cpu\"=\"apple-m1\""
+    else if !c.arm && c.x86Level > 1 then s!" \"target-cpu\"=\"x86-64-v{c.x86Level}\"" else ""
   let shared := "nounwind" ++ cpu
   let secretBody := c.secretBodies.get? f.name
   let fresh := c.freshFns.contains f.name
@@ -529,16 +549,19 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
         f.paramTys f.results info.params names (opts.exports.getD f.name {})
         (do if takesLimit then pure ["i64 " ++ (← stackLimitArg c)] else pure [])
 
+private partial def callbacksInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .par n .. => acc.push n
+    | .block _ b | .loop _ b => callbacksInto acc b
+    | .ite _ t e => callbacksInto (callbacksInto acc t) e
+    | .switch _ _ arms d => callbacksInto (arms.foldl (fun acc a => callbacksInto acc a.2) acc) d
+    | _ => acc
+
 /-- Parallel thunks and the coroutine dispatcher escape through raw pointers.
 Their caller uses the platform ABI. cc 21 is preserve_nonecc, in numeric
 syntax so older assemblers can also read the module. An export of the
 application is an internal body behind a wrapper with the platform ABI. -/
-partial def callbacks (xs : List Inst) : List String := xs.flatMap fun
-  | .par n .. => [n]
-  | .block _ b | .loop _ b => callbacks b
-  | .ite _ t e => callbacks t ++ callbacks e
-  | .switch _ _ arms d => (arms.flatMap fun (_, b) => callbacks b) ++ callbacks d
-  | _ => []
+def callbacks (xs : List Inst) : List String := (callbacksInto #[] xs).toList
 
 def conventions (m : Flow.Module) (arm system : Bool) :
     Std.HashMap String String × Std.HashSet String := Id.run do
@@ -630,6 +653,7 @@ def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (global
     let c : Context := {
       arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize, cguCross, cguSystem
+      x86Level := opts.x86Level
       exits := system && f.name == "die"
       guarded := recs.contains f.name
       secret := isSecret f.name }

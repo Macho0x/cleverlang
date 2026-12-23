@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians on an AMD Zen 5 server (one core, C route, `clang -O3 -march=x86-64-v3`) against 0.4.2 with the same library sources.
+
+### Performance
+
+- **A warm build maps the last build's optimized functions instead of decoding them.** The Flow cache keeps a snapshot of the entries it used (`build/flow/snap`, about 120 MB for a 53k-line program, one per program and profile), written beside the back end; a cold build writes none. The cache keys are cheaper to compute, and the build no longer spends time freeing the lowered module.
+- **An edit to a function no caller copies re-optimizes that function alone.** The Flow cache keyed each function on the bodies of everything it could reach; it now keys on what the optimizer may copy and on a summary of the rest, and `Legalize` checks only what was optimized.
+- **`clever check`:** runs on one thread (`CLEVER_CHECK_JOBS=N` for more), and with `--cache` or `$CLEVER_CACHE` keeps each package file's parse, so only edited files are parsed again. On a 53k-line package after a one-line edit, about 1.1 CPU-s instead of 2.6. It exits without releasing its memory (`CLEVER_CLEAN_EXIT=1` releases it).
+
+- **Incremental direct LLVM builds keep their object cache.** A module now holds the functions whose names hash into it, `cleverlibc` has a module of its own, and symbols, data and alias scopes no longer depend on their position, so an edit of one function recompiles one module (64 of 65 cached on the 53k-line compiler; `opt`, `llc` and the link took 0.9 s on a loaded Apple M5 Max).
+- **Faster rebuilds of large programs.** Past 1024 functions there are 128 modules, not 64, and a build no longer releases the program before it exits, or walks it serially, on the way to the cached objects.
+- **A clean module is not printed.** Each has a key of what its text depends on, so a build whose object is cached neither writes its IR nor, for `cleverlibc`, lowers it.
+- **No ThinLTO in direct LLVM executables.** It recompiled every module after any edit. A module copies the small functions it calls in other modules, for LLVM to inline; `lld` is no longer used on macOS, and a profile's `lto` setting no longer applies to direct LLVM. The 53k-line compiler built this way ran within 3% of its ThinLTO build.
+- **Fixed:** direct LLVM sharding of a large program with `@secret` entry points left `@clv.stack.scrub` undefined.
+- **Direct LLVM, in process (macOS):** `--dev` and single-module builds compile through libLLVM's C API (loaded at run time: `CLEVER_LIBLLVM`, else the one beside `opt`) in place of running `opt` and `llc`, with the same objects. ThinLTO and Linux builds, and `CLEVER_LLVM_INPROC=0`, run the tools.
+
+- **SSE2, SSSE3, AVX2 and AVX-512 arms in the C route** for `maskBits` (it was a loop over the lanes), `laneMask`, `anyNonZero`, `allNonZero` and 32- and 64-lane `lookup16`/`32`/`64`. JSON parse and walk: twitter **123.5 → 71.3 ms**, citm_catalog **100.3 → 39.6 ms**, canada **141.0 → 88.9 ms**, gsoc-2018 **161.2 → 137.0 ms**. LZ4 and PNG do not change measurably.
+- **Comparisons wider than a register** (256 and 512 bits) are made one register at a time in the C and direct LLVM routes. LLVM kept them as a vector of `i1` and took it apart lane by lane: a 64-lane kernel went from 189 to 62 instructions at x86-64-v3.
+- **`minLane(v) < k` and `maxLane(v) >= k`** on bytes are one comparison and a mask on x86-64. The rewrite is proven (`LaneBound.bound_sound`).
+- **`--cpu x86-64-v2|x86-64-v3|x86-64-v4`** for direct LLVM executables (`clever c --exe`, `clever build`, `--llvm`). The program then needs a CPU of that level; the default stays plain x86-64. On a 100 MB text with x86-64-v3, a `wc` took 9.2 ms, not 12.3, and a `sort` 176.5 ms, not 190.2.
+- **Wasm SIMD through C** (`-msimd128`): `laneMask`, `maskBits` and the lookups are `bitmask` and `swizzle`; a 64-lane lookup and mask read 64 lanes one by one before.
+
+---
+
 ## [0.4.2] — 2026-12-23
 
 CleverLang 0.4.2 makes **Direct LLVM + `cleverlibc`** the default native executable backend, delivers a comprehensive compiler/runtime/GPU soundness overhaul (fixing all 18 audited P0s plus 100+ P1/P2 bugs across Core, Flow, Linear/Validate, LLVM, Wasm, GPU, `cleverlibc`, and Driver/Prover, and superseding PR #85 and PR #88), and ships major compiler, CLI, runtime, and codegen speedups.

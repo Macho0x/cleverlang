@@ -2,6 +2,7 @@
 -- no command runs: a change to one of them, or to what they are about, would relink the compiler
 -- after minutes of proofs. They are checked by the library target, which `lake build` (without
 -- `clever`) builds too (`defaultTargets` in lakefile.toml).
+import Clever.Build.FrontCache
 import Clever.Backend.NatIR
 import Clever.Driver
 import Clever.Build.Cache
@@ -119,6 +120,7 @@ def usage : String :=
   clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
   clever c F --exe -o prog [--dev|--release] [--cgu N] [--keep-ll]
       a native executable of main(io: Io), by direct LLVM and cleverlibc (the default; needs LLVM's opt and llc)
+      --cpu x86-64-v2|x86-64-v3|x86-64-v4  an x86-64 program that needs a CPU of that level (v3: AVX2, BMI2); default x86-64
   clever c F --exe --via-c | --backend c -o prog [--link host.c ...] [--keep-c] [--asan] [-g]
       the same through C and $CC. Also taken, without --via-c, for an option LLVM does not have (--link, --asan, -g,
       --keep-c, --split-units, --caps=host, --trap=return, --heap=host, --dit, --check-elisions, --count-checks,
@@ -209,6 +211,17 @@ def emitProven (file : String) (out manifest : Option String) (verify : Bool)
       | .ok s => writeText out s
       | .error e => reportError file e
 
+/-- `_exit` once the output is flushed, leaving the heap for the system to take back.
+`keep` stays unreleased. -/
+@[extern "clever_fast_exit"]
+opaque fastExit {α : Type} (code : UInt32) (keep : @& α) : BaseIO Unit
+
+/-- End a one-shot command without releasing `keep` (`CLEVER_CLEAN_EXIT=1` releases, for leak
+and address checkers). -/
+def finish {α : Type} (code : UInt32) (keep : α) : IO UInt32 := do
+  if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then fastExit code keep
+  return code
+
 def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 :=
   withSource file fun src => do
     -- the content-hash cache (`$CLEVER_CACHE`, `Build.Cache`): this exact source checked before
@@ -217,15 +230,25 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
         for w in ws do IO.eprintln w
         IO.println line
         return 0
-    match Driver.frontend src with
-    | .ok core =>
+    -- one thread unless `CLEVER_CHECK_JOBS` says more: the passes share the whole program, and
+    -- tasks cost more CPU in atomic reference counts and waking than they save in time
+    Par.widthRef.set (((← IO.getEnv "CLEVER_CHECK_JOBS").bind (·.toNat?)).getD 1)
+    -- under `--cache` / `$CLEVER_CACHE`, a package's unchanged files and functions are not
+    -- parsed and elaborated again
+    let front ← match cache? with
+      | some d =>
+        Build.FrontCache.load d (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)) Core.Platform.host src
+      | none => pure {}
+    match Driver.checkSource src front.parsed front.snap front.snapPath.isSome with
+    | .ok (core, snap) =>
+      front.keep snap
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
       let ws := Driver.frontWarnings file src core
       for w in ws do IO.eprintln w
       let line := s!"ok: {core.funcs.length} functions, {core.laws.length} laws{shaders}"
       IO.println line
       if let some d := cache? then Build.Cache.checkStore d file src line ws
-      return 0
+      finish 0 core
     | .error e => reportError file e
 
 /-- `clever c F --check-stack` (SPEC-v3 §2.5): exit 0 when every export's chain is within the
@@ -563,15 +586,35 @@ def cmdExeLLVM (file : String) (o : Opts) (opts : Flow.Optimize.Options) (viaC :
     let opts := if o.profile == some "release" && o.tv.isNone && (← IO.getEnv "CLEVER_TV").isNone then
         { opts with validate := true, tvStrict := true, tvLog := false }
       else opts
-    let cores ← if o.cgu.isNone then Pkg.Build.cpuCount else pure 1
-    match Cli.LLVM.compileShards src o opts platform proven cores with
+    -- what `compileShards` cannot use is said the same way here
+    let limit (why : String) : IO UInt32 := do
+      -- (`--cleverlibc` through C has the same limits)
+      if o.forcesLLVM || o.cleverlibc then return ← reportError file why
+      Pkg.Build.noteC file why
+      viaC
+    -- with the caches, through `Pkg.Build`, as `clever build`: an edit optimizes and schedules
+    -- only the functions it reaches, and a build with no edit copies the artifact
+    if !o.noCache && !o.debug then
+      let level := Cli.LLVM.Level.ofProfile o.profile
+      let native ← Cli.LLVM.native level o.cgu o.forcesLLVM o.keepLL
+        (o.platform.getD Cross.hostPlatform)
+      let rq : Pkg.Build.Request := {
+        name := file, src := src, out := path, jobs := o.jobs, proven := proven, opts := opts,
+        profile := { name := o.profile.getD "exe", noabort := o.requireNoabort },
+        -- (the dev level runs no Flow optimizer: see `Cli.Pkg.buildTargets`)
+        optimize := o.optimizes && !(o.profile == some "dev" && !o.requireNoabort),
+        host := o.host, platform := o.platform, native := some native,
+        extraKey := s!"clever c --exe --llvm {file}" }
+      try
+        match ← Pkg.Build.buildBy rq with
+        | .ok _ => return 0
+        | .error why => return ← limit why
+      catch e =>
+        return ← reportError file (toString e)
+    match Cli.LLVM.compileShards src o opts platform proven with
     | .ok shards => Cli.LLVM.buildShards shards path platform o.keepLL o.profile o.jobs (!o.noCache)
     | .error (.source e) => reportError file e
-    | .error (.unsupported e) =>
-      -- (`--cleverlibc` through C has the same limits)
-      if o.forcesLLVM || o.cleverlibc then return ← reportError file e
-      Pkg.Build.noteC file e
-      viaC
+    | .error (.unsupported e) => limit e
 
 def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
   let name := leanModuleName out
@@ -725,6 +768,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.cgu.isSome && !exeC then
     IO.eprintln "clever: --cgu is an option of `clever c F --exe` (and `clever build`)"
     return 2
+  if o.cpu.isSome && !(pos.head? == some "c" && (exeC || o.llvm)) then
+    IO.eprintln "clever: --cpu is an option of `clever c F --exe` or `--llvm` (and `clever build`)"
+    return 2
+  if let some e := Backend.C.cpuError? o.cpu (o.platform.getD Cross.hostPlatform) then
+    IO.eprintln s!"clever: {e}"
+    return 2
   if o.forcesLLVM && !o.needsC.isEmpty then
     IO.eprintln (Cli.llvmConflict o.llvmFlag o.needsC)
     return 2
@@ -804,9 +853,11 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       let proven ← match ← provenOf file src useProofs o.verify with
         | .ok p => pure p
         | .error e => IO.eprintln e; return 1
-      match Cli.LLVM.compileShards src o opts platform proven 1 with
+      match Cli.LLVM.compileShards src o opts platform proven with
       | .error e => reportError file e.text
-      | .ok shards => writeText out shards[0]!
+      | .ok parts => match (parts[0]?.map (·.text ())).getD (.error "no module") with
+        | .ok ir => writeText out ir
+        | .error e => reportError file e
     else if o.checkStack then cmdCheckStack file
     else if o.exe then exeViaC
     else withSource file fun src => do
