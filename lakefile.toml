@@ -8,7 +8,7 @@ name = "Clever"
 [[lean_exe]]
 name = "clever"
 root = "Main"
-moreLinkArgs = ["-iwithsysroot", "/include", "-iwithsysroot", "/include/clang", "-I.lake/natir/include", "-isystem", ".lake/natir/include/clang", "runtime/driver_stdin.c", "runtime/clever_llvm_ffi.c", "runtime/natir_jit.c", "runtime/natir_backend.S", "runtime/natir_run.S"]
+moreLinkArgs = ["-iwithsysroot", "/include", "-iwithsysroot", "/include/clang", "-I.lake/natir/include", "-isystem", ".lake/natir/include/clang", "runtime/driver_stdin.c", "runtime/clever_llvm_ffi.c", "runtime/clever_exit.c", "runtime/natir_jit.c", "runtime/natir_backend.S", "runtime/natir_run.S"]
 
 # Gate 0 metatheory model (proofs/gate0, checked by proofs/gate0/check.sh); not a default target
 [[lean_lib]]

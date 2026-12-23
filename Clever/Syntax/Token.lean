@@ -232,8 +232,33 @@ def Keyword.all : List Keyword :=
   [.const, .data, .fun, .export, .extern, .law, .val, .var, .if, .else, .when, .for, .in,
    .until, .return, .true, .false, .mut, .while, .break, .enum, .null, .is]
 
-def Keyword.ofString? (s : String) : Option Keyword :=
-  Keyword.all.find? (·.toString == s)
+/-- The keyword `s` spells: `Keyword.all.find? (·.toString == s)`, as the lexer's one
+comparison of each identifier rather than one per keyword. -/
+def Keyword.ofString? : String → Option Keyword
+  | "const" => some .const
+  | "data" => some .data
+  | "fun" => some .fun
+  | "export" => some .export
+  | "extern" => some .extern
+  | "law" => some .law
+  | "val" => some .val
+  | "var" => some .var
+  | "if" => some .if
+  | "else" => some .else
+  | "when" => some .when
+  | "for" => some .for
+  | "in" => some .in
+  | "until" => some .until
+  | "return" => some .return
+  | "true" => some .true
+  | "false" => some .false
+  | "mut" => some .mut
+  | "while" => some .while
+  | "break" => some .break
+  | "enum" => some .enum
+  | "null" => some .null
+  | "is" => some .is
+  | _ => none
 
 /-- Token kinds.
 

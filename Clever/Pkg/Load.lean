@@ -280,10 +280,23 @@ def headerResult (text : String) : Except String Syntax.Parse.Packages.Header :=
 def headerOf (text : String) : Syntax.Parse.Packages.Header :=
   (headerResult text).toOption.getD {}
 
+/-- `headerOf text`, lexing only the header and the line after it where that shows the header
+ended: a line of its own that starts a declaration. Else the whole text. -/
+private def headerOfQuick (text : String) : Syntax.Parse.Packages.Header := Id.run do
+  let pre := headerPrefix text
+  let next := (((text.drop pre.length).toString.dropWhile (· == '\n')).takeWhile (· != '\n')).toString
+  if let .ok toks := Syntax.Lexer.tokenize (pre ++ "\n" ++ next) then
+    if let .ok (h, rest) := Syntax.Parse.Packages.splitHeader toks then
+      if let some t := rest.find? (·.tok != .newline) then
+        match t.tok with
+        | .eof | .ident "import" | .ident "public" | .ident "package" => pure ()
+        | _ => return h
+  return headerOf text
+
 /-- Does a source of `dir` import `std` (`import std..` or `public import std..`)? -/
 def importsStd (dir : FilePath) : IO Bool := do
   for (f, _) in ← sourcesOf dir do
-    if (headerOf (← IO.FS.readFile f)).imports.any (·.path.head? == some "std") then return true
+    if (headerOfQuick (← IO.FS.readFile f)).imports.any (·.path.head? == some "std") then return true
   return false
 
 /-- The toolchain's `std` (SPEC-v3 §8.1): one version per toolchain. When the toolchain has

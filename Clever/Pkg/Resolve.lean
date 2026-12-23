@@ -750,7 +750,8 @@ the error, as if they were parsed one after the other. Also the tokens of every 
 order without their `eof`s, and one `eof` at the end: the tokens of the combined source
 (`Driver.finishParse` reads its identifiers instead of lexing the combined text again). -/
 def parseFilesToks (segs : List Seg) : Except String (Array PFile × Array Token) := do
-  let tasks := segs.zipIdx.map fun (s, i) => Task.spawn fun _ => parseFile s i
+  let tasks := segs.zipIdx.map fun (s, i) =>
+    if Par.width segs.length == 1 then Task.pure (parseFile s i) else Task.spawn fun _ => parseFile s i
   let mut out : Array PFile := #[]
   let mut all : Array Token := #[]
   let mut last : Pos := ⟨1, 1⟩
