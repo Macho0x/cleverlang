@@ -112,6 +112,35 @@ def ghostLinear (sites : List Nat) (acc : Bool) : Case :=
        .bin 2 .ugt .w64 (lv 0) (i64 100), grd 2 7 .overflow, .ret [lv 0]]
     g := fn [0] [b64] ls [.ret [lv 0]] }
 
+/-- The step that takes a branch the linear engine decided (`Linear.guardDecided`,
+`Linear.takeDecided`): `if (c) { 1 } else { 2 }`, marked as always `truth`. The output takes the
+arm `arm`; without `claim` the validator is not told of the engine's guard. -/
+def decidedIte (truth arm claim : Bool) (acc : Bool) : Case :=
+  let ls := [loc 0 b64, loc 1 b1, loc 2 b64 true]
+  let marked (t : Bool) := fn [0] [b64] ls
+    [.bin 1 .ult .w64 (lv 0) (i64 5),
+     .block (Linear.decidedMark t) [.ite (lv 1) [.mov 2 (i64 1)] [.mov 2 (i64 2)]], .ret [lv 2]]
+  let (d, sites) := Linear.guardDecided 40 (marked truth)
+  { name := s!"decided if ({truth}, arm {arm}, claimed {claim})", accept := acc
+    hints := { linSites := if claim then sites else [] }
+    f := Linear.dropDecided d
+    g := Linear.takeDecided false (Linear.guardDecided 40 (marked arm)).1 }
+
+/-- The same for a loop's exit test. -/
+def decidedExit (truth arm : Bool) (acc : Bool) : Case :=
+  let ls := [loc 0 b64, loc 1 b1, loc 2 b1, loc 3 b64 true]
+  let marked (t : Bool) := fn [0] [b64] ls
+    [.mov 3 (i64 0),
+     .block "end" [.loop "head" [
+       .bin 1 .uge .w64 (lv 3) (lv 0), .brIf (lv 1) "end",
+       .bin 2 .ugt .w64 (lv 3) (lv 0), .block (Linear.decidedMark t) [.brIf (lv 2) "end"],
+       .bin 3 .add .w64 (lv 3) (i64 1), .br "head"]],
+     .ret [lv 3]]
+  let (d, sites) := Linear.guardDecided 40 (marked truth)
+  { name := s!"decided exit ({truth}, arm {arm})", accept := acc, hints := { linSites := sites }
+    f := Linear.dropDecided d
+    g := Linear.takeDecided false (Linear.guardDecided 40 (marked arm)).1 }
+
 /-- Two guards the linear engine removed pin `x` to 5, so `x - 5` is 0 after them: the output,
 which has no guards, folds the same term with their facts (both sides learn them before the
 output runs on; the output once built its terms first, without them, and met the input's
@@ -484,7 +513,11 @@ def cases : List Case := [
   inlined (lv 0) 1 true, inlined (i64 0) 1 false, inlined (lv 0) 2 false,
   foldPrune, rangeGuard true 4 true, rangeGuard true 3 false, rangeGuard false 4 true,
   promoteLoop 8 true, promoteLoop 0 false, zeroFill false, zeroFill true,
-  ghostLinear [7] true, ghostLinear [] false, linearFacts 5 true, linearFacts 4 false, invariantSlot, ghostObserved false, ghostObserved true, loopTemp,
+  ghostLinear [7] true, ghostLinear [] false, linearFacts 5 true, linearFacts 4 false,
+  decidedIte true true true true, decidedIte false false true true, decidedIte true false true false,
+  decidedIte false true true false, decidedIte true true false false, decidedIte false false false false,
+  decidedExit false false true, decidedExit false true false,
+  invariantSlot, ghostObserved false, ghostObserved true, loopTemp,
   loopUnboundJoint, paramReassignedToAlloca, joinCellWidthOverwrite, storeW8LoadW1, oobRegionLoad,
   inlinedBaseCollision, inlinedUnusedLocalCollision,
   wrongConst, offByOne, storeOrder true false, storeOrder false true, cachedAcrossCall,

@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Performance
 
+- **Branches the linear engine can decide.** A test that the facts at hand already settle (a loop condition that holds a range for the prover, the clamp of an inlined helper) is now removed like a run-time check: a checked certificate refutes the other outcome, and the translation validator checks the rewrite. `--opt-off decide` turns it off.
 - **Linear engine:** a query first tries a slice of a few facts, without the ranges that need big integers, before the slices it tried until now; the facts common to joined paths are found by position.
 
 ---

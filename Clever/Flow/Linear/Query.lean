@@ -33,6 +33,11 @@ facts are about atoms, and a write gives the local a new form (§1.2's versions)
   §1.5, kept only if initiation and consecution are proven (Houdini, at most 4 rounds).
 * A guard `ite c [trap] []` is removed when every path, with `c` added, is refuted by a
   checked certificate (§1.6).
+* Any other branch is *decided* when a condition value is refuted the same way: the source
+  tests a condition again that the facts at hand already settle (a loop condition that holds a
+  range for the prover, a clamp the inlined helper repeats). The walk only marks it
+  (`decidedMark`) and goes on in the arm that runs; the optimizer then puts that arm in the
+  branch's place (`takeDecided`).
 
 The walk over Flow's structure is tested, not proven (§1.11). Each fact rule is a lemma of
 `Linear/Lemmas.lean`; each refutation is checked by the proven `Cert.check`.
@@ -140,6 +145,13 @@ structure CandKey where
   const : Int
   deriving BEq, Hashable
 
+/-- The block around a branch whose condition is known to be `truth`. No branch names it. -/
+def decidedMark (truth : Bool) : String := if truth then "decided$1" else "decided$0"
+
+def markDecided (known : Option Bool) (i : Inst) : List Inst := match known with
+  | some truth => [.block (decidedMark truth) [i]]
+  | none => [i]
+
 structure Env where
   widths  : Array Nat := #[]
   kinds   : Array AKind := #[]
@@ -157,6 +169,13 @@ structure Env where
   exits   : Std.HashMap String (List S) := {}
   queries : Nat := 0
   budgetHit : Bool := false
+  /-- Queries spent on branches: apart from `queries`, so that no check stays for them. -/
+  branchQueries : Nat := 0
+  /-- Conditions no fact decided. As for `failedInv`: a loop is walked again with fewer facts,
+  so they are not tried again. Kept when a walk is undone. -/
+  openConds : Std.HashSet LocalId := {}
+  /-- Branches decided (`decidedMark`). -/
+  decided : Nat := 0
   /-- Removed guards: site, reason, number of facts in the certificate. -/
   removed : Array (Nat × TrapReason × Nat) := #[]
   kept    : Std.HashMap Nat Kept := {}
@@ -177,6 +196,7 @@ structure Ctx where
   locals : Std.HashMap LocalId Local
   checkElisions : Bool := false
   maxQueries : Nat := 2000
+  maxBranchQueries : Nat := 1000
   maxPaths : Nat := 8
   sliceFacts : Nat := 96
   scanFacts : Nat := 1024
@@ -186,6 +206,8 @@ structure Ctx where
   /-- A Houdini round that will be repeated (§1.5): only the facts matter, so guards are
   passed without a query. -/
   dry : Bool := false
+  /-- Walk only the arm of a decided branch that runs (`runFunc`). -/
+  prune : Bool := true
   /-- Sites whose queries are traced into `Env.trace` (debugging). -/
   traceSites : List Nat := []
   /-- Inside the measure probe with this label (SPEC-v2 §5.3). -/
@@ -564,6 +586,24 @@ def join (states : List S) (slots : List LocalId) : WM S := do
         let flat := per'.flatten
         if flat.length ≤ maxP then (flat, true) else ([Path.ofList (common flat)], true)
     pure { paths, cur, joined := collapsed || live.any (·.joined) }
+
+/-- Give each of `slots` that holds a compound form an atom of its own, equal to it, as a join
+would: a loop's entry facts (§1.5, T1) are about the atoms its slots hold. -/
+def nameSlots (s : S) (slots : List LocalId) : WM S := do
+  let mut s := s
+  for x in slots.eraseDups do
+    let some v := s.cur.get? x | continue
+    if v.isAtom?.isSome then continue
+    let some w ← widthOf x | continue
+    let φ ← newAtom w .phi (taint := ← taintOf v)
+    let eqs := eqFacts (Lin.atom φ) v
+    s := { s with paths := s.paths.map (·.prepend eqs), cur := s.cur.insert x (Lin.atom φ) }
+  pure s
+
+/-- Does `xs` end by leaving (a branch, a return, a trap)? -/
+def leaves (xs : List Inst) : Bool := match xs.getLast? with
+  | some (.br _) | some (.ret _) | some (.trap ..) => true
+  | _ => false
 
 /-! ## The walk -/
 
@@ -954,6 +994,44 @@ def queryCond (s : S) (c : Operand) (truth : Bool) (traceSite : Option Nat := no
     n := max n k
   pure (some n)
 
+/-- Is `c == truth` refuted on every path? As `queryCond`, for a branch: most are not decided,
+so it stops at the first path that does not refute it, and looks at each once, at a small slice,
+with few rows. A path that knows nothing about the condition's atoms decides nothing (the
+folder has tried the ranges alone). -/
+def branchRefuted (s : S) (l : Lin) (truth : Bool) : WM Bool := do
+  let e ← get
+  let ctx ← read
+  for p in s.paths do
+    for (g, ok) in expandBoolPath e p l truth ctx.maxPaths (dropDead := false) do
+      if !ok || g.isEmpty then return false
+      let st := sliceInit e p g ctx.scanFacts (ctx.sliceFacts / 4)
+      if st.chosen.isEmpty && !g.any (fun f => f.lin.terms.isEmpty) then return false
+      match refuteQuick (st.toFacts e g (upper := false)) with
+      | .ok true => pure ()
+      | .ok false => return false
+      | .error msg =>
+        modify fun e => { e with errors := e.errors.push msg }
+        return false
+  return true
+
+/-- The value branch condition `c` has on every path of `s`, if a checked certificate refutes
+the other one. -/
+def decided? (c : Operand) (s : S) : WM (Option Bool) := do
+  let ctx ← read
+  if ctx.dry || ctx.ghost || s.paths.isEmpty then return none
+  let .local x := c | return none
+  if (← get).openConds.contains x then return none
+  let some l := opLin s c | return none
+  if l.isAtom?.isNone then return none
+  if (← get).branchQueries ≥ ctx.maxBranchQueries then return none
+  modify fun e => { e with branchQueries := e.branchQueries + 1 }
+  for truth in [false, true] do
+    if ← branchRefuted s l (!truth) then
+      modify fun e => { e with decided := e.decided + 1 }
+      return some truth
+  modify fun e => { e with openConds := e.openConds.insert x }
+  return none
+
 def passGuard (s : S) (c : Operand) (trapWhen : Bool) : WM S := knowCond s c (!trapWhen)
 
 /-- Why a guard on `c` stayed (§1.9). -/
@@ -1101,6 +1179,16 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
   | .ite c [.trap r k] [] => guard i c true r k s
   | .ite c [] [.trap r k] => guard i c false r k s
   | .ite c t e =>
+    let known ← decided? c s
+    if let (some truth, true) := (known, (← read).prune) then
+      let (arm, dead) := if truth then (t, e) else (e, t)
+      let (a, sa) ← walk arm (← knowCond s c truth)
+      -- the state after it is the one the branch would leave if it were open, less the dead
+      -- arm: with no slot written, the state before it already holds after it, and a slot an
+      -- arm wrote holds an atom
+      let ws ← (writesOf t ++ writesOf e).filterM isSlot
+      let s' ← if ws.isEmpty && !sa.paths.isEmpty && !leaves dead then pure s else nameSlots sa ws
+      return (markDecided known (if truth then .ite c a e else .ite c t a), s')
     let st0 ← knowCond s c true
     let se0 ← knowCond s c false
     let (t', st) ← walk t st0
@@ -1108,7 +1196,7 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
     let ws ← (writesOf t ++ writesOf e).filterM isSlot
     let s' ← if ws.isEmpty && !st.paths.isEmpty && !se.paths.isEmpty then pure s
       else join [st, se] ws
-    pure ([.ite c t' e'], s')
+    pure (markDecided known (.ite c t' e'), s')
   | .switch c w as d =>
     -- an arm knows its scrutinee is one of its keys (`c = k`, or between the least and the
     -- greatest of several); the default that it is none of them, kept as the interval of
@@ -1155,17 +1243,26 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
     let ex := ((← get).exits.get? l).getD []
     modify fun e => { e with exits := e.exits.erase l }
     let ws ← (writesOf b).filterM isSlot
-    let s' ← if ex.isEmpty then pure se else join (se :: ex) ws
+    let s' ← if ex.isEmpty then pure se
+      else if !se.paths.isEmpty && ex.all (·.paths.isEmpty) then nameSlots se ws
+      else join (se :: ex) ws
     pure ([.block l b'], s')
   | .loop l b => loopStep l b s
   | .br l =>
     modify fun e => { e with exits := e.exits.insert l (s :: (e.exits.get? l).getD []) }
     pure ([i], { s with paths := [] })
   | .brIf c l =>
+    let known ← decided? c s
+    if let (some truth, true) := (known, (← read).prune) then
+      let s ← knowCond s c truth
+      if truth then return (markDecided known i, (← step (.br l) s).2)
+      -- an exit all the same, a dead one: the block's end is a join (`nameSlots`)
+      modify fun e => { e with exits := e.exits.insert l ({ s with paths := [] } :: (e.exits.get? l).getD []) }
+      return (markDecided known i, s)
     let taken ← knowCond s c true
     modify fun e => { e with exits := e.exits.insert l (taken :: (e.exits.get? l).getD []) }
     let fall ← knowCond s c false
-    pure ([i], fall)
+    pure (markDecided known i, fall)
   | .ret _ | .trap .. => pure ([i], { s with paths := [] })
   | _ =>
     -- anything else that writes a local (a construct added later) gives it a fresh atom
@@ -1283,7 +1380,8 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
   let snapshot ← get
   -- the state before the loop again, but for the queries spent and the failures learnt
   let undo : WM Unit := modify fun e =>
-    { snapshot with queries := e.queries, failedInv := e.failedInv }
+    { snapshot with queries := e.queries, branchQueries := e.branchQueries, openConds := e.openConds
+                    failedInv := e.failedInv }
   let outerDry := (← read).dry
   let inLoop (dry : Bool) (c : Ctx) : Ctx := { c with dry, loopBase := some base }
   repeat
@@ -1416,20 +1514,93 @@ partial def measurePass (probes : Std.HashMap String (Bool × Nat)) (ce : Bool)
     | i => out := out.push i
   return (out.toList, done)
 
+/-! ## Decided branches -/
+
+/-- Rewrite every block of a decided branch (`decidedMark`), inner ones first. -/
+partial def mapDecided (f : Bool → List Inst → List Inst) (xs : List Inst) : List Inst :=
+  xs.flatMap fun i => match i with
+    | .block l b =>
+      let b := mapDecided f b
+      if l == decidedMark true then f true b
+      else if l == decidedMark false then f false b
+      else [.block l b]
+    | .loop l b => [.loop l (mapDecided f b)]
+    | .ite c t e => [.ite c (mapDecided f t) (mapDecided f e)]
+    | .switch c w as d => [.switch c w (as.map fun (ks, b) => (ks, mapDecided f b)) (mapDecided f d)]
+    | i => [i]
+
+/-- The branches as they were. -/
+def dropDecided (f : Func) : Func := { f with body := mapDecided (fun _ b => b) f.body }
+
+/-- What the engine claims of each decided branch, said as it says it of a check: the marked
+branches of `f`, each behind a guard that traps when its condition has the refuted value, at a
+trap site of its own (from `base` up; the sites are the second result). The validator takes
+these guards for removed ones (`Validate.Hints.linSites`), so that what it checks of the
+rewrite is relative to the same assumption: none of them fires. -/
+partial def guardDecided (base : Nat) (f : Func) : Func × List Nat :=
+  let rec go (xs : List Inst) : StateM (Array Local × Nat) (List Inst) := do
+    let mut out : Array Inst := #[]
+    for i in xs do
+      match i with
+      | .block l b =>
+        let b ← go b
+        let truth := l == decidedMark true
+        let cond? : Option Operand := match b with
+          | [.ite c ..] | [.brIf c _] => some c
+          | _ => none
+        match cond?, truth || l == decidedMark false with
+        | some c, true =>
+          let (ls, n) ← get
+          let k := base + n
+          if truth then
+            let x := f.nextLocalId + ls.size
+            set (ls.push { id := x, name := "undecided", ty := .bv .w1 }, n + 1)
+            out := out.push (.block l (.bin x .eq .w1 c (.imm .w1 0) :: .ite (.local x) [.trap .unreachable k] [] :: b))
+          else
+            set (ls, n + 1)
+            out := out.push (.block l (.ite c [.trap .unreachable k] [] :: b))
+        | _, _ => out := out.push (.block l b)
+      | .loop l b => out := out.push (.loop l (← go b))
+      | .ite c t e => out := out.push (.ite c (← go t) (← go e))
+      | .switch c w as d =>
+        out := out.push (.switch c w (← as.mapM fun (ks, b) => do pure (ks, ← go b)) (← go d))
+      | i => out := out.push i
+    pure out.toList
+  let (body, ls, n) := (go f.body).run (#[], 0)
+  ({ f with body, locals := f.locals ++ ls.toList }, (List.range n).map (base + ·))
+
+/-- `f` is a result of `guardDecided`: the arm that runs in place of each decided branch and its
+guard. With `ce` (`checkElisions`) the guard becomes `assume false`, as a removed one does. -/
+def takeDecided (ce : Bool) (f : Func) : Func :=
+  let note (c : Operand) (k : Nat) : List Inst :=
+    if ce then [.ite c [.assume (.imm .w1 0) s!"elided: branch {k}"] []] else []
+  let arm (truth : Bool) (i : Inst) : List Inst := match i with
+    | .ite _ t e => if truth then t else e
+    | .brIf _ l => if truth then [.br l] else []
+    | i => [i]
+  { f with body := mapDecided (fun truth b => match b with
+      | [n, .ite g [.trap _ k] [], i] => n :: note g k ++ arm truth i
+      | [.ite g [.trap _ k] [], i] => note g k ++ arm truth i
+      | b => b) f.body }
+
 /-- Result of the engine on one function. -/
 structure Result where
+  /-- The function without the guards removed; its decided branches are marked
+  (`dropDecided`, `guardDecided`). -/
   func    : Func
+  decided : Nat := 0
   queries : Nat := 0
   removed : List (Nat × TrapReason × Nat)
   kept    : List (Nat × Kept)
   errors  : List String
   trace   : List String := []
 
-/-- Run the engine over `f`. -/
-def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := []) :
+/-- One run of the engine over `f`. With `prune`, only the arm of a decided branch that runs is
+walked. -/
+def runOnce (f : Func) (checkElisions : Bool) (traceSites : List Nat) (prune : Bool) :
     Result := Id.run do
   let locals : Std.HashMap LocalId Local := f.locals.foldl (fun m l => m.insert l.id l) {}
-  let ctx : Ctx := { locals, checkElisions, traceSites }
+  let ctx : Ctx := { locals, checkElisions, traceSites, prune }
   let act : WM (List Inst) := do
     let mut s : S := {}
     for p in f.params do
@@ -1444,9 +1615,19 @@ def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat :=
   let (body, measured) := measurePass e.probes checkElisions body
   let removed := e.removed.toList ++ measured.map fun (k, n) => (k, TrapReason.measure, n)
   let kept := measured.foldl (fun m (k, _) => m.erase k) e.kept
-  return { func := { f with body }, queries := e.queries, removed
+  return { func := { f with body }, queries := e.queries, removed, decided := e.decided
            -- by site: a map's own order depends on the numbers, which shift with the functions
            -- optimized before this one
            kept := kept.toList.mergeSort (fun a b => a.1 ≤ b.1), errors := e.errors.toList, trace := e.trace.toList }
+
+/-- Run the engine over `f`. Leaving out dead arms mostly helps the walk, but the slices and
+paths it looks at are bounded, so another set of facts can also lose a proof. So when a guard
+stays and some branch was decided, `f` is walked again with every arm, and the walk that keeps
+fewer guards counts: deciding branches never costs a check. -/
+def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := []) : Result :=
+  let r := runOnce f checkElisions traceSites true
+  if r.decided == 0 || r.kept.isEmpty then r else
+    let r' := runOnce f checkElisions traceSites false
+    if r'.kept.length < r.kept.length then r' else r
 
 end Clever.Flow.Linear

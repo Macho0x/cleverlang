@@ -147,6 +147,16 @@ def fragmentTests : IO Unit := do
      .load 3 .w64 { base := o 0 }, .bin 4 .uge .w64 (o 3) (c64 8),
      .ite (o 4) [.trap .outOfBounds 0] []]
   check (removed reload == 0) "a fact about a load survived a call"
+  -- branches: after x < 8, `x < 9` is known and `x < 7` is not; an arm's fact is gone after it
+  let dec (body : List Inst) : Nat := (runFunc (mkFn "dec" [(0, i64)]
+    [(1, b1), (2, b1), (3, i64)] body)).decided
+  let br (n : Nat) : List Inst := [.bin 2 .ult .w64 (o 0) (c64 n), .ite (o 2) [.mov 3 (c64 1)] [.mov 3 (c64 2)]]
+  let lt8 : Inst := .bin 1 .ult .w64 (o 0) (c64 8)
+  check (dec ([lt8, .assume (o 1) "t"] ++ br 9) == 1) "x < 9 was not decided after x < 8"
+  check (dec ([lt8, .assume (o 1) "t"] ++ br 8) == 1) "x < 8 was not decided after x < 8"
+  check (dec ([lt8, .assume (o 1) "t"] ++ br 7) == 0) "x < 7 was decided after x < 8"
+  check (dec ([lt8, .ite (o 1) [.mov 3 (c64 0)] []] ++ br 9) == 0) "an arm's fact decided a branch after it"
+  check (dec ([lt8, .ite (o 1) (br 9) (br 8)] ) == 2) "the arms of x < 8 did not decide x < 9 and x < 8"
   -- a certificate the checker rejects would be an internal error: none here
   check (runFunc g).errors.isEmpty "internal errors"
   IO.println "engine fragments: ok"

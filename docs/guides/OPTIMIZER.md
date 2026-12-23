@@ -3,7 +3,7 @@
 The optimizer runs on Flow, after lowering and before scheduling and legalization, for every
 target. Every optimized function is checked by the translation validator (see the end of this
 guide); `--no-opt` skips the optimizer and `--opt-off P1,P2,...` turns off single phases
-(`inline`, `fold`, `facts`, `linear`, `promote`, `shadow`, `expand`, `sched`). Native C is then
+(`inline`, `fold`, `facts`, `linear`, `decide`, `promote`, `shadow`, `expand`, `sched`). Native C is then
 compiled by clang.
 
 ## What it does
@@ -44,6 +44,16 @@ compares optimized code against an unoptimized oracle.
   and not written since) is dropped. Only buffers whose pointer never leaves the address
   operands of memory instructions (and of `x := &buf[…]` sub-views) qualify; loops and
   branches are conservative.
+- **Decided branches** (phase `decide`): the linear engine also asks of every other `if` and
+  `brIf` whether the facts on the path refute one value of its condition, with a checked
+  certificate as for a guard. The source often tests something again that is already known: a
+  loop condition written to hold a range for the prover, the clamp of an inlined helper. The
+  arm that runs takes the branch's place. The validator checks the step from the function with
+  each such branch behind a guard on the refuted value, which it treats, re-derives and counts
+  in the trust report as it does a guard the engine removed; a function it rejects keeps its
+  branches. A branch query is small and runs once, and a function where the walk without the
+  dead arms keeps a guard is walked again with them, so the phase costs no proof. With
+  `--check-elisions` the dead side becomes `assume false`.
 - **Always-failing checks** are reported, not removed: a guard the folder reduces to
   "traps" outside an undecided branch is a `clever c` warning with its position (SPEC-v1
   §12.1).
@@ -315,7 +325,7 @@ accepts only if the output refines the input. It covers inlining (the inliners r
 calls they inlined; the checker expands them itself), folding, pruning, scalar replacement
 (`promote` emits a certificate: each new slot's buffer, offset and width), field shadows
 (`shadowCert`'s certificate: each shadow's cell and the loop heads it is valid at; above),
-the zero fills, ghost code and the linear engine's removals; its value rules are proven
+the zero fills, ghost code and the linear engine's removals and decided branches; its value rules are proven
 (`Clever/Flow/ValidateProofs.lean`), and the walker is proven on scalar code with branches
 and joins (`checkFunc_sound` in `Clever/Flow/ValidateSound.lean`), not yet beyond. Loop expansion, the wasm-only
 steps and `cleanup` are still checked only by differential testing. `--tv=log`
