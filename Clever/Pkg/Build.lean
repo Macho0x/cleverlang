@@ -35,7 +35,8 @@ are in `llvm-obj/` or `llvm-lto/` (`Cli.LLVM.link`).
 Every entry is written to a temporary name and renamed into place, so an interrupted build
 leaves no partial entry. `--no-cache` reads and writes none of them.
 
-Profiles are built in and declarative (no build scripts): `dev` (`-O1`), `release` (`-O3`,
+Profiles are built in and declarative (no build scripts): `dev` (`-O1`; by direct LLVM `llc -O0`
+with no Flow optimizer or scheduler), `release` (`-O3`,
 ThinLTO with clang, the translation validator strict, `@noabort` obligations required when
 `require-noabort` is set), `asan` (`-O1 -g` with AddressSanitizer and
 UndefinedBehaviorSanitizer, any finding fatal), `freestanding` (`-ffreestanding -nostdlib

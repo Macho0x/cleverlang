@@ -519,6 +519,11 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
       opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit, x86Level := Backend.C.x86LevelOf o.cpu,
                               sandbox := !isObj && (o.sandbox || t.sandbox) },
       links := if isObj then [] else objects,
+      -- the built-in `dev` level by LLVM (`llc -O0`): no Flow optimizer and no scheduler either,
+      -- only lowering and `Legalize`, which keep every check. A manifest that raises its level
+      -- or requires `@noabort` (discharged by the optimizer) gets the full pipeline
+      optimize := !(native.isSome && prof.name == "dev" && prof.opt == "-O1" && !prof.noabort &&
+        !prof.freestanding),
       extraKey := s!"clever build {name} {t.name} {t.entry}", platform := o.platform, native }
     let r ← try Build.build rq catch e =>
       throw (IO.userError (Driver.formatError (← display entry) (Pkg.relocate src (toString e))))
