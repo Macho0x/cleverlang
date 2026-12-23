@@ -2557,6 +2557,29 @@ private def isNotThisMethodErr (p : Pos) (f : String) (e : String) : Bool :=
 
 -- the elaborator is one large mutual block: its compilation needs more than the default
 -- heartbeats once every stream has added its arms
+/-- The record of a wide map type (SPEC-v3 §2.13) or of an ordered map or set type (§2.2),
+`none` for any other type. -/
+def wideMapRec? (t : Ty) : Option String :=
+  match t with
+  | .adt "std$Map" [k, v] =>
+    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) (some (MapGen.tyText v)))
+    else if MapGen.wide (MapGen.tyText v) then some (MapGen.wideRec (toString k) (MapGen.tyText v)) else none
+  | .adt "std$Set" [k] =>
+    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) none) else none
+  | _ => none
+
+/-- What a map or set of type `t` is in memory: its bytes, or for a wide map (SPEC-v3 §2.13)
+or an ordered one its record. -/
+def mapViewTy (t : Ty) : Ty :=
+  match wideMapRec? t with
+  | some rn => .record rn
+  | none => .buf .u8
+
+/-- The methods a map or set that is a field or an element has: `share` is the one of every
+heap field, and `clear` needs a variable. -/
+def mapPlaceMethods : List String :=
+  ["len", "get", "contains", "first", "last", "set", "update", "remove", "add"]
+
 set_option maxHeartbeats 800000 in
 mutual
 
@@ -7061,6 +7084,8 @@ partial def elabPlaceExpr (e : Syntax.Expr) : ElabM (Place × Option LocalKind) 
         if let some (l, t) ← heapUnwrapped? q n then
           return (.variantField t (.var l.ty l.uname l.mode) 1 0, some l.kind)
     let (b', k) ← elabPlaceExpr b
+    -- a map or set place as what it is in memory (`elabMapMethod?`)
+    if f == "$map" then return (b'.withTy (mapViewTy b'.ty), k)
     if let .ident q n := b then
       if let some l ← lookupLocalAt? q n then
         if let some (v, i, ft) ← heapVariantField? l f then
@@ -8355,23 +8380,9 @@ partial def emptyMapE (p : Pos) (t : Ty) : Expr :=
   | .adt _ [k], some rn => .record t rn [nb k]
   | _, _ => .sliceOp t p .bufNew [] [] false
 
-/-- The record of a wide map type (SPEC-v3 §2.13) or of an ordered map or set type (§2.2),
-`none` for any other type. -/
-partial def wideMapRec? (t : Ty) : Option String :=
-  match t with
-  | .adt "std$Map" [k, v] =>
-    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) (some (MapGen.tyText v)))
-    else if MapGen.wide (MapGen.tyText v) then some (MapGen.wideRec (toString k) (MapGen.tyText v)) else none
-  | .adt "std$Set" [k] =>
-    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) none) else none
-  | _ => none
-
 /-- Bind `n` to the bytes of the map or set variable `l` (writable when `l` is). -/
 partial def bindMapView (n : String) (l : Local) : ElabM Unit := do
-  -- a wide map is viewed as its record (SPEC-v3 §2.13)
-  let v : Local := { l with ty := match wideMapRec? l.ty with
-    | some rn => .record rn
-    | none => .buf .u8 }
+  let v : Local := { l with ty := mapViewTy l.ty }
   modifyF fun f => { f with scopes := ((n, v) :: f.scopes.headD []) :: f.scopes.tail }
 
 /-- A field chain `root.f1..fk` whose root is a record value that is not a place (a call
@@ -8418,8 +8429,24 @@ partial def elabMapMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args : L
         return some (← elabExpr (.block p [.valDecl p "map$tmp" none recv,
           .expr p (.methodCall p (.ident p "map$tmp") m args)]) exp)
     return none
+  -- a map or set inside another value (`r.m.get(k)`, `b[i].len`): read or changed in place
+  if !(recv matches .ident ..) then
+    unless mapPlaceMethods.contains m do return none
+    let some t ← peekTy? recv | return none
+    if (MapGen.info? t).isNone then return none
+    let (_, k) ← elabPlaceExpr recv
+    -- the shared code below, on a stand-in variable whose view is the place
+    return ← elabMapCall p recv.pos { uname := "", ty := t, kind := k.getD .val } "this field"
+      (.field recv.pos recv "$map") m args exp
   let .ident rp x := recv | return none
   let some l ← lookupLocalAt? rp x | return none
+  if (MapGen.info? l.ty).isNone then return none
+  elabMapCall p rp l s!"`{x}`" (.ident rp "map$view") m args exp
+
+/-- The call of method `m` of the map or set `l` (named `what` in messages), whose view is
+`V`: bound here when it is the variable `map$view`, else a place. -/
+partial def elabMapCall (p rp : Pos) (l : Local) (what : String) (V : Syntax.Expr) (m : String)
+    (args : List Syntax.Arg) (exp : Option Ty) : ElabM (Option Expr) := do
   let some (pre, _) := MapGen.info? l.ty | return none
   let isSet := l.ty matches .adt "std$Set" _
   -- byte-string keys (SPEC-v3 §2.2): a `String` key is passed as its bytes
@@ -8432,14 +8459,13 @@ partial def elabMapMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args : L
   -- a `String` key is bound to its bytes first (`strOperand`), in the scope of the call
   let strArg := strKey && keyed.contains m && !vals0.isEmpty
   let vals := if strArg then (Syntax.Expr.ident rp "map$key") :: vals0.tail else vals0
-  let V : Syntax.Expr := .ident rp "map$view"
   let call (f : String) (xs : List Syntax.Expr) : Syntax.Expr :=
     .call p (pre ++ f) ((V :: xs).map (.mk p none ·))
   let writes := ["set", "remove", "add", "clear", "update"]
   if writes.contains m then
     match l.kind with
     | .var | .param .refMut => pure ()
-    | _ => throwAt p s!"cannot change `{x}` with `{m}`: it is not a `var` or a `&mut` parameter"
+    | _ => throwAt p s!"cannot change {what} with `{m}`: it is not a `var` or a `&mut` parameter"
   let arity (n : Nat) (form : String) : ElabM Unit :=
     unless vals.length == n do throwAt p s!"`{m}` takes {n} argument{if n == 1 then "" else "s"}: `{form}`"
   if m == "share" then
@@ -8466,7 +8492,7 @@ partial def elabMapMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args : L
     | "last", _ => do arity 0 "m.last()"; pure (call "last" [])
     | _, _ => throwAt p s!"unknown method `{m}` on {l.ty} (a map has `len`, `get`, `contains`, `set`, `update`, `remove`, `first`, `last`, `clear`, `share`; a set `add`, `remove`, `contains`, `first`, `last`)"
   pushScope
-  bindMapView "map$view" l
+  if V matches .ident .. then bindMapView "map$view" l
   let pre ← if strArg then strOperand rp (vals0.headD default) "map$key" else pure []
   let r ← elabExpr e exp
   popScope
