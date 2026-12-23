@@ -1162,7 +1162,8 @@ def toFlowWasmDirect (core : Core.Program) (optimize : Bool := true)
   let legal (m : Flow.Module) : Except String Flow.Module :=
     if !Backend.WasmDirect.hasVec m then
       Flow.Legalize.legalizeWasmDirect m true optimize
-    else
+    else do
+      let m ← Backend.WasmDirect.splitWide (Flow.Unswitch.unswitchModule m) simd
       Flow.Legalize.legalizeWasmDirectSelective m (Backend.WasmDirect.keepVecFns m simd) optimize
   -- what Legalize rejects for the reference route, the direct emitter does not compile
   let direct (e : String) : String :=

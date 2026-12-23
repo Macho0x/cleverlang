@@ -16,6 +16,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 - **Comparisons wider than a register** (256 and 512 bits) are made one register at a time in the C and direct LLVM routes. LLVM kept them as a vector of `i1` and took it apart lane by lane: a 64-lane kernel went from 189 to 62 instructions at x86-64-v3.
 - **`minLane(v) < k` and `maxLane(v) >= k`** on bytes are one comparison and a mask on x86-64. The rewrite is proven (`LaneBound.bound_sound`).
 - **`--cpu x86-64-v2|x86-64-v3|x86-64-v4`** for direct LLVM executables (`clever c --exe`, `clever build`, `--llvm`). The program then needs a CPU of that level; the default stays plain x86-64. On a 100 MB text with x86-64-v3, a `wc` took 9.2 ms, not 12.3, and a `sort` 176.5 ms, not 190.2.
+- **`clever wasm --direct` splits 256- and 512-bit vectors into `v128` parts**; they were one local per lane. JSON parse in Node on an Apple M-series Mac: twitter 0.15 → 0.78 GB/s, citm_catalog 0.08 → 0.85, canada 0.05 → 0.21. The JSON module went from 380 to 150 KB.
 - **Wasm SIMD through C** (`-msimd128`): `laneMask`, `maskBits` and the lookups are `bitmask` and `swizzle`; a 64-lane lookup and mask read 64 lanes one by one before.
 
 ---

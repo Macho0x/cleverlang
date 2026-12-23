@@ -4,6 +4,7 @@ import Clever.Backend.WasmPasses
 import Clever.Backend.WasmIsel
 import Clever.Backend.WasmCheck
 import Clever.Flow.Unswitch
+import Clever.Flow.SplitVec
 
 /-!
 # Clever.Backend.WasmDirect — Flow (legalized for `.wasm`) → Wasm 2.0, without clang
@@ -440,9 +441,11 @@ mutual
 /-- Vector primitives that move lanes (`lane`, `withLane`, building a vector from scalars)
 and those that compute on whole vectors, in a body. -/
 def vecMixI : Inst → Nat × Nat
-  | .prim _ (.vec p) _ =>
+  | .prim _ (.vec p) args =>
     match p with
-    | .lane .. | .withLane .. | .cons .. | .splat .. => (1, 0)
+    | .lane .. | .withLane .. | .cons .. | .splat .. =>
+      -- a vector of immediates is one `v128.const`
+      if args.all (· matches .imm ..) then (0, 0) else (1, 0)
     -- one `i8x16.swizzle` stands for the 16 lanes of 16-way selects the scalar lowering
     -- needs (`tbl16` must not index memory by a secret): a lookup of one lane is still
     -- far faster as a vector, and SPEC-v1 §7.1's lowering is the swizzle
@@ -490,5 +493,20 @@ def keepVecFns (m : Flow.Module) (simd : Bool) : Std.HashSet String :=
       -- one or two lane moves (an `extract_lane` feeding a `splat` or a `replace_lane`) are no
       -- chain of them, which is what `vecWorthIt` is about: such a function keeps `simd128`
       if vecOkFunc f && (2 * moves ≤ ops || (moves ≤ 2 && ops ≥ 1)) then s.insert f.name else s) {}
+
+/-- `m` with the vectors wider than 128 bits in parts (`Flow.SplitVec`), in the functions whose
+vectors the emitter can then keep; the others stay as they are, for `Scalarize`. Functions
+that pass wide vectors to each other are split together or not at all. -/
+def splitWide (m : Flow.Module) (simd : Bool) : Except String Flow.Module := do
+  if !simd || !m.funcs.any Flow.SplitVec.needed then return m
+  let split ← m.funcs.mapM fun f => do
+    if Flow.SplitVec.needed f && Flow.SplitVec.splittable f then return (f, ← Flow.SplitVec.func f)
+    return (f, f)
+  let keep := keepVecFns { m with funcs := split.map (·.2) } simd
+  let wideSig (f : Flow.Func) := (f.paramTys ++ f.results).any Flow.SplitVec.isWide
+  let names : Std.HashSet String :=
+    m.funcs.foldl (fun s f => if wideSig f then s.insert f.name else s) {}
+  if m.funcs.any fun f => (wideSig f || callsAnyL names f.body) && !keep.contains f.name then return m
+  return { m with funcs := split.map fun (f, g) => if keep.contains f.name then g else f }
 
 end Clever.Backend.WasmDirect
