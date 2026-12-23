@@ -67,7 +67,10 @@ unsafe fun handleFd(h: U64, lo: U64, hi: U64): U64 {
 }
 unsafe fun dropFd(fd: U64, kind: U64): U64 {
   if (kind == 0 || kindOf(fd) != kind || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }
-  if (closeFd(fd) == 0) 0u64 else sysFail
+  val r = closeFd(fd)
+  if (r == 0) { return 0 }
+  if (kind <= 4) { fileFault(r) }
+  sysFail
 }
 
 unsafe partial fun rootFd(): U64 {
@@ -179,8 +182,9 @@ unsafe partial fun transfer(fs: RawPtr, h: U64, p: RawPtr, n: U64, writing: Bool
   val id = if (positioned) (if (writing) nr(68, 18) else nr(67, 17)) else (if (writing) nr(64, 1) else nr(63, 0))
   var done = 0u64
   while (done < n) {
-    val r = kernel(id, h -% 1, addr(p) +% done, n -% done, off +% done, 0, 0)
+    val r = kernel(id, h -% 1, addr(p) +% done, smaller(n -% done, ioChunk), off +% done, 0, 0)
     if (r != interrupted) {
+      if (failed(r)) { fileFault(r) }
       if (failed(r) || (r == 0 && writing)) { return if (done == 0) sysFail else done }
       if (r == 0) { return done }
       done = done +% r
@@ -255,12 +259,17 @@ unsafe fun clever_fs_truncate(fs: RawPtr, h: U64, len: U64): U64 {
   advance(fs, 16, 1)
   val mode = fileMode(fs, h)
   if (mode == 0 || mode > 3 || wordAt(fs, 8) != 0 || len > sysMax) { return sysFail }
-  if (k3(nr(46, 77), h -% 1, len, 0) == 0) 0u64 else sysFail
+  val r = k3(nr(46, 77), h -% 1, len, 0)
+  if (r == 0) { return 0 }
+  fileFault(r)
+  sysFail
 }
 unsafe partial fun flushFd(fd: U64): U64 {
   var r = interrupted
   while (r == interrupted) { r = k3(nr(82, 74), fd, 0, 0) }
-  if (r == 0) 0u64 else sysFail
+  if (r == 0) { return 0 }
+  fileFault(r)
+  sysFail
 }
 unsafe partial fun clever_fs_sync(fs: RawPtr, h: U64): U64 {
   advance(fs, 16, 1)

@@ -2855,6 +2855,55 @@ walker, Lower and the backends are right.
   opened `O_NOFOLLOW` beneath the view), so neither member reaches or describes anything
   outside the root; the kernel sandbox counts them as `Fs` (`clever_fs_stat`,
   `clever_fs_read_link`).
+- **Amended, unreleased: I/O errors.** An I/O error is never silent. A program that ends
+  normally (`main` returns) after an error that lost data reports it, whether or not it ever
+  looked:
+
+  | what failed | line on standard error | exit status when `main` gave 0 |
+  |---|---|---|
+  | a write to standard output | `error: cannot write standard output: REASON` | 1 |
+  | the same, because nobody reads the pipe (`EPIPE`) | none | 141 |
+  | a read of standard input | `error: cannot read standard input: REASON` | 1 |
+  | a read, write, `truncate`, `sync` or `close` of an open file, for lack of space or quota, at the file's size limit, or because the device or a network file system failed | `error: a file operation failed: REASON` | 1 |
+
+  There is one line for each kind, for its first error, in this order: input, output, files.
+  A status other than 0 that `main` chose stays. `REASON` is `input/output error`, `bad file
+  descriptor`, `is a directory`, `file too large`, `no space left on device`, or `error
+  number N`. Up to 0.4.2 the native and simulated programs ended with status 0 and no
+  message, and a failed read looked like the end of the input.
+  - **Closed pipes** end a program quietly, as for other command-line tools: `SIGPIPE` keeps
+    its default action, so the signal ends the program. Where it is ignored (by the parent
+    process, by the runtime once a program uses the network, in Node), the write fails, the
+    program goes on, and its normal end is quiet with status 141 (128 + `SIGPIPE`).
+  - `Out.error(): U64` hands everything written so far to the system and answers 0, or why the
+    first write to this stream that failed did. Model: `ioOutError(stream, bytes)`, an oracle
+    over what was written. As it takes `&mut this`, bind its answer before it is printed to the
+    same stream.
+  - `In.error(): U64` is why the last read that found nothing did: 0 at the end of the input,
+    else the reason. `readByte` answers 256 and `read` and `readSome` answer 0 in both cases, so
+    a program that does not ask treats an error as the end, and its own end reports it. `InPos`
+    keeps the answer in a third field, `fault`; its model is `ioInputError(stream, pos)`. A
+    host that builds `Io` itself gives `In` 24 bytes instead of 16.
+  - `Fs.takeError(): U64` is why the first file operation that lost data did since the last
+    call, in any view (0: none did), and takes it over: the end of the program does not report
+    it any more. The operations answer `fsFail` as before; an operation the file cannot do at
+    all (`readAt` of a pipe) is only that answer. A count smaller than the buffer means the end
+    of the file or an error: the next call tells which.
+  - Reasons are the system's error numbers. The prelude names those that macOS and Linux share:
+    `ioFailed` (5), `ioBadHandle` (9), `ioIsDir` (21), `ioTooLarge` (27), `ioNoSpace` (28),
+    `ioClosedPipe` (32).
+  - A failed write to standard error can be asked for (`io.err.error()`) but does not change the
+    status: there is nowhere to report it, and the output is whole.
+  - A descriptor that is only not ready (`O_NONBLOCK`, set by whoever shares it) is waited for;
+    this is neither an error nor the end of the input. One transfer is at most 1 GiB, as macOS
+    refuses 2 GiB and more; `readSome` may answer less than the buffer in any case.
+  - The interpreter keeps its files in memory, so there `takeError` answers 0 and an error of
+    writing `--root` back ends the run. It writes output after a run or before it waits for
+    input; when that fails before an `Out.error`, it replays the run with the answer. Lean and
+    Node open `/dev/null` or fail differently on standard descriptors that are closed at the
+    start, so a closed one is a tested error only for native programs.
+  - Tested by `tests/io/faults.py` on the interpreter, direct LLVM, cleverlibc through C, libc
+    through C, and wasm through clang and `--direct`.
 
 ### 4.5 No ambient authority
 
@@ -3289,6 +3338,7 @@ an ordinary model.
   | `Args.env` | `ioEnvLen`/`ioEnvByte` | only `--env NAME=VALUE` (hermetic) | `getenv` | `process.env` |
   | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: files 0o644, directories 0o755 and size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
   | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
+  | `Out.error`, `In.error`, `Fs.takeError` (unreleased; §4.4, "I/O errors") | `ioOutError`, `ioInputError`, `answer` | errors of the interpreter's own descriptors; files never fail | `errno` | `errno` of the exception |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |
   | exit status of `main(io: Io): U8` | — | exit code | `return` of `main` | `process.exitCode` |
 
@@ -10381,7 +10431,10 @@ memory.
   For stdin, `lineReader()` creates a 64 KiB `LineReader`. Its `next(inp, line)` replaces
   the destination, keeping LF and accepting an unterminated final line. `stdoutWriter()`
   creates a 64 KiB `BufWriter`. Flush before waiting for a reply and at the end.
-  Errors are the stream's answers (`fsFail`, `netAgain`), never traps. Also
+  Errors are the stream's answers (`fsFail`, `netAgain`), never traps. Standard streams answer
+  `fsFail` too (unreleased; before, a failed read of `In` was its end and a write to `Out`
+  always succeeded): `In` when `In.error` is not 0, `Out` when `Out.error` is not, which it
+  asks after every write. `LineReader.next` answers false on an error. Also
   `Args.envString`, `dateTimeOfNanos(ns)` and `Clock.wallDateTime()` (the wall clock as
   §17.6's `DateTime`). Loops are bounded (by the input, or a budget of 2^64 - 1 steps), so
   everything is in the logic fragment.

@@ -18,6 +18,14 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 - **Borrow and move in one call:** a call that borrows a capability field and moves the same field in another argument (`f(io.fs, io.fs)`) is now refused; it was accepted when the borrow came first. So is `g(x, x!!)` for an optional heap value, which let `g` see a moved value.
 - **`Bytes` literals in `par for`:** a body may lend a literal, or a constant holding `Bytes` literals, to a call (`g(c, b"abc")`); it is static data, so nothing is allocated (SPEC-v3 §2.3).
 
+### I/O
+
+- **I/O errors are never silent.** A program that ends normally after a failed write to standard output, a failed read of standard input, or a file operation that lost data (full disk, quota, file size limit, device error) now prints `error: cannot write standard output: no space left on device` (or the like) and exits with 1, even if it never checked. Before, it exited 0 with no message, and a read error passed for the end of the input. A closed pipe still ends a program quietly; where `SIGPIPE` is ignored the status is 141. A status that `main` chose stays. The same on the interpreter, C, cleverlibc / direct LLVM and wasm (SPEC-v3 §4.4).
+- **`Out.error()`, `In.error()`, `Fs.takeError()`** tell a program why a stream or file operation failed. `BufWriter` and `writeAll` over `Out`, and `BufReader` over `In`, now answer `fsFail` on an error.
+- **Non-blocking standard streams** are waited for: an empty non-blocking pipe on standard input was read as its end, and through C and on wasm output to a full one was lost.
+- **Reads and writes of 2 GiB and more** work on macOS, where the system refuses them in one call: a large `readSome` answered 0, the end of the input.
+- **Changed for hosts:** the model `InPos` has a third field `fault`, so a host that lays out `Io` itself gives `In` 24 bytes; wasm hosts of `main` provide `clever_io_out_error` and `clever_fs_take_error`. A program with a closed standard output that prints now exits 1.
+
 ### Performance
 
 - **SSE2, SSSE3, AVX2 and AVX-512 arms in the C route** for `maskBits` (it was a loop over the lanes), `laneMask`, `anyNonZero`, `allNonZero` and 32- and 64-lane `lookup16`/`32`/`64`. JSON parse and walk: twitter **123.5 → 71.3 ms**, citm_catalog **100.3 → 39.6 ms**, canada **141.0 → 88.9 ms**, gsoc-2018 **161.2 → 137.0 ms**. LZ4 and PNG do not change measurably.

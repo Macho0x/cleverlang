@@ -1964,16 +1964,46 @@ def syncTree (root : System.FilePath) (files0 : Array (String × ByteArray)) (di
   for d in dirs0.qsort (·.length > ·.length) do
     if !ws.dirs.contains d then IO.FS.removeDir (root / d)
 
-/-- Everything on standard input. -/
-partial def readStdinAll : IO ByteArray := do
-  let h ← IO.getStdin
-  let rec go (acc : ByteArray) : IO ByteArray := do
-    let b ← h.read 65536
-    if b.isEmpty then pure acc else go (acc ++ b)
-  go .empty
-
+/-- One read of standard input; empty at the end and on an error (`lastError`). -/
 @[extern "clever_driver_read"]
 private opaque readChunk (capacity : UInt32) : BaseIO ByteArray
+
+/-- How many bytes of `b` from `start` on descriptor `fd` took: all, or `lastError` says why. -/
+@[extern "clever_driver_write"]
+private opaque writeBytes (fd : UInt32) (b : @& ByteArray) (start : UInt64) : BaseIO UInt64
+
+/-- The error number of the last `readChunk` or `writeBytes`, 0 when it did not fail. -/
+@[extern "clever_driver_error"]
+private opaque lastError : BaseIO UInt32
+
+/-- Everything on standard input, and why it ended there. -/
+partial def readStdinAll : BaseIO (ByteArray × Nat) := do
+  let rec go (acc : ByteArray) : BaseIO (ByteArray × Nat) := do
+    let b ← readChunk 65536
+    if b.isEmpty then return (acc, (← lastError).toNat) else go (acc ++ b)
+  go .empty
+
+/-- Write `b[sent ..]` to `fd`. The first byte that did not go and the error number, unless
+`known` already says so. -/
+private def publish (fd : UInt32) (b : ByteArray) (sent : Nat) (known : Option (Nat × Nat)) :
+    BaseIO (Option (Nat × Nat)) := do
+  if sent ≥ b.size then return known
+  let n ← writeBytes fd b sent.toUInt64
+  if known.isSome || sent + n.toNat ≥ b.size then return known
+  return some (sent + n.toNat, (← lastError).toNat)
+
+/-- The normal end of a run (SPEC-v3 §4.4, "I/O errors"), as `sysio_finish` of
+lib/std/src/sys/console.clvr: report the errors and choose the exit status. -/
+private def finishRun (status : UInt32) (input output : Nat) : BaseIO UInt32 := do
+  let say (what : String) (why : Nat) : BaseIO Unit := do
+    let reason := match why with
+      | 5 => "input/output error" | 9 => "bad file descriptor" | 21 => "is a directory"
+      | 27 => "file too large" | 28 => "no space left on device" | n => s!"error number {n}"
+    discard <| writeBytes 2 s!"error: cannot {what}: {reason}\n".toUTF8 0
+  if input != 0 then say "read standard input" input
+  if output != 0 && output != 32 then say "write standard output" output
+  return if status != 0 then status else if input != 0 then 1
+    else if output == 32 then 141 else if output != 0 then 1 else 0
 
 /-- Run `main(io: Io)` of `core` in the interpreter with this process's standard input, the
 tree below `root` (written back after the run; without it the file system starts empty and
@@ -1990,7 +2020,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
     | .error e => return .error e
     | .ok m => pure m
   let live := m.imports.any (·.name == "clever_io_read_some")
-  let input ← if live then pure ByteArray.empty else readStdinAll
+  let (input, inputError) ← if live then pure (ByteArray.empty, 0) else readStdinAll
   let tree ← match root with
     | some r => loadTree r
     | none => pure {}
@@ -2002,7 +2032,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
   let args := progArgs.toArray.map (·.toUTF8)
   -- The interpreter remains pure. Replay the same world up to each new
   -- input boundary, publishing only new output and committing files once.
-  let mut w : Flow.Interp.World := { tree with input, inputOpen := live, clock, seed, args, cpus, peers, env }
+  let mut w : Flow.Interp.World := { tree with input, inputOpen := live, inputError, clock, seed, args, cpus, peers, env }
   let mut sent := 0
   let mut sentErr := 0
   repeat
@@ -2010,26 +2040,38 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
         { fuel := Flow.Interp.runFuel, world := some w } core m "clever_main" params with
       | .error e => return .error e
       | .ok r => pure r
-    let out ← IO.getStdout
-    out.write (r.out.extract sent r.out.size)
-    out.flush
-    let err ← IO.getStderr
-    err.write (r.err.extract sentErr r.err.size)
-    err.flush
+    -- `Out.error` answered that nothing had failed. When a write before such a question did
+    -- fail, what the run did after it is void: replay, now with the answer.
+    let outFault ← publish 1 r.out sent w.outFault
+    if w.outFault.isNone then
+      if let some (at_, _) := outFault then
+        w := { w with outFault }
+        if let some size := r.world.outAsked.find? (· > at_) then
+          sent := size
+          continue
+    sent := r.out.size
+    let errFault ← publish 2 r.err sentErr w.errFault
+    if w.errFault.isNone then
+      if let some (at_, _) := errFault then
+        w := { w with errFault }
+        if let some size := r.world.errAsked.find? (· > at_) then
+          sentErr := size
+          continue
+    sentErr := r.err.size
     if r.world.inputRequest > 0 then
-      sent := r.out.size
-      sentErr := r.err.size
       let b ← readChunk (min 65536 r.world.inputRequest).toUInt32
+      let inputError := (← lastError).toNat
       let input := w.input ++ b
-      w := { w with input, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
+      w := { w with input, inputError, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
       continue
+    let finish (status : UInt32) := finishRun status r.world.inFault ((w.outFault.map (·.2)).getD 0)
     if let some d := root then syncTree d tree.files tree.dirs r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status
-    | .ok (.uint .w8 c) => return .ok c.toUInt32
+    | .ok (.uint .w8 c) => return .ok (← finish c.toUInt32)
     | .ok v =>
       if v != Core.Value.unit then IO.println (Core.Value.render v)
-      return .ok 0
+      return .ok (← finish 0)
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
 /-- The private implementation is typechecked apart from all user declarations.
@@ -2054,7 +2096,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 28). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 29). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
@@ -2096,8 +2138,8 @@ def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps :
     "int main(int argc, char **argv) {"] ++ (if sandbox.isSome then ["  (void)ioCpuCount();", "  clv_install_sandbox();"] else []) ++
     ["  clv_install_trap_report();"] ++
     ["  clv_io_argc = argc - 1;", "  clv_io_argv = argv + 1;"] ++ decls ++
-    (if status then [s!"  int clv_status = (int)clever_main({", ".intercalate names});", "  fflush(stdout);", "  return clv_status;", "}", ""]
-     else [s!"  clever_main({", ".intercalate names});", "  fflush(stdout);", "  return 0;", "}", ""]))
+    (if status then [s!"  int clv_status = (int)clever_main({", ".intercalate names});", "  return clv_io_finish(clv_status);", "}", ""]
+     else [s!"  clever_main({", ".intercalate names});", "  return clv_io_finish(0);", "}", ""]))
 
 /-- Linux libc must see the feature macro before the program or shared header
 includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
