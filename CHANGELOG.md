@@ -25,7 +25,6 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 - **Non-blocking standard streams** are waited for: an empty non-blocking pipe on standard input was read as its end, and through C and on wasm output to a full one was lost.
 - **Reads and writes of 2 GiB and more** work on macOS, where the system refuses them in one call: a large `readSome` answered 0, the end of the input.
 - **Changed for hosts:** the model `InPos` has a third field `fault`, so a host that lays out `Io` itself gives `In` 24 bytes; wasm hosts of `main` provide `clever_io_out_error` and `clever_fs_take_error`. A program with a closed standard output that prints now exits 1.
-
 - **The compiler's own output:** `clever c F`, `clever fmt --stdout` and the other commands that print could lose the last buffered part on a full disk and exit 0; so could the value of `main` in `clever run` and `clever script`. They now exit 1 with a message.
 - **`clever script --native`** ends with the status of the program; every status but 0 was 3, the status of a trap.
 - **`Fs.withMappedFile`** of 2 GiB and more also works where the file has to be read instead of mapped.
@@ -45,7 +44,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 - **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
 - **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the copies call one version of it made for those constants (`f$with$..`), not the general one with run-time flags. Neither the caller's code nor its stack grows with the `inline fun`.
 - **Less stack:** arrays of `inline fun` calls that do not run at the same time, and temporaries of arrays and records, share stack memory. Twenty calls of an `inline fun` with a 64 KiB array took 1.3 MB of stack and take 64 KiB (SPEC-v3 §2.5).
-- **Branches the linear engine can decide.** A test that the facts at hand already settle (a loop condition that holds a range for the prover, the clamp of an inlined helper) is now removed like a run-time check: a checked certificate refutes the other outcome, and the translation validator checks the rewrite. `--opt-off decide` turns it off.
+- **Branches the linear engine can decide.** A test that the facts at hand already settle (a loop condition that holds a range for the prover, the clamp of an inlined helper) is now removed like a run-time check: a checked certificate refutes the other outcome, and the translation validator checks the rewrite. At most 3 paths are kept after such a test, which bounds the compile time. `--opt-off decide` turns it off.
 - **Linear engine:** a query first tries a slice of a few facts, without the ranges that need big integers, before the slices it tried until now; the facts common to joined paths are found by position.
 
 ### Stack costs
