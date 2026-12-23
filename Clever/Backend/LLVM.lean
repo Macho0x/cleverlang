@@ -186,7 +186,10 @@ private def limbPair? (c : Context) (xs : List Inst) :
   none
 
 private def simple (c : Context) : Inst → M Unit
-  | .bin d op w a b => do assign c d (← binary op w (← value c a) (← value c b) c.arm c.secret)
+  | .bin d op w a b => do
+    if let some (r, t) := LaneBound.find? c.laneReds op a b then
+      return ← assign c d (← laneTest r t (← value c (.local r.vector)))
+    assign c d (← binary op w (← value c a) (← value c b) c.arm c.secret)
   | .not d w a => do assign c d (← bindVal s!"xor {w} {← value c a}, -1")
   | .zext d s t a | .trunc d s t a => do assign c d (← resize s.bits t.bits (← value c a))
   | .sext d s t a => do assign c d (← cast "sext" (toString s) (toString t) (← value c a))
@@ -426,6 +429,8 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
   let c := { ctx with locals, tail }
   let names := f.params.map fun i => s!"%a{i}"
   let info ← borrows c f
+  let c := { c with laneReds := if c.arm then {} else
+    LaneBound.reductions (fun id => (locals.get? id).any fun (l : Local) => !l.mutable) f.body }
   let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
   let sym ← target c f.name
   let cc := c.cc.getD f.name ""

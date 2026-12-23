@@ -166,6 +166,12 @@ private def wideProduct (sg acc hi : Bool) (l : W) (n : Nat) (args : List String
   let p ← bindVal s!"mul {wide} {← widen args[k]!}, {← widen args[k+1]!}"
   if acc then bindVal s!"add {wide} {args[0]!}, {p}" else return p
 
+/-- `LaneBound.Test` on the vector `a`: one lane compare and its mask against zero. -/
+def laneTest (r : LaneBound.Reduction) (t : LaneBound.Test) (a : String) : M String := do
+  let hit ← bindVal s!"icmp {if r.isMax then "uge" else "ult"} {vec .w8 r.lanes} {a}, {splat .w8 r.lanes t.bound}"
+  let bits ← cast "bitcast" s!"<{r.lanes} x i1>" s!"i{r.lanes}" hit
+  bindVal s!"icmp {if t.negate then "eq" else "ne"} i{r.lanes} {bits}, 0"
+
 def vector (arm : Bool) (op : VecPrim) (args : List String) : M (List String) := do
   let a := args[0]!
   let b := args.getD 1 ""

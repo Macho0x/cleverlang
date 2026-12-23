@@ -2,6 +2,7 @@
 """Check vector primitives against integer arithmetic, including every indexed lane."""
 import ctypes
 import json
+import operator
 import os
 from pathlib import Path
 import platform
@@ -261,9 +262,26 @@ export fun {name}(out: &mut Array<U8, {out_size}>, inp: &Array<U8, {size}>) {{
             ops = [("mask", "laneMask(v)", lambda xs, top=top: sum((x >= top) << i for i, x in enumerate(xs))),
                    ("any", "if (anyNonZero(v)) { 1u64 } else { 0u64 }", lambda xs: int(any(xs))),
                    ("all", "if (allNonZero(v)) { 1u64 } else { 0u64 }", lambda xs: int(all(xs)))]
+            bounds = []
             if bits == 8:
                 ops.append(("bits", "maskBits(v)",
                             lambda xs: sum((x >> i % 8 & 1) << i for i, x in enumerate(xs))))
+                # comparisons of the least and greatest lane, printed as lane tests
+                for red, pick in (("minLane", min), ("maxLane", max)):
+                    for k in (0, 1, 32, 127, 128, 129, 254, 255):
+                        for sym, cmp in (("<", operator.lt), ("<=", operator.le), (">", operator.gt),
+                                         (">=", operator.ge), ("==", operator.eq), ("!=", operator.ne)):
+                            bounds.append((f"{red}(v) {sym} {k}",
+                                           lambda xs, k=k, cmp=cmp, pick=pick: cmp(pick(xs), k)))
+                for part in range(0, len(bounds), 48):
+                    tests = bounds[part:part + 48]
+                    expr = " | ".join(f"(if ({text}) {{ {1 << i}u64 }} else {{ 0u64 }})"
+                                      for i, (text, _) in enumerate(tests))
+                    ops.append((f"bound{part}_", expr, lambda xs, tests=tests:
+                                sum(bool(f(xs)) << i for i, (_, f) in enumerate(tests))))
+                values = (0, 1, 31, 32, 33, 126, 127, 128, 129, 130, 253, 254, 255)
+                data += [encode([v if i == rng.randrange(n) else w for i in range(n)], 8)
+                         for v in values for w in values]
             for op, expr, model in ops:
                 yield fixture(f"{op}{bits}x{n}", size, load, store.format(expr), 16, data,
                               lambda d, model=model, lanes=lanes: word(model(lanes(d))))

@@ -1,4 +1,5 @@
 import Clever.Flow.IR
+import Clever.Backend.LaneBound
 
 /-! Opaque-pointer LLVM printer. Flow temporaries have one dominating
 definition and become SSA values. Mutable slots are hoisted into the entry
@@ -66,6 +67,8 @@ structure Context where
   variadic : Std.HashMap String (Import × Signature) := {}
   locals : Std.HashMap LocalId Local := {}
   labels : List (String × String) := []
+  /-- Byte minima and maxima whose comparisons become lane tests (x86-64 only). -/
+  laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
   tail : List String := []
   exits : Bool := false
   guarded : Bool := false

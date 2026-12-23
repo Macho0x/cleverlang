@@ -4,6 +4,7 @@ import Clever.Flow.Locked
 import Clever.Flow.CallGraph
 import Clever.Flow.IR
 import Clever.Flow.TailCall
+import Clever.Backend.LaneBound
 import Clever.Prim.Hw
 import Clever.Prim.GpuHw
 import Clever.Hash.Fast
@@ -282,6 +283,9 @@ structure FCtx where
   /-- Locals held as a C float (`float`/`double` of this width) instead of their bits
   (`floatLocals`). -/
   flt : Std.HashMap LocalId W := {}
+  /-- Byte minima and maxima whose comparisons with a constant are printed as a lane test
+  (`LaneBound`). -/
+  laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
 
 /-- Module-level context. -/
 structure HwPlan where
@@ -711,8 +715,12 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       let l ← localOf fc dst
       match l.ty with
       | .bv dw =>
-        let e := if op.isSigned then s!"({sTy w}){x} {cmpOp op} ({sTy w}){y}"
-          else s!"{x} {cmpOp op} {y}"
+        let e ← match LaneBound.find? fc.laneReds op a b with
+          | some (r, t) => do
+            let call := s!"{VecPrim.laneBoundName r.isMax r.lanes}({← plain fc (.local r.vector)}, {t.bound}u)"
+            pure (if t.negate then s!"!{call}" else call)
+          | none => pure (if op.isSigned then s!"({sTy w}){x} {cmpOp op} ({sTy w}){y}"
+              else s!"{x} {cmpOp op} {y}")
         emit s!"{ind}{lname l} = {if dw == .w1 then e else s!"({wTy dw})({e})"};"
       | _ => fail s!"C backend: function {fc.fname}: comparison into a pointer or vector"
     else
@@ -1340,7 +1348,9 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
                      guarded := mc.guarded.contains f.name,
                      wasmStackCheck := mc.wasmStackCheck.contains f.name,
                      aligned := dataAligned mc f, tailCalls,
-                     flt := if mc.wasm then {} else floatLocals f }
+                     flt := if mc.wasm then {} else floatLocals f,
+                     laneReds := if mc.wasm then {} else
+                       LaneBound.reductions (fun id => (locals.get? id).any (!·.mutable)) f.body }
   let body : M Unit := do
     if let some k := mc.count.bind (·.get? f.name) then emit s!"  __atomic_fetch_add(&clv_fcnt[{k}], 1, __ATOMIC_RELAXED);"
     insts mc fc "  " [] f.body

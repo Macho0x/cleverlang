@@ -862,6 +862,11 @@ private def isBuiltinBin : VBin → Bool
 private def redHelperName (op : VRed) (l : W) (n : Nat) : String :=
   s!"clv_{(redName op).toLower}_{n}u{l.bits}"
 
+/-- The C function that asks whether some byte lane is at least (`isMax`) or below a bound
+(`Clever/Backend/LaneBound.lean`); printed with the reduction it stands for. -/
+def laneBoundName (isMax : Bool) (n : Nat) : String :=
+  s!"clv_some_{if isMax then "ge" else "lt"}_{n}u8"
+
 /-- Does the primitive's C use a NEON intrinsic (inside an `#if`)? -/
 def usesNeon : VecPrim → Bool
   | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => l.bits * n == 128
@@ -1611,9 +1616,33 @@ private def x86WideLookup (tn n : Nat) : List String :=
     (if n == 64 then [("defined(__AVX512F__) && defined(__AVX512BW__)", wide 512)] else []) ++
     (if n >= 32 then [("defined(__AVX2__)", wide 256)] else [])
 
+/-- `laneBoundName` in C. On x86 the registers are first merged by the minimum (maximum), then
+one compare and a byte mask decide; elsewhere the reduction is compared. -/
+private def laneBoundHelper (isMax : Bool) (n : Nat) : List String :=
+  let total := 8 * n
+  let arms := x86Arms total "defined(__AVX512F__) && defined(__AVX512BW__)" fun reg =>
+    let p := if reg == 128 then "_mm" else s!"_mm{reg}"
+    if reg == 512 then
+      [s!"  return _mm512_cmp{if isMax then "ge" else "lt"}_epu8_mask((__m512i)a, _mm512_set1_epi8((char)b)) != 0;"]
+    else
+      let op := s!"{p}_{if isMax then "max" else "min"}_epu8"
+      let m := match (List.range (total / reg)).map (x86Part "a" total 8 reg) with
+        | [] => ""
+        | x :: xs => xs.foldl (fun x y => s!"{op}({x}, {y})") x
+      let bound := if isMax then "b" else "(b - 1)"
+      [s!"  const __m{reg}i m = {m};"] ++
+      (if isMax then [s!"  if (b == 128) return {p}_movemask_epi8(m) != 0;"] else []) ++
+      [s!"  return {p}_movemask_epi8({p}_cmpeq_epi8({op}(m, {p}_set1_epi8((char){bound})), m)) != 0;"]
+  let printed := printX86Arms arms
+  [s!"static inline __attribute__((always_inline, unused)) _Bool {laneBoundName isMax n}({cTy .w8 n} a, uint8_t b) \{",
+   "#" ++ printed.head!.drop 3] ++ printed.tail ++
+  ["#else", s!"  return {redHelperName (if isMax then .max else .min) .w8 n}(a) {if isMax then ">=" else "<"} b;",
+   "#endif", "}"]
+
 /-- Primitives whose helpers have an arm in x86 intrinsics. -/
 def usesX86 : VecPrim → Bool
   | .maskBits _ | .lookup .. | .reduce .mask .. | .reduce .any .. | .reduce .all .. => true
+  | .reduce .min .w8 _ | .reduce .max .w8 _ => true
   | _ => false
 
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
@@ -1823,7 +1852,8 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
       else if x86Red.isEmpty then [builtinIf]
       else ("#" ++ x86Red.head!.drop 3) :: x86Red.tail ++ ["#el" ++ builtinIf.drop 1]
     [s!"{inl} {ret} {redHelperName op l n}({t} a) \{"] ++ neonMask ++ builtin ++ ["#else"] ++
-    portable ++ ["#endif", "}"]
+    portable ++ ["#endif", "}"] ++
+    (if l == .w8 && (op == .min || op == .max) then laneBoundHelper (op == .max) n else [])
   -- `countBits`: the builtin (NEON `CNT` on bytes), or the bit count of every lane
   let popcounts := (used.filterMap fun | .popcount l n => some (l, n) | _ => none).eraseDups.flatMap
     fun (l, n) =>
