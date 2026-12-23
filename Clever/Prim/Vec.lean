@@ -967,6 +967,9 @@ private def x86WideSignedProduct (hi : Bool) (l : W) (n : Nat) (a b : String) : 
       s!"__builtin_shufflevector({x}, {x}, {commas ((List.range n).map fun i => toString (start + i / 2))})"
     s!"{p}_mul_epi32({dup a}, {dup b})"
 
+def isWideCompare (op : VBin) (l : W) (n : Nat) : Bool :=
+  (op == .eq || op == .lt || op == .ltS) && (l.bits * n == 256 || l.bits * n == 512)
+
 private def wideCompareName (op : VBin) (l : W) (n : Nat) : String :=
   s!"clv_cmp_{match op with | .eq => "eq" | .lt => "lt" | _ => "lts"}_{n}u{l.bits}"
 
@@ -1507,6 +1510,46 @@ private def wideCompressHelper (l : W) (n : Nat) : List String := Id.run do
 
 private def rangeList (a b : Nat) : String := commas ((List.range (b - a)).map fun k => toString (a + k))
 
+/-- `body` for wasm SIMD, `rest` elsewhere. -/
+private def wasmArm (l : W) (body rest : List String) : List String :=
+  ["#if defined(__wasm_simd128__) && !defined(CLEVER_NO_HW)",
+   s!"  typedef int{l.bits}_t sv __attribute__((vector_size(16)));",
+   s!"  typedef {cLane l} uv __attribute__((vector_size(16)));"] ++ body ++ ["#else"] ++ rest ++ ["#endif"]
+
+/-- The `k`-th 16-byte part of `x`, `n` lanes of width `l`, as a wasm vector of signed lanes. -/
+private def wasmPart (x : String) (l : W) (n k : Nat) : String :=
+  let c := 128 / l.bits
+  if n == c then s!"(sv){x}"
+  else s!"(sv)__builtin_shufflevector({x}, {x}, {rangeList (c * k) (c * k + c)})"
+
+/-- `laneMask` in wasm SIMD: one `bitmask` per 16 bytes. -/
+private def wasmLaneMask (l : W) (n : Nat) : List String :=
+  let c := 128 / l.bits
+  let part (k : Nat) := s!"((uint64_t)(uint32_t)__builtin_wasm_bitmask_i{l.bits}x{c}({wasmPart "a" l n k}) << {c * k})"
+  [s!"  return {" | ".intercalate ((List.range (n / c)).map part)};"]
+
+/-- `maskBits` in wasm SIMD: keep each lane's own bit, then the lanes that are not 0. -/
+private def wasmMaskBits (n : Nat) : List String :=
+  let part (k : Nat) :=
+    s!"((uint64_t)(uint32_t)__builtin_wasm_bitmask_i8x16((sv)(((uv){wasmPart "a" .w8 n k} & w) != 0)) << {16 * k})"
+  [s!"  const uv w = \{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};",
+   s!"  return {" | ".intercalate ((List.range (n / 16)).map part)};"]
+
+/-- `lookupN` in wasm SIMD: one `swizzle` (0 for an index of 16 or more) per 16 table bytes
+and 16 indices. -/
+private def wasmLookup (tn n : Nat) : List String :=
+  let part (k : Nat) : List String :=
+    s!"  const uv x{k} = (uv){wasmPart "i" .w8 n k};" ::
+    [s!"  const uv p{k} = {" | ".intercalate ((List.range (tn / 16)).map fun r =>
+      s!"(uv)__builtin_wasm_swizzle_i8x16({wasmPart "t" .w8 tn r}, (sv)(x{k} - {16 * r}))")};"]
+  (List.range (n / 16)).flatMap part ++
+  (if n == 16 then ["  return p0;"]
+   else if n == 32 then [s!"  return __builtin_shufflevector(p0, p1, {rangeList 0 32});"]
+   else
+    [s!"  const {cTy .w8 32} lo = __builtin_shufflevector(p0, p1, {rangeList 0 32});",
+     s!"  const {cTy .w8 32} hi = __builtin_shufflevector(p2, p3, {rangeList 0 32});",
+     s!"  return __builtin_shufflevector(lo, hi, {rangeList 0 64});"])
+
 /-- The `k`-th `part`-bit register of `x`, a vector of `total` bits with lanes of `lane` bits. -/
 private def x86Part (x : String) (total lane part k : Nat) : String :=
   if total == part then s!"(__m{part}i){x}"
@@ -1790,14 +1833,15 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
       let all := (List.range regs).foldl (fun acc r =>
         if r == 0 then one 0 else s!"_mm_or_si128({acc}, {one r})") ""
       [s!"  const __m128i x{j} = (__m128i){ix};", s!"  {t16} p{j} = ({t16}){all};"]
-    [s!"{inl} {rt} clv_lookup{tn}_{n}({cTy .w8 tn} t, {rt} i) \{", neonIf] ++ table ++
+    [s!"{inl} {rt} clv_lookup{tn}_{n}({cTy .w8 tn} t, {rt} i) \{"] ++
+    wasmArm .w8 (wasmLookup tn n) ([neonIf] ++ table ++
     (List.range (n / 16)).map part ++ join ++ x86WideLookup tn n ++
     ["#el" ++ ssse3If.drop 1, "  const __m128i k = _mm_set1_epi8(0x70);"] ++ xTable ++
     (List.range (n / 16)).flatMap xPart ++ join ++
     ["#else",
      s!"  {rt} r;",
      s!"  for (int k = 0; k < {n}; k++) r[k] = i[k] < {tn} ? t[i[k]] : 0;",
-     "  return r;", "#endif", "}"]
+     "  return r;", "#endif"]) ++ ["}"]
   -- lanewise minimum, maximum and saturating arithmetic: the builtin, or the same in
   -- plain vector arithmetic
   let binHelpers := (used.filterMap fun
@@ -1900,8 +1944,9 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
       else if x86Red.isEmpty then [builtinIf]
       else ("#" ++ x86Red.head!.drop 3) :: x86Red.tail ++ ["#el" ++ builtinIf.drop 1]
     let fn (name : String) (known : Bool) : List String :=
-      [s!"{inl} {ret} {name}({t} a) \{"] ++ neonMask known ++ builtin ++ ["#else"] ++
-      portable ++ ["#endif", "}"]
+      [s!"{inl} {ret} {name}({t} a) \{"] ++
+      (let arms := neonMask known ++ builtin ++ ["#else"] ++ portable ++ ["#endif"]
+       if op == .mask then wasmArm l (wasmLaneMask l n) arms else arms) ++ ["}"]
     fn (redHelperName op l n) false ++
     (if op == .mask && l == .w8 && hasKnownMask n then fn (knownMaskName n) true else []) ++
     (if l == .w8 && (op == .min || op == .max) then laneBoundHelper (op == .max) n else [])
@@ -1942,11 +1987,12 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
          s!"  uint8x16_t u = vpaddq_u8({part 2}, {part 3});",
          "  s = vpaddq_u8(s, u);", "  s = vpaddq_u8(s, s);",
          "  return vgetq_lane_u64((uint64x2_t)s, 0);"]
-    [s!"{inl} uint64_t clv_maskbits_{n}({cTy .w8 n} a) \{", neonIf,
+    [s!"{inl} uint64_t clv_maskbits_{n}({cTy .w8 n} a) \{"] ++
+    wasmArm .w8 (wasmMaskBits n) ([neonIf,
      "  const uint8x16_t w = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};"] ++ neon ++ x86MaskBits n ++
     ["#else", "  uint64_t r = 0;",
      s!"  for (int k = 0; k < {n}; k++) r |= (uint64_t)((a[k] >> (k % 8)) & 1u) << k;",
-     "  return r;", "#endif", "}"]
+     "  return r;", "#endif"]) ++ ["}"]
   let compressCount := if used.any (· matches .compress .. | .compressWide ..) then
     [x86Ssse3If, s!"{inl} unsigned clv_x86_count16(unsigned v) \{",
      "#if defined(__POPCNT__)", "  return (unsigned)__builtin_popcount(v);", "#else",
@@ -1969,7 +2015,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
     | .bin .mul l n => if l.bits * n == 256 || l.bits * n == 512 then some (l, n) else none
     | _ => none).eraseDups.flatMap fun (l, n) => x86WideMul l n
   let wideCompares := (used.filterMap fun
-    | .bin op l n => if (op == .eq || op == .lt || op == .ltS) && l.bits * n > 128 then some (op, l, n) else none
+    | .bin op l n => if isWideCompare op l n then some (op, l, n) else none
     | _ => none).eraseDups.flatMap fun (op, l, n) => wideCompareHelper op l n
   let compacts := (used.filterMap fun
     | .compress n => some (W.w8, n)

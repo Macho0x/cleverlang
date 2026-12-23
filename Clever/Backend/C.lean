@@ -236,7 +236,23 @@ structure HostOpts where
   /-- `--sandbox` (with `--exe`; `Backend.Sandbox`): the executable installs a kernel sandbox
   of the capabilities the build can exercise before `main` runs. -/
   sandbox : Bool := false
+  /-- `--cpu` (direct LLVM, x86-64 only): the microarchitecture level the code may use, 1 to 4
+  (`x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`). -/
+  x86Level : Nat := 1
   deriving Inhabited
+
+/-- The CPUs of `--cpu`, by level from 1. -/
+def x86Cpus : List String := ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"]
+
+/-- What is wrong with `--cpu cpu` in a build for `platform`, if anything. -/
+def cpuError? (cpu : Option String) (platform : String) : Option String := do
+  let c ← cpu
+  if !x86Cpus.contains c then some s!"--cpu {c}: expected {", ".intercalate x86Cpus}"
+  else if !platform.endsWith "x86_64" then some s!"--cpu {c}: the program is built for {platform}"
+  else none
+
+/-- The level of an accepted `--cpu`. -/
+def x86LevelOf (cpu : Option String) : Nat := ((cpu.bind x86Cpus.idxOf?).getD 0) + 1
 
 /-- The status an export returns after a trap with `--trap=return` (SPEC-v3 §2.4): the
 trap's code, stable across releases (`0` is success); `255` is "trapped, reset required"
@@ -884,6 +900,10 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
         if known && VecPrim.hasKnownMask n then
           .ok [s!"{ds.head!} = {VecPrim.knownMaskName n}({as_.head!});"]
         else p.emitC fc.wasm ds as_
+      -- its comparisons are lane tests of the vector: maybe nothing reads the value
+      | .vec (.reduce _ .w8 _) => do
+        let ls ← p.emitC fc.wasm ds as_
+        pure (if dsts.any fc.laneReds.contains then ls ++ [s!"(void){ds.head!};"] else ls)
       | _ => p.emitC fc.wasm ds as_
     match out with
     | .ok lines => lines.forM fun l => emit s!"{ind}{l}"
