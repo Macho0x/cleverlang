@@ -1,0 +1,12 @@
+// SPEC-v3 §4.4: one call may borrow a capability field and move another
+fun put(o: &mut Out, s: Fs): U64 {
+  o.println("put")
+  1u64
+}
+
+fun main(io: Io): U8 {
+  if (put(io.out, io.fs) == 1u64) {
+    io.out.println("still there")
+  }
+  0u8
+}

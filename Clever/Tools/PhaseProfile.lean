@@ -127,7 +127,7 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
   progress "lower" tLower
-  let ((m, _), tSwitch) ← timed fun _ => Optimize.switchFoldModule opts m
+  let ((m, _), tSwitch) ← timed fun _ => Optimize.prepareModule opts m
   progress "switch" tSwitch
   let vkept := Validate.paramUse m
   let ix := Optimize.FuncIx.of m

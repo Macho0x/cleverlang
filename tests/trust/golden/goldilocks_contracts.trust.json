@@ -196,7 +196,7 @@
     {
       "section": "tested",
       "label": "passes",
-      "text": "Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Legalize, C printer (wasm32) (differential: interp, c, wasm, lean)",
+      "text": "Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Legalize, StackSlots, C printer (wasm32) (differential: interp, c, wasm, lean)",
       "items": [
         "Parser",
         "Elab",
@@ -207,6 +207,7 @@
         "Lower",
         "Optimize (loop expansion in Lower: not validated)",
         "Legalize",
+        "StackSlots",
         "C printer (wasm32)"
       ]
     },

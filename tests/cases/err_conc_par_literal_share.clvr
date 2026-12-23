@@ -1,0 +1,5 @@
+// SPEC-v3 §2.3: a literal may be lent in a `par for` body, but not shared, moved or grown
+fun put(c: &mut Slice<U8>, s: &Bytes) { if (c.len > 0u64 && s.len > 0u64) { c[0] = s[0] } }
+export fun fill(out: &mut Array<U8, 64>) {
+  par for (i, c in out.chunksExact(8)) { val s = b"abc"; val t = s.share(); put(c, t) }
+}

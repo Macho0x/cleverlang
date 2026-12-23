@@ -1,0 +1,15 @@
+// SPEC-v3 §1.3, §4.3: a scalar `Bool` parameter of an export is made valid without a trap (any
+// nonzero value of the host is `true`), so the export can be `@noabort(strict)` on every target.
+// A `Bool` in memory (noabort_bool_mem.clvr) is checked, and that check can trap.
+
+@noabort(strict)
+export fun pick(x: U64, c: Bool): U64 = if (c) { x } else { 0u64 }
+
+@noabort(strict)
+export fun number(c: Bool): U32 = c.toU32()
+
+@noabort(strict)
+export fun same(a: Bool, b: Bool): Bool = a == b
+
+@noabort(strict)
+export fun secretNumber(c: Secret<Bool>): Secret<U32> = c.toU32()

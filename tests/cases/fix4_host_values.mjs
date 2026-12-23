@@ -1,6 +1,6 @@
 // The host of fix4_host_values.clvr: passes values outside the narrow types of exported
-// parameters and extern results, on every wasm route and on JS. A `Bool` must trap, an
-// integer must be reduced to its width.
+// parameters and extern results, on every wasm route and on JS. A `Bool` result
+// must trap, an integer must be reduced to its width (`Bool` parameters: tests/effects/noabort_bool.mjs).
 //
 //   node tests/cases/fix4_host_values.mjs [CLEVER]     (default .lake/build/bin/clever)
 import { execFileSync } from "node:child_process";

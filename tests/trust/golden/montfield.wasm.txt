@@ -4,7 +4,7 @@ proven     removed checks           409 (bounds 109, shift 98, overflow 93, div 
            legalization             10 rewrites with a lemma: mulhiU 32 via a 64-bit product, narrow not, narrow unmasked op, pair add, pair bitwise, pair compare, pair lshr, pair mul, pair shl, pair sub (the algorithm; its emission as Flow is tested)
 checked    trap sites               744 (overflow 711, precondition 22, div 11)
            optimizer                1239 of 1239 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 1239 of 1239; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 169 re-derived, 44 assumed from the linear engine's walk (certificate checked, premises not re-derived)
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Legalize, C printer (wasm32) (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Legalize, StackSlots, C printer (wasm32) (differential: interp, c, wasm, lean)
            legalization             7 rewrites without a lemma: narrow memory access (relaxed form), narrow width conversion, pair division (helper __clever_udivmod128), pair width conversion, primitive expansion, sign extension desugaring, signed 128-bit desugaring
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     3 not proven (not checked 3)

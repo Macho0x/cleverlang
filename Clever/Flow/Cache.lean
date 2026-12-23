@@ -108,7 +108,7 @@ structure Prep where
   opts   : Optimize.Options
   kept   : Optimize.ParamSets
   vkept  : Validate.ParamUse
-  /-- The functions `switchFoldModule` changed (`m` is the module after it). -/
+  /-- The functions `switchFoldModule` changed (`m` is the module after `prepareModule`). -/
   folded : Std.HashSet String
   ix     : Optimize.FuncIx
   /-- Key of each function, in `m.funcs` order. -/
@@ -136,10 +136,10 @@ def selfBytes (p : Optimize.ParamSets) (v : Validate.ParamUse) (sites : Array Si
   return b
 
 /-- Keys for every function of `m` (the module `optimizeFull` optimizes, after
-`inlineScalars` for wasm and `switchFoldModule`). `compiler` identifies the compiler binary. -/
+`inlineScalars` for wasm and `prepareModule`). `compiler` identifies the compiler binary. -/
 def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String) : Prep := Id.run do
   let m := if wasm then Optimize.inlineScalars m0 else m0
-  let (m, folded) := Optimize.switchFoldModule opts m
+  let (m, folded) := Optimize.prepareModule opts m
   let kept : Optimize.ParamSets := if opts.on "shadow" then Optimize.paramSets m else {}
   let vkept : Validate.ParamUse := if opts.validate then Validate.paramUse m else {}
   -- each function's own hash, in parallel tasks
@@ -163,7 +163,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     let text := "\n".intercalate (members.map fun n => n ++ " " ++ selfH.getD n "") ++ "\n--\n" ++
       "\n".intercalate extL
     compH := compH.push (Hash.Fast.hexStr text)
-  let global := Hash.Fast.hexStr (s!"clever-flow-cache v3\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
+  let global := Hash.Fast.hexStr (s!"clever-flow-cache v4\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))

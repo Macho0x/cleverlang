@@ -10427,9 +10427,10 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
     for d in prog.decls do
       try
         -- `@consensus` may be stated twice: in the source and by `--consensus` or the
-        -- manifest's `[build] consensus` (`Pkg.markConsensus`); it is a flag, not a name
+        -- manifest's `[build] consensus` (`Pkg.markConsensus`); it is a flag, not a name.
+        -- Every file of a build has its own `@unroll` / `@rolled` hints
         if let some q := seen.get? d.name then
-          if d matches .consensus _ then continue
+          if d matches .consensus _ | .loopHints _ then continue
           if d.name.contains '$' then
             throwAt d.pos s!"duplicate extension function `{displayFn d.name}` (first declared at {q})"
           throwAt d.pos s!"duplicate declaration `{d.name}` (first declared at {q})"

@@ -10,14 +10,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians on an AMD Zen 5 server (one core, C route, `clang -O3 -march=x86-64-v3`) against 0.4.2 with the same library sources.
 
+### Language
+
+- **`Bool` parameters of exports on wasm and JS:** a scalar `Bool` parameter is `true` for every nonzero value of the host, as in C, instead of trapping `boundary` above 1. An export that takes one can now be `@noabort(strict)` with `clever wasm --require-noabort`. A `Secret<Bool>` parameter is normalized the same way, without a branch; before, wasm passed any 32-bit value on. `Bool` bytes in memory and `extern` results are still checked (SPEC-v3 §1.3).
+- **`@unroll` / `@rolled` in more than one file:** two files of a package may each have loop hints. The hints in files other than the entry were also silently ignored; they now apply.
+- **Tuples of a capability and heap values** (`val (fs, bytes) = f(fs0)`) can be taken apart. The capability still moves exactly once.
+- **Borrow and move in one call:** a call that borrows a capability field and moves the same field in another argument (`f(io.fs, io.fs)`) is now refused; it was accepted when the borrow came first. So is `g(x, x!!)` for an optional heap value, which let `g` see a moved value.
+- **`Bytes` literals in `par for`:** a body may lend a literal, or a constant holding `Bytes` literals, to a call (`g(c, b"abc")`); it is static data, so nothing is allocated (SPEC-v3 §2.3).
+
 ### Performance
 
 - **SSE2, SSSE3, AVX2 and AVX-512 arms in the C route** for `maskBits` (it was a loop over the lanes), `laneMask`, `anyNonZero`, `allNonZero` and 32- and 64-lane `lookup16`/`32`/`64`. JSON parse and walk: twitter **123.5 → 71.3 ms**, citm_catalog **100.3 → 39.6 ms**, canada **141.0 → 88.9 ms**, gsoc-2018 **161.2 → 137.0 ms**. LZ4 and PNG do not change measurably.
 - **Comparisons wider than a register** (256 and 512 bits) are made one register at a time in the C and direct LLVM routes. LLVM kept them as a vector of `i1` and took it apart lane by lane: a 64-lane kernel went from 189 to 62 instructions at x86-64-v3.
 - **`minLane(v) < k` and `maxLane(v) >= k`** on bytes are one comparison and a mask on x86-64. The rewrite is proven (`LaneBound.bound_sound`).
 - **`--cpu x86-64-v2|x86-64-v3|x86-64-v4`** for direct LLVM executables (`clever c --exe`, `clever build`, `--llvm`). The program then needs a CPU of that level; the default stays plain x86-64. On a 100 MB text with x86-64-v3, a `wc` took 9.2 ms, not 12.3, and a `sort` 176.5 ms, not 190.2.
-- **`clever wasm --direct` splits 256- and 512-bit vectors into `v128` parts**; they were one local per lane. JSON parse in Node on an Apple M-series Mac: twitter 0.15 → 0.78 GB/s, citm_catalog 0.08 → 0.85, canada 0.05 → 0.21. The JSON module went from 380 to 150 KB.
+- **`clever wasm --direct` splits 256- and 512-bit vectors into `v128` parts**; they were one local per lane. JSON parse in Node on an Apple M-series Mac is about 5 times as fast as with 0.4.2 on twitter and citm_catalog and 2.5 times on canada. The JSON module went from 380 to 150 KB.
 - **Wasm SIMD through C** (`-msimd128`): `laneMask`, `maskBits` and the lookups are `bitmask` and `swizzle`; a 64-lane lookup and mask read 64 lanes one by one before.
+- **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
+- **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the copies call one version of it made for those constants (`f$with$..`), not the general one with run-time flags. Neither the caller's code nor its stack grows with the `inline fun`.
+- **Less stack:** arrays of `inline fun` calls that do not run at the same time, and temporaries of arrays and records, share stack memory. Twenty calls of an `inline fun` with a 64 KiB array took 1.3 MB of stack and take 64 KiB (SPEC-v3 §2.5).
+
+### Stack costs
+
+- **`--check-stack` and `@limits(stack = ..)` count what is emitted:** the arrays and records of `inline fun`s are counted in the caller's frame during its other calls, and temporaries that hold an array, record or enum are counted. Costs can only rise, so a program close to its `@limits(stack = ..)` may need a higher limit, and one that recurses with such values may trap `stack overflow` at a smaller depth than before (the same on every target).
 
 ---
 
