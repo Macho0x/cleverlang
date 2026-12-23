@@ -165,6 +165,12 @@ def summaryBytes (p : Optimize.ParamSets) (v : Validate.ParamUse) (g : Func) : B
   b := pushNat b (v.written.getD g.name 0)
   return b
 
+/-- The primitives the optimizer adds to a function that had none of them (`Flow.ByteLoop`):
+the module's own table cannot decode them. (An entry that does not decode is not stored.) -/
+def optimizerPrims : List Prim :=
+  [.vec (.bin .eq .w8 16), .vec (.bin .xor .w8 16), .vec (.not .w8 16), .vec (.splat .w8 16),
+   .vec (.reduce .mask .w8 16), .vec (.reduce .any .w8 16), .scalar (.ctz .w64)]
+
 /-- Keys for every function of `m` (the module `optimizeFull` optimizes, after
 `inlineScalars` for wasm and `switchFoldModule`). `compiler` identifies the compiler binary. -/
 def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String)
@@ -176,7 +182,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     if opts.on "shadow" then Optimize.paramSets m else ({} : Optimize.ParamSets)
   let vkeptT := Task.spawn fun _ =>
     if opts.validate then Validate.paramUse m else ({} : Validate.ParamUse)
-  let primsT := Task.spawn fun _ => primTable m.funcs
+  let primsT := Task.spawn fun _ => optimizerPrims.foldl (fun h p => h.insert (primText p) p) (primTable m.funcs)
   let ixT := Task.spawn fun _ => Optimize.FuncIx.of m
   let calls : Std.HashMap String (List String) :=
     m.funcs.foldl (fun h f => h.insert f.name (CallGraph.callees f).eraseDups) {}
