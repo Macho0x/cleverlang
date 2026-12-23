@@ -1982,6 +1982,9 @@ structure Options where
   tvStrict : Bool := false
   /-- Print each rejection as a note with the build's warnings (`--tv=log`). -/
   tvLog : Bool := false
+  /-- May `ByteLoop` put vectors into scalar loops? Off for the wasm routes when the program
+  has no `Vec` of its own: such a module promises wasm MVP (SPEC-v1 §7.4). -/
+  simd : Bool := true
 
 /-- The phase names `--opt-off` accepts (SPEC-v2 §7.2). -/
 def phases : List String := ["switch", "inline", "fold", "facts", "linear", "promote", "shadow", "expand", "sched"]
@@ -2970,7 +2973,7 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
       let (f, c14) := reduceU128Mod f
       let (f, c05) := CoWHoist.runFunc f
       let (f, c06) := PushStrip.runFunc ix.find? f
-      let (f, c07) := if !wasm then ByteLoop.runFunc (isSecretFunc m f.name) f else (f, false)
+      let (f, c07) := if !wasm && opts.simd then ByteLoop.runFunc (isSecretFunc m f.name) f else (f, false)
       let (f, ls, lg) := if c14 || c05 || c06 || c07 then
           let ((f, lp), ap) := foldFunc facts f
           (prune f, ls ++ lp, { lg with always := lg.always ++ ap.map (f.name, ·) })

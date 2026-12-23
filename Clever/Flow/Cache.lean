@@ -127,7 +127,7 @@ structure Prep where
   hw     : Std.HashSet String := {}
 
 def optionsText (o : Optimize.Options) : String :=
-  s!"ce={o.checkElisions} lin={o.linear} sched={o.sched} off={o.off} seed={o.seed} cap={o.inlineCap} keep={o.inlineKeep} dbg={o.debugLines} tv={o.validate}/{o.tvStrict}/{o.tvLog}"
+  s!"ce={o.checkElisions} lin={o.linear} sched={o.sched} off={o.off} seed={o.seed} cap={o.inlineCap} keep={o.inlineKeep} dbg={o.debugLines} simd={o.simd} tv={o.validate}/{o.tvStrict}/{o.tvLog}"
 
 /-- The bytes of one function for its key: its encoding with locally numbered sites, the
 reason and inlining chain of each of those sites, and its parameter analyses. -/

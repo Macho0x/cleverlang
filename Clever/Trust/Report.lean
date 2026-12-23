@@ -85,7 +85,7 @@ def build (core : Core.Program) (r : Route) (optimize : Bool)
     -- `Driver.toFlowWasmC`, with the optimizer's log
     let (m, notes) ← Flow.Lower.lowerProgramWith core (optimize && opts.on "expand") false
       optimize (if optimize then proven else [])
-    let (m, elisions, linear) ← if optimize then Flow.Optimize.optimizeFull m false opts
+    let (m, elisions, linear) ← if optimize then Flow.Optimize.optimizeFull m false (Driver.wasmOpts m opts)
       else pure (m, [], {})
     let pre := m
     let m ← Flow.Legalize.legalizeWasmC m
