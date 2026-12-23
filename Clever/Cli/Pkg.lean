@@ -457,7 +457,7 @@ def nativeFor (m : Manifest) (o : BuildOpts) (prof : Build.Profile) (hasObjects 
   -- a level the manifest sets holds; `dev` is `-O0` here, where the C backend takes `-O1`
   let given := ((m.profiles.lookup prof.name).getD []).any (·.1 == "opt-level")
   let level : Cli.LLVM.Level := if prof.name == "dev" && !given then .ofProfile (some "dev")
-    else { opt := prof.opt, lto := prof.lto, strip := prof.name == "release" }
+    else { opt := prof.opt, strip := prof.name == "release" }
   some <$> Cli.LLVM.native level o.cgu o.llvmFlag?.isSome o.keepLL platform
 
 /-- Build the executables (or, with `tests`, the tests) of the package in `dir`; with

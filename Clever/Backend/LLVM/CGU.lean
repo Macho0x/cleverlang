@@ -1,20 +1,21 @@
 import Clever.Backend.LLVM
+import Clever.Hash.Fast
 
 /-!
-# Clever.Backend.LLVM.CGU — Parallel LLVM Codegen Unit (CGU) Sharding
+# Clever.Backend.LLVM.CGU — Parallel, cache-stable LLVM Codegen Units
 
-Ports the `cleverc/src/flow/llvm_cgu.clvr` sharding architecture to the Lean direct LLVM
-backend while reusing `LLVM.function` and every codegen feature (Darwin/Linux, crypto
-leaves, secret scrubbing, borrow metadata, `musttail` / `cc 21`, coroutines, `par`).
+Splits an executable into modules that `opt`/`llc` compile and cache one by one, reusing
+`LLVM.function` and every codegen feature. A module's text depends only on what it holds, so
+that an edit changes few modules:
 
-* When `numShards ≤ 1` (or for tiny modules under the auto threshold), callers use
-  `emitLLVM` directly so hello-world pays zero sharding overhead.
-* For `numShards > 1`, `app.funcs` is partitioned across `N` shards by deterministic LPT
-  bin-packing weighted by recursive instruction count, keeping `@musttail` call groups
-  atomically in the same shard.
-* Shard 0 owns `app.datas`, the `cleverlibc` system runtime unit (if bare), runtime globals,
-  and entry stubs. Cross-shard symbols are emitted with `dso_local hidden` linkage and
-  declared in every shard that references them; shard-local functions remain `internal`.
+* Module 0 is `cleverlibc` and the entry stubs; no application code is in it.
+* A function goes to the module picked by a hash of its name (a `@musttail` group moves
+  together), never by its size or its position.
+* Symbols of functions and data are named by content, and alias scopes are numbered in each
+  module, so that a new function or literal does not rename anything else.
+* With `mirror`, a small function of another module is also printed here as
+  `available_externally`, so that LLVM can inline it without link-time optimization.
+* When `numShards ≤ 1` callers use `emitLLVM`, so hello-world pays no sharding overhead.
 -/
 
 namespace Clever.Backend.LLVM.CGU
@@ -37,13 +38,17 @@ end
 def moduleWeight (m : Flow.Module) : Nat :=
   m.funcs.foldl (fun acc f => acc + max 1 (countBody f.body)) 0
 
-/-- Automatic CGU count: `1` for small modules (`< 4000` instructions) so hello-world has
-zero sharding overhead, scaling up to `min(cores, 16)` on medium/large programs. -/
-def autoShards (m : Flow.Module) (cores : Nat) : Nat :=
-  let total := moduleWeight m
-  min (min (max 1 cores) 16) (max 1 (total / 4000))
+/-- Automatic module count: `1` for small programs (`< 4000` instructions), else the runtime
+module and a power of two of application modules, about 24 functions each, at most 64. A power
+of two so that the count, which decides where every function goes, rarely changes. -/
+def autoShards (m : Flow.Module) : Nat := Id.run do
+  if moduleWeight m < 4000 then return 1
+  let n := m.funcs.length
+  let mut k := 4
+  while k < 64 && k * 24 < n do k := 2 * k
+  return k + 1
 
-/-! ## Deterministic LPT partitioning preserving `@musttail` call groups -/
+/-! ## Partitioning by name, preserving `@musttail` call groups -/
 
 private def ufFind (parent : Array Nat) (x : Nat) : Nat × Array Nat := Id.run do
   let mut p := parent
@@ -63,22 +68,17 @@ private def ufUnion (parent : Array Nat) (a b : Nat) : Array Nat :=
   if ra == rb then p
   else if ra < rb then p.set! rb ra else p.set! ra rb
 
-/-- Partition `m.funcs` across at most `numShards` shards using greedy LPT bin-packing,
-keeping every `@musttail` call group in a single shard. `shard0Seed` accounts for the
-runtime/entry cost owned by shard 0 so shard 0 is not overloaded. Returns
-`(effectiveShards, shardOf)` where `shardOf[i]` is the shard index of `m.funcs[i]`. -/
-def partition (m : Flow.Module) (numShards : Nat) (shard0Seed : Nat := 0) : Nat × Array Nat := Id.run do
-  let n := m.funcs.length
-  if numShards ≤ 1 || n ≤ 1 then
-    return (1, Array.replicate n 0)
+private def nameHash (s : String) : UInt64 :=
+  s.toUTF8.foldl (fun h b => (h ^^^ b.toUInt64) * 0x100000001b3) 0xcbf29ce484222325
+
+/-- The module, in `[0, shards)`, of every function: the FNV-1a hash of its name, or of the
+least name of its `@musttail` group, so that tail-call cycles never split. -/
+def partition (m : Flow.Module) (shards : Nat) : Array Nat := Id.run do
   let funcs := m.funcs.toArray
+  let n := funcs.size
   let mut nameToIdx : Std.HashMap String Nat := {}
   for i in [:n] do
     nameToIdx := nameToIdx.insert funcs[i]!.name i
-  let mut weights : Array Nat := Array.mkEmpty n
-  for i in [:n] do
-    weights := weights.push (max 1 (countBody funcs[i]!.body))
-  -- Union-find grouping for `@musttail` call groups so tail-call cycles never split across shards.
   let mut parent : Array Nat := Array.ofFn (n := n) (·.val)
   for i in [:n] do
     let f := funcs[i]!
@@ -90,34 +90,15 @@ def partition (m : Flow.Module) (numShards : Nat) (shard0Seed : Nat := 0) : Nat 
         if let some j := nameToIdx.get? callee then
           if funcs[j]!.musttail then
             parent := ufUnion parent i j
-  -- Collect atomic groups: `(leaderIdx, members, groupWeight)`.
-  let mut groupMembers : Std.HashMap Nat (Array Nat × Nat) := {}
+  let mut leader : Std.HashMap Nat String := {}
+  let mut roots : Array Nat := Array.mkEmpty n
   for i in [:n] do
     let (r, p) := ufFind parent i
     parent := p
-    let w := weights[i]!
-    match groupMembers.get? r with
-    | some (ms, tw) => groupMembers := groupMembers.insert r (ms.push i, tw + w)
-    | none => groupMembers := groupMembers.insert r (#[i], w)
-  let mut items : Array (Nat × Array Nat × Nat) := #[]
-  for (r, (ms, tw)) in groupMembers.toList do
-    items := items.push (r, ms, tw)
-  let eff := min numShards (max 1 items.size)
-  if eff ≤ 1 then
-    return (1, Array.replicate n 0)
-  -- Deterministic LPT: largest weight first, tie-break by lowest leader index.
-  items := items.qsort fun (r1, _, w1) (r2, _, w2) =>
-    if w1 != w2 then w1 > w2 else r1 < r2
-  let mut loads := (Array.replicate eff 0).set! 0 shard0Seed
-  let mut shardOf := Array.replicate n 0
-  for (_, ms, tw) in items do
-    let mut best := 0
-    for k in [1:eff] do
-      if loads[k]! < loads[best]! then best := k
-    for idx in ms do
-      shardOf := shardOf.set! idx best
-    loads := loads.set! best (loads[best]! + tw)
-  return (eff, shardOf)
+    roots := roots.push r
+    let name := funcs[i]!.name
+    if (leader.get? r).all (name < ·) then leader := leader.insert r name
+  return roots.map fun r => (nameHash (leader.getD r "")).toNat % max 1 shards
 
 /-! ## Cross-shard symbol scanning and declarations -/
 
@@ -214,25 +195,41 @@ private def promoteGlobalInternal (startIdx : Nat) : M Unit :=
         out := out.set! i replaced
     return { st with out }
 
-/-! ## Multi-shard emission -/
+/-! ## Stable names -/
 
-/-- Emit `app` (and optional `cleverlibc` `runtime`) as `N ≤ numShards` independent LLVM IR
-modules that link cleanly into one executable or library. When `numShards ≤ 1` or the module
-cannot split, returns a 1-element array from `emitLLVM`. -/
-def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
-    (darwin := false) (opts : Options := {}) (numShards : Nat := 1) :
+private def short (s : String) : String := (s.take 16).toString
+
+/-- The symbol of a function without an exported name: readable, and unique by its hash. -/
+private def funcSymbol (name : String) : String :=
+  let plain := String.ofList ((name.toList.take 48).map fun c =>
+    if c.isAlphanum || c == '_' || c == '.' then c else '.')
+  s!"@app.f.{plain}.{short (Hash.Fast.hexStr name)}"
+
+/-- The symbol of a data segment: its content, so that equal segments are one symbol. -/
+private def dataSymbol (d : DataSeg) : String :=
+  s!"@app.d.{Hash.Fast.hexStr s!"{max 1 d.align} {byteString d.bytes}"}"
+
+/-! ## Mirrored functions -/
+
+/-- A function of at most this weight is printed in the modules that call it. -/
+private def mirrorWeight (f : Func) : Nat := if f.alwaysInline then 200 else 40
+
+/-! ## Multi-module emission -/
+
+/-- Emit `app` and the `cleverlibc` runtime as `numShards` LLVM IR modules that link into one
+executable: the runtime module and `numShards - 1` application modules. When `numShards ≤ 1`
+or `app` has one function, a 1-element array from `emitLLVM`. -/
+def emitLLVMShards (app : Flow.Module) (arm : Bool) (rt : Runtime)
+    (darwin := false) (opts : Options := {}) (numShards : Nat := 1) (mirror := true) :
     Except String (Array String) := do
-  -- Seed shard 0 with an estimate of the live cleverlibc runtime cost (~1000 instructions)
-  -- so shard 0 stays balanced against shards 1..N-1.
-  let shard0Seed := if runtime.isSome then 1000 else 0
-  let (eff, shardOf) := partition app numShards shard0Seed
-  if eff ≤ 1 then
-    return #[← emitLLVM app arm runtime darwin opts]
-  let bare := runtime.isSome
-  let crypto := (bare || darwin) && app.funcs.any (Crypto.supported arm)
+  if numShards ≤ 1 || app.funcs.length ≤ 1 then
+    return #[← emitLLVM app arm (some rt) darwin opts]
+  let eff := min (numShards - 1) app.funcs.length
+  let shardOf := partition app eff
+  let crypto := app.funcs.any (Crypto.supported arm)
   let funcs := app.funcs.toArray
   let n := funcs.size
-  -- Validate exports and build global symbol/data tables once for all shards.
+  -- Symbol and data tables, shared by all modules.
   let (cc, coldFns) := conventions app arm false
   let mut names : Std.HashMap String String := {}
   let mut funcByName : Std.HashMap String (Nat × Func) := {}
@@ -243,21 +240,19 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
       | some exp => do
         unless validName exp do throw s!"LLVM: invalid export {exp}"
         let body := "clv_f_" ++ exp
-        pure (if taken.contains body then s!"@app.f{i}" else "@" ++ body)
-      | none => pure s!"@app.f{i}"
+        pure (if taken.contains body then funcSymbol f.name else "@" ++ body)
+      | none => pure (funcSymbol f.name)
     names := names.insert f.name sym
     funcByName := funcByName.insert f.name (i, f)
   let mut dataMap : Std.HashMap String String := {}
-  let mut dataByName : Std.HashMap String (Nat × DataSeg) := {}
-  for (d, i) in app.datas.zipIdx do
-    dataMap := dataMap.insert d.name s!"@app.d{i}"
-    dataByName := dataByName.insert d.name (i, d)
+  let mut dataByName : Std.HashMap String DataSeg := {}
+  for d in app.datas do
+    dataMap := dataMap.insert d.name (dataSymbol d)
+    dataByName := dataByName.insert d.name d
   let dataAlign := Std.HashMap.ofList (app.datas.map fun d => (d.name, max 1 d.align))
   let tb := CallGraph.tailBounded app
   let recs := ((CallGraph.recursive app).erase "clv$sched$run").filter (!tb.contains ·)
   let thunks := Std.HashSet.ofList ("clv$dispatch" :: app.funcs.flatMap (callbacks ·.body))
-  let limited := if bare then {} else Std.HashSet.ofList (app.funcs.filterMap fun f =>
-    if recs.contains f.name && !f.musttail && !thunks.contains f.name then some f.name else none)
   let secretFns := Std.HashSet.ofList app.secretFns
   let isSecret (nm : String) := secretFns.contains nm || secretFns.contains (nm.splitOn "$").head!
   let secretBodies := Std.HashMap.ofList (app.funcs.filterMap fun f =>
@@ -267,231 +262,204 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
   let mut freshFns : Std.HashSet String := {}
   for _ in [:2] do
     freshFns := app.funcs.foldl (fun h f => if returnsFresh h f then h.insert f.name else h) freshFns
-  -- System export lookup table (for bare mode declarations in shards k > 0).
+  -- What the runtime exports, for the declarations of the application modules.
   let mut sysExports : Std.HashMap String Func := {}
-  let mainInfo? ← match runtime with
-    | some rt => do
-      for sf in rt.flow.funcs do
-        if let some exp := sf.export_ then
-          sysExports := sysExports.insert exp sf
-      let some (_, main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
-      let some (mainIdx, _) := funcByName.get? main.name | throw "LLVM: missing main function"
-      pure (some (mainIdx, main))
-    | none => pure none
-  -- Precompute deterministic alias scope base for each function.
-  let mut scopeOf : Array Nat := Array.mkEmpty n
-  let mut nextScope : Nat := 2
-  for i in [:n] do
-    scopeOf := scopeOf.push nextScope
-    nextScope := nextScope + funcs[i]!.extents.length + 1
-  -- Group function indices by shard, scan needs per shard, and compute global `crossShard`.
+  for sf in rt.flow.funcs do
+    if let some exp := sf.export_ then
+      sysExports := sysExports.insert exp sf
+  let some (_, main) := app.exports.find? (·.1 == "clever_main") | throw "LLVM: missing main"
+  -- A function that another module may print: a plain one, printed as one definition.
+  let mirrorable (f : Func) : Bool :=
+    f.export_.isNone && !f.musttail && !f.noinline && !coldFns.contains f.name &&
+    !recs.contains f.name && !thunks.contains f.name && !freshFns.contains f.name &&
+    !isSecret f.name && !secretBodies.contains f.name &&
+    !f.name.startsWith "clv$sched$" && !f.name.startsWith "clv$locked$" &&
+    !(crypto && (Crypto.group? arm f).isSome) &&
+    countBody f.body ≤ mirrorWeight f && !(directCalls f.body).any leaves.contains
+  -- The functions of every module, in the order of their symbols.
   let mut shardFuncs : Array (Array Nat) := Array.replicate eff #[]
-  for i in [:n] do
+  let order := (Array.range n).qsort fun i j =>
+    names.getD funcs[i]!.name "" < names.getD funcs[j]!.name ""
+  for i in order do
     let k := shardOf[i]!
     shardFuncs := shardFuncs.set! k (shardFuncs[k]!.push i)
+  -- Scan what each module needs, mirrored bodies included, and what crosses modules.
+  let mut shardMirrors : Array (Array Nat) := Array.mkEmpty eff
   let mut shardNeeds : Array ShardNeeds := Array.mkEmpty eff
   let mut crossShard : Std.HashSet String := {}
   let mut crossSys : Std.HashSet String := {}
   for k in [:eff] do
-    let mut needs : ShardNeeds := {}
-    for i in shardFuncs[k]! do
+    let scan (needs : ShardNeeds) (i : Nat) : ShardNeeds := Id.run do
       let f := funcs[i]!
       let isSec := isSecret f.name && !f.musttail
       let group := if crypto then Crypto.group? arm f else none
       let hasHwCopy := !leaves.isEmpty && group.isNone && !recs.contains f.name && !f.musttail
-      needs := scanInsts bare isSec hasHwCopy secretBodies leaves f.body needs
-      needs := scanRuntimeHook bare f needs
-      if bare && recs.contains f.name then
-        if let some rt := runtime then
-          if rt.single || darwin then needs := { needs with needsLocal := true }
-      if !bare && recs.contains f.name then
-        needs := { needs with needsStackLimit := true }
-      if secretBodies.contains f.name then
-        needs := { needs with needsScrub := true }
+      let mut needs := scanInsts true isSec hasHwCopy secretBodies leaves f.body needs
+      needs := scanRuntimeHook true f needs
+      if recs.contains f.name && (rt.single || darwin) then needs := { needs with needsLocal := true }
+      if secretBodies.contains f.name then needs := { needs with needsScrub := true }
       if crypto && !darwin then
         if group.isSome || (hasHwCopy && (directCalls f.body).any leaves.contains) then
           needs := { needs with needsCrypto := true }
-    -- Record cross-shard app functions referenced by shard `k`.
+      return needs
+    let mut needs : ShardNeeds := {}
+    for i in shardFuncs[k]! do needs := scan needs i
+    -- Small callees of other modules, and theirs.
+    let mut mirrors : Array Nat := #[]
+    let mut seen : Std.HashSet Nat := {}
+    let mut frontier := shardFuncs[k]!
+    if mirror then
+      for _ in [:2] do
+        let mut next : Array Nat := #[]
+        for i in frontier do
+          for callee in directCalls funcs[i]!.body do
+            if let some (ci, g) := funcByName.get? callee then
+              if shardOf[ci]! != k && !seen.contains ci && mirrorable g then
+                seen := seen.insert ci
+                next := next.push ci
+        mirrors := mirrors ++ next
+        frontier := next
+    mirrors := mirrors.qsort fun i j => names.getD funcs[i]!.name "" < names.getD funcs[j]!.name ""
+    for i in mirrors do needs := scan needs i
     for callee in needs.funcs.toList do
       if let some (ci, _) := funcByName.get? callee then
-        if shardOf[ci]! != k then
-          crossShard := crossShard.insert callee
+        if shardOf[ci]! != k then crossShard := crossShard.insert callee
     for callee in needs.secretBodies.toList do
       if let some (ci, _) := funcByName.get? callee then
-        if shardOf[ci]! != k then
-          crossShard := crossShard.insert (callee ++ ".secret")
+        if shardOf[ci]! != k then crossShard := crossShard.insert (callee ++ ".secret")
     for callee in needs.hwLeaves.toList do
       if let some (ci, _) := funcByName.get? callee then
-        if shardOf[ci]! != k then
-          crossShard := crossShard.insert (callee ++ ".hw")
-    -- Record only the `cleverlibc` system exports actually referenced from shards k > 0
-    -- so unreferenced runtime functions remain `internal` and are dead-stripped by `opt`.
-    if k > 0 && bare then
-      for ext in needs.externs.toList do crossSys := crossSys.insert ext
-      for h in needs.rtHooks.toList do crossSys := crossSys.insert h
-      if needs.halloc then crossSys := crossSys.insert "sysio_alloc"
-      if needs.hrealloc then crossSys := crossSys.insert "sysio_resize"
-      if needs.hfree then crossSys := crossSys.insert "sysio_free"
-      if needs.arenaEnter then crossSys := crossSys.insert "sysio_enter"
-      if needs.arenaExit then crossSys := crossSys.insert "sysio_leave"
-      if needs.par then crossSys := crossSys.insert "sysio_parallel"
+        if shardOf[ci]! != k then crossShard := crossShard.insert (callee ++ ".hw")
+    -- Runtime exports no module asks for stay `internal`, and `opt` drops them.
+    for ext in needs.externs.toList do crossSys := crossSys.insert ext
+    for h in needs.rtHooks.toList do crossSys := crossSys.insert h
+    if needs.halloc then crossSys := crossSys.insert "sysio_alloc"
+    if needs.hrealloc then crossSys := crossSys.insert "sysio_resize"
+    if needs.hfree then crossSys := crossSys.insert "sysio_free"
+    if needs.arenaEnter then crossSys := crossSys.insert "sysio_enter"
+    if needs.arenaExit then crossSys := crossSys.insert "sysio_leave"
+    if needs.par then crossSys := crossSys.insert "sysio_parallel"
+    shardMirrors := shardMirrors.push mirrors
     shardNeeds := shardNeeds.push needs
-  -- Emit all shards in parallel!
-  let renderShard (k : Nat) : Except String String := do
+  let header : M Unit := do
+    line s!"target datalayout = \"{dataLayout arm darwin}\""
+    line s!"target triple = \"{triple arm darwin}\""
+  let text (st : State) : String :=
+    "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
+  let runtimeModule : M Unit := do
+    header
+    if crypto && !darwin then
+      let idx ← getTheState (·.out.size)
+      Crypto.probe arm
+      promoteGlobalInternal idx
+    let mut usedSyms : List String := []
+    unless arm do
+      line "@clv.writable = internal global i8 1"
+      usedSyms := usedSyms ++ ["ptr @clv.writable"]
+    unless darwin do
+      -- `_start` and `sysabi_clone` call these from inline asm; keep them alive.
+      if rt.flow.funcs.any (·.export_ == some "sysio_boot") then
+        usedSyms := usedSyms ++ ["ptr @clever_entry"]
+      if rt.flow.funcs.any (·.export_ == some "sysio_worker") then
+        usedSyms := usedSyms ++ ["ptr @sysio_worker"]
+    unless usedSyms.isEmpty do
+      line s!"@llvm.used = appending global [{usedSyms.length} x ptr] [{", ".intercalate usedSyms}], section \"llvm.metadata\""
+    for (gname, bytes, _) in rt.globals do
+      line s!"@{gname} = internal global [{bytes} x i8] zeroinitializer, align 64"
+    if rt.single then line "@clv.local = dso_local hidden global ptr null, align 8"
+    else if darwin then line "@clv.local = dso_local hidden thread_local global ptr null, align 8"
+    unit rt.flow arm darwin true true rt.single crypto (rt.globals.map Prod.fst) {} (cguSystem := true) (cguCross := crossSys)
+    entry arm darwin rt.args main.results rt.sandbox
+    let ps := ", ".intercalate (rt.args.map fun _ => "ptr")
+    declare s!"declare hidden {resultTy main.results} @clever_main({ps}) nounwind"
+  let appModule (k : Nat) : M Unit := do
     let needs := shardNeeds[k]!
-    let render : M Unit := do
-      line s!"target datalayout = \"{dataLayout arm darwin}\""
-      line s!"target triple = \"{triple arm darwin}\""
-      if k == 0 then
-        if crypto && !darwin then
-          let idx ← getTheState (·.out.size)
-          Crypto.probe arm
-          promoteGlobalInternal idx
-        if let some rt := runtime then
-          let mut usedSyms : List String := []
-          unless arm do
-            line "@clv.writable = internal global i8 1"
-            usedSyms := usedSyms ++ ["ptr @clv.writable"]
-          unless darwin do
-            -- `_start` and `sysabi_clone` call these from inline asm; keep them alive under ThinLTO.
-            if rt.flow.funcs.any (·.export_ == some "sysio_boot") then
-              usedSyms := usedSyms ++ ["ptr @clever_entry"]
-            if rt.flow.funcs.any (·.export_ == some "sysio_worker") then
-              usedSyms := usedSyms ++ ["ptr @sysio_worker"]
-          unless usedSyms.isEmpty do
-            line s!"@llvm.used = appending global [{usedSyms.length} x ptr] [{", ".intercalate usedSyms}], section \"llvm.metadata\""
-          for (gname, bytes, _) in rt.globals do
-            line s!"@{gname} = internal global [{bytes} x i8] zeroinitializer, align 64"
-          if rt.single then line "@clv.local = dso_local hidden global ptr null, align 8"
-          else if darwin then line "@clv.local = dso_local hidden thread_local global ptr null, align 8"
-          unit rt.flow arm darwin true true rt.single crypto (rt.globals.map Prod.fst) {} (cguSystem := true) (cguCross := crossSys)
-          if let some (mainIdx, main) := mainInfo? then
-            entry arm darwin rt.args main.results rt.sandbox
-            if shardOf[mainIdx]! != 0 then
-              let ps := ", ".intercalate (rt.args.map fun _ => "ptr")
-              declare s!"declare hidden {resultTy main.results} @clever_main({ps}) nounwind"
-        else
-          if app.funcs.any (recs.contains ·.name) then
-            let idx ← getTheState (·.out.size)
-            stackLimit arm darwin opts.stackReserve
-            promotePrefix idx "define internal " "define dso_local hidden "
-          if !secretBodies.isEmpty then
-            declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
-            let idx ← getTheState (·.out.size)
-            line scrubber
-            promotePrefix idx "define internal " "define dso_local hidden "
-        -- Shard 0 owns all application data segments with hidden linkage.
-        for (d, i) in app.datas.zipIdx do
-          line s!"@app.d{i} = dso_local hidden unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
-      else
-        -- Shards k > 0 declare referenced app data segments and runtime globals/exports.
-        for dname in needs.datas.toList do
-          if let some (di, d) := dataByName.get? dname then
-            declare s!"@app.d{di} = external hidden unnamed_addr constant [{d.bytes.size} x i8], align {max 1 d.align}"
-        if let some rt := runtime then
-          if needs.needsLocal then
-            if rt.single then declare "@clv.local = external hidden global ptr, align 8"
-            else declare "@clv.local = external hidden thread_local global ptr, align 8"
-          if needs.needsCrypto then
-            for g in Crypto.groups do
-              declare s!"{g.flag} = external hidden global i1"
-          if needs.halloc then declareSysExport "sysio_alloc" [.bv .w64, .bv .w32] [.ptr]
-          if needs.hrealloc then declareSysExport "sysio_resize" [.ptr, .bv .w64] [.ptr]
-          if needs.hfree then declareSysExport "sysio_free" [.ptr] []
-          if needs.arenaEnter then declareSysExport "sysio_enter" [] [.bv .w32]
-          if needs.arenaExit then declareSysExport "sysio_leave" [.bv .w32] []
-          if needs.par then declareSysExport "sysio_parallel" [.bv .w64, .bv .w64, .bv .w64] []
-          for h in needs.rtHooks.toList do
-            match h with
-            | "sysio_lock" | "sysio_unlock" | "sysio_taskLock" | "sysio_taskUnlock" =>
-              declareSysExport h [.ptr] []
-            | "sysio_waitKey" | "sysio_signal" =>
-              declareSysExport h [.bv .w64] []
-            | "sysio_ioKey" =>
-              declareSysExport h [.bv .w64, .bv .w64, .bv .w64] [.bv .w64]
-            | "sysio_tasks" =>
-              declareSysExport h [.ptr, .bv .w64] []
-            | _ => pure ()
-          for ext in needs.externs.toList do
-            if let some sf := sysExports.get? ext then
-              declareSysExport ext sf.paramTys sf.results
-        else
-          if needs.needsStackLimit then
-            declare "declare hidden i64 @clv.stack.limit() nounwind"
-          if needs.needsScrub then
-            declare "declare hidden void @clv.stack.scrub(i64) nounwind"
-          if needs.needsCrypto then
-            for g in Crypto.groups do
-              declare s!"{g.flag} = external hidden global i1"
-      -- Library mode: declare embedder heap/par hooks and host import shims used by this shard.
-      let mut hostVar : Std.HashMap String (Import × Signature) := {}
-      if !bare then
-        if needs.halloc then
-          declare "declare noalias noundef nonnull ptr @sysio_alloc(i64 noundef, i32 noundef) nounwind allocsize(0)"
-        if needs.hrealloc then
-          declare "declare noalias noundef nonnull ptr @sysio_resize(ptr noundef, i64 noundef) nounwind allocsize(1)"
-        if needs.hfree then declare "declare void @sysio_free(ptr) nounwind"
-        if needs.arenaEnter then declare "declare i32 @sysio_enter() nounwind"
-        if needs.arenaExit then declare "declare void @sysio_leave(i32) nounwind"
-        if needs.par then declare "declare void @sysio_parallel(i64, i64, i64) nounwind"
-        for im in app.imports do
-          unless needs.externs.contains im.name do continue
-          unless validName im.name do throw s!"LLVM: unsupported import {im.name}"
-          let sig := opts.imports.getD im.name {}
-          if im.fixed.isSome then
-            unless im.results.length < 2 do throw s!"LLVM: variadic import {im.name} returns a tuple"
-            declare s!"declare {resultTy im.results} @{im.name}{prototype im sig} nobuiltin"
-            hostVar := hostVar.insert im.name (im, sig)
-          else
-            importShim { arm, darwin, system := false, names, data := dataMap } im sig
-      -- Declare cross-shard app functions referenced from shard `k`.
-      for callee in needs.funcs.toList do
-        if let some (ci, g) := funcByName.get? callee then
-          if shardOf[ci]! != k then
-            let sym := names.getD callee ""
+    let mirrored := Std.HashSet.ofList (shardMirrors[k]!.toList.map fun i => funcs[i]!.name)
+    header
+    -- Each module has its own copy of the data it reads; the linker keeps one.
+    let datas := needs.datas.toList.filterMap dataByName.get?
+    for ln in (datas.map fun d =>
+        s!"{dataSymbol d} = linkonce_odr hidden unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}").mergeSort.eraseReps do
+      line ln
+    if needs.needsScrub then
+      declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
+      line scrubber
+    if needs.needsLocal then
+      if rt.single then declare "@clv.local = external hidden global ptr, align 8"
+      else declare "@clv.local = external hidden thread_local global ptr, align 8"
+    if needs.needsCrypto then
+      for g in Crypto.groups do
+        declare s!"{g.flag} = external hidden global i1"
+    if needs.halloc then declareSysExport "sysio_alloc" [.bv .w64, .bv .w32] [.ptr]
+    if needs.hrealloc then declareSysExport "sysio_resize" [.ptr, .bv .w64] [.ptr]
+    if needs.hfree then declareSysExport "sysio_free" [.ptr] []
+    if needs.arenaEnter then declareSysExport "sysio_enter" [] [.bv .w32]
+    if needs.arenaExit then declareSysExport "sysio_leave" [.bv .w32] []
+    if needs.par then declareSysExport "sysio_parallel" [.bv .w64, .bv .w64, .bv .w64] []
+    for h in needs.rtHooks.toList do
+      match h with
+      | "sysio_lock" | "sysio_unlock" | "sysio_taskLock" | "sysio_taskUnlock" =>
+        declareSysExport h [.ptr] []
+      | "sysio_waitKey" | "sysio_signal" =>
+        declareSysExport h [.bv .w64] []
+      | "sysio_ioKey" =>
+        declareSysExport h [.bv .w64, .bv .w64, .bv .w64] [.bv .w64]
+      | "sysio_tasks" =>
+        declareSysExport h [.ptr, .bv .w64] []
+      | _ => pure ()
+    for ext in needs.externs.toList do
+      if let some sf := sysExports.get? ext then
+        declareSysExport ext sf.paramTys sf.results
+    -- Declare the functions of other modules that this one calls and does not print.
+    for callee in needs.funcs.toList do
+      if let some (ci, g) := funcByName.get? callee then
+        if shardOf[ci]! != k && !mirrored.contains callee then
+          let sym := names.getD callee ""
+          let gCC := cc.getD callee ""
+          let gParams := g.paramTys.map ty
+          let gOwn := if freshFns.contains callee then "noalias noundef nonnull align 16 "
+            else if callee == Heap.reserveFn || callee == Heap.cloneFn || callee == Heap.uniqueFn then
+              "align 16 "
+            else ""
+          let gAttr := (if coldFns.contains callee then "cold " else "") ++ "nounwind"
+          declare s!"declare hidden {gCC}{gOwn}{resultTy g.results} {sym}({", ".intercalate gParams}) {gAttr}"
+    for callee in needs.secretBodies.toList do
+      if let some (ci, g) := funcByName.get? callee then
+        if shardOf[ci]! != k then
+          if let some ssym := secretBodies.get? callee then
             let gCC := cc.getD callee ""
-            let gParams := g.paramTys.map ty ++ (if limited.contains callee then ["i64"] else [])
-            let gOwn := if freshFns.contains callee then
-                "noalias noundef nonnull " ++ (if bare then "align 16 " else "")
-              else if bare && (callee == Heap.reserveFn || callee == Heap.cloneFn || callee == Heap.uniqueFn) then
-                "align 16 "
-              else ""
-            let gAttr := (if coldFns.contains callee then "cold " else "") ++ "nounwind"
-            declare s!"declare hidden {gCC}{gOwn}{resultTy g.results} {sym}({", ".intercalate gParams}) {gAttr}"
-      for callee in needs.secretBodies.toList do
-        if let some (ci, g) := funcByName.get? callee then
-          if shardOf[ci]! != k then
-            if let some ssym := secretBodies.get? callee then
-              let gCC := cc.getD callee ""
-              let gParams := g.paramTys.map ty ++ (if limited.contains callee then ["i64"] else [])
-              declare s!"declare hidden {gCC}{resultTy g.results} {ssym}({", ".intercalate gParams}) nounwind"
-      for callee in needs.hwLeaves.toList do
-        if let some (ci, g) := funcByName.get? callee then
-          if shardOf[ci]! != k then
-            if let some hsym := leaves.get? callee then
-              let gParams := g.paramTys.map ty
-              declare s!"declare hidden fastcc {resultTy g.results} {hsym}({", ".intercalate gParams}) nounwind"
-      -- Emit every function assigned to shard `k`.
-      for i in shardFuncs[k]! do
-        let f := funcs[i]!
-        let scope := scopeOf[i]!
-        let c : Context := {
-          arm, darwin, system := false, single := false, crypto, names, data := dataMap,
-          globals := [], bare, variadic := hostVar, cc, coldFns, dataAlign,
-          limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize, x86Level := opts.x86Level,
-          cguCross := crossShard, cguSystem := true,
-          exits := false, guarded := recs.contains f.name, secret := isSecret f.name }
-        match (function c app opts f).run { nextScope := scope } with
-        | .error e => throw s!"in {f.name}: {e}"
-        | .ok (_, st) =>
-          if st.nextScope > scope + f.extents.length + 1 then
-            throw s!"in {f.name}: LLVM: alias scope count"
-          modify fun s => {
-            s with
-            out := s.out.push ("\n".intercalate st.out.toList),
-            decls := st.decls.fold (·.insert ·) s.decls }
-    let (_, st) ← render.run {}
-    return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
-  Par.parMapE renderShard (Array.ofFn (n := eff) (·.val))
+            declare s!"declare hidden {gCC}{resultTy g.results} {ssym}({", ".intercalate (g.paramTys.map ty)}) nounwind"
+    for callee in needs.hwLeaves.toList do
+      if let some (ci, g) := funcByName.get? callee then
+        if shardOf[ci]! != k then
+          if let some hsym := leaves.get? callee then
+            declare s!"declare hidden fastcc {resultTy g.results} {hsym}({", ".intercalate (g.paramTys.map ty)}) nounwind"
+    for (i, copy) in shardFuncs[k]!.map (·, false) ++ shardMirrors[k]!.map (·, true) do
+      let f := funcs[i]!
+      let scope ← getTheState (·.nextScope)
+      let c : Context := {
+        arm, darwin, system := false, single := false, crypto, names, data := dataMap,
+        globals := [], bare := true, cc, coldFns, dataAlign,
+        secretBodies, leaves, freshFns, zeroize := opts.zeroize, x86Level := opts.x86Level,
+        cguCross := crossShard, cguSystem := true,
+        exits := false, guarded := recs.contains f.name, secret := isSecret f.name }
+      match (function c app opts f).run { nextScope := scope } with
+      | .error e => throw s!"in {f.name}: {e}"
+      | .ok (_, st) =>
+        if st.nextScope > scope + f.extents.length + 1 then
+          throw s!"in {f.name}: LLVM: alias scope count"
+        let out := if !copy then st.out else st.out.map fun ln =>
+          if ln.startsWith "define dso_local hidden " then
+            "define available_externally hidden " ++ (ln.drop "define dso_local hidden ".length).toString
+          else ln
+        modify fun s => {
+          s with
+          nextScope := scope + f.extents.length + 1
+          out := s.out.push ("\n".intercalate out.toList),
+          decls := st.decls.fold (·.insert ·) s.decls }
+  let renderShard (k : Nat) : Except String String := do
+    let (_, st) ← (if k == 0 then runtimeModule else appModule (k - 1)).run {}
+    return text st
+  Par.parMapE renderShard (Array.range (eff + 1))
 
 end Clever.Backend.LLVM.CGU

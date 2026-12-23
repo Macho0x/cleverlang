@@ -564,8 +564,7 @@ def cmdExeLLVM (file : String) (o : Opts) (opts : Flow.Optimize.Options) (viaC :
     let opts := if o.profile == some "release" && o.tv.isNone && (← IO.getEnv "CLEVER_TV").isNone then
         { opts with validate := true, tvStrict := true, tvLog := false }
       else opts
-    let cores ← if o.cgu.isNone then Pkg.Build.cpuCount else pure 1
-    match Cli.LLVM.compileShards src o opts platform proven cores with
+    match Cli.LLVM.compileShards src o opts platform proven with
     | .ok shards => Cli.LLVM.buildShards shards path platform o.keepLL o.profile o.jobs (!o.noCache)
     | .error (.source e) => reportError file e
     | .error (.unsupported e) =>
@@ -811,7 +810,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       let proven ← match ← provenOf file src useProofs o.verify with
         | .ok p => pure p
         | .error e => IO.eprintln e; return 1
-      match Cli.LLVM.compileShards src o opts platform proven 1 with
+      match Cli.LLVM.compileShards src o opts platform proven with
       | .error e => reportError file e.text
       | .ok shards => writeText out shards[0]!
     else if o.checkStack then cmdCheckStack file

@@ -12,6 +12,9 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ### Performance
 
+- **Incremental direct LLVM builds keep their object cache.** A module now holds the functions whose names hash into it, `cleverlibc` has a module of its own, and symbols, data and alias scopes no longer depend on their position, so an edit of one function recompiles one module (64 of 65 cached on the 53k-line compiler; `opt`, `llc` and the link took 0.9 s on a loaded Apple M5 Max).
+- **No ThinLTO in direct LLVM executables.** It recompiled every module after any edit. A module copies the small functions it calls in other modules, for LLVM to inline; `lld` is no longer used on macOS, and a profile's `lto` setting no longer applies to direct LLVM. The 53k-line compiler built this way ran within 3% of its ThinLTO build.
+- **Fixed:** direct LLVM sharding of a large program with `@secret` entry points left `@clv.stack.scrub` undefined.
 - **SSE2, SSSE3, AVX2 and AVX-512 arms in the C route** for `maskBits` (it was a loop over the lanes), `laneMask`, `anyNonZero`, `allNonZero` and 32- and 64-lane `lookup16`/`32`/`64`. JSON parse and walk: twitter **123.5 → 71.3 ms**, citm_catalog **100.3 → 39.6 ms**, canada **141.0 → 88.9 ms**, gsoc-2018 **161.2 → 137.0 ms**. LZ4 and PNG do not change measurably.
 - **Comparisons wider than a register** (256 and 512 bits) are made one register at a time in the C and direct LLVM routes. LLVM kept them as a vector of `i1` and took it apart lane by lane: a 64-lane kernel went from 189 to 62 instructions at x86-64-v3.
 - **`minLane(v) < k` and `maxLane(v) >= k`** on bytes are one comparison and a mask on x86-64. The rewrite is proven (`LaneBound.bound_sound`).

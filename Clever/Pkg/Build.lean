@@ -30,7 +30,7 @@ stays the store of fetched packages):
 
 An executable is made by direct LLVM and `cleverlibc` when the request says so (`Request.native`,
 the default of `clever build`): caches 1 and 2 are the same, and the objects of the codegen units
-are in `llvm-obj/` or `llvm-lto/` (`Cli.LLVM.link`).
+are in `llvm-obj/` (`Cli.LLVM.link`).
 
 Every entry is written to a temporary name and renamed into place, so an interrupted build
 leaves no partial entry. `--no-cache` reads and writes none of them.
