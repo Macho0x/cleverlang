@@ -43,15 +43,15 @@ private structure UniqueSite where
   deriving Inhabited
 
 /-- Collect all `alloca` local IDs defined anywhere in `xs`. -/
-private partial def collectAllocas (xs : List Inst) : Std.HashSet LocalId :=
+private partial def collectAllocas (xs : List Inst) (s : Std.HashSet LocalId := {}) :
+    Std.HashSet LocalId :=
+  -- one set, filled in place: a union per nested body copies the sets again and again
   xs.foldl (fun s i => match i with
     | .alloca d .. => s.insert d
-    | .block _ b | .loop _ b => s.union (collectAllocas b)
-    | .ite _ t e => (s.union (collectAllocas t)).union (collectAllocas e)
-    | .switch _ _ as d =>
-      let s := as.foldl (fun acc (_, b) => acc.union (collectAllocas b)) s
-      s.union (collectAllocas d)
-    | _ => s) {}
+    | .block _ b | .loop _ b => collectAllocas b s
+    | .ite _ t e => collectAllocas e (collectAllocas t s)
+    | .switch _ _ as d => collectAllocas d (as.foldl (fun s (_, b) => collectAllocas b s) s)
+    | _ => s) s
 
 /-- Collect all local IDs written anywhere in `xs`, with counts. -/
 private def writeCounts (xs : List Inst) : Std.HashMap LocalId Nat :=

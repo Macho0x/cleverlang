@@ -43,15 +43,15 @@ private structure PushSite where
   payload  : PushPayload
 
 /-- Collect all `alloca` local IDs defined in `xs`. -/
-private partial def collectAllocas (xs : List Inst) : Std.HashSet LocalId :=
+private partial def collectAllocas (xs : List Inst) (s : Std.HashSet LocalId := {}) :
+    Std.HashSet LocalId :=
+  -- one set, filled in place: a union per nested body copies the sets again and again
   xs.foldl (fun s i => match i with
     | .alloca d .. => s.insert d
-    | .block _ b | .loop _ b => s.union (collectAllocas b)
-    | .ite _ t e => (s.union (collectAllocas t)).union (collectAllocas e)
-    | .switch _ _ as d =>
-      let s := as.foldl (fun acc (_, b) => acc.union (collectAllocas b)) s
-      s.union (collectAllocas d)
-    | _ => s) {}
+    | .block _ b | .loop _ b => collectAllocas b s
+    | .ite _ t e => collectAllocas e (collectAllocas t s)
+    | .switch _ _ as d => collectAllocas d (as.foldl (fun s (_, b) => collectAllocas b s) s)
+    | _ => s) s
 
 /-- Collect all `alloca` IDs that escape (used other than as direct `base` of load/store/memcpy/memset). -/
 private partial def escapingAllocas (allocas : Std.HashSet LocalId) (xs : List Inst) :

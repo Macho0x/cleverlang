@@ -337,12 +337,17 @@ def run {α} (d : D α) (p : Nat := 0) : Except String (α × Nat) :=
   | .ok a p' => .ok (a, p')
   | .error e _ => .error e
 
+partial def allInstsInto (acc : Array Inst) (is : List Inst) : Array Inst :=
+  is.foldl (init := acc) fun acc i =>
+    let acc := acc.push i
+    match i with
+    | .block _ b | .loop _ b => allInstsInto acc b
+    | .ite _ t e => allInstsInto (allInstsInto acc t) e
+    | .switch _ _ as d => allInstsInto (as.foldl (fun acc a => allInstsInto acc a.2) acc) d
+    | _ => acc
+
 /-- Every instruction of a body, nested ones included. -/
-partial def allInsts (is : List Inst) : List Inst := is.flatMap fun i => match i with
-  | .block _ b | .loop _ b => i :: allInsts b
-  | .ite _ t e => i :: (allInsts t ++ allInsts e)
-  | .switch _ _ as d => i :: (as.flatMap (allInsts ·.2) ++ allInsts d)
-  | _ => [i]
+def allInsts (is : List Inst) : List Inst := (allInstsInto #[] is).toList
 
 /-- `repr` text ↦ primitive, for every primitive the functions use. -/
 def primTable (fs : List Func) : Std.HashMap String Prim :=

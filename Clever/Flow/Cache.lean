@@ -269,6 +269,8 @@ def entryFresh (bytes : ByteArray) : Option Nat :=
   | .ok n _ => some n
   | .error _ _ => none
 
+deriving instance Hashable for Pos, TrapReason, Site
+
 /-- The entry of `f` optimized to `g`, with `fresh` the sites appended (from `sites.size`),
 or `none` when some appended site has no derivation. -/
 def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
@@ -276,26 +278,25 @@ def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
   let own := localSites f
   let ownIx := localIndex own
   let base := sites.size
-  -- sources by the text of the site they would become with the callee dropped
-  let mut srcs : Std.HashMap String Src := {}
+  -- sources by the site they would become with the callee dropped
+  let mut srcs : Std.HashMap Site Src := {}
   for (a, k) in own.zipIdx do
-    let t := reprStr (sites[a]?.getD {})
+    let t := sites[a]?.getD {}
     unless srcs.contains t do srcs := srcs.insert t (.own k)
   for h in cone byName f do
     for (a, k) in (localSites h).zipIdx do
-      let t := reprStr (sites[a]?.getD {})
+      let t := sites[a]?.getD {}
       unless srcs.contains t do srcs := srcs.insert t (.cone h.name k)
   let mut b := pushStr .empty "CFC1"
   b := pushNat b own.size
   b := pushNat b fresh.size
   for (s, j) in fresh.zipIdx do
     let some callee := s.inlinedAt.getLast? | return none
-    let t := reprStr { s with inlinedAt := s.inlinedAt.dropLast }
+    let t := { s with inlinedAt := s.inlinedAt.dropLast }
     let some src := srcs.get? t | return none
     b := pushSrc b src
     b := pushStr b callee
-    let t' := reprStr s
-    unless srcs.contains t' do srcs := srcs.insert t' (.new j)
+    unless srcs.contains s do srcs := srcs.insert s (.new j)
   -- the function, its sites as 2k (own) or 2j+1 (appended)
   let mut bad := false
   let site (k : Nat) : Nat :=
