@@ -37,6 +37,23 @@ partial def eraseTy : Ty → Ty
   | .buf e => .buf (eraseTy e)
   | t => t
 
+/-- `Map` and `Set` replaced by what they are in memory, inside any type. `String` stays: a
+field's type tells the host interface how to render it, and its layout is that of `Bytes`. -/
+partial def eraseMaps : Ty → Ty
+  | t@(.adt "std$Map" [_, _]) | t@(.adt "std$Set" [_]) => eraseTy t
+  | .array e n => .array (eraseMaps e) n
+  | .slice e => .slice (eraseMaps e)
+  | .tuple ts => .tuple (ts.map eraseMaps)
+  | .adt n as => .adt n (as.map eraseMaps)
+  | .buf e => .buf (eraseMaps e)
+  | t => t
+
+def eraseData (d : DataDef) : DataDef :=
+  let field := fun (f : FieldDef) => { f with ty := eraseMaps f.ty }
+  { d with
+    fields := d.fields.map field
+    variants := d.variants.map fun v => { v with fields := v.fields.map field } }
+
 /-- Does the type mention `String`? -/
 partial def hasStr : Ty → Bool
   | .str | .adt "std$Map" _ | .adt "std$Set" _ => true
@@ -54,6 +71,7 @@ def eraseFunc (f : Func) : Func :=
 /-- The program with `String` erased to `Bytes` (see the module comment). -/
 def erase (p : Program) : Program :=
   { p with
+    datas := p.datas.map eraseData
     funcs := p.funcs.map eraseFunc
     generics := p.generics.map eraseFunc
     ctFuncs := p.ctFuncs.map fun (n, f) => (n, eraseFunc f)
