@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## Unreleased
+
+### Language
+
+- **`Bool` parameters of exports on wasm and JS:** a scalar `Bool` parameter is `true` for every nonzero value of the host, as in C, instead of trapping `boundary` above 1. An export that takes one can now be `@noabort(strict)` with `clever wasm --require-noabort`. A `Secret<Bool>` parameter is normalized the same way, without a branch; before, wasm passed any 32-bit value on. `Bool` bytes in memory and `extern` results are still checked (SPEC-v3 §1.3).
+- **`@unroll` / `@rolled` in more than one file:** two files of a package may each have loop hints. The hints in files other than the entry were also silently ignored; they now apply.
+- **Tuples of a capability and heap values** (`val (fs, bytes) = f(fs0)`) can be taken apart. The capability still moves exactly once.
+
+### Performance
+
+- **`inline fun` kernels stay specialised:** a small function that calls a large `inline fun` with constant flags is no longer copied into its callers with that call left unspecialised.
+
 ## [0.4.2] — 2026-12-23
 
 CleverLang 0.4.2 makes **Direct LLVM + `cleverlibc`** the default native executable backend, delivers a comprehensive compiler/runtime/GPU soundness overhaul (fixing all 18 audited P0s plus 100+ P1/P2 bugs across Core, Flow, Linear/Validate, LLVM, Wasm, GPU, `cleverlibc`, and Driver/Prover, and superseding PR #85 and PR #88), and ships major compiler, CLI, runtime, and codegen speedups.

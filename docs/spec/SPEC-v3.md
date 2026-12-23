@@ -589,6 +589,16 @@ out-of-range tag would fall through the dispatch into the last arm and read the
 payload of the wrong variant, a value the Lean `inductive` cannot represent). Padding
 bytes of received values are not read and need not be zero.
 
+A scalar `Bool` parameter of an `export` (passed by value, not in memory) is made valid
+instead of checked: 0 is `false` and every other value is `true`, which is what C does when
+an integer is passed for a `bool`. On the C and LLVM targets the host's own `bool` does it; on
+wasm and JS, where the host hands over a 32-bit integer, the export starts with one compare
+with 0 (`Legalize.checkExportBools`), for `Secret<Bool>` too, without a branch. So such a
+parameter costs no `boundary` trap and an export that takes one can be `@noabort(strict)`
+(§4.3) on every target. (Up to 0.4.2 wasm and JS trapped `boundary` on a value above 1, and
+wasm passed a `Secret<Bool>` on as it came.) A `Bool` in memory (`&Bool`, a record, an array,
+an enum payload) and a `Bool` result of an `extern` are still checked.
+
 Evaluation: constructor arguments left to right (as written, §1.2), then the object is
 built. `when`: subject, then patterns in order (literal patterns compare, variant patterns
 test the tag), then the chosen body. `x?.m(a)`: `x`, then the test, then `a` and the call.
@@ -614,7 +624,7 @@ of the expressions involved.
 | Claim | Status |
 |---|---|
 | Exhaustiveness, smart-cast soundness (a `variantField` is read only under its tag) | tested (Elab is not proven). *Designed, not built* (§1.8): `Inst.refAssert` does not exist, so today this rests on Elab's tests alone. The design: the interpreter reports reading a field of another variant as an **error**: Lower emits `Inst.refAssert (tag == V)` before every `variantField` in every build, the interpreter (which `tests/run.sh` runs on every case) fails on it, and it is never a fact and never reaches C, wasm or Metal, so an Elab bug cannot become a dropped check or `__builtin_assume` |
-| Enum tags and `Bool` bytes from the host are valid | checked (trap `boundary` at the boundary, §1.3) |
+| Enum tags and `Bool` bytes from the host are valid | checked (trap `boundary` at the boundary, §1.3); a `Bool` parameter passed by value is normalized (nonzero is `true`), tested on wasm and JS by `tests/effects/noabort_bool.mjs` |
 | Value-class invariants hold for every value in scope | checked at every entry point listed in §1.2; tested (planned as `adt_vc_boundary_*`, which does not exist at v0.2.3) |
 | Layout identical on all targets | tested (`tools/clvsig.py` round-trips every enum case across C and wasm) |
 | `?`, `?.`, `?:` desugaring equals its definition | tested by `tests/cases/adt_sugar` (one file) comparing with the hand-written `when` |
@@ -3129,7 +3139,9 @@ Landed by stream `lang-effects` (2026-11-12):
   this, ..)` besides its `extern fun` members; only they may build the class
   (`Budget(used, limit)`, the model's fields) and read its fields. `fun capped(this, n): Budget`
   consumes its parent; `fun split(this): (Budget, Budget)` returns a tuple of capabilities,
-  bound by destructuring (`tests/cases/eff_moves.clvr`). In model mode the instance of a
+  bound by destructuring (`tests/cases/eff_moves.clvr`). Destructuring a tuple moves its
+  capabilities out one by one and leaves the rest, so a tuple may mix capabilities and heap
+  values (`tests/io/cap_tuple.clvr`, `tests/cases/err_cap_heap_tuple_*`). In model mode the instance of a
   generic record over capabilities is renamed to its models' (`Tuple$2<Quota, Quota>`).
   `--caps=host` builds refuse a non-world capability passed, bound or returned by value (an
   erased capability has no value to move; not built).
