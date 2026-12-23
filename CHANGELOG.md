@@ -14,8 +14,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`@unroll` / `@rolled` in more than one file:** two files of a package may each have loop hints. The hints in files other than the entry were also silently ignored; they now apply.
 - **Tuples of a capability and heap values** (`val (fs, bytes) = f(fs0)`) can be taken apart. The capability still moves exactly once.
 
+- **`Bytes` literals in `par for`:** a body may lend a literal, or a constant holding `Bytes` literals, to a call (`g(c, b"abc")`); it is static data, so nothing is allocated (SPEC-v3 §2.3).
+
 ### Performance
 
+- **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
 - **`inline fun` kernels stay specialised:** a small function that calls a large `inline fun` with constant flags is no longer copied into its callers with that call left unspecialised.
 
 ## [0.4.2] — 2026-12-23

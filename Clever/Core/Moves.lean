@@ -189,13 +189,22 @@ partial def heapS (env : Ty → Bool) (s : Stmt) : Bool :=
   | s => Core.foldStmt (fun b x => b || env x.ty) false s
 end
 
+/-- A `Bytes` / `String` literal, or an array of them (what a use of such a constant is): an
+immortal block of the data segment. Making a handle of it allocates nothing, and sharing or
+dropping it writes nothing (SPEC-v3 §2.4). -/
+partial def staticLit : Expr → Bool
+  | .sliceOp _ _ (.bufLit _) [] [] _ => true
+  | .arrayLit _ es => !es.isEmpty && es.all staticLit
+  | _ => false
+
 mutual
 /-- Does `e` do heap work: allocate, move, share or drop a heap value (or hold one in a
 temporary)? Like `heapE`, except that a heap value *read in place* is not work: the
 scrutinee of a `when` and the receiver of a field read, when it is a borrowed variable or a
 field of one (Lower loads the tag and the fields through the pointer, and no count
 changes; SPEC-v3 §2.3). A heap-typed temporary lent to a call is work (it is dropped after
-the call), and so is a heap value passed, assigned, bound or returned. -/
+the call), and so is a heap value passed, assigned, bound or returned; a literal lent to a
+call or bound to an immutable `val` is not (`staticLit`). -/
 partial def heapWorkE (env : Ty → Bool) (e : Expr) : Bool :=
   match e with
   | .cases t sc arms d =>
@@ -209,7 +218,8 @@ partial def heapWorkE (env : Ty → Bool) (e : Expr) : Bool :=
     | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as
     | .construct _ _ as => as.any (heapWorkE env)
     | .call _ _ _ args => args.any fun
-      | .val a | .refTemp a => heapWorkE env a
+      | .refTemp a => !staticLit a && heapWorkE env a
+      | .val a => heapWorkE env a
       | .ref p | .refMut p => heapWorkP env p
     | .ite _ c t f => heapWorkE env c || heapWorkE env t || heapWorkE env f
     | .block _ ss r => ss.any (heapWorkS env) || heapWorkE env r
@@ -233,7 +243,7 @@ partial def heapWorkP (env : Ty → Bool) : Place → Bool
   | .sub _ _ b o n _ | .records _ _ b o n _ => heapWorkP env b || heapWorkE env o || heapWorkE env n
 
 partial def heapWorkS (env : Ty → Bool) : Stmt → Bool
-  | .let _ _ t _ e => env t || heapWorkE env e
+  | .let _ _ t isVar e => !(!isVar && staticLit e) && (env t || heapWorkE env e)
   | .letTuple _ _ e | .ret _ e | .expr _ e => heapWorkE env e
   | .assign _ p v => heapWorkP env p || heapWorkE env v
   | .forRange _ _ _ lo hi body => heapWorkE env lo || heapWorkE env hi || body.any (heapWorkS env)

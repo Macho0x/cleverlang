@@ -427,6 +427,26 @@ def register(m):
         ("oob", oob, [[3, 3, 0], [3, 2, 0], [3, 2, 1], [0, 0, 1]]),
     ]
 
+    # ------------------------------------------------------------------ conc_par_literal
+    # §2.3: a `par for` body lends literals and constants of `Bytes`
+
+    def par_literal(out):
+        out = list(out)
+
+        def put(c, at, s):
+            for i, x in enumerate(s):
+                if at + i < 8:
+                    out[8 * c + at + i] = x
+
+        for i in range(8):
+            put(i, 0, b"E" if i % 2 == 0 else b"o")
+            put(i, 1, b"<>")
+            put(i, 3, b"abc")
+            put(i, 6, [b"xy", b"wxyz"][i % 2])
+        return Out(None, ("out", out))
+
+    CASE["conc_par_literal"] = [("fill", par_literal, [[[0] * 64], [list(range(64))]])]
+
     # ------------------------------------------------------------------ conc_enumtree
     # §2.3, §10.4 over recursive enums (§1.7 D4): trees as Python tuples, the parallel
     # `let`s read left to right.

@@ -1003,6 +1003,9 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
   memory` point between runs. Error: `par for bodies may not allocate (line:col: <what
   allocates>)`. Bodies may read captured heap values through `&`; `share()` and drops of
   captured values are errors (so reference counts are never touched from two threads).
+  A `Bytes` or `String` literal, or a constant of those types, may be lent to a call
+  (`g(c, b"abc")`) or bound to a `val`: it is an immortal static block (§2.3, *Static values*), so
+  nothing is allocated and no count is written.
 
 ### 2.4 Reference semantics in Flow
 
