@@ -29,6 +29,10 @@ fun heads(b: &Bytes, n: U64, st0: U64): U64 {
   (k << 2u64) | st
 }
 
+// The row of a handle: its low 22 bits are the descriptor + 1 on every host, the others a
+// generation (a handle itself is not a small number).
+fun row(h: U64): U64 = h & 0x3fffffu64
+
 // k answers to c. The client has read the ones before, so they always fit.
 partial fun answer(net: &mut Net, c: U64, out: &Bytes, one: U64, k: U64, close: Bool): Bool {
   var left = k
@@ -75,20 +79,20 @@ partial fun main(io: Io): U8 {
           if (c == netAgain || c == 0u64) { break }
           if (net.watch(p, c, 1u64) != 0u64) { net.close(c) }
           else {
-            for (j in st.len until c + 1u64) { st.push(0u64) }
-            st[c] = 0u64
+            for (j in st.len until row(c) + 1u64) { st.push(0u64) }
+            st[row(c)] = 0u64
             open = open + 1u64
             if (open > peak) { peak = open }
           }
         }
-      } else if (h < st.len) {
+      } else if (row(h) < st.len) {
         val r = net.recv(h, buf)
         if (r == 0u64 || r == fsFail) {
           net.close(h)
           open = open -% 1u64
         } else if (r != netAgain) {
-          val got = heads(buf, r, st[h])
-          st[h] = got & 3u64
+          val got = heads(buf, r, st[row(h)])
+          st[row(h)] = got & 3u64
           val k = got >> 2u64
           if (k > 0u64) {
             if (released) {

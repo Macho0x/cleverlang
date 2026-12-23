@@ -60,7 +60,12 @@ enum { UT_IGNORE, UT_RECV, UT_ACCEPT, UT_PIN, UT_POUT, UT_SEND, UT_LINGER, UT_WA
 #define CLV_AQ_HOLD 4096u   /* the same for a listener's queue */
 #define CLV_SQ 1024u
 #define CLV_CQ 8192u
-#define CLV_EV_BATCH 1024u
+/* The kernel finds a request to cancel in a table of at most 256 lists: with 100000 sockets
+ * armed that walk was 43 % of a server's time. Past this many, a socket that closes is shut
+ * down instead (one system call), which completes what is armed on it without a search. */
+#ifndef CLV_CANCEL_MOST
+#define CLV_CANCEL_MOST 4096u
+#endif
 
 typedef struct clv_tx {
   struct clv_tx *next; /* in a free list */
@@ -82,8 +87,8 @@ typedef struct { clv_usock s[CLV_FD_CHUNK_SIZE]; } clv_usock_chunk;
 static _Atomic(clv_usock_chunk *) clv_usocks[CLV_FD_MAX_CHUNKS];
 
 typedef struct { uint32_t *v; uint32_t head, n, cap; } clv_fdq; /* circular; cap a power of 2 */
-typedef struct { int fd; uint32_t gen; clv_tx *tx; int32_t res; uint8_t linger, failed; } clv_out;
-typedef struct { int fd; clv_tx *tx; uint64_t armed[3]; uint32_t narmed; } clv_dying;
+typedef struct { int fd; uint32_t gen; clv_tx *tx; int32_t res; uint8_t linger, failed, hang; } clv_out;
+typedef struct { int fd; clv_tx *tx; uint64_t armed[3]; uint32_t narmed; bool stream, hang; } clv_dying;
 
 struct clv_ring {
   pthread_mutex_t mu;
@@ -107,7 +112,7 @@ struct clv_ring {
   uint32_t *rx_len;
   clv_fdq todo, ready;
   clv_out *outs;
-  uint32_t nouts, capouts;
+  uint32_t nouts, capouts, narmed; /* narmed: multishot RECVs in the kernel */
   clv_dying *dying;
   uint32_t ndying, capdying;
   clv_dying *linger; /* closed with output the socket did not take; fd -1: a free entry */
@@ -284,22 +289,25 @@ static void clv_sq_cancel(clv_ring *r, uint64_t ud) {
   e->addr = ud;
   e->flags = IOSQE_CQE_SKIP_SUCCESS;
 }
-static void clv_sq_send(clv_ring *r, int fd, uint32_t gen, clv_tx *tx, bool linger) {
+static void clv_sq_close(clv_ring *r, int fd) {
+  struct io_uring_sqe *e = clv_sqe(r);
+  e->opcode = IORING_OP_CLOSE;
+  e->fd = fd;
+  e->flags = IOSQE_CQE_SKIP_SUCCESS;
+}
+/* `linger`: the socket is closed after it, unless it fails; `hang`: by clv_out_done */
+static void clv_sq_send(clv_ring *r, int fd, uint32_t gen, clv_tx *tx, bool linger, bool hang) {
   r->outs = clv_grow(r->outs, r->nouts, &r->capouts, sizeof *r->outs);
-  r->outs[r->nouts] = (clv_out){.fd = fd, .gen = gen, .tx = tx, .linger = linger};
+  r->outs[r->nouts] = (clv_out){.fd = fd, .gen = gen, .tx = tx, .linger = linger, .hang = hang};
   struct io_uring_sqe *e = clv_sqe(r);
   e->opcode = IORING_OP_SEND;
   e->fd = fd;
   e->addr = (uint64_t)(uintptr_t)(tx->data + tx->off);
   e->len = tx->len - tx->off;
   e->msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT | MSG_WAITALL;
-  e->flags = IOSQE_CQE_SKIP_SUCCESS | (linger ? IOSQE_IO_LINK : 0);
+  e->flags = IOSQE_CQE_SKIP_SUCCESS | (linger && !hang ? IOSQE_IO_LINK : 0);
   e->user_data = clv_ud(UT_SEND, r->nouts++, 0);
-  if (!linger) return;
-  e = clv_sqe(r);
-  e->opcode = IORING_OP_CLOSE;
-  e->fd = fd;
-  e->flags = IOSQE_CQE_SKIP_SUCCESS;
+  if (linger && !hang) clv_sq_close(r, fd);
 }
 
 static void clv_sq_socket(clv_ring *r, clv_usock *s, uint32_t fd) {
@@ -309,7 +317,7 @@ static void clv_sq_socket(clv_ring *r, clv_usock *s, uint32_t fd) {
     clv_tx *t = s->tx;
     s->tx = NULL;
     s->fl |= US_SENT;
-    clv_sq_send(r, (int)fd, s->gen, t, false);
+    clv_sq_send(r, (int)fd, s->gen, t, false, false);
   }
   if (block && !(f & (US_POUT | US_ERR))) {
     s->fl |= US_POUT;
@@ -354,7 +362,35 @@ static void clv_sq_socket(clv_ring *r, clv_usock *s, uint32_t fd) {
     e->flags = IOSQE_BUFFER_SELECT;
     e->user_data = clv_ud(UT_RECV, fd, s->gen);
   }
+  if (!(f & US_LISTEN)) r->narmed++;
   s->fl = (s->fl | US_ARMED) & ~US_IN;
+}
+
+static void clv_out_done(clv_ring *r, clv_out *o);
+/* Closes the sockets in `dying` that are shut down rather than cancelled. Their output goes
+ * first, in a submission of its own: the end of the stream must not wait for the next event. */
+static void clv_ring_hangup(clv_ring *r) {
+  uint32_t keep = 0, n = r->ndying;
+  for (uint32_t i = 0; i < n; i++) {
+    clv_dying d = r->dying[i];
+    d.hang = d.hang || (d.stream && d.narmed && r->narmed > CLV_CANCEL_MOST);
+    if (!d.hang) r->dying[keep++] = d;
+    else if (d.tx) clv_sq_send(r, d.fd, 0, d.tx, true, true);
+    else { shutdown(d.fd, SHUT_RDWR); clv_sq_close(r, d.fd); }
+  }
+  /* a completion reaped meanwhile may have added some */
+  for (uint32_t i = n; i < r->ndying; i++) r->dying[keep++] = r->dying[i];
+  r->ndying = keep;
+  if (!r->nouts) return;
+  atomic_store_explicit(r->sq_tail, r->tail, memory_order_release);
+  while (clv_sq_pending(r)) {
+    if (clv_ring_enter(r, clv_sq_pending(r), 0, 0, NULL) < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) abort();
+    clv_ring_reap(r);
+  }
+  clv_ring_reap(r);
+  n = r->nouts;
+  for (uint32_t i = 0; i < n; i++) clv_out_done(r, &r->outs[i]);
+  r->nouts = 0;
 }
 
 /* turns `todo` and `dying` into submission entries */
@@ -363,16 +399,12 @@ static void clv_ring_build(clv_ring *r) {
     r->wake_armed = 1;
     clv_sq_poll(r, r->wake_fd, POLLIN | EPOLLET, true, clv_ud(UT_WAKE, 0, 0));
   }
+  if (r->ndying) clv_ring_hangup(r);
   for (uint32_t i = 0; i < r->ndying; i++) {
     clv_dying d = r->dying[i]; /* a copy: a completion may grow the list */
     for (uint32_t k = 0; k < d.narmed; k++) clv_sq_cancel(r, d.armed[k]);
-    if (d.tx) clv_sq_send(r, d.fd, 0, d.tx, true);
-    else {
-      struct io_uring_sqe *e = clv_sqe(r);
-      e->opcode = IORING_OP_CLOSE;
-      e->fd = d.fd;
-      e->flags = IOSQE_CQE_SKIP_SUCCESS;
-    }
+    if (d.tx) clv_sq_send(r, d.fd, 0, d.tx, true, false);
+    else clv_sq_close(r, d.fd);
   }
   r->ndying = 0;
   for (uint32_t n = r->todo.n; n > 0; n--) {
@@ -411,7 +443,7 @@ static void clv_cqe(clv_ring *r, uint64_t ud, int32_t res, uint32_t flags) {
     clv_dying *d = &r->linger[fd];
     if (d->fd >= 0) {
       r->dying = clv_grow(r->dying, r->ndying, &r->capdying, sizeof *r->dying);
-      r->dying[r->ndying++] = (clv_dying){.fd = d->fd, .tx = d->tx};
+      r->dying[r->ndying++] = (clv_dying){.fd = d->fd, .tx = d->tx, .hang = d->hang};
       d->fd = -1;
     }
     return;
@@ -419,6 +451,7 @@ static void clv_cqe(clv_ring *r, uint64_t ud, int32_t res, uint32_t flags) {
   clv_usock *s = clv_usock_at(fd, false);
   bool live = s && atomic_load_explicit(&s->r, memory_order_relaxed) == r && s->gen == gen;
   if (tag == UT_RECV) {
+    if (!(flags & IORING_CQE_F_MORE)) r->narmed--;
     uint32_t bid = flags >> IORING_CQE_BUFFER_SHIFT;
     if (flags & IORING_CQE_F_BUFFER) {
       r->held++;
@@ -475,8 +508,12 @@ static void clv_out_done(clv_ring *r, clv_out *o) {
     again = again && t->off < t->len;
   }
   if (o->linger) {
-    if (!o->failed) { clv_tx_free(r, t); return; }
-    if (!again) { clv_tx_free(r, t); close(o->fd); return; } /* the linked CLOSE did not run */
+    if (!again) {
+      clv_tx_free(r, t);
+      if (o->hang) { shutdown(o->fd, SHUT_RDWR); clv_sq_close(r, o->fd); }
+      else if (o->failed) close(o->fd); /* the linked CLOSE did not run */
+      return;
+    }
     uint32_t i = 0;
     while (i < r->nlinger && r->linger[i].fd >= 0) i++;
     if (i == r->nlinger) {
@@ -486,7 +523,7 @@ static void clv_out_done(clv_ring *r, clv_out *o) {
       r->linger = v;
       r->nlinger = (i + 1) * 2;
     }
-    r->linger[i] = (clv_dying){.fd = o->fd, .tx = t};
+    r->linger[i] = (clv_dying){.fd = o->fd, .tx = t, .hang = o->hang};
     clv_sq_poll(r, o->fd, POLLOUT, false, clv_ud(UT_LINGER, i, 0));
     return;
   }
@@ -563,8 +600,8 @@ static int clv_ring_turn(clv_ring *r, uint64_t ns) {
 
 /* `s` leaves its ring for good and its descriptor is closed, after its output */
 static void clv_usock_detach(clv_ring *r, clv_usock *s, uint32_t fd) {
-  clv_dying d = {.fd = (int)fd, .tx = s->tx};
   uint32_t f = s->fl;
+  clv_dying d = {.fd = (int)fd, .tx = s->tx, .stream = !(f & (US_UDP | US_LISTEN))};
   if (f & US_ARMED) d.armed[d.narmed++] = clv_ud(f & US_UDP ? UT_PIN : f & US_LISTEN ? UT_ACCEPT : UT_RECV, fd, s->gen);
   if (f & US_PIN) d.armed[d.narmed++] = clv_ud(UT_PIN, fd, s->gen);
   if (f & US_POUT) d.armed[d.narmed++] = clv_ud(UT_POUT, fd, s->gen);

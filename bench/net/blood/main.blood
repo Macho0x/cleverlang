@@ -1,0 +1,29 @@
+/// The Blood rival of bench/net for keep-alive load: `http.serve_with`, whose reactor is
+/// io_uring on Linux. `blood-serve PORT` answers every GET / with "ok".
+namespace bench.net.blood
+
+pub layer Plain(): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_endpoint(http.get_route("/"), 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        http.Response.text(200, move "ok")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let port: u16 = (std.num.parse_u64(std.sys.Env.arg(0) ?? "8080") ?? 8080u64).to_u16()
+        provide { Plain() } {
+            try {
+                http.serve(port)?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8
+                err => 1u8
+            }
+        }
+    }
+}
