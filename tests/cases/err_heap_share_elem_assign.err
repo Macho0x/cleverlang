@@ -1,0 +1,1 @@
+err_heap_share_elem_assign.clvr:6:3: the value assigned to an element of `b` changes `b`; compute it first

@@ -1,0 +1,4 @@
+# errors: 3
+err_smartcast_safe_call_write.clvr:5:11: `x` is changed while `x?.get` reads its value in place
+err_smartcast_safe_call_write.clvr:11:11: `x` is changed while `x?.getLe32` reads its value in place
+err_smartcast_safe_call_write.clvr:16:11: `x` is changed while `x?.copyRange` reads its value in place

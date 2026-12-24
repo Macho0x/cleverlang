@@ -4756,11 +4756,15 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | .ok c => pure c
     | .error e => throwAt p e
   -- §10.2: a captured heap value's reference count belongs to the parent
-  let shared := foldExpr (fun acc e => match e with
-    | .sliceOp _ _ .bufShare [pl] _ _ => acc ++ [pl.root]
-    | _ => acc) [] body
-  if let some c := caps.find? (fun c => shared.contains c.name) then
-    throwAt p s!"`{Tasks.display c.name}` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
+  -- (what the functions it calls do with one is checked on the whole program, `Moves`)
+  let uses := foldExpr (Moves.useV (← get).datas fun _ => none) (#[], #[]) body
+  for c in caps do
+    let what? := (Moves.usesOf uses c.name).findSome? fun
+      | .share _ what _ => some what
+      | .lend .. => none
+    let some what := what? | continue
+    let what := if what == "`share()`" then "`share()` of it" else what
+    throwAt p s!"`{Tasks.display c.name}` is captured by this task; {what} inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
   let mut capHeaps : List (Tasks.Capture × Bool) := []
   for c in caps do
     capHeaps := capHeaps ++ [(c, ← heapTyE c.ty)]
@@ -9462,6 +9466,10 @@ partial def elabSafeMember (p : Pos) (r : Syntax.Expr) (n : String)
             | none => .field p (.ident q x) n
             | some as => .methodCall p (.ident q x) n as
           let m ← withNarrow [(l.uname, .unwrapped)] (elabExpr inner none)
+          -- the payload of a `var` is read in place, after the arguments have run: none of
+          -- them may write the variable (it could hold `null` by then)
+          if !smartCastable l && Ownership.writesE l.uname m then
+            throwAt p s!"`{x}` is changed while `{x}?.{n}` reads its value in place; compute the argument first (`val v = ...`), or take the value out of `{x}` first"
           checkPayload p m.ty
           let (rt, someE) := match m.ty with
             | .adt "Option" [_] => (m.ty, m)

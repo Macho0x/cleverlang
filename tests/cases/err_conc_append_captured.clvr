@@ -1,0 +1,26 @@
+// SPEC-v3 §10.2: `append` and `toBuf()` of a `Buf` of heap values take a second reference to
+// each element, which a task may not do to its parent's values
+suspend fun g(): U64 {
+  var src = Buf<Bytes>()
+  src.push(b"ab")
+  var r = [0u64]
+  scope {
+    spawn {
+      var o = Buf<Bytes>()
+      o.append(src)
+      r[0] = o.len
+    }
+  }
+  r[0]
+}
+suspend fun h(): U64 {
+  var src = Buf<Bytes>()
+  src.push(b"ab")
+  var r = [0u64]
+  scope {
+    spawn { val o = src.sub(0u64, 1u64).toBuf()
+      r[0] = o.len }
+  }
+  r[0]
+}
+export suspend fun f(): U64 = g() + h()
