@@ -9,7 +9,10 @@ fun put(c: &mut Slice<U8>, at: U64, s: &Bytes) {
 }
 
 // a callee that lends a literal itself
-fun mark(c: &mut Slice<U8>, i: U64) { if (i % 2u64 == 0u64) { put(c, 0u64, b"E") } else { put(c, 0u64, b"o") } }
+fun mark(
+  c: &mut Slice<U8>,
+  i: U64
+) { if (i % 2u64 == 0u64) { put(c, 0u64, b"E") } else { put(c, 0u64, b"o") } }
 
 export fun fill(out: &mut Array<U8, 64>) {
   par for (i, c in out.chunksExact(8)) {

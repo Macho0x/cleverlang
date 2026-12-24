@@ -6,7 +6,7 @@
 inline fun kern(h: &Slice<U8>, c: U8, m: Bool): U64 {
   var n = 0u64
   for (i in 0u64 until h.len) { if (h[i] == c) { if (!m) { return i }
- n = n +% 1u64 } }
+    n = n +% 1u64 } }
   n
 }
 fun at(h: &Slice<U8>, i: U64): U64 { var r = kern(h, 97u8, true)
