@@ -1,0 +1,7 @@
+// The first descriptor this program opens is the resolver's socket (tests/cases/w4_llvm_default.sh).
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val c = net.connect("first.invalid".utf8, 443u64)
+  if (c == 0u64) { out.write(b"no") } else { net.close(c) }
+  0u8
+}

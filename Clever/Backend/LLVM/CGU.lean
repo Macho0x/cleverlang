@@ -375,11 +375,11 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
             let idx ← getTheState (·.out.size)
             stackLimit arm darwin opts.stackReserve
             promotePrefix idx "define internal " "define dso_local hidden "
-          if !secretBodies.isEmpty then
-            declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
-            let idx ← getTheState (·.out.size)
-            line scrubber
-            promotePrefix idx "define internal " "define dso_local hidden "
+        if !secretBodies.isEmpty then
+          declare "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"
+          let idx ← getTheState (·.out.size)
+          line scrubber
+          promotePrefix idx "define internal " "define dso_local hidden "
         -- Shard 0 owns all application data segments with hidden linkage.
         for (d, i) in app.datas.zipIdx do
           line s!"@app.d{i} = dso_local hidden unnamed_addr constant [{d.bytes.size} x i8] {byteString d.bytes}, align {max 1 d.align}"
@@ -388,6 +388,8 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
         for dname in needs.datas.toList do
           if let some (di, d) := dataByName.get? dname then
             declare s!"@app.d{di} = external hidden unnamed_addr constant [{d.bytes.size} x i8], align {max 1 d.align}"
+        if needs.needsScrub then
+          declare "declare hidden void @clv.stack.scrub(i64) nounwind"
         if let some rt := runtime then
           if needs.needsLocal then
             if rt.single then declare "@clv.local = external hidden global ptr, align 8"
@@ -418,8 +420,6 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Option Runtime :=
         else
           if needs.needsStackLimit then
             declare "declare hidden i64 @clv.stack.limit() nounwind"
-          if needs.needsScrub then
-            declare "declare hidden void @clv.stack.scrub(i64) nounwind"
           if needs.needsCrypto then
             for g in Crypto.groups do
               declare s!"{g.flag} = external hidden global i1"

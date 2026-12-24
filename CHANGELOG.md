@@ -20,6 +20,8 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ### I/O
 
+- **A host name as a program's first descriptor:** a native program (direct LLVM, the default since 0.4.2) whose first file or socket was a `net.connect` to a name that needs DNS crashed in the resolver with a segmentation fault, on macOS and Linux.
+- **Secrets in larger programs:** a native program of several codegen units with a function that erases its stack (any TLS client, for example) did not build: `use of undefined value '@clv.stack.scrub'`. `--cgu 1` was the way around it.
 - **I/O errors are never silent.** A program that ends normally after a failed write to standard output, a failed read of standard input, or a file operation that lost data (full disk, file size limit, device error; every reason but those that say that the file cannot do this at all) now prints `error: cannot write standard output: no space left on device` (or the like) and exits with 1, even if it never checked. Before, it exited 0 with no message, and a read error passed for the end of the input. A closed pipe still ends a program quietly; where `SIGPIPE` is ignored the status is 141. A status that `main` chose stays. The same on the interpreter, C, cleverlibc / direct LLVM and wasm (SPEC-v3 §4.4).
 - **`Out.error()`, `In.error()`, `Fs.takeError()`** tell a program why a stream or file operation failed. `BufWriter` and `writeAll` over `Out`, and `BufReader` over `In`, now answer `fsFail` on an error.
 - **Non-blocking standard streams** are waited for: an empty non-blocking pipe on standard input was read as its end, and through C and on wasm output to a full one was lost.

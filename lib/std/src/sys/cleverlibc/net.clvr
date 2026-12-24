@@ -18,9 +18,15 @@ unsafe fun realNet() {
     31
   ) }
 }
+// The resolver's sockets are never tracked, but socketData and waitFd read their slot too: a
+// name looked up before the first tracked descriptor found no chunk there.
 unsafe fun socketFd(udp: Bool, ip: U64): U64 {
   realNet()
-  k3(nr(198, 41), if (ip == ip6) 10u64 else 2u64, if (udp) 0x80002u64 else 0x80001u64, 0)
+  val fd = k3(nr(198, 41), if (ip == ip6) 10u64 else 2u64, if (udp) 0x80002u64 else 0x80001u64, 0)
+  if (failed(fd)) { return fd }
+  if (fd >= fdLimit) { closeFd(fd); return sysFail }
+  mapSlot(fd)
+  fd
 }
 unsafe fun sockOpt(fd: U64, level: U64, option: U64, x: U64): U64 {
   put32(tls(1408), 0, x)

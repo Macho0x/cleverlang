@@ -88,6 +88,7 @@ def darwinSources : List (String × String) := [
   ("darwin_arm64/system.clvr", include_str "../../lib/std/src/sys/cleverlibc/darwin_arm64/system.clvr"),
   ("darwin_arm64/events.clvr", include_str "../../lib/std/src/sys/cleverlibc/darwin_arm64/events.clvr")]
 
+/-- (`include_str` is not a tracked input: edit this comment with the files, rev 1.) -/
 def linuxSources : List (String × String) := [
   ("linux.clvr", include_str "../../lib/std/src/sys/cleverlibc/linux.clvr"),
   ("abi.clvr", include_str "../../lib/std/src/sys/cleverlibc/abi.clvr"),
