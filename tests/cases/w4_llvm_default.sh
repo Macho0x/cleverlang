@@ -117,11 +117,11 @@ if [[ $(uname -s) == Darwin ]]; then
 fi
 # the function that erases a secret computation's stack is in one unit, its callers in all
 for f in 1 2 4; do
-  rm -f "$T/ss"; log=$("$C" c tests/cases/w4_secret_shards.clvr --exe --cgu $f -o "$T/ss" 2>&1)
+  rm -f "$T/ss"; log=$("$C" c tests/llvm/secret_shards.clvr --exe --cgu $f -o "$T/ss" 2>&1)
   built "secrets with --cgu $f" llvm "$T/ss" 3430075841960750253 0
 done
 # a name looked up before anything is opened (no server on port 9: the name is not found)
-rm -f "$T/dns"; log=$("$C" c tests/cases/w4_dns_first.clvr --exe -o "$T/dns" 2>&1)
+rm -f "$T/dns"; log=$("$C" c tests/llvm/dns_first.clvr --exe -o "$T/dns" 2>&1)
 export CLEVER_DNS=127.0.0.1 CLEVER_DNS_PORT=9
 built "connect to a name before any other descriptor" llvm "$T/dns" no 0
 unset CLEVER_DNS CLEVER_DNS_PORT

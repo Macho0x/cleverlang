@@ -1248,7 +1248,7 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
       | .prim [d] (.float fp) _ =>
         if (f.findLocal? d).bind width == fp.cFloatResult then acc else d :: acc
       | _ => acc) acc
-  let bad := resW f.body bad
+  let bad := (resW f.body bad).foldl (·.insert ·) ({} : Std.HashSet LocalId)
   let mut cand : Std.HashMap LocalId W := {}
   for l in f.locals do
     if let some w := width l then

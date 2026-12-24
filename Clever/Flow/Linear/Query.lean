@@ -1646,13 +1646,20 @@ def runOnce (f : Func) (checkElisions : Bool) (traceSites : List Nat) (prune : B
 nor `kept`. That mostly helps the walk, but the slices and paths it looks at are bounded, so
 another set of facts can also lose a proof. So when a guard stays and some branch was decided,
 `f` is walked again with every arm (`Result.full`), and the first walk counts only if it keeps no
-guard the second removes. -/
+guard the second removes. The second result is the walk through every arm, where one was made:
+what `runFunc` answers without `branches`. -/
+def runBoth (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := [])
+    (branches : Bool := true) : Result × Option Result :=
+  let r := runOnce f checkElisions traceSites branches
+  if !branches then (r, some r) else
+  if r.decided == 0 || r.kept.isEmpty then (r, none) else
+    let r' := runOnce f checkElisions traceSites false
+    if r.kept.all fun (k, _) => r'.kept.any (·.1 == k) then ({ r with full := some r'.func }, some r')
+    else ({ r' with full := some r'.func }, some r')
+
+@[inherit_doc runBoth]
 def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := [])
     (branches : Bool := true) : Result :=
-  let r := runOnce f checkElisions traceSites branches
-  if !branches || r.decided == 0 || r.kept.isEmpty then r else
-    let r' := runOnce f checkElisions traceSites false
-    if r.kept.all fun (k, _) => r'.kept.any (·.1 == k) then { r with full := some r'.func }
-    else { r' with full := some r'.func }
+  (runBoth f checkElisions traceSites branches).1
 
 end Clever.Flow.Linear
