@@ -71,9 +71,8 @@ for h in interp native wasm; do
 done
 for v in 4 6; do
   [ $v = 6 ] && [ $udp -lt 2 ] && continue
-  for b in batch batch.c.exe; do
-    "$OUT/$b" loopback $v > "$OUT/lb.out" 2>&1 || { cat "$OUT/lb.out"; fail "$b over IPv$v failed"; }
-  done
-  CLEVER_NET_POLLER=uring "$OUT/batch.c.exe" loopback $v > "$OUT/lb.out" 2>&1 || { cat "$OUT/lb.out"; fail "batch over IPv$v, io_uring failed"; }
+  for b in batch batch.c.exe; do for m in epoll uring; do
+    CLEVER_NET_POLLER=$m "$OUT/$b" loopback $v > "$OUT/lb.out" 2>&1 || { cat "$OUT/lb.out"; fail "$b over IPv$v, $m failed"; }
+  done; done
 done
 echo "io udp: $n oracle runs agree (interp twice, native, wasm; batches); UDP loopback: $udp address families"
