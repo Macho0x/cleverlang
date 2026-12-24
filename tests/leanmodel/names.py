@@ -19,6 +19,11 @@ The words of a position that `clever check` rejects there are left out (bisectio
   tests/leanmodel/names.py            every word in every position (minutes)
   tests/leanmodel/names.py --fast     chosen words, every position, one model (seconds)
   tests/leanmodel/names.py --only locals,fun [--words a,b,c]
+
+The positions, and the models of one position, run at once. Every compiler or Lean process
+holds a token of the suite's core pool (tools/jobserver.py), so the script uses the cores the
+other sections leave free; run by hand it starts at most --jobs of them (default: CLEVER_JOBS,
+else the cores, up to 8).
 """
 import argparse
 import concurrent.futures as cf
@@ -27,9 +32,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CLEVER = os.environ.get("CLEVER", os.path.join(ROOT, ".lake", "build", "bin", "clever"))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import jobserver  # noqa: E402
+
 os.environ["PATH"] = os.path.expanduser("~/.elan/bin") + os.pathsep + os.environ["PATH"]
 
 # words Lean's parser treats specially somewhere, tactic names, Lean globals and auto-generated
@@ -518,8 +527,9 @@ POSITIONS = {
 
 
 class Run:
-    def __init__(self, d):
+    def __init__(self, d, jobs):
         self.d = d
+        self.free = threading.Semaphore(jobs)
         self.seen = []
 
     def write(self, name, text):
@@ -528,9 +538,14 @@ class Run:
             f.write(text)
         return p
 
+    def sh(self, *args, **kw):
+        """Run one process, holding one core of the pool."""
+        with self.free, jobserver.slot():
+            return subprocess.run(args, capture_output=True, text=True, **kw)
+
     def check(self, text):
-        p = self.write("check.clvr", text)
-        r = subprocess.run([CLEVER, "check", p], capture_output=True, text=True)
+        p = self.write(f"check{threading.get_ident()}.clvr", text)  # positions run at once
+        r = self.sh(CLEVER, "check", p)
         return r.returncode == 0, r.stdout + r.stderr
 
     def template(self, gen):
@@ -566,12 +581,11 @@ class Run:
         src = self.write(name + ".clvr", text)
         cfile = self.write(name + ".calls", "\n".join(calls) + "\n")
         lean = os.path.join(self.d, name + ".lean")
-        r = subprocess.run([CLEVER, "lean", src, "-o", lean, "--calls", cfile],
-                           capture_output=True, text=True)
+        r = self.sh(CLEVER, "lean", src, "-o", lean, "--calls", cfile)
         if r.returncode:
             return [f"clever lean: {(r.stderr or r.stdout).strip()[:300]}"]
         lines = open(lean).read().split("\n")
-        r = subprocess.run(["lake", "env", "lean", lean], cwd=ROOT, capture_output=True, text=True)
+        r = self.sh("lake", "env", "lean", lean, cwd=ROOT)
         bad = [f"{m[1][:140]}  [{lines[int(m[0]) - 1].strip()[:120]}]" for m in
                re.findall(r"^\S+?:(\d+):\d+: error[^:]*: (.*)$", r.stdout, re.M)]
         if bad or r.returncode:
@@ -580,7 +594,7 @@ class Run:
         def blocks(s):
             return [b.split("\n", 1)[1].strip() if "\n" in b else ""
                     for b in re.split(r"^>>> ", s, flags=re.M)[1:]]
-        run = subprocess.run([CLEVER, "run", src, "--calls", cfile], capture_output=True, text=True)
+        run = self.sh(CLEVER, "run", src, "--calls", cfile)
         want, got = blocks(run.stdout), blocks(r.stdout)
         if len(want) != len(calls) or len(got) != len(calls):
             return [f"{len(calls)} calls, {len(want)} results of clever run, {len(got)} of the model"]
@@ -590,8 +604,8 @@ class Run:
 
     def proofs(self):
         src = self.write("proofs.clvr", PROOFS)
-        r = subprocess.run([CLEVER, "prove", src, "-o", os.path.join(self.d, "p.json"), "--cache",
-                            os.path.join(self.d, "cache")], capture_output=True, text=True, cwd=ROOT)
+        r = self.sh(CLEVER, "prove", src, "-o", os.path.join(self.d, "p.json"), "--cache",
+                    os.path.join(self.d, "cache"), cwd=ROOT)
         got = {m[1]: m[0] for m in
                re.findall(r"^(proven \(clever kernel\)|\w+) +(\S+)", r.stdout, re.M)}
         return [f"{n}: {got.get(n)}, want {w} [{r.stderr.strip()[:200]}]"
@@ -612,21 +626,26 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--words")
     ap.add_argument("--keep")
-    ap.add_argument("--jobs", type=int, default=int(os.environ.get("CLEVER_JOBS") or 2))
+    ap.add_argument("--jobs", type=int, help="processes at once (default: the pool's tokens)")
     o = ap.parse_args()
+    cores = os.cpu_count() or 2
+    # with a pool the tokens are the bound; CLEVER_JOBS is for tools that take none
+    jobs = o.jobs or (cores if os.environ.get(jobserver.ENV) else
+                      int(os.environ.get("CLEVER_JOBS") or min(8, cores)))
     tmp = o.keep or tempfile.mkdtemp()
     os.makedirs(tmp, exist_ok=True)
-    run = Run(tmp)
+    run = Run(tmp, max(1, jobs))
     bad = False
     if o.fast:
         # one model with every position: locals over chosen words, and a few words of each kind
         # as each kind of name
+        models = []
         text, calls = LOCALS_PRE, []
         ws = FAST_LOCALS.split()
         for k in range(0, len(ws), 3):
             text += locals_block(ws, k)
             calls.append(f"locX{k} 41")
-        bad |= report("locals", run.model("locals", text, calls))
+        models.append(("locals", text, calls))
         text, calls = SINK, ["skGo 7", "skOpt 3", "skOpt 1"]
         global MIN_BLOCKS
         MIN_BLOCKS = 7  # no position but the locals has more than 6 places
@@ -634,8 +653,10 @@ def main():
             t, c = POSITIONS[pos](names.split())
             text += t.replace(SINK, "").replace("use", "use" + pos)
             calls += [x.replace("use", "use" + pos) for x in c if not x.startswith("sk")]
-        bad |= report("globals", run.model("globals", text, calls))
-        bad |= report("cross", run.model("cross", CROSS, CROSS_CALLS))
+        models += [("globals", text, calls), ("cross", CROSS, CROSS_CALLS)]
+        with cf.ThreadPoolExecutor(len(models)) as ex:
+            for m, errs in zip(models, ex.map(lambda m: run.model(*m), models)):
+                bad |= report(m[0], errs)
     else:
         probe = os.path.join(tmp, "probe.lean")
         subprocess.run([CLEVER, "lean", run.write("probe.clvr", SINK), "-o", probe], check=True)
@@ -649,21 +670,26 @@ def main():
         if o.words:
             words = o.words.split(",")
         only = o.only.split(",") if o.only else list(POSITIONS) + ["cross", "proofs"]
-        for pos in only:
+
+        def position(pos):
+            """The errors of one position, and how many words it takes."""
             if pos == "proofs":
-                bad |= report("proofs", run.proofs())
-                continue
+                return run.proofs(), None
             if pos == "cross":
-                bad |= report("cross", run.model("cross", CROSS, CROSS_CALLS))
-                continue
+                return run.model("cross", CROSS, CROSS_CALLS), None
             g = POSITIONS[pos]
             ws = run.accepted(g, words)
-            parts = [ws[i:i + 120] for i in range(0, len(ws), 120)]
-            progs = [g(part) for part in parts]
-            with cf.ThreadPoolExecutor(o.jobs) as ex:
-                for errs in ex.map(lambda a: run.model(f"{pos}{a[0]}", *a[1]), enumerate(progs)):
-                    bad |= report(pos, errs)
-            print(f"{pos}: {len(ws)} words of {len(words)}", flush=True)
+            progs = [g(ws[i:i + 120]) for i in range(0, len(ws), 120)]
+            with cf.ThreadPoolExecutor(max(1, len(progs))) as ex:
+                errs = ex.map(lambda a: run.model(f"{pos}{a[0]}", *a[1]), enumerate(progs))
+                return [e for es in errs for e in es], len(ws)
+
+        # these threads only wait: `Run.sh` bounds the processes
+        with cf.ThreadPoolExecutor(max(1, len(only))) as ex:
+            for pos, (errs, n) in zip(only, ex.map(position, only)):
+                bad |= report(pos, errs)
+                if n is not None:
+                    print(f"{pos}: {n} words of {len(words)}", flush=True)
     if not bad:
         print("leanmodel names: ok")
     return 1 if bad else 0
