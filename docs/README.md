@@ -16,6 +16,7 @@ proved, by `tools/check_docs.py`.
 | [internals/](internals/lower.md) | Notes on [Lower and Legalize](internals/lower.md), [the Lean model](internals/leanmodel.md) and [the two wasm routes](internals/wasm.md) |
 | [perf/](perf/SCOREBOARD.md) | The measurement notes behind [BENCHMARKS.md](../BENCHMARKS.md): [SCOREBOARD](perf/SCOREBOARD.md), [TEXT](perf/TEXT.md), [MAP](perf/MAP.md), [HASHMAP](perf/HASHMAP.md), [WASM-DIRECT](perf/WASM-DIRECT.md), [JS](perf/JS.md), [CUDA-BLACKWELL](perf/CUDA-BLACKWELL.md); and the records [X25519](perf/X25519.md) and [VESTA-GAP](perf/VESTA-GAP.md) that code comments cite |
 | [spec/](spec/README.md) | The implementer specifications the source cites by section |
+| [proposals/](proposals/token-savings.md) | Design proposals under discussion: [token-frugal syntax](proposals/token-savings.md) |
 
 At the repository root: [README.md](../README.md), [BENCHMARKS.md](../BENCHMARKS.md),
 [CONTRIBUTING.md](../CONTRIBUTING.md) (build, layout, tests, proofs, caches),
