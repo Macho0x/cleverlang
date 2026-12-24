@@ -386,11 +386,27 @@ unsafe fun connectionOk(fd: U64): Bool {
   kernel(nr(209, 55), fd, 1, 4, addr(tls(1408)), addr(tls(1376)), 0) == 0 &&
     get32(tls(1408), 0) == 0
 }
+// Every address of the name in turn, IPv4 first; the time is shared between them. An
+// asynchronous connect only sees the failures that the kernel reports at once.
 unsafe partial fun dial(net: RawPtr, host: RawPtr, n: U64, port: U64, ms: U64, async: Bool): U64 {
   netOp(net)
   if (port > 65535 || n == 0 || n > 254) { return 0 }
-  val ip = resolve(host, n)
-  if (ip == sysFail) { return 0 }
+  if (!resolve(host, n, wantV4 | wantV6)) { return 0 }
+  val ip = foundAddress(wantV4)
+  if (ip == sysFail) { return dialAddress(foundAddress(wantV6), port, ms, async) }
+  if (foundAddress(wantV6) == sysFail) { return dialAddress(ip, port, ms, async) }
+  if (async || ms == sysFail) {
+    val h = dialAddress(ip, port, ms, async)
+    return if (h != 0) h else dialAddress(foundAddress(wantV6), port, ms, async)
+  }
+  val all = smaller(ms, 2147483647)
+  val start = sysabi_clock(false)
+  val h = dialAddress(ip, port, (all +% 1) / 2, false)
+  if (h != 0) { return h }
+  val spent = (sysabi_clock(false) -% start) / 1000000
+  dialAddress(foundAddress(wantV6), port, if (spent < all) all -% spent else 0u64, false)
+}
+unsafe partial fun dialAddress(ip: U64, port: U64, ms: U64, async: Bool): U64 {
   val fd = socketFd(false, ip)
   if (failed(fd)) { return 0 }
   if (!nonblock(fd, true)) { closeFd(fd); return 0 }
@@ -553,8 +569,12 @@ unsafe partial fun clever_net_udp_send_to(
   netOp(net)
   val fd = udpFd(h)
   if (fd == sysFail || port > 65535) { return sysFail }
-  val ip = resolve(host, len)
-  if (ip == sysFail) sysFail else socketData(
+  // An IPv4 socket cannot send to an IPv6 address; an IPv6 one may reach both kinds.
+  val v6 = wordAt(slot(fd), 24) & 16 != 0
+  if (!resolve(host, len, if (v6) wantV4 | wantV6 else wantV4)) { return sysFail }
+  val far = if (v6) foundAddress(wantV6) else sysFail
+  val ip = if (far != sysFail) far else foundAddress(wantV4)
+  socketData(
     fd,
     src,
     n,
