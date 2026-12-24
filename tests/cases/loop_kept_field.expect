@@ -1,0 +1,482 @@
+>>> drain 0 0 false
+0
+>>> drain 0 0 true
+0
+>>> drain 0 7 false
+0
+>>> drain 0 7 true
+0
+>>> drain 0 256 false
+0
+>>> drain 0 256 true
+0
+>>> drain 1 0 false
+1001
+>>> drain 1 0 true
+1001
+>>> drain 1 7 false
+1001
+>>> drain 1 7 true
+1001
+>>> drain 1 256 false
+1001
+>>> drain 1 256 true
+1001
+>>> drain 2 0 false
+0
+>>> drain 2 0 true
+0
+>>> drain 2 7 false
+2002
+>>> drain 2 7 true
+2002
+>>> drain 2 256 false
+0
+>>> drain 2 256 true
+0
+>>> drain 3 0 false
+0
+>>> drain 3 0 true
+0
+>>> drain 3 7 false
+3003
+>>> drain 3 7 true
+3003
+>>> drain 3 256 false
+0
+>>> drain 3 256 true
+0
+>>> drain 4 0 false
+0
+>>> drain 4 0 true
+0
+>>> drain 4 7 false
+3003
+>>> drain 4 7 true
+3003
+>>> drain 4 256 false
+0
+>>> drain 4 256 true
+0
+>>> drain 19 0 false
+846949229881154
+>>> drain 19 0 true
+846949229881154
+>>> drain 19 7 false
+3003
+>>> drain 19 7 true
+3003
+>>> drain 19 256 false
+846949229881154
+>>> drain 19 256 true
+846949229881154
+>>> drain 20 0 false
+26255426126315776
+>>> drain 20 0 true
+26255426126315776
+>>> drain 20 7 false
+3003
+>>> drain 20 7 true
+3003
+>>> drain 20 256 false
+26255426126315776
+>>> drain 20 256 true
+26255426126315776
+>>> drain 35 0 false
+13646512653002230916
+>>> drain 35 0 true
+13646512653002230916
+>>> drain 35 7 false
+3003
+>>> drain 35 7 true
+3003
+>>> drain 35 256 false
+13646512653002230916
+>>> drain 35 256 true
+13646512653002230916
+>>> drain 200 0 false
+3467955304028591616
+>>> drain 200 0 true
+3467955304028591616
+>>> drain 200 7 false
+3003
+>>> drain 200 7 true
+3003
+>>> drain 200 256 false
+3467955304028591616
+>>> drain 200 256 true
+3467955304028591616
+>>> drain 1000 0 false
+11898374564662018816
+>>> drain 1000 0 true
+11898374564662018816
+>>> drain 1000 7 false
+3003
+>>> drain 1000 7 true
+3003
+>>> drain 1000 256 false
+11898374564662018816
+>>> drain 1000 256 true
+11898374564662018816
+>>> drain 1001 0 false
+0
+>>> drainMark 0 0 false 0
+0
+>>> drainMark 0 0 false 40
+0
+>>> drainMark 0 0 false 5000
+0
+>>> drainMark 0 0 true 0
+0
+>>> drainMark 0 0 true 40
+0
+>>> drainMark 0 0 true 5000
+0
+>>> drainMark 0 7 false 0
+0
+>>> drainMark 0 7 false 40
+0
+>>> drainMark 0 7 false 5000
+0
+>>> drainMark 0 7 true 0
+0
+>>> drainMark 0 7 true 40
+0
+>>> drainMark 0 7 true 5000
+0
+>>> drainMark 0 256 false 0
+0
+>>> drainMark 0 256 false 40
+0
+>>> drainMark 0 256 false 5000
+0
+>>> drainMark 0 256 true 0
+0
+>>> drainMark 0 256 true 40
+0
+>>> drainMark 0 256 true 5000
+0
+>>> drainMark 1 0 false 0
+1001
+>>> drainMark 1 0 false 40
+1001
+>>> drainMark 1 0 false 5000
+1001
+>>> drainMark 1 0 true 0
+1001
+>>> drainMark 1 0 true 40
+1001
+>>> drainMark 1 0 true 5000
+1001
+>>> drainMark 1 7 false 0
+1001
+>>> drainMark 1 7 false 40
+1001
+>>> drainMark 1 7 false 5000
+1001
+>>> drainMark 1 7 true 0
+1001
+>>> drainMark 1 7 true 40
+1001
+>>> drainMark 1 7 true 5000
+1001
+>>> drainMark 1 256 false 0
+1001
+>>> drainMark 1 256 false 40
+1001
+>>> drainMark 1 256 false 5000
+1001
+>>> drainMark 1 256 true 0
+1001
+>>> drainMark 1 256 true 40
+1001
+>>> drainMark 1 256 true 5000
+1001
+>>> drainMark 2 0 false 0
+0
+>>> drainMark 2 0 false 40
+0
+>>> drainMark 2 0 false 5000
+0
+>>> drainMark 2 0 true 0
+0
+>>> drainMark 2 0 true 40
+0
+>>> drainMark 2 0 true 5000
+0
+>>> drainMark 2 7 false 0
+2002
+>>> drainMark 2 7 false 40
+2002
+>>> drainMark 2 7 false 5000
+2002
+>>> drainMark 2 7 true 0
+2002
+>>> drainMark 2 7 true 40
+2002
+>>> drainMark 2 7 true 5000
+2002
+>>> drainMark 2 256 false 0
+0
+>>> drainMark 2 256 false 40
+0
+>>> drainMark 2 256 false 5000
+0
+>>> drainMark 2 256 true 0
+0
+>>> drainMark 2 256 true 40
+0
+>>> drainMark 2 256 true 5000
+0
+>>> drainMark 3 0 false 0
+1
+>>> drainMark 3 0 false 40
+0
+>>> drainMark 3 0 false 5000
+0
+>>> drainMark 3 0 true 0
+1
+>>> drainMark 3 0 true 40
+0
+>>> drainMark 3 0 true 5000
+0
+>>> drainMark 3 7 false 0
+3003
+>>> drainMark 3 7 false 40
+3003
+>>> drainMark 3 7 false 5000
+3003
+>>> drainMark 3 7 true 0
+3003
+>>> drainMark 3 7 true 40
+3003
+>>> drainMark 3 7 true 5000
+3003
+>>> drainMark 3 256 false 0
+1
+>>> drainMark 3 256 false 40
+0
+>>> drainMark 3 256 false 5000
+0
+>>> drainMark 3 256 true 0
+1
+>>> drainMark 3 256 true 40
+0
+>>> drainMark 3 256 true 5000
+0
+>>> drainMark 4 0 false 0
+1
+>>> drainMark 4 0 false 40
+0
+>>> drainMark 4 0 false 5000
+0
+>>> drainMark 4 0 true 0
+1
+>>> drainMark 4 0 true 40
+0
+>>> drainMark 4 0 true 5000
+0
+>>> drainMark 4 7 false 0
+3003
+>>> drainMark 4 7 false 40
+3003
+>>> drainMark 4 7 false 5000
+3003
+>>> drainMark 4 7 true 0
+3003
+>>> drainMark 4 7 true 40
+3003
+>>> drainMark 4 7 true 5000
+3003
+>>> drainMark 4 256 false 0
+1
+>>> drainMark 4 256 false 40
+0
+>>> drainMark 4 256 false 5000
+0
+>>> drainMark 4 256 true 0
+1
+>>> drainMark 4 256 true 40
+0
+>>> drainMark 4 256 true 5000
+0
+>>> drainMark 19 0 false 0
+846949229881155
+>>> drainMark 19 0 false 40
+846949229881154
+>>> drainMark 19 0 false 5000
+846949229881154
+>>> drainMark 19 0 true 0
+26468051832161
+>>> drainMark 19 0 true 40
+846949229881154
+>>> drainMark 19 0 true 5000
+846949229881154
+>>> drainMark 19 7 false 0
+3003
+>>> drainMark 19 7 false 40
+3003
+>>> drainMark 19 7 false 5000
+3003
+>>> drainMark 19 7 true 0
+3003
+>>> drainMark 19 7 true 40
+3003
+>>> drainMark 19 7 true 5000
+3003
+>>> drainMark 19 256 false 0
+846949229881155
+>>> drainMark 19 256 false 40
+846949229881154
+>>> drainMark 19 256 false 5000
+846949229881154
+>>> drainMark 19 256 true 0
+26468051832161
+>>> drainMark 19 256 true 40
+846949229881154
+>>> drainMark 19 256 true 5000
+846949229881154
+>>> drainMark 20 0 false 0
+26255426126315775
+>>> drainMark 20 0 false 40
+26255426126315776
+>>> drainMark 20 0 false 5000
+26255426126315776
+>>> drainMark 20 0 true 0
+820509606796963
+>>> drainMark 20 0 true 40
+26255426126315776
+>>> drainMark 20 0 true 5000
+26255426126315776
+>>> drainMark 20 7 false 0
+3003
+>>> drainMark 20 7 false 40
+3003
+>>> drainMark 20 7 false 5000
+3003
+>>> drainMark 20 7 true 0
+3003
+>>> drainMark 20 7 true 40
+3003
+>>> drainMark 20 7 true 5000
+3003
+>>> drainMark 20 256 false 0
+26255426126315775
+>>> drainMark 20 256 false 40
+26255426126315776
+>>> drainMark 20 256 false 5000
+26255426126315776
+>>> drainMark 20 256 true 0
+820509606796963
+>>> drainMark 20 256 true 40
+26255426126315776
+>>> drainMark 20 256 true 5000
+26255426126315776
+>>> drainMark 35 0 false 0
+11638632852442700357
+>>> drainMark 35 0 false 40
+13646512653002230916
+>>> drainMark 35 0 false 5000
+13646512653002230916
+>>> drainMark 35 0 true 0
+17349410883555725759
+>>> drainMark 35 0 true 40
+13646512653002230916
+>>> drainMark 35 0 true 5000
+13646512653002230916
+>>> drainMark 35 7 false 0
+3003
+>>> drainMark 35 7 false 40
+3003
+>>> drainMark 35 7 false 5000
+3003
+>>> drainMark 35 7 true 0
+3003
+>>> drainMark 35 7 true 40
+3003
+>>> drainMark 35 7 true 5000
+3003
+>>> drainMark 35 256 false 0
+11638632852442700357
+>>> drainMark 35 256 false 40
+13646512653002230916
+>>> drainMark 35 256 false 5000
+13646512653002230916
+>>> drainMark 35 256 true 0
+17349410883555725759
+>>> drainMark 35 256 true 40
+13646512653002230916
+>>> drainMark 35 256 true 5000
+13646512653002230916
+>>> drainMark 200 0 false 0
+16594572854529517883
+>>> drainMark 200 0 false 40
+12820065039401557989
+>>> drainMark 200 0 false 5000
+3467955304028591616
+>>> drainMark 200 0 true 0
+7773021929059920395
+>>> drainMark 200 0 true 40
+7327137392532285705
+>>> drainMark 200 0 true 5000
+3467955304028591616
+>>> drainMark 200 7 false 0
+3003
+>>> drainMark 200 7 false 40
+3003
+>>> drainMark 200 7 false 5000
+3003
+>>> drainMark 200 7 true 0
+3003
+>>> drainMark 200 7 true 40
+3003
+>>> drainMark 200 7 true 5000
+3003
+>>> drainMark 200 256 false 0
+16594572854529517883
+>>> drainMark 200 256 false 40
+12820065039401557989
+>>> drainMark 200 256 false 5000
+3467955304028591616
+>>> drainMark 200 256 true 0
+7773021929059920395
+>>> drainMark 200 256 true 40
+7327137392532285705
+>>> drainMark 200 256 true 5000
+3467955304028591616
+>>> drainMark 1000 0 false 0
+12058939138776365433
+>>> drainMark 1000 0 false 40
+9311588491401977067
+>>> drainMark 1000 0 false 5000
+11898374564662018816
+>>> drainMark 1000 0 true 0
+4213302263143861811
+>>> drainMark 1000 0 true 40
+6068273574311976241
+>>> drainMark 1000 0 true 5000
+11898374564662018816
+>>> drainMark 1000 7 false 0
+3003
+>>> drainMark 1000 7 false 40
+3003
+>>> drainMark 1000 7 false 5000
+3003
+>>> drainMark 1000 7 true 0
+3003
+>>> drainMark 1000 7 true 40
+3003
+>>> drainMark 1000 7 true 5000
+3003
+>>> drainMark 1000 256 false 0
+12058939138776365433
+>>> drainMark 1000 256 false 40
+9311588491401977067
+>>> drainMark 1000 256 false 5000
+11898374564662018816
+>>> drainMark 1000 256 true 0
+4213302263143861811
+>>> drainMark 1000 256 true 40
+6068273574311976241
+>>> drainMark 1000 256 true 5000
+11898374564662018816

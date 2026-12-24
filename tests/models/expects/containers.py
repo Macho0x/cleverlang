@@ -859,6 +859,60 @@ def register(m):
             t = w64(t * 31 + o)
         return w64(t + r[0] + r[2])
 
+    # --------------------------------------------------------------- loop_kept_field
+
+    def kept_field(n, k, slow, at):
+        """`drain` (at is None) and `drainMark`. The bytes come in chunks of at most 16 (or
+        what `held` has left), to buf[end..], and are summed from buf[0]: once `drainMark`
+        has set `end` to 1, each chunk is read one byte late."""
+        if n > 1000:
+            return 0
+        text = [(i * k + (i >> 3)) & 0xFF for i in range(n)]
+        slow = slow and k != 9
+        buf = [0] * 17
+        held = src = end = s = 0
+        eof = False
+
+        def take(room):
+            nonlocal held
+            if src >= n:
+                return 0
+            c = min(n - src, room)
+            if slow:
+                held = held or 5
+                c = min(c, held)
+                held -= c
+            buf[end:end + c] = text[src:src + c]
+            return c
+
+        def add(c):
+            nonlocal s
+            for x in buf[:c]:
+                s = (s * 31 + x) & M64
+        while end < 3 and not eof:
+            c = take(3 - end)
+            eof = c == 0
+            end += c
+            src += c
+        if not (end >= 2 and buf[0] == buf[1]):
+            return (src + 1000 * end) & M64
+        add(end)
+        end = 0
+        while not eof:
+            c = take(16)
+            eof = c == 0
+            add(c)
+            src += c
+            if at is not None and src >= at and end == 0:
+                end = 1
+        return (s + end) & M64
+
+    kf_args = [[n, k, w] for n in (0, 1, 2, 3, 4, 19, 20, 35, 200, 1000) for k in (0, 7, 256) for w in (False, True)]
+    CASE["loop_kept_field"] = [
+        ("drain", lambda n, k, w: kept_field(n, k, w, None), kf_args + [[1001, 0, False]]),
+        ("drainMark", kept_field, [a + [at] for a in kf_args for at in (0, 40, 5000)]),
+    ]
+
     CASE["field_shadow"] = [
         ("fieldBorrow", fs_field_borrow, [[0, 0], [5, 3], [M64, 7], [1 << 40, 100]]),
         ("arrayField", fs_array_field, [[0, 9], [1, 9], [3, M64], [2, 0], [4, 1], [M64, 1]]),

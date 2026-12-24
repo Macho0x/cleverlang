@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import Clever.Syntax.Parser
 import Clever.Syntax.Parse.Packages
+import Clever.Kernel.Script
 import Clever.Par
 
 /-!
@@ -948,6 +949,22 @@ def tables (opts : Options) (files : Array PFile) : Except String Tables := do
     if g.pkg == rootPkg then acc.insert g.name else acc) {}
   return { files, decls, explicit, wild, byName, rootNames, reexps }
 
+/-- The proof of a law that is not the entry file's, for the lock's surface (`Options.depLaws`).
+A Clever script names its lemmas as its file does, and here they are renamed (`dep::L`) or not
+kept, so it cannot be read against this program: the names that `t` has are checked here, and
+what stays is that the law has a proof (`clever prove` checks it where it is written). A lemma
+that no file declares stays in the script, for `Driver.checkLemmaGraph` to refuse. -/
+def surfaceProof (t : Tables) (proof : Option String) : Option String :=
+  match proof, Kernel.route proof with
+  | some txt, .ok (.clever ts) =>
+    let lemmas := Kernel.scriptLaws ts
+    if lemmas.isEmpty then some txt else
+      -- (an `ensures` clause is a lemma under its function's name: `f.ensures.0`)
+      let unknown := lemmas.filter fun n => (t.named ((n.splitOn ".").headD n)).isEmpty
+      -- (`lean:` without a text: a claim that names nothing)
+      if unknown.isEmpty then some "lean: --" else some ("\n".intercalate (unknown.map ("exact " ++ ·)))
+  | _, _ => proof
+
 /-- One declaration of file `f` renamed, with the gnames it references and deferred `this`-scope
 visibility/alias metadata. -/
 def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d : Decl) :
@@ -955,6 +972,8 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
   let env : Env := { t, file := f.idx }
   let root := isRoot opts rootPkg f
   let keepProofs := f.seg.isEntry && !opts.wholePackage
+  let lawProof (proof : Option String) : Option String :=
+    if keepProofs then proof else if opts.depLaws then surfaceProof t proof else none
   -- another file of the entry's package: its declarations are renamed (`p::f`), so a proof
   -- text that names one of them would no longer check; an `ensures` proof that names none
   -- (`bv`, `linear`, ..) is kept, so `clever prove` of the entry proves it for this program
@@ -1028,7 +1047,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
                            claim := ← inner.expr l.claim,
                            -- the lock's surface (`depLaws`) records whether it has a proof;
                            -- such a build is never printed as a model
-                           proof := if keepProofs || opts.depLaws then l.proof else none }
+                           proof := lawProof l.proof }
     | .module p n ps ds => do
       -- members shadow everything else inside the module (SPEC-v2 §3.1)
       let inner := env.bind (ps.map (·.name) ++ ds.map (·.name))
@@ -1074,7 +1093,9 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       -- the proofs an impl gives for its trait's laws go like those of a `law`: another
       -- file's are dropped (its laws stay stated for this program, unproven), since the
       -- renamed and possibly sealed (SPEC-v3 §8.1) definitions they name do not unfold here
-      let laws := if keepProofs || opts.depLaws then im.laws else []
+      let laws := if keepProofs then im.laws else if opts.depLaws then
+          im.laws.map fun (p, n, pr, pp) => (p, n, (surfaceProof t (some pr)).getD pr, pp)
+        else []
       return .impl { im with trait, bounds, head, methods, laws }
   let (d', st) ← act.run {}
   return (d', st.refs.toList.eraseDups, st.hiddenErrs.toList, st.aliasSrc.toList)
