@@ -16,7 +16,8 @@ HZ = os.sysconf("SC_CLK_TCK"); SRV, LOAD = "0", "1-3,5-7"
 ours = lambda b, p: (lambda port, t, c: ([f"./{b}", port, t, c], {"CLEVER_NET_POLLER": p}))
 S = {
   "clever-uring": ours("server", "uring"), "clever-epoll": ours("server", "epoll"),
-  "clever-llvm-epoll": ours("server-llvm", "epoll"), "c-epoll": lambda port, t, c: ([f"./epoll", port, t, c], {}),
+  "clever-llvm-epoll": ours("server-llvm", "epoll"), "clever-llvm-uring": ours("server-llvm", "uring"),
+  "c-epoll": lambda port, t, c: ([f"./epoll", port, t, c], {}),
   "rust-tokio": lambda port, t, c: (["./tokio", port, t, c], {}),
   # Blood's arena server polls (std.sys.Poll) and reads one request per event: no pipelining
   "blood-poll": lambda port, t, c: (["./blood-arena", "http-server", "--port", port, "--shards", "1", "--mode", "barrier" if c == "1" else "active", "--target", t], {}),

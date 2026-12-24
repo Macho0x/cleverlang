@@ -157,6 +157,13 @@ unsafe fun clearFlags(s: RawPtr, bits: U64) { put32(s, sFlags, get32(s, sFlags) 
 unsafe fun userData(tag: U64, x: U64, gen: U64): U64 = (gen << 32) | (x << 3) | tag
 unsafe fun ringed(fd: U64): Bool = ringPoller && wordAt(slot(fd), 24) & 32 != 0
 
+// Linux eventfds: they wake a ring's owner and the task reactor of linux.clvr.
+unsafe fun eventFd(): U64 = k3(nr(19, 290), 0, 0x80800, 0)
+unsafe fun signalFd(fd: U64) {
+  putWord(tls(1472), 0, 1)
+  k3(nr(64, 1), fd, addr(tls(1472)), 8)
+}
+
 // Without workers nobody else can hold the lock.
 unsafe partial fun ringLock(r: RawPtr) { if (sharedHeap) { sysio_lock(r) } }
 unsafe fun ringRelease(r: RawPtr) { if (sharedHeap) { sysio_unlock(r) } }

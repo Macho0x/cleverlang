@@ -8,6 +8,7 @@ same work. Every server is one thread on one CPU and gives the same small HTTP a
 | `clever-uring` | `server.clvr`, C runtime, `CLEVER_NET_POLLER=uring` |
 | `clever-epoll` | the same binary with the epoll poller |
 | `clever-llvm-epoll` | `server.clvr` as `clever c --exe` builds it by default (cleverlibc) |
+| `clever-llvm-uring` | the same binary with cleverlibc's io_uring poller: CleverLang down to the system call |
 | `c-epoll` | `epoll.c`, the same loop in C |
 | `rust-tokio` | `rust/`, tokio's current-thread runtime |
 | `blood-poll` | the server of Blood's concurrency arena (readiness polling; no pipelining) |

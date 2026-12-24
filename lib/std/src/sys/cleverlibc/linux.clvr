@@ -260,11 +260,6 @@ unsafe fun launch(id: U64, epoch: U64): Bool {
 // write is a new edge, so nobody has to read the counter down. Its payload
 // has the top bit set, which no descriptor does.
 const wakerPayload: U64 = 0x8000000000000000
-unsafe fun eventFd(): U64 = k3(nr(19, 290), 0, 0x80800, 0)
-unsafe fun signalFd(fd: U64) {
-  putWord(tls(1472), 0, 1)
-  k3(nr(64, 1), fd, addr(tls(1472)), 8)
-}
 unsafe fun openReactor(): Bool {
   val ep = epollNew()
   if (failed(ep)) { return false }
