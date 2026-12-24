@@ -480,6 +480,7 @@ def lexAttr (s : LState) : Except String LState :=
     -- them on all ordinary paths, including package sources and macro input.
     if !s.privateForms && ["sys_global", "sys_tls", "syscall", "entry", "repr"].contains name then
       .error (p.errorAt s!"`@{name}` is private to the compiler-embedded sys unit") else
+    if name == "syscall" then .ok ((s.advTo j).push (.attr name none) p) else  -- `@syscall(id, a, ..)`
     -- `@limits(heap = 64 MiB)` (SPEC-v3 §2.1), `@budget(code = 200 KiB)` (§6.7): ordinary tokens
     if name == "limits" || name == "budget" || name == "sandbox" then .ok ((s.advTo j).push (.attr name none) p) else
     -- `@derive(Eq, Ord)` (SPEC-v3 §3.6): the argument is the text up to `)` on the line
