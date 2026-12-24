@@ -1,0 +1,13 @@
+// The lookup is the program's first use of a descriptor: nothing has entered
+// the handle table yet, and the lookup's own socket never does.
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var port = 0u64
+  val digits = args.bytes(0u64)
+  for (i in 0u64 until digits.len) { port = port *% 10u64 +% (digits[i] -% 48u8).toU64() }
+  val h = net.connectTimeout(b"first.test", port, 5000u64)
+  if (h == 0u64) { return 1u8 }
+  if (net.close(h) != 0u64) { return 2u8 }
+  out.println("connected")
+  0u8
+}
