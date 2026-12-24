@@ -110,7 +110,10 @@ unsafe fun pathCopy(p: RawPtr, n: U64, single: Bool, dst: RawPtr): Bool {
     if (b == 47) {
       val len = i -% start
       if (len == 0 || len > 255 || (single && i != n)) { return false }
-      if (byteAt(p, start) == 46 && (len == 1 || (len == 2 && byteAt(p, start +% 1) == 46))) { return false }
+      if (byteAt(p, start) == 46 && (len == 1 || (len == 2 && byteAt(
+        p,
+        start +% 1
+      ) == 46))) { return false }
       start = i +% 1
     }
     putByte(dst, i, b)
@@ -173,13 +176,24 @@ unsafe fun fileMode(fs: RawPtr, h: U64): U64 {
   if (kind == 0 || kind > 4 || wordAt(slot(fd), 8) != wordAt(fs, 0)) sysFail else kind -% 1
 }
 
-unsafe partial fun transfer(fs: RawPtr, h: U64, p: RawPtr, n: U64, writing: Bool, positioned: Bool, off: U64): U64 {
+unsafe partial fun transfer(
+  fs: RawPtr,
+  h: U64,
+  p: RawPtr,
+  n: U64,
+  writing: Bool,
+  positioned: Bool,
+  off: U64
+): U64 {
   advance(fs, 16, 1)
   val mode = fileMode(fs, h)
   if (mode > 3 || off > sysMax) { return sysFail }
   if (writing && (mode == 0 || wordAt(fs, 8) != 0 || (mode == 2 && positioned))) { return sysFail }
   if (!writing && mode != 0 && mode != 3) { return sysFail }
-  val id = if (positioned) (if (writing) nr(68, 18) else nr(67, 17)) else (if (writing) nr(64, 1) else nr(63, 0))
+  val id = if (positioned)(if (writing) nr(
+    68,
+    18
+  ) else nr(67, 17)) else (if (writing) nr(64, 1) else nr(63, 0))
   var done = 0u64
   while (done < n) {
     val r = kernel(id, h -% 1, addr(p) +% done, smaller(n -% done, ioChunk), off +% done, 0, 0)
@@ -192,10 +206,14 @@ unsafe partial fun transfer(fs: RawPtr, h: U64, p: RawPtr, n: U64, writing: Bool
   }
   done
 }
-unsafe partial fun clever_fs_read(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = transfer(fs, h, p, n, false, false, 0)
-unsafe partial fun clever_fs_write(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 = transfer(fs, h, p, n, true, false, 0)
-unsafe partial fun clever_fs_read_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n: U64): U64 = transfer(fs, h, p, n, false, true, off)
-unsafe partial fun clever_fs_write_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n: U64): U64 = transfer(fs, h, p, n, true, true, off)
+unsafe partial fun clever_fs_read(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, false, false, 0)
+unsafe partial fun clever_fs_write(fs: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, true, false, 0)
+unsafe partial fun clever_fs_read_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, false, true, off)
+unsafe partial fun clever_fs_write_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n: U64): U64 =
+  transfer(fs, h, p, n, true, true, off)
 unsafe fun clever_fs_close(fs: RawPtr, h: U64): U64 {
   advance(fs, 16, 1)
   val m = fileMode(fs, h)
@@ -221,7 +239,7 @@ unsafe partial fun metadata(fs: RawPtr, p: RawPtr, n: U64, op: U64): U64 {
   val target = tls(8192)
   for (depth in 0u64 until 17u64) {
     val fd = if (op >= 2 && n == 1 && byteAt(p, 0) == 46) openDir(fs, p, n)
-      else parentAt(base, path, len, name)
+    else parentAt(base, path, len, name)
     if (depth != 0) { closeFd(base) }
     if (failed(fd)) { return if (fd == missing && op == 1 && depth == 0) sysAgain else sysFail }
     if (op >= 2 && n == 1 && byteAt(p, 0) == 46) { putWord(name, 0, 46) }
@@ -246,7 +264,8 @@ unsafe partial fun metadata(fs: RawPtr, p: RawPtr, n: U64, op: U64): U64 {
 }
 unsafe partial fun clever_fs_size(fs: RawPtr, p: RawPtr, n: U64): U64 = metadata(fs, p, n, 0)
 unsafe partial fun clever_fs_file_size(fs: RawPtr, p: RawPtr, n: U64): U64 = metadata(fs, p, n, 1)
-unsafe partial fun clever_fs_is_dir(fs: RawPtr, p: RawPtr, n: U64): U64 = if (metadata(fs, p, n, 2) == 2) 1u64 else 0u64
+unsafe partial fun clever_fs_is_dir(fs: RawPtr, p: RawPtr, n: U64): U64 =
+  if (metadata(fs, p, n, 2) == 2) 1u64 else 0u64
 unsafe partial fun clever_fs_mtime(fs: RawPtr, p: RawPtr, n: U64): U64 = metadata(fs, p, n, 3)
 
 unsafe fun clever_fs_seek(fs: RawPtr, h: U64, off: U64): U64 {
@@ -346,10 +365,23 @@ unsafe partial fun clever_fs_remove(fs: RawPtr, p: RawPtr, n: U64): U64 = mutate
 unsafe partial fun clever_fs_scan_unlink(fs: RawPtr, h: U64, p: RawPtr, n: U64, dir: U64): U64 {
   advance(fs, 16, 1)
   val fd = if (h == 0) viewFd(fs) else scanFd(fs, h)
-  if (wordAt(fs, 8) != 0 || dir > 1 || failed(fd) || !pathCopy(p, n, true, tls(4096))) { return sysFail }
+  if (wordAt(fs, 8) != 0 || dir > 1 || failed(fd) || !pathCopy(
+    p,
+    n,
+    true,
+    tls(4096)
+  )) { return sysFail }
   if (k3(nr(35, 263), fd, addr(tls(4096)), dir *% 512) == 0) 0u64 else sysFail
 }
-unsafe partial fun moveFile(fs: RawPtr, p: RawPtr, n: U64, to: RawPtr, q: RawPtr, m: U64, exclusive: Bool): U64 {
+unsafe partial fun moveFile(
+  fs: RawPtr,
+  p: RawPtr,
+  n: U64,
+  to: RawPtr,
+  q: RawPtr,
+  m: U64,
+  exclusive: Bool
+): U64 {
   advance(fs, 16, 1)
   if (exclusive) { advance(to, 16, 1) }
   if (wordAt(fs, 8) != 0 || wordAt(to, 8) != 0) { return sysFail }
@@ -374,5 +406,12 @@ unsafe partial fun moveFile(fs: RawPtr, p: RawPtr, n: U64, to: RawPtr, q: RawPtr
 }
 unsafe partial fun clever_fs_rename(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr, m: U64): U64 =
   moveFile(fs, p, n, fs, q, m, false)
-unsafe partial fun clever_fs_move_to(fs: RawPtr, p: RawPtr, n: U64, to: RawPtr, q: RawPtr, m: U64): U64 =
+unsafe partial fun clever_fs_move_to(
+  fs: RawPtr,
+  p: RawPtr,
+  n: U64,
+  to: RawPtr,
+  q: RawPtr,
+  m: U64
+): U64 =
   moveFile(fs, p, n, to, q, m, true)

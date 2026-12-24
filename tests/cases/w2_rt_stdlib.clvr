@@ -57,7 +57,8 @@ fun hexExpected(b: &Bytes): String {
 }
 
 export fun hexAllLengths(): Bool {
-  val lens: Array<U64, 12> = [0u64, 1u64, 3u64, 4u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 100u64]
+  val lens: Array<U64, 12> =
+    [0u64, 1u64, 3u64, 4u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 100u64]
   for (idx in 0u64 until 12u64) {
     val n = lens[idx]
     var b = Bytes()

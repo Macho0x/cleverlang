@@ -233,7 +233,10 @@ unsafe partial fun hostsFileStream(host: RawPtr, n: U64): U64 {
             if (at -% name == n) {
               var matchName = true
               for (j in 0u64 until n) {
-                if (asciiLower(byteAt(buf, name +% j)) != asciiLower(byteAt(host, j))) { matchName = false; break }
+                if (asciiLower(byteAt(
+                  buf,
+                  name +% j
+                )) != asciiLower(byteAt(host, j))) { matchName = false; break }
               }
               if (matchName) {
                 found = literalIp(offset(buf, ipStart), len)
@@ -323,7 +326,13 @@ unsafe fun syncCacheServer(st: RawPtr, server: U64, server6: RawPtr, port: U64) 
 }
 
 // Returns IPv4 / ip6 on positive hit, sysFail on negative hit, dnsMiss on miss.
-unsafe partial fun dnsCacheLookup(lower: RawPtr, n: U64, server: U64, server6: RawPtr, port: U64): U64 {
+unsafe partial fun dnsCacheLookup(
+  lower: RawPtr,
+  n: U64,
+  server: U64,
+  server6: RawPtr,
+  port: U64
+): U64 {
   val now = sysabi_clock(false)
   sysio_lock(sysabi_dns())
   val st = dnsState()
@@ -348,7 +357,15 @@ unsafe partial fun dnsCacheLookup(lower: RawPtr, n: U64, server: U64, server6: R
   dnsMiss
 }
 
-unsafe partial fun dnsCachePut(lower: RawPtr, n: U64, server: U64, server6: RawPtr, port: U64, ip: U64, ttlNs: U64) {
+unsafe partial fun dnsCachePut(
+  lower: RawPtr,
+  n: U64,
+  server: U64,
+  server6: RawPtr,
+  port: U64,
+  ip: U64,
+  ttlNs: U64
+) {
   val now = sysabi_clock(false)
   val exp = now +% ttlNs
   sysio_lock(sysabi_dns())
@@ -479,7 +496,11 @@ unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: 
   var done = 0u64
   while (done < n) {
     val now = sysabi_clock(false)
-    if (now >= limit || waitFd(fd, if (send) 4u64 else 1u64, (limit -% now) / 1000000 +% 1) != 1) { return false }
+    if (now >= limit || waitFd(
+      fd,
+      if (send) 4u64 else 1u64,
+      (limit -% now) / 1000000 +% 1
+    ) != 1) { return false }
     val k = socketData(fd, offset(buf, done), n -% done, send, 0, 0)
     if (k == 0 || k > n -% done) { return false }
     done = done +% k
@@ -487,7 +508,14 @@ unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: 
   true
 }
 
-unsafe partial fun dnsTcp(server: U64, server6: RawPtr, port: U64, q: RawPtr, n: U64, reply: RawPtr): U64 {
+unsafe partial fun dnsTcp(
+  server: U64,
+  server6: RawPtr,
+  port: U64,
+  q: RawPtr,
+  n: U64,
+  reply: RawPtr
+): U64 {
   if (server == ip6) { sysio_memcpy(tls(1568), server6, 16) }
   val fd = socketFd(false, server)
   if (failed(fd)) { return sysFail }
@@ -501,7 +529,12 @@ unsafe partial fun dnsTcp(server: U64, server6: RawPtr, port: U64, q: RawPtr, n:
     if ((r == 0 || (r == 0xffffffffffffff8d && waitFd(fd, 4, 2000) == 1 && connectionOk(fd))) &&
         dnsTransfer(fd, frame, n +% 2, true, limit) && dnsTransfer(fd, reply, 2, false, limit)) {
       val len = readBE(reply, 0)
-      if (len >= n && dnsTransfer(fd, reply, len, false, limit)) { answer = dnsAnswer(tls(16384), n, reply, len) }
+      if (len >= n && dnsTransfer(fd, reply, len, false, limit)) { answer = dnsAnswer(
+        tls(16384),
+        n,
+        reply,
+        len
+      ) }
     }
   }
   closeFd(fd)

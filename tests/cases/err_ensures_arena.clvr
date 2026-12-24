@@ -1,4 +1,4 @@
 // Regression: arena escape rules apply to ensures clauses as well as functions.
 fun f(x: U8): U8
   ensures { val b: Bytes = arena { Bytes() }; b.len == 0u64 }
-= x
+  = x

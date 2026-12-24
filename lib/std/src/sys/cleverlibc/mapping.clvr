@@ -10,7 +10,10 @@ unsafe fun conflicts(mapping: Bool): Bool {
         val fd = i *% 256 +% j
         val k = kindOf(fd)
         if ((mapping && k >= 2 && k <= 4) || (!mapping && k == 11)) {
-          if (!statFd(fd) || (wordAt(tls(1024), 32) == ino && wordAt(tls(1024), 136) == dev)) { return true }
+          if (!statFd(fd) || (wordAt(
+            tls(1024),
+            32
+          ) == ino && wordAt(tls(1024), 136) == dev)) { return true }
         }
       }
     }
@@ -73,7 +76,8 @@ unsafe partial fun clever_fs_map_read(fs: RawPtr, id: U64, buf: RawPtr, len: U64
   if (clever_fs_map_len(fs, id) != len || len > sysMax) { return sysFail }
   var done = 0u64
   while (done < len) {
-    val r = kernel(nr(67, 17), id -% 1, addr(buf) +% done, smaller(len -% done, ioChunk), done, 0, 0)
+    val r =
+      kernel(nr(67, 17), id -% 1, addr(buf) +% done, smaller(len -% done, ioChunk), done, 0, 0)
     if (r != interrupted) {
       if (failed(r)) { fileFault(r, false); return sysFail }
       if (r == 0) { return done }

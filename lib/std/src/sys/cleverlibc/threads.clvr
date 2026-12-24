@@ -92,7 +92,11 @@ unsafe fun pushWork(q: RawPtr, id: U64) {
     // An in-flight steal may still be reading the old ring. Retire it
     // after the join, never during resize.
     val next = newRing(addr(r), (wordAt(r, 8) +% 1) *% 2)
-    for (i in t until b) { sysabi_store(ringSlot(next, i), sysabi_load(ringSlot(r, i), relaxed), relaxed) }
+    for (i in t until b) { sysabi_store(
+      ringSlot(next, i),
+      sysabi_load(ringSlot(r, i), relaxed),
+      relaxed
+    ) }
     sysabi_store(offset(q, 136), addr(next), release)
     r = next
   }
@@ -392,7 +396,10 @@ unsafe partial fun nestedRange(n: U64, ctx: U64, fn: U64) {
   sysabi_store(offset(root, 128), step, relaxed)
   val s = getPtr(team(tContext), 0)
   sysio_taskLock(s)
-  if (sysabi_load(team(tStop), relaxed) == 0) { growTeam(n, sysabi_load(team(tEpoch), acquire) -% 1) }
+  if (sysabi_load(team(tStop), relaxed) == 0) { growTeam(
+    n,
+    sysabi_load(team(tEpoch), acquire) -% 1
+  ) }
   val helpers = smaller(sysabi_load(team(tSize), relaxed) -% 1, rest)
   sysabi_store(offset(root, 256), helpers, relaxed)
   for (i in 0u64 until helpers) { pushWork(localDeque(), addr(root) | helperTag) }
@@ -443,7 +450,7 @@ unsafe fun setState(i: U64, v: U64) { putWord(team(i), 0, v) }
 // Workers neither blocked nor idle, counting those already being woken.
 unsafe fun awake(): U64 =
   sysabi_load(team(tSize), relaxed) -% state(tBlocked) -% state(tSleepers) +% state(tPending) -%
-    (if (state(tPoked) != 0) 0u64 else state(tPolling))
+  (if (state(tPoked) != 0) 0u64 else state(tPolling))
 unsafe fun poke() {
   if (state(tPolling) != 0 && state(tPoked) == 0) {
     setState(tPoked, 1)
@@ -641,7 +648,11 @@ unsafe partial fun socketInterest(fd: U64): U64 {
 }
 unsafe partial fun socketReady(fd: U64, mask: U64) {
   if (isSocket(fd)) {
-    sysabi_fetchAdd(edgeWord(fd), (if (mask & 1 != 0) readEdge else 0u64) +% (if (mask & 4 != 0) writeEdge else 0u64), acqRel)
+    sysabi_fetchAdd(
+      edgeWord(fd),
+      (if (mask & 1 != 0) readEdge else 0u64) +% (if (mask & 4 != 0) writeEdge else 0u64),
+      acqRel
+    )
   }
   if (mask & 1 != 0) { sysio_signal(readKey | fd) }
   if (mask & 4 != 0) { sysio_signal(writeKey | fd) }
@@ -865,7 +876,8 @@ unsafe partial fun haltFd(): U64 {
 unsafe partial fun waitFd(fd: U64, mask: U64, ms: U64): U64 {
   val now = pollFor(fd, mask, sysFail, 0)
   if (now != 0 || ms == 0) { return now }
-  val deadline = if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
+  val deadline =
+    if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
   if (!inTask()) {
     flushAside()
     return pollFor(fd, mask, sysFail, deadline)

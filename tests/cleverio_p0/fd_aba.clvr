@@ -32,9 +32,16 @@ suspend fun main(io: Io): U8 {
   // every operation on the stale handle fails, none touches b
   if (net.send(a, b"poison") != fsFail) { out.print("FAIL stale send\n"); fails = fails + 1u64 }
   if (net.recv(a, buf) != fsFail) { out.print("FAIL stale recv\n"); fails = fails + 1u64 }
-  if (net.recvTimeout(a, buf, 1u64) != fsFail) { out.print("FAIL stale recvTimeout\n"); fails = fails + 1u64 }
+  if (net.recvTimeout(
+    a,
+    buf,
+    1u64
+  ) != fsFail) { out.print("FAIL stale recvTimeout\n"); fails = fails + 1u64 }
   if (net.setNonBlock(a) != fsFail) { out.print("FAIL stale setNonBlock\n"); fails = fails + 1u64 }
-  if (net.setNoDelay(a, 1u64) != fsFail) { out.print("FAIL stale setNoDelay\n"); fails = fails + 1u64 }
+  if (net.setNoDelay(
+    a,
+    1u64
+  ) != fsFail) { out.print("FAIL stale setNoDelay\n"); fails = fails + 1u64 }
   if (net.send2(a, b"x", b"y") != fsFail) { out.print("FAIL stale send2\n"); fails = fails + 1u64 }
   if (net.peerAddr(a, buf) != fsFail) { out.print("FAIL stale peerAddr\n"); fails = fails + 1u64 }
   val p = net.poller()
@@ -51,7 +58,11 @@ suspend fun main(io: Io): U8 {
   }
   if (done.load() != 1u64) { out.print("FAIL stale async waiter\n"); fails = fails + 1u64 }
   // b is untouched: nothing arrived from the stale sends, it is open and works
-  if (net.recvTimeout(sb, buf, 20u64) != netAgain) { out.print("FAIL b got stale bytes\n"); fails = fails + 1u64 }
+  if (net.recvTimeout(
+    sb,
+    buf,
+    20u64
+  ) != netAgain) { out.print("FAIL b got stale bytes\n"); fails = fails + 1u64 }
   if (net.send(b, b"hello") != 5u64) { out.print("FAIL b send\n"); fails = fails + 1u64 }
   val got = net.recvTimeout(sb, buf, 1000u64)
   if (got != 5u64 || buf[0u64] != 0x68u8) { out.print("FAIL b recv\n"); fails = fails + 1u64 }
@@ -68,16 +79,25 @@ suspend fun main(io: Io): U8 {
   val pr = net.pair()
   val x = pr >> 32u64
   val y = pr & 0xffffffffu64
-  if (net.send(x, b"pp") != 2u64 || net.recvTimeout(y, buf, 1000u64) != 2u64) { out.print("FAIL pair\n"); fails = fails + 1u64 }
+  if (net.send(x, b"pp") != 2u64 || net.recvTimeout(
+    y,
+    buf,
+    1000u64
+  ) != 2u64) { out.print("FAIL pair\n"); fails = fails + 1u64 }
   if (net.close(x) != 0u64) { out.print("FAIL pair close\n"); fails = fails + 1u64 }
   val c = net.connect(b"127.0.0.1", port)
   val sc = net.accept(l)
   if (((c & 0x3fffffu64) -% 1u64) == ((x & 0x3fffffu64) -% 1u64)) {
-    if (net.send(x, b"z") != fsFail || net.close(x) != fsFail) { out.print("FAIL stale pair handle\n"); fails = fails + 1u64 }
+    if (net.send(
+      x,
+      b"z"
+    ) != fsFail ||
+        net.close(x) != fsFail) { out.print("FAIL stale pair handle\n"); fails = fails + 1u64 }
   }
   if (net.send(c, b"ok") != 2u64) { out.print("FAIL c send\n"); fails = fails + 1u64 }
   if (net.close(b) != 0u64 || net.close(c) != 0u64 || net.close(sa) != 0u64 || net.close(sb) != 0u64 ||
-      net.close(sc) != 0u64 || net.close(y) != 0u64 || net.close(p) != 0u64 || net.close(l) != 0u64) {
+      net.close(sc) != 0u64 || net.close(y) != 0u64 || net.close(p) != 0u64 ||
+      net.close(l) != 0u64) {
     out.print("FAIL close\n"); fails = fails + 1u64
   }
   if (fails != 0u64) { out.print("FD_ABA_FAIL\n"); return 1u8 }

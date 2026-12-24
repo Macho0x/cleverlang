@@ -132,7 +132,15 @@ unsafe fun gnuSymbols(t: RawPtr): U64 {
 unsafe fun stackFloor(stack: RawPtr): U64 {
   val limit = tls(1472)
   var size = 8388608u64
-  if (kernel(nr(261, 302), 0, 3, 0, addr(limit), 0, 0) == 0) { size = smaller(wordAt(limit, 0), 1073741824) }
+  if (kernel(
+    nr(261, 302),
+    0,
+    3,
+    0,
+    addr(limit),
+    0,
+    0
+  ) == 0) { size = smaller(wordAt(limit, 0), 1073741824) }
   val name = wordAt(sysabi_process(), 80)
   val top = if (name > addr(stack)) name else addr(stack)
   val floor = top -% size +% smaller(size / 8, 1048576)
@@ -206,7 +214,8 @@ unsafe fun installFilter(net: Bool) {
 unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
   val abi = k3(444, 0, 0, 1)
   if (failed(abi) || abi == 0) { sandboxFailed() }
-  val mask = if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
+  val mask =
+    if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
   val attr = tls(352)
   putWord(attr, 0, mask)
   putWord(attr, 8, if (net == 0) 3u64 else 0u64)
@@ -219,7 +228,10 @@ unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
     if (failed(root) || statAt(cwd, path, 0) != 0) { sandboxRootFailed() }
     val ino = wordAt(tls(1024), 32)
     val dev = wordAt(tls(1024), 136)
-    if (!statFd(root) || (ino == wordAt(tls(1024), 32) && dev == wordAt(tls(1024), 136))) { sandboxFailed() }
+    if (!statFd(root) || (ino == wordAt(
+      tls(1024),
+      32
+    ) && dev == wordAt(tls(1024), 136))) { sandboxFailed() }
     allowPath(rs, root, mask -% 1)
   }
   if (net != 0) {
@@ -249,7 +261,12 @@ unsafe fun launch(id: U64, epoch: U64): Bool {
   putWord(t, 56, epoch)
   // 64 KiB inaccessible guard below the 8 MiB child stack.
   // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
-  if (k3(nr(226, 10), base, 65536, 0) != 0 || sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t)) < 0i64) {
+  if (k3(nr(226, 10), base, 65536, 0) != 0 || sysabi_clone(
+    nr(220, 56),
+    0xd0f00,
+    addr(t),
+    addr(t)
+  ) < 0i64) {
     unmap(ptr(base), size)
     return false
   }
@@ -366,7 +383,6 @@ unsafe fun sysabi_cpus(): U64 {
   if (count == 0) 1u64 else count
 }
 
-
 // Linux termios. Save once for the process and restore on normal exit.
 unsafe fun ttySet(raw: Bool): U64 {
   val saved = sysabi_terminal()
@@ -433,5 +449,12 @@ unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool =
   k3(nr(226, 10), p, mapped, 3) == 0 && jitPublish(p, src, len, mapped)
 
 // Linux uses the generic getdents64 + statx loop in scan.clvr.
-unsafe partial fun scanBatchFast(fd: U64, buf: RawPtr, room: U64, full: Bool, detail: Bool, eof: Bool): U64 =
+unsafe partial fun scanBatchFast(
+  fd: U64,
+  buf: RawPtr,
+  room: U64,
+  full: Bool,
+  detail: Bool,
+  eof: Bool
+): U64 =
   sysAgain

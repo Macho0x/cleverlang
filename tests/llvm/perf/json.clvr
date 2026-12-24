@@ -10,6 +10,6 @@ partial fun main(io: Io): U8 {
   var dst = Bytes.zeros(clever_json_minify_size(src.len))
   val n = clever_json_minify(src, dst)
   if (clever_json_is_error(n)) { return 4u8 }
-  out.write(dst.sub(0,n))
+  out.write(dst.sub(0, n))
   0u8
 }

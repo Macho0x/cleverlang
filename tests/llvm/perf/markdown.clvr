@@ -9,6 +9,6 @@ partial fun main(io: Io): U8 {
   var dst = Bytes.zeros(8 * src.len + 65536)
   val n = clever_md_to_html(src, dst, arenaBuf, ws, 0u32)
   if (clever_md_is_error(n)) { return 3u8 }
-  out.write(dst.sub(0,n))
+  out.write(dst.sub(0, n))
   0u8
 }

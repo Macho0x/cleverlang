@@ -7,7 +7,11 @@ partial fun exchange(net: &mut Net, address: &Bytes, host: &Bytes): Bool {
   val s = net.accept(l)
   var buf = Bytes.zeros(4)
   if (s == 0 || net.recvTimeout(s, buf, 5) != netAgain) { return false }
-  if (net.send(c, b"ping") != 4 || net.recvTimeout(s, buf, 1000) != 4 || buf != b"ping") { return false }
+  if (net.send(c, b"ping") != 4 || net.recvTimeout(
+    s,
+    buf,
+    1000
+  ) != 4 || buf != b"ping") { return false }
   net.close(c) == 0 && net.close(s) == 0 && net.close(l) == 0
 }
 partial fun main(io: Io): U8 {

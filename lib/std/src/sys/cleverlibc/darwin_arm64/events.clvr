@@ -5,7 +5,15 @@ extern fun sysabi_darwin_kevent(kq: U64, changes: U64, n: U64, events: U64, cap:
 unsafe fun change(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64): U64 =
   changeData(kq, id, filter, flags, notes, payload, id)
 // udata comes back with the event: a user poller's watched handle.
-unsafe fun changeData(kq: U64, id: U64, filter: U64, flags: U64, notes: U64, payload: U64, udata: U64): U64 {
+unsafe fun changeData(
+  kq: U64,
+  id: U64,
+  filter: U64,
+  flags: U64,
+  notes: U64,
+  payload: U64,
+  udata: U64
+): U64 {
   val ev = tls(1512)
   putWord(ev, 0, id)
   put32(ev, 8, filter | (flags << 16))
@@ -46,7 +54,14 @@ unsafe fun pollNanos(kq: U64, count: U64, ns: U64): U64 {
   val ts = tls(1480)
   putWord(ts, 0, ns / 1000000000)
   putWord(ts, 8, ns % 1000000000)
-  result32(sysabi_darwin_kevent(kq, 0, 0, addr(tls(196608)), count, if (ns == sysFail) 0u64 else addr(ts)))
+  result32(sysabi_darwin_kevent(
+    kq,
+    0,
+    0,
+    addr(tls(196608)),
+    count,
+    if (ns == sysFail) 0u64 else addr(ts)
+  ))
 }
 unsafe fun pollEvents(kq: U64, count: U64, ms: U64): U64 =
   pollNanos(kq, count, if (ms == sysFail) sysFail else ms *% 1000000)
@@ -99,7 +114,14 @@ extern fun sysabi_darwin_sendto(fd: U64, buf: U64, n: U64, flags: U64, peer: U64
 extern fun sysabi_darwin_recvfrom(fd: U64, buf: U64, n: U64, flags: U64, peer: U64, len: U64): U64
 extern fun sysabi_darwin_shutdown(fd: U64, how: U64): U32
 extern fun sysabi_darwin_sendmsg(fd: U64, msg: U64, flags: U64): U64
-extern fun sysabi_darwin_sendfile(file: U64, socket: U64, off: U64, len: RawPtr, headers: U64, flags: U64): U32
+extern fun sysabi_darwin_sendfile(
+  file: U64,
+  socket: U64,
+  off: U64,
+  len: RawPtr,
+  headers: U64,
+  flags: U64
+): U32
 
 unsafe fun sockaddrOut(p: U64, n: U64) {
   if (p != 0) {
@@ -142,7 +164,11 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   if (id == 201) { return result32(sysabi_darwin_listen(a, b)) }
   if (id == 242) { return result32(sysabi_darwin_accept(a, 0, 0)) }
   if (id == 204 || id == 205) {
-    val r = result32(if (id == 204) sysabi_darwin_getsockname(a, b, c) else sysabi_darwin_getpeername(a, b, c))
+    val r = result32(if (id == 204) sysabi_darwin_getsockname(
+      a,
+      b,
+      c
+    ) else sysabi_darwin_getpeername(a, b, c))
     if (r == 0) { sockaddrIn(b) }
     return r
   }
@@ -156,7 +182,7 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
     return r
   }
   if (id == 208) {
-    val opt = if (b == 1) (if (c == 2) 4u64 else 512u64) else if (b == 41) 27u64 else c
+    val opt = if (b == 1)(if (c == 2) 4u64 else 512u64) else if (b == 41) 27u64 else c
     return result32(sysabi_darwin_setsockopt(a, if (b == 1) 65535u64 else b, opt, d, e))
   }
   if (id == 209) { return result32(sysabi_darwin_getsockopt(a, 65535, 0x1007, d, e)) }
@@ -171,4 +197,3 @@ unsafe fun darwinNetwork(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64
   }
   sysFail
 }
-

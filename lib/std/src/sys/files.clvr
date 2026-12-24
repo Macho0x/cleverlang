@@ -73,11 +73,26 @@ unsafe fun clever_fs_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64 {
   h
 }
 
-extern fun sysabi_transfer(h: U64, p: RawPtr, n: U64, off: U64, writing: Bool, positioned: Bool): U64
+extern fun sysabi_transfer(
+  h: U64,
+  p: RawPtr,
+  n: U64,
+  off: U64,
+  writing: Bool,
+  positioned: Bool
+): U64
 fun progress(done: U64, err: U64): U64 = if (done == 0) err else done
 
 // One operation even on rejection or retries. Never wrap a signed off_t.
-unsafe partial fun transfer(fs: RawPtr, h: U64, p: RawPtr, n: U64, off: U64, writing: Bool, positioned: Bool): U64 {
+unsafe partial fun transfer(
+  fs: RawPtr,
+  h: U64,
+  p: RawPtr,
+  n: U64,
+  off: U64,
+  writing: Bool,
+  positioned: Bool
+): U64 {
   val ro = sysio_fsOp(fs)
   val mode = sysabi_mode(h)
   if (off > sysMax || mode > 3) { return sysFail }

@@ -85,17 +85,17 @@ const K_C: U8 = 0x7Fu8
 
 export fun convU8(op: U8): U32 =
   if (op == K_A.truncU8()) 1u32
-  else if (K_B.truncU8() == op) 2u32
-  else if (op == K_C) 3u32
-  else if (op == 0u8 || op == (K_A +% 1u32).truncU8()) 4u32
-  else 5u32
+else if (K_B.truncU8() == op) 2u32
+else if (op == K_C) 3u32
+else if (op == 0u8 || op == (K_A +% 1u32).truncU8()) 4u32
+else 5u32
 
 export fun convU64(x: U64): U32 =
   if (x == K_A.toU64()) 1u32
-  else if (x == K_B.toU64()) 2u32
-  else if (K_C.toU64() == x) 3u32
-  else if (x < K_A.toU64()) 4u32
-  else 5u32
+else if (x == K_B.toU64()) 2u32
+else if (K_C.toU64() == x) 3u32
+else if (x < K_A.toU64()) 4u32
+else 5u32
 
 // the second ladder follows a write the program reads: the first one ends there
 export fun twoLadders(ch: U32): U32 {

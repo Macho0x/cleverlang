@@ -42,14 +42,21 @@ unsafe fun initOracle(p: RawPtr, base: U64) {
   putWord(sysabi_process(), base, 1)
   putWord(sysabi_process(), base +% 8, x)
 }
-unsafe fun sysabi_fixed(seed: Bool): Bool = wordAt(sysabi_process(), if (seed) 40u64 else 24u64) != 0
+unsafe fun sysabi_fixed(seed: Bool): Bool =
+  wordAt(sysabi_process(), if (seed) 40u64 else 24u64) != 0
 unsafe fun sysabi_value(seed: Bool): U64 = wordAt(sysabi_process(), if (seed) 48u64 else 32u64)
 
 unsafe fun sysabi_clock(wall: Bool): U64 {
   val ts = tls(80)
   if (targetOs() == "linux") {
     val fn = wordAt(sysabi_process(), 72)
-    if (fn != 0 && sysabi_jit_call4(fn, if (wall) 0u64 else 1u64, addr(ts), 0, 0) & 0xffffffff == 0) {
+    if (fn != 0 && sysabi_jit_call4(
+      fn,
+      if (wall) 0u64 else 1u64,
+      addr(ts),
+      0,
+      0
+    ) & 0xffffffff == 0) {
       return wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
     }
   }

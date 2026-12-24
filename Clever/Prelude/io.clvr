@@ -100,7 +100,7 @@ fun InPos.raw(&mut this, on: U64): U64 = 0xffffffffffffffffu64
 fun InPos.readByte(&mut this): U64 {
   val b = ioInput(this.stream, this.pos)
   this = if (b < 256) { InPos(this.stream, this.pos + 1, this.fault) }
-    else { InPos(this.stream, this.pos, ioInputError(this.stream, this.pos)) }
+  else { InPos(this.stream, this.pos, ioInputError(this.stream, this.pos)) }
   b
 }
 
@@ -323,7 +323,8 @@ fun FsAt.scanAnswer(&mut this, buf: &mut Bytes): U64 {
   this = FsAt(this.dir, this.ro, this.ops + 1, this.stream)
   r
 }
-fun FsAt.scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 = this.scanAnswer(buf)
+fun FsAt.scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 =
+  this.scanAnswer(buf)
 fun FsAt.scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 = this.scanAnswer(buf)
 fun FsAt.scanReadNames(&mut this, h: U64, buf: &mut Bytes): U64 = this.scanAnswer(buf)
 fun FsAt.scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 = this.scanAnswer(buf)
@@ -407,17 +408,20 @@ cap class Fs models FsAt {
   extern fun scanRead(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read"
   // As scanRead, with bit 62 set at EOF (the final batch may contain records).
   // withMtime = 0 leaves the timestamp field zero. Check bit 63 for errors first.
-  extern fun scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 = "clever_fs_scan_read_full"
+  extern fun scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 =
+    "clever_fs_scan_read_full"
   // Same flags as scanReadFull. Each name follows kind u8, length u16 and
   // size u64 (zero unless withSize != 0 and the entry is a regular file).
-  extern fun scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 = "clever_fs_scan_read_slim"
+  extern fun scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 =
+    "clever_fs_scan_read_slim"
   // Read names and types without fetching file sizes. Pass a buffer of at least
   // 4096 bytes. Check fsFail first. Bit 62 signals EOF, bit 61 selects the native
   // layout for scanNameEntry, and the low 61 bits give the initialized byte count.
   extern fun scanReadNames(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read_names"
   // Read up to buf.len bytes of one regular file, starting at byte zero.
   // As scanOpenFile, but directories also return fsFail - 3. No handle escapes.
-  extern fun scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 = "clever_fs_scan_read_file"
+  extern fun scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 =
+    "clever_fs_scan_read_file"
   extern fun scanClose(&mut this, h: U64): U64 = "clever_fs_scan_close"
   // the entry `name` in the directory of scan handle `h` (0: the view's own directory) removed:
   // a directory (empty) when `dir` is 1, else anything but a directory (a symbolic link
@@ -930,7 +934,8 @@ fun JitAt.readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Boo
   }
   ok
 }
-fun JitAt.callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 = this.answer()
+fun JitAt.callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 =
+  this.answer()
 fun JitAt.callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 {
   for (k in 0u64 until ctx.len) { ctx[k] = ioJitWord(this.stream, this.ops, k) }
   this.callMem(h, stack, 0, 0)
@@ -947,7 +952,8 @@ cap class Jit models JitAt {
   extern fun call4(&mut this, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 = "clever_jit_call4"
   // Validate handle `h` and invoke `((uint64_t(*)(uint8_t*,uint64_t,uint64_t,uint64_t))ptr)(mem.data, mem.len, a0, a1)`
   // directly on `mem` with zero copies. Returns 0 if `h` is invalid or freed.
-  extern fun callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 = "clever_jit_call_mem"
+  extern fun callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 =
+    "clever_jit_call_mem"
   // Unmap and invalidate handle `h` (0 on success, `fsFail` on invalid/already-freed handle).
   extern fun freeExec(&mut this, h: U64): U64 = "clever_jit_free"
 
@@ -957,18 +963,24 @@ cap class Jit models JitAt {
   extern fun writeExec(&mut this, h: U64, bytes: &Bytes): Bool = "clever_jit_write_exec"
   // Page-aligned sizes (64 KiB works on every target). The committed prefix is
   // zero-initialized RW; the rest cannot be accessed. Allocation failure returns 0.
-  extern fun allocGuarded(&mut this, reserveBytes: U64, initialCommitBytes: U64): U64 = "clever_jit_alloc_guarded"
-  extern fun growGuarded(&mut this, base: U64, oldBytes: U64, newBytes: U64): Bool = "clever_jit_grow_guarded"
+  extern fun allocGuarded(&mut this, reserveBytes: U64, initialCommitBytes: U64): U64 =
+    "clever_jit_alloc_guarded"
+  extern fun growGuarded(&mut this, base: U64, oldBytes: U64, newBytes: U64): Bool =
+    "clever_jit_grow_guarded"
   extern fun freeGuarded(&mut this, base: U64, reserveBytes: U64) = "clever_jit_free_guarded"
   // Copy bytes.len bytes. Outside the committed prefix, fail without copying.
-  extern fun writeGuarded(&mut this, base: U64, offset: U64, bytes: &Bytes): Bool = "clever_jit_write_guarded"
-  extern fun readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Bool = "clever_jit_read_guarded"
+  extern fun writeGuarded(&mut this, base: U64, offset: U64, bytes: &Bytes): Bool =
+    "clever_jit_write_guarded"
+  extern fun readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Bool =
+    "clever_jit_read_guarded"
   // Direct LLVM + cleverlibc. Enter at execAddr(h) + byte offset, passing
   // (ctxPtr, arg0, arg1). Normal return is unchanged; reserve results 4 for a
   // memory fault, 2 for x86 integer division faults, 22 for invalid entry/setup.
-  extern fun callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 = "clever_jit_call_guarded"
+  extern fun callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 =
+    "clever_jit_call_guarded"
   // Zero-copy entry at handle h, passing (ctx.data, stack.data, stack.len).
-  extern fun callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 = "clever_jit_call_guarded_vm"
+  extern fun callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 =
+    "clever_jit_call_guarded_vm"
 
   // Two independent JIT capabilities for concurrent users (attenuation: consumes this one).
   fun split(this): (Jit, Jit) =
@@ -980,8 +992,6 @@ cap class Jit models JitAt {
 // what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` via `main(io: Io, jit: Jit)`)
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
-
-
 
 // Decode a borrowed entry from Fs.scanReadNames. Only offsets escape the borrow.
 // Pass the byte count without flags as end. Darwin stores an aligned record length
