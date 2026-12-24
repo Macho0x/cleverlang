@@ -140,21 +140,9 @@ python3 tests/models/par_hash_ref.py | diff -q - examples/par_hash.expect >/dev/
 @@ crypto known-answer expectations: tests/models/crypto/*_ref.py
 tier: full
 inputs: tests/crypto/ tests/models/ tests/vectors/crypto/ lib/crypto/
-for ref in tests/models/crypto/*_ref.py; do
-  name=$(basename "$ref" _ref.py)
-  python3 "$ref" expect | diff -q - "tests/crypto/$name.expect" >/dev/null \
-    || { echo "tests/crypto/$name.expect is out of date ($ref expect)"; exit 1; }
-  python3 "$ref" native | diff -q - "tests/crypto/$name.native.expect" >/dev/null \
-    || { echo "tests/crypto/$name.native.expect is out of date ($ref native)"; exit 1; }
-done
-# the constant tables of ed25519.clvr are the ones the Python model computes
-python3 tests/models/crypto/ed25519_ref.py consts \
-  | diff -q - <(sed -n '/^\/\/ BEGIN CONSTANTS/,/^\/\/ END CONSTANTS$/p' lib/crypto/src/ec/ed25519.clvr) >/dev/null \
-  || { echo "the CONSTANTS block of lib/crypto/src/ec/ed25519.clvr is out of date (tests/models/crypto/ed25519_ref.py consts)"; exit 1; }
-# the K and IV tables of sha256.clvr and sha512.clvr are the FIPS 180-4 ones
-python3 tests/models/crypto/sha256_ref.py consts && python3 tests/models/crypto/sha512_ref.py consts || exit 1
-# the IV and SIGMA tables of blake2b.clvr are RFC 7693's
-python3 tests/models/crypto/blake2b_ref.py consts || exit 1
+# expect and native of every model, the CONSTANTS block of ed25519.clvr, the K and IV tables of
+# sha256.clvr and sha512.clvr (FIPS 180-4) and the IV and SIGMA tables of blake2b.clvr (RFC 7693)
+python3 tests/crypto/check_refs.py
 
 @@ assembly expectations (tests/asm/*.toml)
 inputs: tools/check_asm.py tests/asm/ tests/cases/ tests/layout/layout.clvr
