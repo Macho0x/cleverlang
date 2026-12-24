@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [0.4.3] — 2026-12-24
 
 Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians on an AMD Zen 5 server (one core, C route, `clang -O3 -march=x86-64-v3`) against 0.4.2 with the same library sources.
 
@@ -32,6 +32,9 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 ### Fixed
 
 - **Wrong results on x86-64 (direct LLVM, the default for executables; also in 0.4.2):** a `@cold` function that returns a pair, a `U128`, a float or a vector gave its caller other values, because LLVM's `coldcc` restores the registers they come back in.
+- **`clever wasm -g` with recursion:** a module with recursive functions gets a shadow stack of at least 1 MiB (64 KiB before), because its frames are larger than an optimized build's; a decoder of 1000 nested levels trapped only with `-g` (docs/guides/DEBUGGING.md).
+- **`clever fmt`** formats the runtime's own files that use `@sys_global`, `@syscall` and the like. Every other command still refuses them outside the runtime.
+- **Trust report:** far fewer linear removals are listed as only assumed. The validator now shows a removal again also when a sum or product is exact because the program checked it, and through the test of a decided branch: 24 assumed in `ecdsa` (48 in 0.4.2), 0 in `keccak` (45), 162 in `vesta` (291). The rest rests on loop invariants, which it does not derive. The generated code is the same.
 
 ### Performance
 
