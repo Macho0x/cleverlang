@@ -58,7 +58,7 @@ export const contextual = {
 export const attributes = ["hw", "align", "native", "limits", "budget", "sandbox", "derive", "noabort", "world",
   "consensus", "symbol", "variadic", "unroll", "rolled", "cold", "inline", "musttail",
   "gpu", "vertex", "fragment", "compute", "location", "builtin", "binding", "shared", "ray", "workgroup_size",
-  "constant", "specialize"];
+  "constant", "specialize", "syscall"];
 
 // ---- literal suffixes (Lexer.lean `suffixOf?`, `floatAt?`) --------------------------------
 export const intSuffixes = ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128"];
