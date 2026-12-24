@@ -1,0 +1,208 @@
+// Consistency of the Poseidon2 constants: the CleverScript port of
+// tools/check_poseidon2_consts.py. Exit 1 on any difference:
+//
+// * the constants `clever const` reports for examples/poseidon2.clvr and
+//   examples/poseidon2_lazy.clvr are the ones Plonky3 (p3-goldilocks 0.8.0) publishes
+//   (tests/vectors/poseidon2_constants.json), and so is the DIAG table;
+// * the table of Clever/Tests/LazyFieldConstants.lean lists the same values;
+// * the FIELD section of examples/poseidon2.clvr is the one of examples/goldilocks.clvr.
+//
+// A script cannot start a process, so the caller runs `clever const` and pipes in what it
+// prints: one line per table, in this order (a missing or extra line is a difference). From
+// the root of the repository:
+//
+//   for p in poseidon2 poseidon2_lazy; do
+//     for t in INITIAL_RC INTERNAL_RC TERMINAL_RC DIAG; do
+//       clever const examples/$p.clvr $t || echo failed
+//     done
+//   done | clever script --native tools/check_poseidon2_consts.clvs --root .
+
+// `==` takes no `sub(..)` as an operand, but it takes a borrowed parameter.
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+// The first position of `pat` in b[from..], or `b.len` when there is none (`pat` is not
+// empty).
+fun find(b: &Bytes, pat: &Bytes, from: U64): U64 {
+  if (pat.len > b.len) { return b.len }
+  for (i in from until b.len - pat.len + 1) {
+    if (b[i] == pat[0] && same(b.sub(i, pat.len), pat)) { return i }
+  }
+  b.len
+}
+
+fun isDigit(c: U8): Bool = c >= 48 && c <= 57
+
+// The value of a hexadecimal digit, 16 for any other byte.
+fun hexValue(c: U8): U64 {
+  if (isDigit(c)) { return (c - 48).toU64() }
+  val lower = c | 32
+  if (lower >= 97 && lower <= 102)(lower - 87).toU64() else 16u64
+}
+
+// Every decimal number of `b`; null when one does not fit a U64.
+fun decimals(b: &Bytes): Buf<U64>? {
+  var out = Buf<U64>()
+  var value = 0u128
+  var inside = false
+  for (c in b) {
+    if (isDigit(c)) {
+      value = value * 10 + (c - 48).toU128()
+      if (value >> 64 != 0) { return null }
+      inside = true
+    } else if (inside) {
+      out.push(value.truncU64())
+      value = 0
+      inside = false
+    }
+  }
+  if (inside) { out.push(value.truncU64()) }
+  out
+}
+
+// Every `0x..` number of `b`; null when one does not fit a U64.
+fun hexNumbers(b: &Bytes): Buf<U64>? {
+  var out = Buf<U64>()
+  var value = 0u128
+  var digits = 0u64
+  var inside = false
+  for (i in 0 until b.len) {
+    val d = hexValue(b[i])
+    if (inside && d < 16) {
+      value = (value << 4) | d.toU128()
+      if (value >> 64 != 0) { return null }
+      digits = digits + 1
+    } else {
+      if (inside && digits > 0) { out.push(value.truncU64()) }
+      inside = b[i] == 120 && i > 0 && b[i - 1] == 48
+      value = 0
+      digits = 0
+    }
+  }
+  if (inside && digits > 0) { out.push(value.truncU64()) }
+  out
+}
+
+// The numbers of the array under `key` in the (flat) JSON object `json`.
+fun table(json: &Bytes, key: &String): Buf<U64>? {
+  val quoted = "\"$key\": ["
+  val at = find(json, quoted.utf8, 0)
+  if (at == json.len) { return null }
+  val from = at + quoted.len
+  decimals(json.sub(from, find(json, b"]", from) - from))
+}
+
+// The text between the `// BEGIN name` and `// END name` lines.
+fun section(text: &Bytes, name: &String): Bytes? {
+  val begin = "// BEGIN $name\n"
+  val end = "// END $name\n"
+  val at = find(text, begin.utf8, 0)
+  if (at == text.len) { return null }
+  val from = at + begin.len
+  val to = find(text, end.utf8, from)
+  if (to == text.len) { return null }
+  text.sub(from, to - from).toBuf()
+}
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
+  val size = fs.size(path)
+  val h = fs.open(path, 0)
+  if (h == 0 || size == fsFail) { return null }
+  var text = Bytes.zeros(size)
+  val n = fs.read(h, text)
+  fs.close(h)
+  if (n == size) Some(text) else null
+}
+
+fun readInput(inp: &mut In): Bytes {
+  var text = Bytes()
+  var chunk = Bytes.zeros(65536)
+  for (i in 0 until fsFail) {
+    val n = inp.read(chunk)
+    text.append(chunk.sub(0, n))
+    if (n < chunk.len) { return text }
+  }
+  text
+}
+
+val (out, err, inp, fs, clock, rng, net, args) = io
+
+fun fail(err: &mut Out, message: &String): U8 {
+  err.println(message)
+  1
+}
+
+// The four published tables, in the order of the input.
+fun published(json: &Bytes): Buf<Buf<U64>>? {
+  var tables = Buf<Buf<U64>>()
+  tables.push(table(json, "INITIAL_EXTERNAL_CONSTANTS")?)
+  tables.push(table(json, "INTERNAL_CONSTANTS")?)
+  tables.push(table(json, "TERMINAL_EXTERNAL_CONSTANTS")?)
+  tables.push(table(json, "MATRIX_DIAG")?)
+  tables
+}
+
+fun programName(k: U64): String =
+  if (k == 0) "examples/poseidon2.clvr" else "examples/poseidon2_lazy.clvr"
+
+fun tableName(k: U64): String = when (k) {
+  0 -> "INITIAL_RC"
+  1 -> "INTERNAL_RC"
+  2 -> "TERMINAL_RC"
+  else -> "DIAG"
+}
+
+fun check(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs): U8 {
+  val json = readFile(fs, b"tests/vectors/poseidon2_constants.json")
+    ?: return fail(err, "cannot read tests/vectors/poseidon2_constants.json")
+  val want = published(json) ?: return fail(err, "poseidon2_constants.json: a table is missing")
+  var bad = 0
+
+  val reported = readInput(inp)
+  var from = 0
+  for (k in 0 until 8) {
+    val end = find(reported, b"\n", from)
+    val got = decimals(reported.sub(from, end - from)) ?: Buf<U64>()
+    if (got != want[k % 4]) {
+      out.println("${programName(k / 4)}: ${tableName(k % 4)} is not the published table ()")
+      bad = bad + 1
+    }
+    from = if (end < reported.len) end + 1 else end
+  }
+  if (from != reported.len) {
+    out.println("standard input: more than the 8 tables of `clever const`")
+    bad = bad + 1
+  }
+
+  val lean = readFile(fs, b"Clever/Tests/LazyFieldConstants.lean")
+    ?: return fail(err, "cannot read Clever/Tests/LazyFieldConstants.lean")
+  val start = find(lean, b"def roundConstants", 0)
+  val stop = find(lean, b"theorem", 0)
+  if (start == lean.len || stop == lean.len) {
+    return fail(err, "Clever/Tests/LazyFieldConstants.lean: no roundConstants before a theorem")
+  }
+  var all = Buf<U64>()
+  for (k in 0 until 3) { for (i in 0 until want[k].len) { all.push(want[k][i]) } }
+  val listed = hexNumbers(lean.sub(start, if (stop > start) stop - start else 0)) ?: Buf<U64>()
+  if (listed != all) {
+    out.println("Clever/Tests/LazyFieldConstants.lean: roundConstants is not the published table")
+    bad = bad + 1
+  }
+
+  val goldilocks = readFile(fs, b"examples/goldilocks.clvr")
+    ?: return fail(err, "cannot read examples/goldilocks.clvr")
+  val poseidon2 = readFile(fs, b"examples/poseidon2.clvr")
+    ?: return fail(err, "cannot read examples/poseidon2.clvr")
+  val gold = section(goldilocks, "FIELD") ?: return fail(err, "missing BEGIN/END FIELD markers")
+  val copy = section(poseidon2, "FIELD") ?: return fail(err, "missing BEGIN/END FIELD markers")
+  // the copy starts with a line that says it is one
+  val line = find(copy, b"\n", 0)
+  if (line == copy.len || !same(copy.sub(line + 1, copy.len - line - 1), gold)) {
+    out.println("examples/poseidon2.clvr: the FIELD section differs from examples/goldilocks.clvr")
+    bad = bad + 1
+  }
+
+  out.println(if (bad > 0) "poseidon2 constants: MISMATCH" else "poseidon2 constants: ok")
+  if (bad > 0) 1u8 else 0u8
+}
+
+check(out, err, inp, fs)

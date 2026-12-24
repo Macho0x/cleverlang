@@ -1,0 +1,893 @@
+// The function signatures of `.clvr` sources, as the C and wasm test harnesses see them: the
+// CleverScript port of the signature reader of tools/clvsig.py (`signatures`, `records_of`,
+// the sizes of `Layouts`, `Sig.json`, `Sig.native`, `Sig.scalar`).
+//
+//   clever script --native tools/clvsig.clvs --root . -- tests/cases/adt_enum.clvr ...
+//   clever expand F.clvr | clever script --native tools/clvsig.clvs -- -
+//
+// One JSON object per `export fun` / `extern fun`, in source order:
+//
+//   {"file": .., "name": .., "kind": .., "params": [{"mode": .., "ty": ..}, ..],
+//    "names": [..], "ret": .., "native": .., "scalar": .., "suspend": .., "unsafe": ..}
+//
+// Only headers are parsed. A type is written as the harnesses pass it: ["scalar", name],
+// ["array", elem, n], ["slice", elem], ["tuple", [elems]], ["rslice", record, size] for a
+// slice of a plain record, ["bytes"] for an owned `Bytes`, `Buf<U8>` or `String`, ["unit"],
+// or null when they cannot pass it. An enum, `Option`, `Result` or value class crosses as the
+// bytes of its layout (SPEC-v3 §1.3), an array of U8; a float as its bits.
+//
+// A file that starts with `package` or `import` lines must be expanded first (`clever expand`,
+// SPEC-v3 §8.1). A script cannot start a process, so that is the caller's pipe, as above.
+// A type that contains itself has no layout: it is null here, where clvsig.py stops with a
+// RecursionError. The translation of argument and result values (`Sig.native_args`,
+// `Sig.native_got`) serves the Python harnesses only and is not ported.
+//
+// Exit status: 0, 1 when a file cannot be read or parsed, 2 for wrong usage.
+
+// ---- text -----------------------------------------------------------------------------
+
+const lf: U8 = 10
+const quote: U8 = 34
+const openParen: U8 = 40
+const closeParen: U8 = 41
+const comma: U8 = 44
+const colon: U8 = 58
+const less: U8 = 60
+const equals: U8 = 61
+const greater: U8 = 62
+const openBrace: U8 = 123
+const closeBrace: U8 = 125
+
+fun isSpace(c: U8): Bool = c == 32 || (c >= 9 && c <= 13)
+fun isDigit(c: U8): Bool = c >= 48 && c <= 57
+fun isUpper(c: U8): Bool = c >= 65 && c <= 90
+fun isWord(c: U8): Bool = isDigit(c) || isUpper(c) || (c >= 97 && c <= 122) || c == 95
+
+// `==` of elements in place (as operands they would move out of their buffer)
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+fun at(b: &Bytes, i: U64, c: U8): Bool = i < b.len && b[i] == c
+
+fun skipSpace(b: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (!isSpace(b[i])) { return i } }
+  b.len
+}
+
+fun wordEnd(b: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (!isWord(b[i])) { return i } }
+  b.len
+}
+
+fun startsAt(b: &Bytes, i: U64, pat: &Bytes): Bool {
+  if (i > b.len || b.len - i < pat.len) { return false }
+  for (k in 0 until pat.len) { if (b[i + k] != pat[k]) { return false } }
+  true
+}
+
+// Is the whole word `w` at `i`?
+fun wordAt(b: &Bytes, i: U64, w: &Bytes): Bool =
+  startsAt(b, i, w) && (i == 0 || !isWord(b[i - 1])) &&
+  (i + w.len == b.len || !isWord(b[i + w.len]))
+
+// The first position of the whole word `w` in b[from..], or `b.len`.
+fun findWord(b: &Bytes, w: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (b[i] == w[0] && wordAt(b, i, w)) { return i } }
+  b.len
+}
+
+fun find(b: &Bytes, pat: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (b[i] == pat[0] && startsAt(b, i, pat)) { return i } }
+  b.len
+}
+
+// b[from, to) without the white space around it
+fun trimmed(b: &Bytes, from: U64, to: U64): Bytes {
+  var i = from
+  var j = to
+  while (i < j && isSpace(b[i])) decreases (j - i) { i = i + 1 }
+  while (i < j && isSpace(b[j - 1])) decreases (j - i) { j = j - 1 }
+  b.sub(i, j - i).toBuf()
+}
+
+fun textOf(b: &Bytes, from: U64, to: U64): String = String(b.sub(from, to - from).toBuf())
+
+// `b` with every run of white space replaced by `gap`
+fun respaced(b: &Bytes, gap: &Bytes): Bytes {
+  var out = Bytes()
+  for (i in 0 until b.len) {
+    if (!isSpace(b[i])) { out.push(b[i]) }
+    else if (i == 0 || !isSpace(b[i - 1])) { out.append(gap) }
+  }
+  out
+}
+
+// The source without its comments (block comments nest; their line breaks stay).
+fun stripComments(src: &Bytes): Bytes {
+  var out = Bytes()
+  var depth = 0
+  var i = 0
+  while (i < src.len) decreases (src.len - i) {
+    if (depth == 0 && startsAt(src, i, b"//")) {
+      while (i < src.len && src[i] != lf) decreases (src.len - i) { i = i + 1 }
+    } else if (startsAt(src, i, b"/*")) {
+      depth = depth + 1
+      i = i + 2
+    } else if (depth > 0 && startsAt(src, i, b"*/")) {
+      depth = depth - 1
+      i = i + 2
+    } else {
+      out.push(if (depth == 0 || src[i] == lf) src[i] else 32u8)
+      i = i + 1
+    }
+  }
+  out
+}
+
+// The parts of `b` between the commas outside all brackets, trimmed.
+fun splitTop(b: &Bytes): Buf<Bytes> {
+  var parts = Buf<Bytes>()
+  var depth = 0i64
+  var from = 0
+  for (i in 0 until b.len) {
+    val c = b[i]
+    if (c == less || c == openParen || c == 91) { depth = depth + 1 }
+    else if (c == greater || c == closeParen || c == 93) { depth = depth - 1 }
+    if (c == comma && depth == 0) {
+      parts.push(trimmed(b, from, i))
+      from = i + 1
+    }
+  }
+  val last = trimmed(b, from, b.len)
+  if (last.len > 0) { parts.push(last) }
+  parts
+}
+
+// The position of the bracket that closes the one before `from`.
+fun closing(b: &Bytes, from: U64, open: U8, close: U8): U64 {
+  var depth = 1
+  for (i in from until b.len) {
+    if (b[i] == open) { depth = depth + 1 }
+    else if (b[i] == close) {
+      depth = depth - 1
+      if (depth == 0) { return i }
+    }
+  }
+  b.len
+}
+
+// An integer literal (`_` allowed; decimal, 0x, 0b or 0o), or null.
+fun parseInt(b: &Bytes): U64? {
+  var digits = Bytes()
+  for (c in b) { if (c != 95) { digits.push(c) } }
+  if (digits.len == 0) { return null }
+  var base = 10u64
+  var from = 0
+  if (digits.len > 2 && digits[0] == 48) {
+    val x = digits[1] | 32
+    base = if (x == 120) 16u64 else if (x == 98) 2u64 else if (x == 111) 8u64 else 10u64
+    if (base != 10) { from = 2 }
+  }
+  var value = 0u128
+  for (i in from until digits.len) {
+    val c = digits[i]
+    val low = c | 32
+    val d =
+      if (isDigit(c))(c - 48).toU64() else if (low >= 97 && low <= 102)(low - 87).toU64() else 99u64
+    if (d >= base) { return null }
+    value = value * base.toU128() + d.toU128()
+    if (value >> 64 != 0) { return null }
+  }
+  if (base == 10 && digits[0] == 48 && value != 0) { return null }
+  Some(value.truncU64())
+}
+
+// ---- declarations -----------------------------------------------------------------------
+
+// A field `name: type` (`ty` without the default value).
+data Field(val name: Bytes, val ty: Bytes, val isVar: Bool, val hasDefault: Bool)
+data Rec(val name: Bytes, val fields: Buf<Field>, val isValue: Bool)
+data Enumeration(val name: Bytes, val tag: Bytes, val variants: Buf<Buf<Field>>)
+data Named(val name: Bytes, val value: U64)
+data Renamed(val name: Bytes, val model: Bytes)
+data Decls(
+  val consts: Buf<Named>,
+  val recs: Buf<Rec>,
+  val enums: Buf<Enumeration>,
+  val caps: Buf<Renamed>
+)
+
+fun parseFields(b: &Bytes): Buf<Field> {
+  var fields = Buf<Field>()
+  val parts = splitTop(b)
+  for (k in 0 until parts.len) {
+    val part = parts[k].share()
+    val isVar = wordAt(part, 0, b"var")
+    val start = if (isVar || wordAt(part, 0, b"val")) skipSpace(part, 3) else 0u64
+    val end = wordEnd(part, start)
+    val mark = skipSpace(part, end)
+    if (end > start && at(part, mark, colon)) {
+      var stop = mark + 1
+      while (stop < part.len && part[stop] != equals) decreases (part.len - stop) { stop = stop + 1 }
+      val ty = trimmed(part, mark + 1, stop)
+      if (ty.len > 0) {
+        fields.push(Field(
+          part.sub(start, end - start).toBuf(),
+          respaced(ty, b" "),
+          isVar,
+          stop < part.len
+        ))
+      }
+    }
+  }
+  fields
+}
+
+// `const NAME: U64 = 12` lines whose value is a literal
+fun parseConsts(src: &Bytes): Buf<Named> {
+  var out = Buf<Named>()
+  var i = findWord(src, b"const", 0)
+  while (i < src.len) decreases (src.len - i) {
+    val name = skipSpace(src, i + 5)
+    val nameEnd = wordEnd(src, name)
+    val mark = skipSpace(src, nameEnd)
+    val ty = skipSpace(src, if (mark < src.len) mark + 1 else mark)
+    val tyEnd = wordEnd(src, ty)
+    val eq = skipSpace(src, tyEnd)
+    if (at(src, mark, colon) && at(src, eq, equals) && isUnsignedWord(src.sub(ty, tyEnd - ty))) {
+      val from = skipSpace(src, eq + 1)
+      val end = wordEnd(src, from)
+      var rest = end
+      while (rest < src.len && src[rest] != lf && isSpace(src[rest])) decreases (src.len - rest) { rest = rest + 1 }
+      if (rest == src.len || src[rest] == lf) {
+        // without a type suffix
+        var stop = from
+        while (stop < end && src[stop] != 117) decreases (end - stop) { stop = stop + 1 }
+        val value = parseInt(src.sub(from, stop - from))
+        if (value != null) { out.push(Named(src.sub(name, nameEnd - name).toBuf(), value)) }
+      }
+    }
+    i = findWord(src, b"const", i + 5)
+  }
+  out
+}
+
+fun isUnsignedWord(b: &Bytes): Bool = b == b"U8" || b == b"U16" || b == b"U32" || b == b"U64"
+
+// The records `data R(..)`, or the value classes `value class R(..)`.
+fun parseRecs(src: &Bytes, out: &mut Buf<Rec>, isValue: Bool) {
+  val word = if (isValue) b"value" else b"data"
+  var i = findWord(src, word, 0)
+  while (i < src.len) decreases (src.len - i) {
+    var name = skipSpace(src, i + word.len)
+    val ok = !isValue || wordAt(src, name, b"class")
+    if (isValue && ok) { name = skipSpace(src, name + 5) }
+    val end = wordEnd(src, name)
+    val open = skipSpace(src, end)
+    if (ok && end > name && at(src, open, openParen)) {
+      val close = closing(src, open + 1, openParen, closeParen)
+      val fields = parseFields(src.sub(open + 1, close - open - 1))
+      out.push(Rec(src.sub(name, end - name).toBuf(), fields, isValue))
+    }
+    i = findWord(src, word, i + word.len)
+  }
+}
+
+// The payload of an enum variant `V`, `V(..)`, `V = 3` or `V(..) = 3`; null when it is none.
+fun parseVariant(v: &Bytes): Buf<Field>? {
+  val end = wordEnd(v, 0)
+  if (end == 0) { return null }
+  var i = skipSpace(v, end)
+  var fields = Buf<Field>()
+  if (at(v, i, openParen)) {
+    val close = closing(v, i + 1, openParen, closeParen)
+    if (close == v.len) { return null }
+    fields = parseFields(v.sub(i + 1, close - i - 1))
+    i = skipSpace(v, close + 1)
+  }
+  if (at(v, i, equals)) { i = wordEnd(v, skipSpace(v, i + 1)) }
+  if (i == v.len) Some(fields) else null
+}
+
+fun parseEnums(src: &Bytes): Result<Buf<Enumeration>, String> {
+  var out = Buf<Enumeration>()
+  var i = findWord(src, b"enum", 0)
+  while (i < src.len) decreases (src.len - i) {
+    val name = skipSpace(src, i + 4)
+    val end = wordEnd(src, name)
+    var open = skipSpace(src, end)
+    var tag = Bytes()
+    if (at(src, open, colon)) {
+      val from = skipSpace(src, open + 1)
+      val to = wordEnd(src, from)
+      tag = src.sub(from, to - from).toBuf()
+      open = skipSpace(src, to)
+    }
+    if (end > name && at(src, open, openBrace)) {
+      val close = closing(src, open + 1, openBrace, closeBrace)
+      var body = src.sub(open + 1, close - open - 1).toBuf()
+      // the variants end where the member functions start
+      val member = findWord(body, b"fun", 0)
+      if (member < body.len) {
+        val inlined = findWord(body, b"inline", 0)
+        body.truncate(if (inlined < member) inlined else member)
+      }
+      val parts = splitTop(body)
+      var variants = Buf<Buf<Field>>()
+      for (k in 0 until parts.len) {
+        if (parts[k].len > 0) {
+          val fields = parseVariant(parts[k])
+          if (fields == null) {
+            return Err("cannot parse variant `${textOf(parts[k], 0, parts[k].len)}` of enum ${textOf(src, name, end)}")
+          }
+          variants.push(fields)
+        }
+      }
+      out.push(Enumeration(src.sub(name, end - name).toBuf(), tag, variants))
+    }
+    i = findWord(src, b"enum", i + 4)
+  }
+  Ok(out)
+}
+
+// `cap class C models M`: a capability parameter is passed as its model value
+fun parseCaps(src: &Bytes): Buf<Renamed> {
+  var out = Buf<Renamed>()
+  var i = findWord(src, b"cap", 0)
+  while (i < src.len) decreases (src.len - i) {
+    val word = skipSpace(src, i + 3)
+    if (wordAt(src, word, b"class")) {
+      val name = skipSpace(src, word + 5)
+      val end = wordEnd(src, name)
+      val models = skipSpace(src, end)
+      if (wordAt(src, models, b"models")) {
+        val model = skipSpace(src, models + 6)
+        out.push(Renamed(
+          src.sub(name, end - name).toBuf(),
+          src.sub(model, wordEnd(src, model) - model).toBuf()
+        ))
+      }
+    }
+    i = findWord(src, b"cap", i + 3)
+  }
+  out
+}
+
+fun parseDecls(src: &Bytes): Result<Decls, String> {
+  var recs = Buf<Rec>()
+  parseRecs(src, recs, false)
+  parseRecs(src, recs, true)
+  val enums = parseEnums(src)?
+  Ok(Decls(parseConsts(src), recs, enums, parseCaps(src)))
+}
+
+// The last declaration of a name counts: its index, or null.
+fun Decls.rec(&this, name: &Bytes): U64? {
+  var found: U64? = null
+  for (k in 0 until this.recs.len) { if (same(this.recs[k].name, name)) { found = Some(k) } }
+  found
+}
+
+fun Decls.enumeration(&this, name: &Bytes): U64? {
+  var found: U64? = null
+  for (k in 0 until this.enums.len) { if (same(this.enums[k].name, name)) { found = Some(k) } }
+  found
+}
+
+// An array length: a constant's name or a literal
+fun Decls.length(&this, b: &Bytes): U64? {
+  var found: U64? = null
+  for (k in 0 until this.consts.len) { if (same(
+    this.consts[k].name,
+    b
+  )) { found = Some(this.consts[k].value) } }
+  if (found != null) { return found }
+  parseInt(b)
+}
+
+// ---- layouts ------------------------------------------------------------------------------
+
+// types nested deeper than this contain themselves
+const maxDepth: U64 = 64
+
+// The text between the angle brackets of `name<..>`, or null.
+fun argumentsOf(t: &Bytes, name: &Bytes): Bytes? {
+  if (!startsAt(t, 0, name)) { return null }
+  val open = skipSpace(t, name.len)
+  if (!at(t, open, less) || t[t.len - 1] != greater || t.len - 1 == open) { return null }
+  Some(t.sub(open + 1, t.len - open - 2).toBuf())
+}
+
+fun intSize(t: &Bytes): U64 =
+  if (t == b"U8" || t == b"I8") 1u64
+else if (t == b"U16" || t == b"I16") 2u64
+else if (t == b"U32" || t == b"I32") 4u64
+else if (t == b"U64" || t == b"I64") 8u64
+else if (t == b"U128" || t == b"I128") 16u64
+else 0u64
+
+// The packed size of a value of a plain record's field (SPEC-v2 §4.3), or null when the type is
+// not plain: U8..U64, arrays and plain records.
+fun Decls.packedSize(&this, t: &Bytes, depth: U64): U64? decreases (depth) {
+  if (depth == 0) { return null }
+  if (isUnsignedWord(t)) { return Some(intSize(t)) }
+  val secret = argumentsOf(t, b"Secret")
+  if (secret != null) { return this.packedSize(trimmed(secret, 0, secret.len), depth - 1) }
+  val array = argumentsOf(t, b"Array")
+  if (array != null) {
+    val parts = splitTop(array)
+    if (parts.len != 2) { return null }
+    val n = this.length(parts[1])?
+    return Some(n * this.packedSize(parts[0], depth - 1)?)
+  }
+  this.plainRecord(t, depth - 1)
+}
+
+// The packed size of the plain record named `t`, or null when `t` names none.
+fun Decls.plainRecord(&this, t: &Bytes, depth: U64): U64? decreases (depth) {
+  if (depth == 0) { return null }
+  val k = this.rec(t)?
+  if (this.recs[k].isValue) { return null }
+  var total = 0
+  var count = 0
+  for (j in 0 until this.recs[k].fields.len) {
+    if (!this.recs[k].fields[j].isVar) {
+      if (this.recs[k].fields[j].hasDefault) { return null }
+      total = total + this.packedSize(this.recs[k].fields[j].ty, depth - 1)?
+      count = count + 1
+    }
+  }
+  if (count > 0) Some(total) else null
+}
+
+// The layout of SPEC-v3 §1.3. `blob`: the value holds an enum or a value class, so it crosses
+// the ABI as its bytes.
+data Layout(val size: U64, val align: U64, val blob: Bool)
+
+fun alignUp(n: U64, a: U64): U64 = (n + a - 1) / a * a
+fun larger(a: U64, b: U64): U64 = if (a > b) a else b
+
+// Fields laid out like a record from offset 0 (the size is not yet rounded up).
+fun Decls.fieldsLayout(&this, fields: &Buf<Field>, depth: U64): Layout? decreases (depth) {
+  if (depth == 0) { return null }
+  var end = 0
+  var align = 1
+  var blob = false
+  for (k in 0 until fields.len) {
+    val l = this.layout(fields[k].ty, depth - 1)?
+    end = alignUp(end, l.align) + l.size
+    align = larger(align, l.align)
+    blob = blob || l.blob
+  }
+  Some(Layout(end, align, blob))
+}
+
+fun enumLayout(tag: U64, align: U64, payload: U64): Layout {
+  val whole = larger(tag, align)
+  Layout(alignUp(alignUp(tag, align) + payload, whole), whole, true)
+}
+
+fun Decls.layout(&this, t: &Bytes, depth: U64): Layout? decreases (depth) {
+  if (depth == 0 || t.len == 0) { return null }
+  if (t[t.len - 1] == 63) {
+    val l = this.layout(trimmed(t, 0, t.len - 1), depth - 1)?
+    return Some(enumLayout(1, l.align, l.size))
+  }
+  if (t == b"Bool") { return Some(Layout(1, 1, false)) }
+  if (t == b"Unit") { return Some(Layout(0, 1, false)) }
+  val width = intSize(t)
+  if (width > 0) { return Some(Layout(width, width, false)) }
+  val secret = argumentsOf(t, b"Secret")
+  if (secret != null) { return this.layout(trimmed(secret, 0, secret.len), depth - 1) }
+  val array = argumentsOf(t, b"Array")
+  if (array != null) {
+    val parts = splitTop(array)
+    if (parts.len != 2) { return null }
+    val n = this.length(parts[1])?
+    val l = this.layout(parts[0], depth - 1)?
+    return Some(Layout(n * l.size, l.align, l.blob))
+  }
+  val option = argumentsOf(t, b"Option")
+  if (option != null) {
+    val l = this.layout(trimmed(option, 0, option.len), depth - 1)?
+    return Some(enumLayout(1, l.align, l.size))
+  }
+  val result = argumentsOf(t, b"Result")
+  if (result != null) {
+    val parts = splitTop(result)
+    if (parts.len != 2) { return null }
+    val ok = this.layout(parts[0], depth - 1)?
+    val bad = this.layout(parts[1], depth - 1)?
+    return Some(enumLayout(1, larger(ok.align, bad.align), larger(ok.size, bad.size)))
+  }
+  val e = this.enumeration(t)
+  if (e != null) {
+    val count = this.enums[e].variants.len
+    var align = 1
+    var payload = 0
+    for (k in 0 until count) {
+      val l = this.fieldsLayout(this.enums[e].variants[k], depth - 1)?
+      align = larger(align, l.align)
+      payload = larger(payload, l.size)
+    }
+    val repr = intSize(this.enums[e].tag)
+    return Some(enumLayout(
+      if (repr > 0) repr else if (count <= 256) 1u64 else 2u64,
+      align,
+      payload
+    ))
+  }
+  val r = this.rec(t)?
+  val l = this.fieldsLayout(this.recs[r].fields, depth - 1)?
+  Some(Layout(alignUp(l.size, l.align), l.align, l.blob || this.recs[r].isValue))
+}
+
+// ---- types as the harnesses pass them -----------------------------------------------------
+
+enum Kind { Unknown, Scalar, Array, Slice, RecordSlice, Tuple, Owned, Nothing }
+// a type's kind and its JSON text
+data Ty(val kind: Kind, val json: String)
+
+fun unknown(): Ty = Ty(Kind.Unknown, "null")
+fun byteArray(size: U64): Ty = Ty(Kind.Array, "[\"array\", [\"scalar\", \"U8\"], $size]")
+
+fun recordSlice(name: &Bytes, size: U64): Ty =
+  Ty(Kind.RecordSlice, "[\"rslice\", \"${textOf(name, 0, name.len)}\", $size]")
+
+fun isScalar(t: &Bytes): Bool = t == b"Bool" || intSize(t) > 0
+
+fun isKind(t: &Ty, k: Kind): Bool = t.kind == k
+
+// `records`: may a slice of plain records occur here?
+fun Decls.ty(&this, t: &Bytes, records: Bool, depth: U64): Ty decreases (depth) {
+  if (depth == 0 || t.len == 0) { return unknown() }
+  if (isScalar(t)) { return Ty(Kind.Scalar, "[\"scalar\", \"${textOf(t, 0, t.len)}\"]") }
+  if (t == b"Bytes") { return Ty(Kind.Slice, "[\"slice\", [\"scalar\", \"U8\"]]") }
+  val secret = argumentsOf(t, b"Secret")
+  if (secret != null) { return this.ty(trimmed(secret, 0, secret.len), records, depth - 1) }
+  val slice = argumentsOf(t, b"Slice")
+  if (slice != null) {
+    val inner = trimmed(slice, 0, slice.len)
+    if (records) {
+      val size = this.plainRecord(inner, maxDepth)
+      if (size != null) { return recordSlice(inner, size) }
+    }
+    val e = this.ty(inner, false, depth - 1)
+    return if (isKind(e, Kind.Scalar)) Ty(Kind.Slice, "[\"slice\", ${e.json}]") else unknown()
+  }
+  val array = argumentsOf(t, b"Array")
+  if (array != null) {
+    val parts = splitTop(array)
+    if (parts.len != 2) { return unknown() }
+    val e = this.ty(parts[0], false, depth - 1)
+    val n = this.length(parts[1]) ?: return unknown()
+    val ok = isKind(e, Kind.Scalar) || isKind(e, Kind.Array)
+    return if (ok) Ty(Kind.Array, "[\"array\", ${e.json}, $n]") else unknown()
+  }
+  if (t[0] == openParen && t[t.len - 1] == closeParen) {
+    val parts = splitTop(t.sub(1, t.len - 2))
+    if (parts.len < 2) { return unknown() }
+    var json = Bytes()
+    for (k in 0 until parts.len) {
+      val e = this.ty(parts[k], false, depth - 1)
+      if (!isKind(e, Kind.Scalar)) { return unknown() }
+      if (k > 0) { json.append(b", ") }
+      json.append(e.json.utf8)
+    }
+    return Ty(Kind.Tuple, "[\"tuple\", [${String(json)}]]")
+  }
+  unknown()
+}
+
+// An owned `Bytes` or `String` and any `Buf<U8>` is a heap handle (SPEC-v3 §2.4).
+fun isOwned(t: &Bytes, mode: &Bytes): Bool {
+  val packed = respaced(t, b"")
+  packed == b"Buf<U8>" || (mode.len == 0 && (packed == b"Bytes" || packed == b"String"))
+}
+
+// A type built from one float type only (`F32`, `Array<F64, 4>`), with the unsigned integer of
+// that width in its place (SPEC-v3 §5.7: a float crosses as its bits); other types as they are.
+fun floatBits(t: &Bytes): Bytes {
+  var out = Bytes()
+  var width = 0u8
+  var i = 0
+  while (i < t.len) decreases (t.len - i) {
+    val end = if (isWord(t[i])) wordEnd(t, i) else i + 1
+    val word = t.sub(i, end - i).toBuf()
+    if (word == b"F32" || word == b"F64") {
+      if (width != 0 && width != word[1]) { return t.sub(0, t.len).toBuf() }
+      width = word[1]
+      out.push(85)
+      out.append(word.sub(1, 2))
+    } else {
+      if (word != b"Array" && word != b"Slice" && word != b"Secret") {
+        for (c in word) { if (isUpper(c)) { return t.sub(0, t.len).toBuf() } }
+      }
+      out.append(word)
+    }
+    i = end
+  }
+  out
+}
+
+// ---- signatures ---------------------------------------------------------------------------
+
+data Param(val name: Bytes, val mode: Bytes, val ty: Bytes)
+// `ret` is empty when the result type is not written (an expression body).
+data Sig(val name: Bytes, val isExport: Bool, val isSuspend: Bool, val params: Buf<Param>,
+  val ret: Bytes)
+
+fun parseParam(p: &Bytes, decls: &Decls): Param? {
+  val end = wordEnd(p, 0)
+  val mark = skipSpace(p, end)
+  if (end == 0 || !at(p, mark, colon)) { return null }
+  var i = skipSpace(p, mark + 1)
+  var mode = Bytes()
+  if (at(p, i, 38)) {
+    mode = b"&"
+    i = skipSpace(p, i + 1)
+    if (wordAt(p, i, b"mut") && i + 3 < p.len && isSpace(p[i + 3])) {
+      mode = b"&mut"
+      i = i + 3
+    }
+  }
+  var ty = respaced(trimmed(p, i, p.len), b" ")
+  if (ty.len == 0) { return null }
+  for (k in 0 until decls.caps.len) {
+    if (same(decls.caps[k].name, ty)) { ty = decls.caps[k].model.share() }
+  }
+  Some(Param(p.sub(0, end).toBuf(), mode, ty))
+}
+
+// Is `this`, `&this` or `&mut this` the first parameter (a member of a `cap class`)?
+fun hasReceiver(p: &Bytes): Bool {
+  var i = skipSpace(p, 0)
+  if (at(p, i, 38)) {
+    i = skipSpace(p, i + 1)
+    if (wordAt(p, i, b"mut")) { i = skipSpace(p, i + 3) }
+  }
+  wordAt(p, i, b"this")
+}
+
+fun isClause(b: &Bytes, i: U64): Bool =
+  wordAt(b, i, b"decreases") || wordAt(b, i, b"requires") || wordAt(b, i, b"ensures")
+
+// The result type after the parameter list, which ends before `from`: `Unit` for a block body
+// or an extern without one, empty for an expression body (the type is inferred).
+fun parseResult(src: &Bytes, from: U64): Bytes {
+  val i = skipSpace(src, from)
+  if (at(src, i, colon)) {
+    val start = skipSpace(src, i + 1)
+    var end = start
+    while (end < src.len && src[end] != equals && src[end] != openBrace && src[end] != lf)
+      decreases (src.len - end) { end = end + 1 }
+    val whole = trimmed(src, start, end)
+    if (whole.len > 0 && whole != b"requires" && whole != b"ensures") {
+      // `: T decreases (m) = ..` (SPEC-v3 §3.7): the clause is not part of the type
+      for (k in 1 until whole.len) {
+        if (isSpace(whole[k - 1]) && isClause(whole, k)) { return trimmed(whole, 0, k) }
+      }
+      return whole
+    }
+  }
+  if (at(src, i, equals)) Bytes() else b"Unit"
+}
+
+// The function headers of `src`; only those before `entryEnd` can be exports.
+fun parseSigs(src: &Bytes, entryEnd: U64, decls: &Decls): Result<Buf<Sig>, String> {
+  var sigs = Buf<Sig>()
+  var i = 0
+  while (i < src.len) decreases (src.len - i) {
+    val isExport = wordAt(src, i, b"export") && i < entryEnd
+    if (isExport || wordAt(src, i, b"extern")) {
+      var k = skipSpace(src, i + 6)
+      val isSuspend = wordAt(src, k, b"suspend")
+      if (isSuspend || wordAt(src, k, b"partial") || wordAt(src, k, b"unsafe")) {
+        k = skipSpace(src, wordEnd(src, k))
+      }
+      if (wordAt(src, k, b"fun")) {
+        val name = skipSpace(src, k + 3)
+        val end = wordEnd(src, name)
+        val open = skipSpace(src, end)
+        if (end > name && at(src, open, openParen)) {
+          val close = closing(src, open + 1, openParen, closeParen)
+          val list = src.sub(open + 1, close - open - 1).toBuf()
+          if (!hasReceiver(list)) {
+            val parts = splitTop(list)
+            var params = Buf<Param>()
+            for (j in 0 until parts.len) {
+              val p = parseParam(parts[j], decls)
+              if (p == null) {
+                return Err("cannot parse parameter `${textOf(parts[j], 0, parts[j].len)}` of ${textOf(src, name, end)}")
+              }
+              params.push(p)
+            }
+            val after = if (close < src.len) close + 1 else close
+            sigs.push(Sig(
+              src.sub(name, end - name).toBuf(),
+              isExport,
+              isSuspend,
+              params,
+              parseResult(src, after)
+            ))
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  Ok(sigs)
+}
+
+// Does the text use `unsafe { .. }`, `unsafe fun` or `unsafe partial`?
+fun usesUnsafe(src: &Bytes): Bool {
+  var i = findWord(src, b"unsafe", 0)
+  while (i < src.len) decreases (src.len - i) {
+    val next = skipSpace(src, i + 6)
+    if (at(
+      src,
+      next,
+      openBrace
+    ) || wordAt(src, next, b"fun") || wordAt(src, next, b"partial")) { return true }
+    i = findWord(src, b"unsafe", i + 6)
+  }
+  false
+}
+
+// ---- output -------------------------------------------------------------------------------
+
+fun Decls.paramTy(&this, p: &Param, ty: &Bytes): Ty {
+  if (p.mode.len > 0) {
+    // a borrowed plain record is passed by pointer to its bytes
+    val size = this.plainRecord(ty, maxDepth)
+    if (size != null) { return byteArray(size) }
+  }
+  this.valueTy(ty, p.mode, true)
+}
+
+fun Decls.valueTy(&this, ty: &Bytes, mode: &Bytes, records: Bool): Ty {
+  if (isOwned(ty, mode)) { return Ty(Kind.Owned, "[\"bytes\"]") }
+  val known = this.ty(ty, records, maxDepth)
+  if (!isKind(known, Kind.Unknown)) { return known }
+  val l = this.layout(ty, maxDepth)
+  if (l != null) { if (l.blob) { return byteArray(l.size) } }
+  known
+}
+
+// Can the C and wasm harnesses pass a parameter of this type and mode?
+fun passable(t: &Ty, borrowed: Bool): Bool = when (t.kind) {
+  Kind.Scalar -> !borrowed
+  Kind.Owned -> !borrowed
+  Kind.Array -> true
+  Kind.Slice -> borrowed
+  Kind.RecordSlice -> borrowed
+  else -> false
+}
+
+fun returnable(t: &Ty): Bool = when (t.kind) {
+  Kind.Unknown -> false
+  Kind.Slice -> false
+  Kind.RecordSlice -> false
+  else -> true
+}
+
+fun Decls.line(&this, file: &String, s: &Sig, isUnsafe: Bool): String {
+  var params = Bytes()
+  var names = Bytes()
+  var native = true
+  var scalar = true
+  for (k in 0 until s.params.len) {
+    val bits = floatBits(s.params[k].ty)
+    val t = this.paramTy(s.params[k], bits)
+    val borrowed = s.params[k].mode.len > 0
+    native = native && passable(t, borrowed)
+    scalar = scalar && !borrowed && isScalar(bits)
+    if (k > 0) {
+      params.append(b", ")
+      names.append(b", ")
+    }
+    val mode = String(s.params[k].mode.share())
+    val param = "{\"mode\": \"$mode\", \"ty\": ${t.json}}"
+    params.append(param.utf8)
+    val name = "\"${String(s.params[k].name.share())}\""
+    names.append(name.utf8)
+  }
+  var ret = unknown()
+  if (s.ret.len == 0) { scalar = false } else {
+    val bits = floatBits(s.ret)
+    ret = if (bits == b"Unit") Ty(Kind.Nothing, "[\"unit\"]") else this.valueTy(bits, b"", false)
+    scalar = scalar && (bits == b"Unit" || isScalar(bits))
+  }
+  native = native && returnable(ret)
+  val name = String(s.name.share())
+  val kind = if (s.isExport) "export" else "extern"
+  "{\"file\": \"$file\", \"name\": \"$name\", \"kind\": \"$kind\", \"params\": [${String(params)}], \"names\": [${String(names)}], \"ret\": ${ret.json}, \"native\": $native, \"scalar\": $scalar, \"suspend\": ${s.isSuspend}, \"unsafe\": $isUnsafe}"
+}
+
+// ---- the program --------------------------------------------------------------------------
+
+// Does the source start with `package` or `import`, after blank lines and `//` comments?
+fun hasHeader(src: &Bytes): Bool {
+  var i = skipSpace(src, 0)
+  while (startsAt(src, i, b"//")) decreases (src.len - i) {
+    while (i < src.len && src[i] != lf) decreases (src.len - i) { i = i + 1 }
+    i = skipSpace(src, i)
+  }
+  wordAt(src, i, b"package") || wordAt(src, i, b"import")
+}
+
+fun report(out: &mut Out, file: &String, text: &Bytes): Result<U64, String> {
+  // `clever expand` puts the other files of a build after a marker line; exports are the
+  // entry file's
+  val marker = find(text, b"\n// ---- clever ", 0)
+  var src = stripComments(text.sub(0, marker))
+  val isUnsafe = usesUnsafe(src)
+  val entryEnd = src.len
+  src.append(stripComments(text.sub(marker, text.len - marker)))
+  val decls = parseDecls(src)?
+  val sigs = parseSigs(src, entryEnd, decls)?
+  for (k in 0 until sigs.len) {
+    // of functions with one name the last counts, in the place of the first
+    var last = k
+    var isFirst = true
+    for (j in 0 until sigs.len) {
+      if (same(sigs[j].name, sigs[k].name)) {
+        if (j < k) { isFirst = false }
+        last = j
+      }
+    }
+    if (isFirst) { out.println(decls.line(file, sigs[last], isUnsafe)) }
+  }
+  Ok(sigs.len)
+}
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
+  val size = fs.size(path)
+  val h = fs.open(path, 0)
+  if (h == 0 || size == fsFail) { return null }
+  var text = Bytes.zeros(size)
+  val n = fs.read(h, text)
+  fs.close(h)
+  if (n == size) Some(text) else null
+}
+
+fun readInput(inp: &mut In): Bytes {
+  var text = Bytes()
+  var chunk = Bytes.zeros(65536)
+  for (i in 0 until fsFail) {
+    val n = inp.read(chunk)
+    text.append(chunk.sub(0, n))
+    if (n < chunk.len) { return text }
+  }
+  text
+}
+
+fun main(io: Io): U8 {
+  if (io.args.len() == 0) {
+    io.err.println("usage: clever script --native tools/clvsig.clvs --root DIR -- FILE.clvr.. (or - for standard input)")
+    return 2
+  }
+  var status = 0u8
+  for (k in 0 until io.args.len()) {
+    val path = io.args.bytes(k)
+    val file = String(path)
+    val fromInput = path == b"-"
+    val text = if (fromInput) Some(readInput(io.inp)) else readFile(io.fs, path)
+    if (text == null) {
+      io.err.println("$file: cannot read it")
+      status = 1
+    } else if (!fromInput && hasHeader(text)) {
+      io.err.println("$file: starts with `package` or `import`; pipe in `clever expand $file` and pass -")
+      status = 1
+    } else {
+      val r = report(io.out, file, text)
+      when (r) {
+        is Ok -> {}
+        is Err -> {
+          io.err.println("$file: ${r.error}")
+          status = 1
+        }
+      }
+    }
+  }
+  status
+}
