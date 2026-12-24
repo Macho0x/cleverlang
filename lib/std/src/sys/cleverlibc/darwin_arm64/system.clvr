@@ -146,6 +146,8 @@ extern fun sysabi_darwin_getattrlistbulk(
   opts: U64
 ): U32
 extern fun sysabi_darwin_mkdirat(fd: U64, path: U64, mode: U64): U32
+extern fun sysabi_darwin_fchmodat(fd: U64, path: U64, mode: U64, flags: U64): U32
+extern fun sysabi_darwin_fchownat(fd: U64, path: U64, uid: U64, gid: U64, flags: U64): U32
 extern fun sysabi_darwin_unlinkat(fd: U64, path: U64, flags: U64): U32
 extern fun sysabi_darwin_readlinkat(fd: U64, path: U64, dst: U64, cap: U64): U64
 extern fun sysabi_darwin_renameatx_np(fd: U64, path: U64, dir: U64, dst: U64, flags: U64): U32
@@ -162,9 +164,6 @@ unsafe fun lastError(): U64 {
 unsafe fun result32(x: U32): U64 = if (x == 0xffffffffu32) lastError() else x.toU64()
 unsafe fun result64(x: U64): U64 = if (x == sysFail) lastError() else x
 fun dirId(fd: U64): U64 = if (fd == cwd) 0xfffffffffffffffeu64 else fd
-fun openFlags(f: U64): U64 =
-  0x1000000u64 | (f & 3) | ((f & 64) << 3) | ((f & 1024) >> 7) |
-  ((f & 2048) >> 9) | ((f & 0x4000) << 6) | ((f & 0x8000) >> 7)
 
 unsafe fun ttySet(raw: Bool): U64 {
   val saved = sysabi_terminal()
@@ -187,6 +186,8 @@ unsafe fun darwinStat(fd: U64, name: U64, flags: U64, dst: RawPtr): U64 {
   )
   if (r != 0) { return lastError() }
   put32(dst, 16, get16(s, 6))
+  put32(dst, 20, get32(s, 16))
+  put32(dst, 24, get32(s, 20))
   put32(dst, 28, get16(s, 4))
   putWord(dst, 32, wordAt(s, 8))
   putWord(dst, 40, wordAt(s, 96))
@@ -399,6 +400,8 @@ unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 
   if (id == 61) { return directoryBatch(a, ptr(b), c) }
   if (id == 34) { return result32(sysabi_darwin_mkdirat(a, b, c)) }
   if (id == 35) { return result32(sysabi_darwin_unlinkat(a, b, c >> 2)) }
+  if (id == 452) { return result32(sysabi_darwin_fchmodat(a, b, c, d >> 3)) }
+  if (id == 54) { return result32(sysabi_darwin_fchownat(a, b, c, d, e >> 3)) }
   if (id == 78) { return result64(sysabi_darwin_readlinkat(a, b, c, d)) }
   if (id == 276) { return result32(sysabi_darwin_renameatx_np(a, b, c, d, e *% 4)) }
   darwinNetwork(id, a, b, c, d, e, f)

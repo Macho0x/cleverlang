@@ -10,3 +10,16 @@ law payloadFits(n: U64): n >> 63 != 0u64 || blockCost(n) >= n +% 16u64
 
 law arenaReset(used: U64, n: U64): (used +% blockCost(n)) -% blockCost(n) == used
   proof by bv
+
+// Linux's open flags (arm64) as Darwin's. O_CLOEXEC is always set.
+fun openFlags(f: U64): U64 =
+  0x1000000u64 | (f & 3) | ((f & 64) << 3) | ((f & 128) << 4) | ((f & 1024) >> 7) |
+  ((f & 2048) >> 9) | ((f & 0x4000) << 6) | ((f & 0x8000) >> 7)
+
+// `Fs.create` never opens a file that is there, and no open follows a link that
+// Linux would not: O_EXCL and O_NOFOLLOW arrive, and only from themselves.
+law exclusiveOnDarwin(f: U64): ((openFlags(f) & 0x800u64) != 0u64) == ((f & 128u64) != 0u64)
+  proof by bv
+
+law noFollowOnDarwin(f: U64): ((openFlags(f) & 0x100u64) != 0u64) == ((f & 0x8000u64) != 0u64)
+  proof by bv

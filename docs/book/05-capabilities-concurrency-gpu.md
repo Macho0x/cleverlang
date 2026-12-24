@@ -24,6 +24,8 @@ val (out, err, inp, fs, clock, rng, net, args) = io
 
 I/O errors are never silent. A program that ends normally after a failed write to standard output, a failed read of standard input, or a file operation that lost data prints `error: ..` and exits with 1, even if it never checked. To react earlier, ask `out.error()`, `inp.error()` or `fs.takeError()`.
 
+`fs.create(path, perm)` makes a new file with the given permission bits from its first moment, `fs.setMode(path, perm)` changes them without following a symbolic link, and `fs.copyOwner(from, to)` passes on the owner and group. Together with `fs.rename` they replace a file atomically and keep a private one private.
+
 Because capabilities are affine values, passing only `out` and `clock` to a helper statically guarantees it can never touch the filesystem or network:
 
 ```clever
