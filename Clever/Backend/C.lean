@@ -3047,6 +3047,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if wasm then
        let need := wasmStaticStack m
        let eff := if host.debugFile.isSome then 2 * need else need
+       -- `need` counts one turn of a recursion. Unoptimized frames are several times larger, so
+       -- a depth that the program reaches without `-g` would not fit in 64 KiB: 1 MiB
+       let eff := if host.debugFile.isSome && !wasmStackCheck.isEmpty then max eff 1048576 else eff
        -- SPEC-v3 §2.5: with `@limits(stack = N)` the real stack is at least 8 × N + 1 MiB
        let eff := if m.limits.abstractStack.isSome then max eff m.limits.stack else eff
        if eff > 65536 then
