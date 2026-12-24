@@ -7,15 +7,9 @@
 // * the table of Clever/Tests/LazyFieldConstants.lean lists the same values;
 // * the FIELD section of examples/poseidon2.clvr is the one of examples/goldilocks.clvr.
 //
-// A script cannot start a process, so the caller runs `clever const` and pipes in what it
-// prints: one line per table, in this order (a missing or extra line is a difference). From
-// the root of the repository:
+// From the root of the repository (CLEVER: the compiler to ask, .lake/build/bin/clever):
 //
-//   for p in poseidon2 poseidon2_lazy; do
-//     for t in INITIAL_RC INTERNAL_RC TERMINAL_RC DIAG; do
-//       clever const examples/$p.clvr $t || echo failed
-//     done
-//   done | clever script --native tools/check_poseidon2_consts.clvs --root .
+//   clever script --native tools/check_poseidon2_consts.clvs [-- CLEVER]
 
 // `==` takes no `sub(..)` as an operand, but it takes a borrowed parameter.
 fun same(a: &Bytes, b: &Bytes): Bool = a == b
@@ -113,25 +107,12 @@ fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
   if (n == size) Some(text) else null
 }
 
-fun readInput(inp: &mut In): Bytes {
-  var text = Bytes()
-  var chunk = Bytes.zeros(65536)
-  for (i in 0 until fsFail) {
-    val n = inp.read(chunk)
-    text.append(chunk.sub(0, n))
-    if (n < chunk.len) { return text }
-  }
-  text
-}
-
-val (out, err, inp, fs, clock, rng, net, args) = io
-
 fun fail(err: &mut Out, message: &String): U8 {
   err.println(message)
   1
 }
 
-// The four published tables, in the order of the input.
+// The four published tables, in the order of `tableName`.
 fun published(json: &Bytes): Buf<Buf<U64>>? {
   var tables = Buf<Buf<U64>>()
   tables.push(table(json, "INITIAL_EXTERNAL_CONSTANTS")?)
@@ -151,26 +132,40 @@ fun tableName(k: U64): String = when (k) {
   else -> "DIAG"
 }
 
-fun check(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs): U8 {
+fun isSpace(c: U8): Bool = c == 32 || (c >= 9 && c <= 13)
+
+fun owned(b: &Bytes): Bytes = b.toBuf()
+
+// `b` without the ASCII white space at its ends.
+fun strip(b: &Bytes): Bytes {
+  var from = 0
+  var to = b.len
+  while (from < to && isSpace(b[from])) decreases (to - from) { from = from + 1 }
+  while (to > from && isSpace(b[to - 1])) decreases (to - from) { to = to - 1 }
+  b.sub(from, to - from).toBuf()
+}
+
+fun check(out: &mut Out, err: &mut Out, fs: &mut Fs, proc: &mut Proc, clever: &Bytes): U8 {
   val json = readFile(fs, b"tests/vectors/poseidon2_constants.json")
     ?: return fail(err, "cannot read tests/vectors/poseidon2_constants.json")
   val want = published(json) ?: return fail(err, "poseidon2_constants.json: a table is missing")
   var bad = 0
 
-  val reported = readInput(inp)
-  var from = 0
   for (k in 0 until 8) {
-    val end = find(reported, b"\n", from)
-    val got = decimals(reported.sub(from, end - from)) ?: Buf<U64>()
-    if (got != want[k % 4]) {
-      out.println("${programName(k / 4)}: ${tableName(k % 4)} is not the published table ()")
+    val program = programName(k / 4)
+    val name = tableName(k % 4)
+    var argv = Buf<Bytes>()
+    argv.push(owned(b"const"))
+    argv.push(owned(program.utf8))
+    argv.push(owned(name.utf8))
+    val r = proc.run(clever, argv) ?: return fail(err, "cannot run the compiler")
+    val got = decimals(r.out) ?: Buf<U64>()
+    if (r.status != 0 || got != want[k % 4]) {
+      out.print("$program: $name is not the published table (")
+      out.write(strip(r.err))
+      out.println(")")
       bad = bad + 1
     }
-    from = if (end < reported.len) end + 1 else end
-  }
-  if (from != reported.len) {
-    out.println("standard input: more than the 8 tables of `clever const`")
-    bad = bad + 1
   }
 
   val lean = readFile(fs, b"Clever/Tests/LazyFieldConstants.lean")
@@ -205,4 +200,8 @@ fun check(out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs): U8 {
   if (bad > 0) 1u8 else 0u8
 }
 
-check(out, err, inp, fs)
+fun main(io: Io, proc: Proc): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val clever = if (args.len() > 0) args.bytes(0) else owned(b".lake/build/bin/clever")
+  check(out, err, fs, proc, clever)
+}

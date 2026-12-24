@@ -89,3 +89,14 @@ for t in i n p; do
   cmp -s "$tmp/io.want" "$tmp/io.$t" || { echo "script: io.clvs ($t) differs:"; diff "$tmp/io.want" "$tmp/io.$t"; exit 1; }
 done
 echo "script: io.clvs runs as main(io: Io): interpreted, native, promoted"
+# a script imports `std` modules with no clever.toml (the counts and text by hand)
+export CLEVER_STD="$PWD/lib/std" CLEVER_CACHE="$tmp/cache"
+printf '2\n<> cd <> 77\n' > "$tmp/std.want"
+"$C" script tests/script/import_std.clvs < /dev/null > "$tmp/std.i"
+"$C" script --native tests/script/import_std.clvs < /dev/null > "$tmp/std.n"
+"$C" promote tests/script/import_std.clvs -o "$tmp/std.clvr"
+"$C" run "$tmp/std.clvr" main < /dev/null > "$tmp/std.p"
+for t in i n p; do
+  cmp -s "$tmp/std.want" "$tmp/std.$t" || { echo "script: import_std.clvs ($t) differs:"; diff "$tmp/std.want" "$tmp/std.$t"; exit 1; }
+done
+echo "script: import_std.clvs imports std.regex: interpreted, native, promoted"
