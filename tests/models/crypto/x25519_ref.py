@@ -39,17 +39,18 @@ def x25519(k: bytes, u: bytes) -> bytes:
         if swap:
             x2, x3, z2, z3 = x3, x2, z3, z2
         swap = kt
-        a = (x2 + z2) % P
+        # sums and differences stay unreduced (Python integers): only products are mod P
+        a = x2 + z2
         aa = a * a % P
-        b = (x2 - z2) % P
+        b = x2 - z2
         bb = b * b % P
-        e = (aa - bb) % P
-        c = (x3 + z3) % P
-        d = (x3 - z3) % P
-        da = d * a % P
-        cb = c * b % P
-        x3 = (da + cb) ** 2 % P
-        z3 = x1 * (da - cb) ** 2 % P
+        e = aa - bb
+        da = (x3 - z3) * a % P
+        cb = (x3 + z3) * b % P
+        c = da + cb
+        d = da - cb
+        x3 = c * c % P
+        z3 = x1 * (d * d % P) % P
         x2 = aa * bb % P
         z2 = e * (aa + A24 * e) % P
     if swap:

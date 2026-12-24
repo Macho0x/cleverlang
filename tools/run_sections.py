@@ -4,7 +4,8 @@
 Reads the section table on standard input:
 
     @@ TITLE
-    inputs: PATTERN...          (optional; the files the section reads; documentation)
+    inputs: PATTERN...          (optional; the files the section reads: a directory
+                                 ending in `/`, or a path or glob; see --since)
     tier: full                  (optional; the fast tier leaves the section out)
     weight: N                   (optional; with no recorded time, the expected seconds)
     exclusive: yes              (optional; runs alone, before the others: for checks with a
@@ -23,10 +24,14 @@ running at once do not each start one child per core. Tools without a token get
 CLEVER_JOBS = cores / jobs.
 
 With --tier fast, the sections marked `tier: full` do not run (they are listed as `later`);
---tier full runs every section. What changed in the tree never decides what runs.
+--tier full runs every section. What changed in the tree does not decide what runs, unless
+--since REF asks for it: then a `tier: full` section is skipped when no file matching its
+`inputs:` differs from REF (commits, uncommitted edits and untracked files all count). A
+section without `inputs:`, and every section of the fast tier, still runs.
 """
 import argparse
 import concurrent.futures as cf
+import fnmatch
 import json
 import os
 import subprocess
@@ -68,12 +73,36 @@ def parse(text):
     return sections
 
 
+def changed_since(ref):
+    """The files that differ from `ref` in the working tree, both names of a rename included."""
+    def git(*args):
+        p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+        if p.returncode:
+            raise SystemExit(f"run_sections: --since {ref}: {p.stderr.strip()}")
+        return [f for f in p.stdout.split("\0") if f]
+    commit = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")[0].strip()
+    return (git("diff", "--name-only", "--no-renames", "-z", commit, "--") +
+            git("ls-files", "--others", "--exclude-standard", "-z"))
+
+
+def matches(path, pattern):
+    return path.startswith(pattern) if pattern.endswith("/") else fnmatch.fnmatchcase(path, pattern)
+
+
+def unchanged(section, changed):
+    """Whether the section names its inputs and none of them is in `changed`."""
+    return bool(section["inputs"]) and not any(
+        matches(f, p) for f in changed for p in section["inputs"])
+
+
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--cores", type=int, default=os.cpu_count() or 4,
                     help="child processes the sections' parallel tools start between them")
     ap.add_argument("--tier", choices=["full", "fast"], default="full")
+    ap.add_argument("--since", metavar="GIT-REF",
+                    help="skip the `tier: full` sections none of whose inputs: changed since GIT-REF")
     o = ap.parse_args(argv)
     sections = parse(sys.stdin.read())
 
@@ -85,6 +114,13 @@ def main(argv):
     # the fast tier runs every section not marked `tier: full`, whatever changed: the same
     # sections every time, so the same few minutes every time
     run = [s for s in sections if o.tier == "full" or s["tier"] == "fast"]
+    same = []
+    if o.since:
+        changed = changed_since(o.since)
+        same = [s for s in run if s["tier"] == "full" and unchanged(s, changed)]
+        run = [s for s in run if s not in same]
+        for s in same:
+            print(f"-- {s['title']}: skipped (inputs unchanged since {o.since})", flush=True)
     skipped = [s for s in sections if s not in run]
 
     order = sorted(run, key=lambda s: -times.get(s["title"], s["weight"]))
@@ -134,7 +170,9 @@ def main(argv):
 
     print("\n== section times")
     for s in sections:
-        if s in skipped:
+        if s in same:
+            print(f"  same  {'':>7}  {s['title']}  (inputs unchanged since {o.since})")
+        elif s in skipped:
             print(f"  later {'':>7}  {s['title']}  (tier: full)")
         else:
             ok, dt, _, _, _ = results[s["title"]]

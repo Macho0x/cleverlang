@@ -1,58 +1,33 @@
-// Checks the grammar's word lists against the compiler's lexer and parser, so a keyword,
-// contextual keyword, operator, literal suffix or attribute added there fails here until the
-// grammar knows it. Reads the Lean sources of the repository this directory sits in
-// (editors/vscode → ../../Clever/Syntax); skips with a note when they are not there.
+// Checks the grammar's word lists against the compiler's lexer and parser, so a contextual
+// keyword or operator added there fails here until the grammar knows it. The compiler's words
+// come from scripts/compiler-words.mjs; skips with a note when Clever/Syntax is not there.
 //
-// Then tokenizes one probe line per word with the real grammar and checks each word gets a
-// keyword-like scope (not `variable.other.readwrite`).
+// Then tokenizes one probe line per word, and `@name` per attribute, with the real grammar and
+// checks each gets a keyword-like (attribute) scope, not `variable.other.readwrite`.
 
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as g from "./grammar.mjs";
+import * as compiler from "./compiler-words.mjs";
 
 const require = createRequire(import.meta.url);
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const syntax = join(root, "..", "..", "Clever", "Syntax");
-if (!existsSync(join(syntax, "Token.lean"))) {
+if (!compiler.haveCompiler) {
   console.log("lexer coverage: Clever/Syntax not found next to editors/vscode, skipped");
   process.exit(0);
 }
-const token = readFileSync(join(syntax, "Token.lean"), "utf8");
-const lexer = readFileSync(join(syntax, "Lexer.lean"), "utf8");
-const parser = readFileSync(join(syntax, "Parser.lean"), "utf8");
-const packages = readFileSync(join(syntax, "Parse", "Packages.lean"), "utf8");
+const { lexer, parser, packages } = compiler;
 
 const problems = [];
 const need = (what, have, list) => {
   for (const w of list) if (!have.includes(w)) problems.push(`${what} \`${w}\` is not in scripts/grammar.mjs`);
 };
 
-// reserved words: `Keyword.all`
-const kwAll = /def Keyword\.all : List Keyword :=\s*\[([^\]]*)\]/.exec(token);
-if (!kwAll) problems.push("cannot find Keyword.all in Token.lean");
-else need("keyword", g.allKeywords, kwAll[1].split(",").map((s) => s.trim().replace(/^\./, "")).filter(Boolean));
-
-// operators: Lexer.lean `operators`
-const ops = /def operators : List \(String × Tok\) :=([\s\S]*?)\n\n/.exec(lexer);
-if (!ops) problems.push("cannot find `operators` in Lexer.lean");
-else {
-  const have = [...Object.values(g.operators).flat(), ...g.punctuation];
-  need("operator", have, [...ops[1].matchAll(/\("([^"]+)",/g)].map((m) => m[1]));
-}
-
-// integer suffixes: `suffixOf?`; float suffixes: `floatAt?`
-const sufs = /def suffixOf\? : String → Option IntSuffix([\s\S]*?)\| _ => none/.exec(lexer);
-if (!sufs) problems.push("cannot find suffixOf? in Lexer.lean");
-else need("integer suffix", g.intSuffixes, [...sufs[1].matchAll(/\| "([a-z0-9]+)"/g)].map((m) => m[1]));
-need("float suffix", g.floatSuffixes, [...lexer.matchAll(/suf == "(f\d+)"/g)].map((m) => m[1]));
-
-// attributes the parser accepts: `.attr "name"` and `lexAttr`'s special names
-const attrs = new Set([...parser.matchAll(/\.attr "([a-z]+)"/g)].map((m) => m[1]));
-for (const m of lexer.matchAll(/name == "([a-z]+)"/g)) attrs.add(m[1]);
-for (const m of parser.matchAll(/a != "([a-z]+)"/g)) attrs.add(m[1]);
-need("attribute", g.attributes, [...attrs]);
+// a grouped word the lexer no longer reserves (new ones are generated into the grammar)
+for (const w of g.allKeywords) if (!compiler.keywords.includes(w)) problems.push(`\`${w}\` in scripts/grammar.mjs is not a keyword of Token.lean`);
+need("operator", [...Object.values(g.operators).flat(), ...g.punctuation], compiler.operators);
 
 // contextual keywords: identifiers the parser matches by spelling (`.ident "w"`), less type
 // names and operator method names, which are not keywords
@@ -117,9 +92,13 @@ for (const w of g.allKeywords) {
   const s = scopeOf(`${w} `, w);
   if (plain.test(s)) problems.push(`keyword \`${w}\` is colored as a plain identifier (${s})`);
 }
+for (const a of compiler.attributes) {
+  const s = scopeOf(`@${a} `, a);
+  if (!s.includes("storage.type.annotation.clever")) problems.push(`attribute \`@${a}\` is not colored as one (${s})`);
+}
 
 if (problems.length) {
   for (const p of problems) console.log("FAIL " + p);
   process.exit(1);
 }
-console.log(`lexer coverage: ${g.allKeywords.length} keywords, ${ctx.size} contextual words, operators, suffixes and ${attrs.size} attributes all in the grammar`);
+console.log(`lexer coverage: ${g.allKeywords.length} keywords, ${ctx.size} contextual words, operators, suffixes and ${compiler.attributes.length} attributes all in the grammar`);

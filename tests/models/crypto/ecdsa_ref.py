@@ -88,13 +88,43 @@ class Curve:
         return (x, (lam * (P[0] - x) - P[1]) % p)
 
     def mul(self, k, P):
-        R = None
-        while k:
-            if k & 1:
-                R = self.add(R, P)
-            P = self.add(P, P)
-            k >>= 1
-        return R
+        """[k] P by double-and-add in Jacobian coordinates (x = X / Z^2, y = Y / Z^3; Z = 0 is
+        the identity): the point `add` gives, with one inversion instead of one a step."""
+        if P is None or k == 0:
+            return None
+        p, a = self.p, self.a
+        x, y = P
+        X, Y, Z = x, y, 1
+        for bit in bin(k)[3:]:
+            if Z:                            # double
+                YY, ZZ = Y * Y % p, Z * Z % p
+                S = 4 * X * YY % p
+                M = (3 * X * X + a * (ZZ * ZZ % p)) % p
+                Z = 2 * Y * Z % p
+                X = (M * M - 2 * S) % p
+                Y = (M * (S - X) - 8 * YY * YY) % p
+            if bit == "1":                   # add the affine P
+                if not Z:
+                    X, Y, Z = x, y, 1
+                    continue
+                ZZ = Z * Z % p
+                H, R = (x * ZZ - X) % p, (y * (ZZ * Z % p) - Y) % p
+                if not H:                    # the same x: leave it to `add`
+                    T = self.add(self.affine(X, Y, Z), P)
+                    X, Y, Z = (*T, 1) if T else (1, 1, 0)
+                    continue
+                HH = H * H % p
+                V, HHH = X * HH % p, H * HH % p
+                X = (R * R - HHH - 2 * V) % p
+                Y = (R * (V - X) - Y * HHH) % p
+                Z = Z * H % p
+        return self.affine(X, Y, Z) if Z else None
+
+    def affine(self, X, Y, Z):
+        p = self.p
+        zi = pow(Z, -1, p)
+        zz = zi * zi % p
+        return (X * zz % p, Y * (zz * zi % p) % p)
 
     def sqrt(self, v):
         p = self.p
