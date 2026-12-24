@@ -8416,6 +8416,24 @@ partial def elabViaTempRoot? (p : Pos) (e : Syntax.Expr) (consumer : Syntax.Expr
   return some (← elabExpr (.block p [.valDecl p "rec$tmp" none root,
     .expr p (consumer (rebuild (.ident p "rec$tmp")))]) exp)
 
+/-- The place `e` with each index held in a temporary, and the declarations of those, in
+order of evaluation. Literals and temporaries made here stay as they are. -/
+partial def holdIndices (e : Syntax.Expr) : List Syntax.Stmt × Syntax.Expr :=
+  match e with
+  | .field p b f => let (ss, b') := holdIndices b; (ss, .field p b' f)
+  | .index p b i =>
+    let (ss, b') := holdIndices b
+    let held := match i with
+      | .intLit .. => true
+      | .ident _ x => x.startsWith "idx$"
+      | _ => false
+    if held then (ss, .index p b' i)
+    else
+      let n := s!"idx${ss.length}"
+      let t := if needsContext i then some (.named i.pos "U64") else none
+      (ss ++ [.valDecl i.pos n t i], .index p b' (.ident i.pos n))
+  | _ => ([], e)
+
 /-- The methods of a map or set variable; `none`: not one. -/
 partial def elabMapMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args : List Syntax.Arg)
     (exp : Option Ty) : ElabM (Option Expr) := do
@@ -8434,6 +8452,14 @@ partial def elabMapMethod? (p : Pos) (recv : Syntax.Expr) (m : String) (args : L
     unless mapPlaceMethods.contains m do return none
     let some t ← peekTy? recv | return none
     if (MapGen.info? t).isNone then return none
+    -- a `String` key is evaluated before the call (`strOperand`): the indices of the receiver
+    -- come first, held in temporaries when the key may have an effect (`ms[f()].get(g())`)
+    if t matches .adt _ (.str :: _) then
+      if let key :: _ := args.map (·.value) then
+        unless key matches .ident .. | .strLit _ _ [] | .field _ (.ident ..) _ do
+          let (binds, recv') := holdIndices recv
+          unless binds.isEmpty do
+            return some (← elabExpr (.block p (binds ++ [.expr p (.methodCall p recv' m args)])) exp)
     let (_, k) ← elabPlaceExpr recv
     -- the shared code below, on a stand-in variable whose view is the place
     return ← elabMapCall p recv.pos { uname := "", ty := t, kind := k.getD .val } "this field"
