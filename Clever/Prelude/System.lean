@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 73). -/
+Keep in sync with the embedded files (include_str revision 76). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -103,6 +103,7 @@ def linuxSources : List (String × String) := [
   ("scan.clvr", include_str "../../lib/std/src/sys/cleverlibc/scan.clvr"),
   ("net.clvr", include_str "../../lib/std/src/sys/cleverlibc/net.clvr"),
   ("uring.clvr", include_str "../../lib/std/src/sys/cleverlibc/uring.clvr"),
+  ("proc.clvr", include_str "../../lib/std/src/sys/cleverlibc/proc.clvr"),
   ("signals.clvr", include_str "../../lib/std/src/sys/cleverlibc/signals.clvr"),
   ("dns.clvr", include_str "../../lib/std/src/sys/cleverlibc/dns.clvr"),
   ("math.clvr", include_str "../../lib/std/src/sys/cleverlibc/math.clvr"),

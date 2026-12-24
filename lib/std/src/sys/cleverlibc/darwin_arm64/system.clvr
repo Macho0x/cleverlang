@@ -430,3 +430,38 @@ unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool {
 
 // Clang can lower zero initializers to bzero even in a freestanding TU.
 unsafe fun sysio_bzero(p: RawPtr, n: U64) { sysio_memset(p, 0, n) }
+
+extern fun sysabi_darwin_fork(): U32
+extern fun sysabi_darwin_pipe(p: RawPtr): U32
+extern fun sysabi_darwin_dup2(fd: U64, to: U64): U32
+extern fun sysabi_darwin_chdir(path: RawPtr): U32
+extern fun sysabi_darwin_execve(path: RawPtr, argv: RawPtr, env: RawPtr): U32
+extern fun sysabi_darwin_waitpid(pid: U64, st: RawPtr, flags: U64): U32
+extern fun sysabi_darwin_kill(pid: U64, sig: U64): U32
+extern fun sysabi_darwin_setpgid(pid: U64, group: U64): U32
+extern fun sysabi_darwin_sigprocmask(how: U64, set: RawPtr, old: U64): U32
+
+// What proc.clvr needs of the system.
+unsafe fun procFork(): U64 = result32(sysabi_darwin_fork())
+unsafe fun procPipe(p: RawPtr): U64 {
+  if (sysabi_darwin_pipe(p) != 0) { return lastError() }
+  // F_SETFD, FD_CLOEXEC
+  sysabi_darwin_fcntl(get32(p, 0), 2, 1)
+  sysabi_darwin_fcntl(get32(p, 4), 2, 1)
+  0
+}
+unsafe fun procDup(fd: U64, to: U64): U64 = result32(sysabi_darwin_dup2(fd, to))
+unsafe fun procChdir(path: RawPtr): U64 = result32(sysabi_darwin_chdir(path))
+unsafe fun procExec(path: RawPtr, argv: RawPtr, env: RawPtr): U64 =
+  result32(sysabi_darwin_execve(path, argv, env))
+unsafe fun procWait(pid: U64, st: RawPtr, flags: U64): U64 =
+  result32(sysabi_darwin_waitpid(pid, st, flags))
+// SIGKILL for the process group.
+unsafe fun procKill(pid: U64) { sysabi_darwin_kill(0u64 -% pid, 9) }
+// In the child: a process group of its own, SIGPIPE as by default, no signal blocked.
+unsafe fun procReset(scratch: RawPtr) {
+  sysabi_darwin_setpgid(0, 0)
+  sysabi_darwin_signal(13, 0)
+  putWord(scratch, 0, 0)
+  sysabi_darwin_sigprocmask(3, scratch, 0)
+}

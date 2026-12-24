@@ -74,12 +74,22 @@ structure Elaborated where
   /-- The implicit `main` takes `io: Io` (the statements name `io`). -/
   usesIo : Bool := false
 
-/-- Parse and elaborate a script's source (as `Driver.loadSource` reads it). -/
-def elaborate (src : String) : Except String Elaborated := do
-  if Pkg.isCombined src then
-    throw "a script that is part of a package or imports one is not supported yet (SPEC-v3 §7.9)"
-  let toks ← Lexer.tokenize src
-  let (prog, stmts) ← Parser.parseScript src
+/-- The script's own text: all of `src`, or the entry file of a combined source (a script
+with imports, `Pkg.combine`), whose line 1 is line 1 of `src`. -/
+def ownText (src : String) : String :=
+  if !Pkg.isCombined src then src else
+    (((Pkg.segments src).1.find? (·.isEntry)).map (·.text)).getD src
+
+/-- `elaborate`, with errors at lines of the combined source. -/
+private def elaborateCombined (src : String) : Except String Elaborated := do
+  let combined := Pkg.isCombined src
+  let entry := (Pkg.segments src).1.find? (·.isEntry)
+  if combined && entry.any (!·.pkg.isEmpty) then
+    throw "a script that is part of a package is not supported yet (SPEC-v3 §7.9)"
+  let toks ← Lexer.tokenize (ownText src)
+  Parser.checkReserved toks
+  let (hdr, rest) ← if combined then Parse.Packages.splitHeader toks else pure ({}, toks)
+  let (prog, stmts) ← Parser.parseScriptP.run' { toks := rest }
   let mut decls := prog.decls
   -- the statements see `io` (SPEC-v3 §7.1) when they name it
   let usesIo := !stmts.isEmpty && toks.any fun t => t.tok == .ident "io"
@@ -91,9 +101,22 @@ def elaborate (src : String) : Except String Elaborated := do
     decls := decls ++ [.func { pos := p, name := "main", params, ret := none,
                                body := .expr (.block p stmts) }]
   -- the preludes a script uses (the standard capabilities when it names `io`)
-  let ast ← Driver.finishParse { decls } (if usesIo then src ++ "\nIo" else src)
+  let ast ← match combined, entry with
+    | true, some seg =>
+      let p := (stmts.head?.map (·.pos)).getD ⟨1, 1⟩
+      let named := if usesIo then #[{ tok := .ident "Io", pos := p, stop := p : Token }] else #[]
+      let file : Pkg.PFile := { seg, idx := 0, hdr, decls, mods := [] }
+      let r ← Pkg.resolve src { parsed := #[some (file, named ++ toks)] }
+      Driver.finishParse r.prog src r.toks
+    | _, _ => Driver.finishParse { decls } (if usesIo then src ++ "\nIo" else src)
   let (core, index) ← Driver.checkAstWith ast true (some (infoOf toks))
   return { core, index, decls := prog.decls, stmts, usesIo }
+
+/-- Parse and elaborate a script's source (as `Driver.loadSource` reads it). The packages a
+script imports are resolved as those of a single-file program (`Pkg.resolve`), with the
+script as the entry file. -/
+def elaborate (src : String) : Except String Elaborated :=
+  (elaborateCombined src).mapError (Pkg.relocate src)
 
 def readScript (file : String) : IO (Option String) := do
   try return some (← Driver.loadSource file)
@@ -177,6 +200,8 @@ def textBetween (src : String) (a : Pos) (b : Option Pos) : String :=
 /-- The typed program of a script (`clever promote`). -/
 def promote (src : String) : Except String String := do
   let el ← elaborate src
+  let packages := (src.drop (ownText src).length).toString
+  let src := ownText src
   let toks := ((← Lexer.tokenize src).filter (·.tok != .newline))
   let edits : List Edit := el.index.toList.filterMap fun e =>
     if e.what == "litU64" then some { pos := e.pos, repl := (· ++ "u64") }
@@ -211,7 +236,7 @@ def promote (src : String) : Except String String := do
     s!"\nfun main({params}){ret} \{\n{body.trimAsciiEnd.toString}\n}\n"
   let out ← Fmt.format (header ++ declText.trimAsciiEnd.toString ++ "\n" ++ mainDecl)
   -- the promoted program must check as an ordinary `.clv`
-  match Driver.frontend out with
+  match Driver.frontend (out ++ packages) with
   | .ok _ => pure out
   | .error e => throw s!"promote: the typed program does not check: {e}"
 

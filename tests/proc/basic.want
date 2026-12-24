@@ -1,0 +1,42 @@
+echo: status 0
+out[hello world
+] err[]
+stderr: status 7
+out[] err[err
+]
+PATH: status 0
+out[by name
+] err[]
+verbatim: status 0
+out[a  b; exit 9 $(id) `id` '"* > x
+] err[]
+empty: status 0
+out[ 
+] err[]
+stdin: status 0
+out[] err[]
+signal: status 143
+out[] err[]
+cwd: status 0
+out[/usr/bin
+] err[]
+in time: status 0
+out[in time
+] err[]
+missing: not started
+missing name: not started
+missing cwd: not started
+zero byte: not started
+sleep: status 137
+out[] err[] timed out
+group: status 137
+out[first
+] err[] timed out
+closed: status 137
+out[] err[] timed out
+endless: timed out
+killed at once
+220000
+220000
+800
+zombies: 0

@@ -1043,9 +1043,158 @@ cap class Jit models JitAt {
     (Jit(2u64 *% this.stream +% 1u64, 0), Jit(2u64 *% this.stream +% 2u64, 0))
 }
 
+// ---- processes --------------------------------------------------------------------------
+
+// The world's answers about child processes, as for the file system.
+pure extern fun ioProcAnswer(stream: U64, n: U64): U64
+pure extern fun ioProcByte(stream: U64, n: U64, k: U64): U64
+
+data ProcAt(val stream: U64, val ops: U64)
+
+fun ProcAt.answer(&mut this): U64 {
+  val r = ioProcAnswer(this.stream, this.ops)
+  this = ProcAt(this.stream, this.ops +% 1)
+  r
+}
+fun ProcAt.start(
+  &mut this,
+  argv: &Bytes,
+  count: U64,
+  path: &Bytes,
+  cwd: &Bytes,
+  ms: U64,
+  rec: &mut Bytes
+): U64 = this.answer()
+fun ProcAt.next(&mut this, rec: &mut Bytes, buf: &mut Bytes): U64 {
+  for (k in 0u64 until buf.len) { buf[k] = ioProcByte(this.stream, this.ops, k).truncU8() }
+  this.answer()
+}
+fun ProcAt.finish(&mut this, rec: &mut Bytes, late: U64): U64 = this.answer()
+
+// What a finished child process left: its exit status (128 + n when signal n ended it, as a
+// shell says it), what it wrote to standard output and to standard error, and whether it was
+// killed because its time had passed (`out` and `err` are then what had been read by then).
+data ProcOutput(val status: U64, val out: Bytes, val err: Bytes, val timedOut: Bool)
+
+// `Proc.runIn` without a time limit
+const procForever: U64 = 18446744073709551615u64
+
+// `s` and a zero byte appended to `dst`; false when `s` has a zero byte itself, which would
+// end the string early
+fun procString(dst: &mut Buf<U8>, s: &Bytes): Bool {
+  for (i in 0u64 until s.len) { if (s[i] == 0u8) { return false } }
+  dst.append(s)
+  dst.push(0u8)
+  true
+}
+
+// Child processes. Not a field of `Io`: a program asks for it as `main(io: Io, proc: Proc)`.
+// Under `--sandbox` the kernel refuses to start any. The interpreter and wasm have none.
+@world
+cap class Proc models ProcAt {
+  // The host half of `runIn`. `rec` (128 bytes) is the host's record of the child between
+  // `start` and `finish`: never outside `runIn`, since it names descriptors and a process.
+  // starts `path` with the `count` zero-ended strings of `argv`: 0, or the system's error number
+  private extern fun start(
+    &mut this,
+    argv: &Bytes,
+    count: U64,
+    path: &Bytes,
+    cwd: &Bytes,
+    ms: U64,
+    rec: &mut Bytes
+  ): U64 = "clever_io_proc_start"
+  // the next output into `buf`: its length | (1 standard output, 2 standard error) << 32; 0 when
+  // both have ended, fsFail when the time has passed
+  private extern fun next(&mut this, rec: &mut Bytes, buf: &mut Bytes): U64 = "clever_io_proc_next"
+  // waits for the child, which is killed when `late` is 1 or its time passes, and reaps it: its
+  // status | (1 when it was killed so) << 8; fsFail when the system has no status of it
+  private extern fun finish(&mut this, rec: &mut Bytes, late: U64): U64 = "clever_io_proc_finish"
+
+  // `runIn` in this process's directory, without a time limit
+  fun run(&mut this, program: &Bytes, args: &Buf<Bytes>): ProcOutput? =
+    this.runIn(program, args, b"", procForever)
+
+  // Runs `program` with the arguments `args` (not counting the program's name) and waits for
+  // it; `null` when it could not be started. No shell is involved: each argument arrives as it
+  // is. A name without `/` is looked up in the absolute directories of `PATH`. The child has
+  // the directory `cwd` (empty: this process's; a relative `program` starts there), this
+  // process's environment, an empty standard input and no other open file of the program.
+  // After `ms` milliseconds (`procForever`: no limit) it is killed, with every process it
+  // started that is still in its process group. All output is kept in memory.
+  fun runIn(
+    &mut this,
+    program: &Bytes,
+    args: &Buf<Bytes>,
+    cwd: &Bytes,
+    ms: U64
+  ): ProcOutput? {
+    var argv = Bytes()
+    var dir = Bytes()
+    if (program.len == 0u64 || !procString(argv, program) || !procString(dir, cwd)) { return null }
+    for (i in 0u64 until args.len) { if (!procString(argv, args[i])) { return null } }
+    val count = args.len +% 1u64
+    var rec = Bytes.zeros(128)
+    var direct = false
+    for (i in 0u64 until program.len) { if (program[i] == 47u8) { direct = true } }
+    var why = 2u64
+    if (direct) {
+      var path = Bytes()
+      procString(path, program)
+      why = this.start(argv, count, path, dir, ms, rec)
+    } else {
+      val n = ioEnvLen(b"PATH")
+      var dirs = Bytes()
+      if (n == fsFail) { dirs.append(b"/usr/bin:/bin") }
+      else { for (k in 0u64 until n) { dirs.push(ioEnvByte(b"PATH", k).truncU8()) } }
+      dirs.push(58u8)
+      var path = Bytes()
+      for (k in 0u64 until dirs.len) {
+        if (dirs[k] != 58u8) { path.push(dirs[k]) }
+        else {
+          // not found, not executable or not a directory: the next one
+          if (path.len != 0u64 && (why == 2u64 || why == 13u64 || why == 20u64)) {
+            if (path[0] == 47u8) {
+              path.push(47u8)
+              procString(path, program)
+              why = this.start(argv, count, path, dir, ms, rec)
+            }
+          }
+          path = Bytes()
+        }
+      }
+    }
+    if (why != 0u64) { return null }
+    var out = Bytes()
+    var err = Bytes()
+    var buf = Bytes.zeros(65536)
+    var late = 0u64
+    var more = true
+    // each step reads some output or ends: `fuel` only bounds the loop
+    var fuel = fsFail
+    while (more && fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val r = this.next(rec, buf)
+      val n = r & 0xffffffffu64
+      if (r == fsFail) { late = 1u64 }
+      if (r == fsFail || n == 0u64 || n > buf.len) { more = false }
+      else if (r >> 32 == 1u64) { out.append(buf.sub(0u64, n)) }
+      else { err.append(buf.sub(0u64, n)) }
+    }
+    val st = this.finish(rec, late)
+    if (st == fsFail) { return null }
+    ProcOutput(st & 255u64, out, err, st >> 8 != 0u64)
+  }
+
+  // two capabilities for two concurrent users (attenuation: consumes this one)
+  fun split(this): (Proc, Proc) =
+    (Proc(2u64 *% this.stream +% 1u64, 0), Proc(2u64 *% this.stream +% 2u64, 0))
+}
+
 // ---- the root ---------------------------------------------------------------------------
 
-// what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` via `main(io: Io, jit: Jit)`)
+// what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` or `Proc` via
+// `main(io: Io, jit: Jit)`)
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
 

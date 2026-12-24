@@ -1,0 +1,14 @@
+// a script imports modules of `std` with no clever.toml: the toolchain's `std`
+import std.regex.*
+
+fun count(re: &Regex, text: &Bytes): U64 = findAll(re, text).len
+
+val out = io.out
+val r = compile(b"[a-z]+[0-9]+")
+when (r) {
+  is Ok -> {
+    out.printU64(count(r.value, b"ab12 cd x9 77"))
+    out.println(replaceAll(r.value, b"ab12 cd x9 77", b"<>"))
+  }
+  is Err -> out.println(b"bad pattern")
+}

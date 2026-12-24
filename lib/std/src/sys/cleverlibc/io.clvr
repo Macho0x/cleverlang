@@ -1,6 +1,6 @@
 // Process words: argc, argv, envp, clock flag/value, seed flag/value, root 56,
 // stop flag 64, signals trapped 88; on Linux the vDSO clock 72, AT_EXECFN 80;
-// on Darwin the CPU count 96, once `--sandbox` has read it.
+// on Darwin the CPU count 96, once `--sandbox` has read it; the lock of proc.clvr 104.
 unsafe fun stopFlag(): RawPtr = offset(sysabi_process(), 64)
 unsafe fun sysabi_argc(): U64 = wordAt(sysabi_process(), 0)
 unsafe fun sysabi_arg(i: U64): RawPtr = getPtr(getPtr(sysabi_process(), 8), i *% 8)

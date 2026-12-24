@@ -1,0 +1,195 @@
+// std.regex, compiled natively and run by tests/regex/run.sh.
+//   no arguments:             the table below, then the ReDoS check; exit 1 on a failure
+//   PATTERN TEXT ...:         a line per pair, the matches of findAll as `start-end;`, or
+//                             `error` (compared with Python's `re`)
+import std.regex.*
+
+data Tally(val passed: U64, val failed: U64)
+
+fun Tally.note(&mut this, out: &mut Out, ok: Bool, p: &Bytes, t: &Bytes) {
+  if (ok) { this.passed = this.passed + 1u64 } else {
+    this.failed = this.failed + 1u64
+    out.write(b"FAIL pattern ")
+    out.write(p)
+    out.write(b" on ")
+    out.println(t)
+  }
+}
+
+// `p` finds [start, end) first in `t`
+fun Tally.finds(&mut this, out: &mut Out, p: &Bytes, t: &Bytes, start: U64, end: U64) {
+  val r = compile(p)
+  val ok = when (r) {
+    is Ok -> {
+      val m = find(r.value, t)
+      if (m == null) { false } else { m.start == start && m.end == end && isMatch(r.value, t) }
+    }
+    is Err -> false
+  }
+  this.note(out, ok, p, t)
+}
+
+// `p` compiles and matches nowhere in `t`
+fun Tally.misses(&mut this, out: &mut Out, p: &Bytes, t: &Bytes) {
+  val r = compile(p)
+  val ok = when (r) {
+    is Ok -> find(r.value, t) == null && !isMatch(r.value, t) && findAll(r.value, t).len == 0u64
+    is Err -> false
+  }
+  this.note(out, ok, p, t)
+}
+
+// `p` is refused with `kind` at `at`
+fun Tally.refuses(&mut this, out: &mut Out, p: &Bytes, at: U64, kind: RegexErrorKind) {
+  val r = compile(p)
+  val ok = when (r) {
+    is Ok -> false
+    is Err -> r.error.at == at && r.error.kind == kind
+  }
+  this.note(out, ok, p, b"(compile)")
+}
+
+// replaceAll of `p` by `repl` in `t` gives `want`
+fun Tally.replaces(&mut this, out: &mut Out, p: &Bytes, t: &Bytes, repl: &Bytes, want: &Bytes) {
+  val r = compile(p)
+  val ok = when (r) {
+    is Ok -> replaceAll(r.value, t, repl) == want
+    is Err -> false
+  }
+  this.note(out, ok, p, t)
+}
+
+fun table(out: &mut Out, c: &mut Tally) {
+  // literals and empty input
+  c.finds(out, b"abc", b"xxabcabc", 2u64, 5u64)
+  c.misses(out, b"abc", b"ab")
+  c.misses(out, b"a", b"")
+  c.finds(out, b"", b"", 0u64, 0u64)
+  c.finds(out, b"", b"abc", 0u64, 0u64)
+  c.finds(out, b"a*", b"", 0u64, 0u64)
+  // `.` and newline
+  c.finds(out, b"a.c", b"a\nc abc", 4u64, 7u64)
+  c.misses(out, b".", b"\n")
+  // anchors: the whole text's ends only
+  c.finds(out, b"^ab", b"abab", 0u64, 2u64)
+  c.finds(out, b"ab$", b"abab", 2u64, 4u64)
+  c.misses(out, b"^b", b"ab")
+  c.misses(out, b"^b", b"a\nb")
+  c.misses(out, b"a$", b"a\n")
+  c.finds(out, b"^$", b"", 0u64, 0u64)
+  c.misses(out, b"^$", b"a")
+  c.finds(out, b"$", b"ab", 2u64, 2u64)
+  c.finds(out, b"^a|b$", b"cab", 2u64, 3u64)
+  // classes
+  c.finds(out, b"[abc]+", b"xxcabx", 2u64, 5u64)
+  c.finds(out, b"[a-z0-9_]+", b"-A_a9Z", 2u64, 5u64)
+  c.finds(out, b"[^a-c]+", b"abxyc", 2u64, 4u64)
+  c.finds(out, b"[]a]+", b"x]a]", 1u64, 4u64)
+  c.finds(out, b"[^]]", b"]x", 1u64, 2u64)
+  c.finds(out, b"[a-]+", b"b-a-", 1u64, 4u64)
+  c.finds(out, b"[\\d.]+", b"v1.25!", 1u64, 5u64)
+  c.finds(out, b"[^\\s]+", b" \tab ", 2u64, 4u64)
+  c.finds(out, b"[\\]\\\\]+", b"a]\\b", 1u64, 3u64)
+  c.finds(out, b"[a^]+", b"b^a", 1u64, 3u64)
+  // escapes
+  c.finds(out, b"\\d+", b"ab123c", 2u64, 5u64)
+  c.finds(out, b"\\w+", b"- a_9Z-", 2u64, 6u64)
+  c.finds(out, b"\\s+", b"a \t\n\rb", 1u64, 5u64)
+  c.finds(out, b"\\D\\W\\S", b"1a-b", 1u64, 4u64)
+  c.finds(out, b"\\.", b"a.b", 1u64, 2u64)
+  c.finds(out, b"\\\\", b"a\\b", 1u64, 2u64)
+  c.finds(out, b"\\[\\]\\(\\)\\*\\+\\?\\|\\^\\$\\{", b"[]()*+?|^${", 0u64, 11u64)
+  c.finds(out, b"a\\nb", b"a\nb", 0u64, 3u64)
+  // quantifiers, alternation, groups
+  c.finds(out, b"ab*c", b"abbbc", 0u64, 5u64)
+  c.finds(out, b"ab*c", b"ac", 0u64, 2u64)
+  c.misses(out, b"ab+c", b"ac")
+  c.finds(out, b"colou?r", b"my color", 3u64, 8u64)
+  c.finds(out, b"cat|dog|bird", b"a dog", 2u64, 5u64)
+  c.finds(out, b"a|ab", b"ab", 0u64, 1u64)
+  c.finds(out, b"(a|ab)(c|bcd)", b"abcd", 0u64, 4u64)
+  c.finds(out, b"(ab)+", b"xababa", 1u64, 5u64)
+  c.finds(out, b"((a|b)*c)+d", b"abcbcd", 0u64, 6u64)
+  c.finds(out, b"a|", b"b", 0u64, 0u64)
+  c.finds(out, b"()", b"b", 0u64, 0u64)
+  c.finds(out, b"(a*)*", b"aab", 0u64, 2u64)
+  c.finds(out, b"(a*)+b", b"aab", 0u64, 3u64)
+  c.finds(out, b"(|a)*", b"aa", 0u64, 0u64)
+  c.finds(out, b"^\\w+@\\w+\\.(com|org)$", b"me@site.org", 0u64, 11u64)
+  // bytes, not characters
+  c.finds(out, b"^..$", b"\xc3\xa9", 0u64, 2u64)
+  // refused patterns
+  c.refuses(out, b"*a", 0u64, RegexErrorKind.NothingToRepeat)
+  c.refuses(out, b"a|+", 2u64, RegexErrorKind.NothingToRepeat)
+  c.refuses(out, b"(?:a)", 1u64, RegexErrorKind.NothingToRepeat)
+  c.refuses(out, b"a+?", 2u64, RegexErrorKind.RepeatedQuantifier)
+  c.refuses(out, b"b(a", 1u64, RegexErrorKind.UnclosedGroup)
+  c.refuses(out, b"a)", 1u64, RegexErrorKind.UnmatchedParen)
+  c.refuses(out, b"a[bc", 1u64, RegexErrorKind.UnclosedClass)
+  c.refuses(out, b"[]", 0u64, RegexErrorKind.UnclosedClass)
+  c.refuses(out, b"[z-a]", 1u64, RegexErrorKind.BadRange)
+  c.refuses(out, b"[\\d-z]", 1u64, RegexErrorKind.BadRange)
+  c.refuses(out, b"a\\", 1u64, RegexErrorKind.TrailingBackslash)
+  c.refuses(out, b"\\b", 0u64, RegexErrorKind.BadEscape)
+  c.refuses(out, b"a{2}", 1u64, RegexErrorKind.Unsupported)
+  // replaceAll
+  c.replaces(out, b"\\d+", b"a1b22c", b"#", b"a#b#c")
+  c.replaces(out, b"x", b"abc", b"#", b"abc")
+  c.replaces(out, b"a*", b"baac", b"-", b"-b-c-")
+  c.replaces(out, b"", b"ab", b"-", b"-a-b-")
+  c.replaces(out, b"b", b"abc", b"", b"ac")
+}
+
+// a?^25 a^25 on 25 `a`s, which takes a backtracking matcher 2^25 steps: the nanoseconds, 0 on
+// a wrong answer
+fun redos(clock: &mut Clock): U64 {
+  var p = Bytes()
+  var t = Bytes()
+  for (i in 0u64 until 25u64) { p.append(b"a?") }
+  for (i in 0u64 until 25u64) {
+    p.push(97u8)
+    t.push(97u8)
+  }
+  val t0 = clock.now()
+  val r = compile(p)
+  val ok = when (r) {
+    is Ok -> {
+      val m = find(r.value, t)
+      if (m == null) { false } else { m.start == 0u64 && m.end == 25u64 }
+    }
+    is Err -> false
+  }
+  val ns = clock.now() - t0
+  if (ok) { if (ns == 0u64) { 1u64 } else { ns } } else { 0u64 }
+}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() > 0u64) {
+    for (k in 0u64 until args.len() / 2u64) {
+      val r = compile(args.bytes(2u64 * k))
+      when (r) {
+        is Ok -> {
+          val ms = findAll(r.value, args.bytes(2u64 * k + 1u64))
+          for (j in 0u64 until ms.len) {
+            val span = "${ms[j].start}-${ms[j].end};"
+            out.write(span.utf8)
+          }
+          out.println(b"")
+        }
+        is Err -> { out.println(b"error") }
+      }
+    }
+    return 0u8
+  }
+  var c = Tally(0u64, 0u64)
+  table(out, c)
+  out.write(b"passed ")
+  out.printU64(c.passed)
+  out.write(b"failed ")
+  out.printU64(c.failed)
+  val ns = redos(clock)
+  out.write(b"redos_ns ")
+  out.printU64(ns)
+  if (c.failed == 0u64 && ns > 0u64 && ns < 10000000u64) { 0u8 } else { 1u8 }
+}
