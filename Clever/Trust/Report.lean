@@ -90,6 +90,7 @@ def build (core : Core.Program) (r : Route) (optimize : Bool)
     let pre := m
     let m ← Flow.Legalize.legalizeWasmC m
     let m ← if optimize then Flow.Optimize.cleanup m else pure m
+    let m := if optimize then Flow.StackSlots.run m else m
     pure { built := { module := m, notes, elisions, linear }, preLegal := pre }
 
 /-! ## Facts about a module -/
@@ -837,6 +838,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
       "loop expansion in Lower" ++ (if tv.any (·.switchFold) then ", switch folding" else "") ++
       ": not validated)"] else []) ++
     (if built.sched.isEmpty then [] else ["Sched"]) ++ ["Legalize"] ++
+    (if i.optimize then ["StackSlots"] else []) ++
     [match i.route with
      | .c => "C printer" | .wasmC => "C printer (wasm32)"]
   rs := add { sec := "tested", label := "passes",

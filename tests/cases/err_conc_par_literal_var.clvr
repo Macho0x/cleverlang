@@ -1,0 +1,5 @@
+// SPEC-v3 §2.3: a `var` that starts as a literal may grow, which allocates
+fun put(c: &mut Slice<U8>, s: &Bytes) { if (c.len > 0u64 && s.len > 0u64) { c[0] = s[0] } }
+export fun fill(out: &mut Array<U8, 64>) {
+  par for (i, c in out.chunksExact(8)) { var s = b"abc"; s.push(1u8); put(c, s) }
+}

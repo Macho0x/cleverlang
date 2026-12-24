@@ -128,6 +128,12 @@ structure World where
   /-- For live stdin only. Preserve the boundaries of completed reads on replay. -/
   inputOpen : Bool := false
   inputEnds : Array Nat := #[]
+  /-- Why the input ends where it does: 0 at its real end, else the error number of the read. -/
+  inputError : Nat := 0
+  /-- Standard output and error, when the host could not write them: the position of the first
+  byte that did not go, and the error number. -/
+  outFault : Option (Nat × Nat) := none
+  errFault : Option (Nat × Nat) := none
   clock : Nat := 0
   seed  : Nat := 0
   /-- The program's arguments (`Io.args`). -/
@@ -178,6 +184,12 @@ the world's, on the first file operation), the open files and directories, the n
 structure WState where
   /-- Nonzero when execution suspended at an unsatisfied stdin request. -/
   inputRequest : Nat := 0
+  /-- The error number of the first read of standard input that failed. -/
+  inFault : Nat := 0
+  /-- How much was written to standard output (error) at each `Out.error` of it. The host
+  writes after the run, so an answer is a guess that nothing failed, which it then checks. -/
+  outAsked : Array Nat := #[]
+  errAsked : Array Nat := #[]
   fsInit : Bool := false
   files  : Array (String × ByteArray) := #[]
   dirs   : Array String := #[]
@@ -1243,6 +1255,8 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
       let ws := setFile ws p (splice c pos bs)
       ret M { ws with fileH := ws.fileH.set! (h - 1) (some (p, pos + n, m)) } n
     | _ => ret M ws fsFail
+  -- files are in memory here: no operation loses data
+  | "clever_fs_take_error", [] => ret M ws 0
   | "clever_fs_close", [.bv _ h] =>
     if h ≥ 1 && ((ws.fileH[h - 1]?).join).isSome then
       ret M { ws with fileH := ws.fileH.set! (h - 1) none } 0
@@ -1776,7 +1790,22 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   let next (o : Nat) : Except String (Nat × Mem) := do
     let n := le64 (← rd o 8) 0
     pure (n, ← wr M o (le64Bytes ((n + 1) % 2 ^ 64)))
+  -- a read of the stream at `o` found nothing: why (`In.error`)
+  let ended (o : Nat) (M : Mem) : Except String Mem := do
+    let M ← wr M (o + 16) (le64Bytes w.inputError)
+    pure (if M.ws.inFault != 0 then M else { M with ws := { M.ws with inFault := w.inputError } })
   match name, args with
+  | "clever_io_out_error", [.ptr o] => some do
+    let isErr := le64 (← rd o 24) 0 == 2
+    let size := if isErr then M.err.size else M.out.size
+    let ws := M.ws
+    let ask (a : Array Nat) : Array Nat := if a.back? == some size then a else a.push size
+    let M := { M with ws := if isErr then { ws with errAsked := ask ws.errAsked }
+      else { ws with outAsked := ask ws.outAsked } }
+    let why := match if isErr then w.errFault else w.outFault with
+      | some (at_, why) => if size > at_ then why else 0
+      | none => 0
+    pure (.returned [.bv .w64 why], M)
   | "clever_io_write", [.ptr o, .ptr d, .bv _ n] => some do out o (← rd d n) 0
   | "clever_io_println", [.ptr o, .ptr d, .bv _ n] => some do out o ((← rd d n).push 10) 1
   | "clever_io_print_u64", [.ptr o, .bv _ x] => some do out o ((decimal x).push 10) 1
@@ -1785,7 +1814,8 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
     let pos := le64 st 8
     if le64 st 0 == 0 && pos ≥ w.input.size && w.inputOpen then
       return (.trapped .unreachable, { M with ws := { M.ws with inputRequest := 1 } })
-    if le64 st 0 != 0 || pos ≥ w.input.size then return (.returned [.bv .w64 256], M)
+    if le64 st 0 != 0 then return (.returned [.bv .w64 256], M)
+    if pos ≥ w.input.size then return (.returned [.bv .w64 256], ← ended o M)
     let M ← wr M (o + 8) (le64Bytes (pos + 1))
     pure (.returned [.bv .w64 (w.input.get! pos).toNat], M)
   | "clever_io_clock_now", [.ptr o] | "clever_io_wall_now", [.ptr o] => some do
@@ -1807,6 +1837,7 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
     let bs := w.input.extract (min pos stop) (min stop (pos + n))
     let M ← wr M x bs
     let M ← wr M (o + 8) (le64Bytes (pos + bs.size))
+    let M ← if bs.size == 0 || (!short && bs.size < n) then ended o M else pure M
     pure (.returned [.bv .w64 bs.size], M)
   | "ioEnvLen", [.ptr x, .bv _ n] => some do
     let k ← rd x n

@@ -1,7 +1,7 @@
 data Box<T>(val v: T)
 data NoEq(val v: F32)
 trait A { fun a(&this): U64 }
-trait B : A { fun b(&this): U64 }
+trait B: A { fun b(&this): U64 }
 trait C { fun c(&this): U64 }
 impl C for NoEq { fun c(&this): U64 = 1u64 }
 impl<T: A> A for Box<T> { fun a(&this): U64 = this.v.a() }

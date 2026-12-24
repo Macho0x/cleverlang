@@ -2789,11 +2789,19 @@ partial def binary (op : Core.BinOp) (l r : Core.Expr) : M (Option Operand) := d
     let res ← binScheme op w lv rv
     pure (some res)
 
+/-- Is `e` (part of) a constant at a fixed offset? Its memory is a data segment that nothing
+writes, and its address depends on no variable. -/
+partial def constPlace : Core.Expr → Bool
+  | .const .. => true
+  | .field _ r _ _ _ => constPlace r
+  | .index _ _ a (.lit ..) _ => constPlace a
+  | _ => false
+
 /-- Address of `arr[idx]` (with its bounds check). -/
 partial def elemAddr (arr idx : Core.Expr) (chk : Bool) : M Addr := do
   let some (et, len) := arr.ty.array? | fail s!"indexing a non-array of type {arr.ty}"
   -- the array is evaluated before the index; copy it if the index could modify it
-  let a ← if pureE idx then aggPtr arr else aggCopy arr
+  let a ← if pureE idx || constPlace arr then aggPtr arr else aggCopy arr
   let i ← need (← scalar idx)
   let iw ← wOfTy idx.ty
   if chk then boundsCheck i iw len

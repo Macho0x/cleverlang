@@ -5,7 +5,7 @@ proven     removed checks           214 (bounds 88, overflow 126)
            legalization             3 rewrites with a lemma: pair add, pair lshr, pair mul (the algorithm; its emission as Flow is tested)
 checked    trap sites               20 (precondition 5, bounds 15)
            optimizer                97 of 97 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 97 of 97; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 63 re-derived (proven certificate checker)
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Legalize, C printer (wasm32) (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Legalize, StackSlots, C printer (wasm32) (differential: interp, c, wasm, lean)
            legalization             4 rewrites without a lemma: narrow memory access (relaxed form), narrow width conversion, pair width conversion, primitive expansion
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     1 not proven (not checked 1)

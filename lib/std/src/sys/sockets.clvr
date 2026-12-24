@@ -75,7 +75,15 @@ unsafe partial fun clever_net_connect_check(net: RawPtr, h: U64): U64 {
   r
 }
 
-unsafe fun bindSocket(net: RawPtr, host: RawPtr, n: U64, port: U64, reuse: Bool, udp: Bool, local: Bool): U64 {
+unsafe fun bindSocket(
+  net: RawPtr,
+  host: RawPtr,
+  n: U64,
+  port: U64,
+  reuse: Bool,
+  udp: Bool,
+  local: Bool
+): U64 {
   if (sysio_netOp(net)) {
     if (udp && port > 65535) { return 0 }
     return newHandle(if (udp) 3u64 else 1u64, if (port == 0) 40000u64 else port)
@@ -164,7 +172,15 @@ unsafe fun clever_net_udp_close(net: RawPtr, h: U64): U64 = closeSocket(net, h, 
 unsafe fun clever_net_poller(net: RawPtr): U64 =
   if (sysio_netOp(net)) newHandle(2, 0) else sysabi_newPoller()
 
-unsafe partial fun clever_net_udp_send_to(net: RawPtr, h: U64, host: RawPtr, hn: U64, port: U64, src: RawPtr, n: U64): U64 {
+unsafe partial fun clever_net_udp_send_to(
+  net: RawPtr,
+  h: U64,
+  host: RawPtr,
+  hn: U64,
+  port: U64,
+  src: RawPtr,
+  n: U64
+): U64 {
   val oracle = sysio_netOp(net)
   if (port > 65535 || !validEnv(host, hn) || (n > 0 && !sysabi_present(src))) { return sysFail }
   if (oracle) {
@@ -184,7 +200,14 @@ unsafe partial fun clever_net_udp_send_to(net: RawPtr, h: U64, host: RawPtr, hn:
   r
 }
 
-unsafe partial fun clever_net_udp_recv_from(net: RawPtr, h: U64, dst: RawPtr, n: U64, peer: RawPtr, cap: U64): U64 {
+unsafe partial fun clever_net_udp_recv_from(
+  net: RawPtr,
+  h: U64,
+  dst: RawPtr,
+  n: U64,
+  peer: RawPtr,
+  cap: U64
+): U64 {
   val oracle = sysio_netOp(net)
   if ((n > 0 && !sysabi_present(dst)) || (cap > 0 && !sysabi_present(peer))) { return sysFail }
   if (oracle) {

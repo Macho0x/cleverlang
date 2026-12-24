@@ -97,19 +97,30 @@ def profileFunc (m : Module) (opts : Optimize.Options) (sites : Array Site) (f :
   steps := steps.push ("shadow", t)
   let (f, t) ← timed fun _ => Optimize.prune (foldFunc facts f)
   steps := steps.push ("fold2", t)
-  let ((f, linSites), t) ← timed fun _ => if opts.linear && open_ "linear" then
-      let r := Linear.runFunc f opts.checkElisions
-      (r.func, r.removed.map (·.1)) else (f, [])
+  let ((f, linSites, decided), t) ← timed fun _ => if opts.linear && open_ "linear" then
+      let r := Linear.runFunc f opts.checkElisions (branches := open_ "decide")
+      (r.func, r.removed.map (·.1), r.decided) else (f, [], 0)
   steps := steps.push ("linear", t)
+  -- the optimizer drops this step for a function whose validation fails or that would keep a
+  -- check; the comparison with `clever c` in `run` would show it
+  let decide := decided > 0 && open_ "decide"
+  let (d, ks) := if decide then Linear.guardDecided sites.size f else (f, [])
+  let whole := Optimize.withoutGhost (Linear.dropDecided f)
+  let f := if decide then Linear.takeDecided opts.checkElisions d else Linear.dropDecided f
   let (f, t) ← timed fun _ => Optimize.prune (foldFunc facts { f with body := stripGhost f.body })
   steps := steps.push ("fold3", t)
   let (f, t) ← timed fun _ => if open_ "fold" then Optimize.dropZeroFills f else f
   steps := steps.push ("zeroFills", t)
   let callees : Module := { m with funcs := st.copied.filterMap ix.find? }
-  let (_, t) ← timed fun _ => Validate.verdict pre0 pre f
+  let (_, t) ← timed fun _ => Validate.verdict pre0 pre (if decide then whole else f)
     { cert := cert ++ shadowC, linSites, module := some callees, inlAlways, inlBody,
       kept := vkept.kept, written := vkept.written, shadows := shadowC.map (·.1), shadowHeads }
   steps := steps.push ("validate", t)
+  let (_, t) ← timed fun _ => if decide then
+      let d := Optimize.withoutGhost (Linear.dropDecided d)
+      (Validate.verdict d d f { linSites := ks, kept := vkept.kept, written := vkept.written }).ok
+    else true
+  steps := steps.push ("validDecide", t)
   pure (f, sites, { name := f.name, before, after := Optimize.cost f.body, steps })
 
 def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
@@ -127,7 +138,7 @@ def run (file : String) (off : List String) (top : Nat) : IO UInt32 := do
     | .ok r => pure r
     | .error e => IO.eprintln e; return 1
   progress "lower" tLower
-  let ((m, _), tSwitch) ← timed fun _ => Optimize.switchFoldModule opts m
+  let ((m, _), tSwitch) ← timed fun _ => Optimize.prepareModule opts m
   progress "switch" tSwitch
   let vkept := Validate.paramUse m
   let ix := Optimize.FuncIx.of m

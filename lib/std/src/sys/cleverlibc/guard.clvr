@@ -10,7 +10,8 @@ extern fun sysabi_darwin_raise(sig: U32): U32
 
 const jitStackBytes: U64 = 65536u64
 unsafe fun jitThread(i: U64): RawPtr = offset(sysabi_traps(), 256u64 +% i *% 64)
-unsafe fun jitPrevious(sig: U64): RawPtr = offset(sysabi_traps(), if (sig == 11) 64u64 else if (sig == 8) 96u64 else 128u64)
+unsafe fun jitPrevious(sig: U64): RawPtr =
+  offset(sysabi_traps(), if (sig == 11) 64u64 else if (sig == 8) 96u64 else 128u64)
 unsafe fun jitAction(sig: U64, act: RawPtr, prev: RawPtr): Bool {
   if (targetOs() == "darwin") { return sysabi_darwin_sigaction(sig.truncU32(), act, prev) == 0 }
   kernel(nr(134, 13), sig, addr(act), addr(prev), 8, 0, 0) == 0
@@ -137,7 +138,14 @@ unsafe partial fun clever_jit_call_guarded(jit: RawPtr, fn: U64, ctx: U64, a: U6
   22
 }
 
-unsafe partial fun clever_jit_call_guarded_vm(jit: RawPtr, h: U64, ctx: RawPtr, words: U64, stack: RawPtr, len: U64): U64 {
+unsafe partial fun clever_jit_call_guarded_vm(
+  jit: RawPtr,
+  h: U64,
+  ctx: RawPtr,
+  words: U64,
+  stack: RawPtr,
+  len: U64
+): U64 {
   advance(jit, 8, 1)
   val fn = jitAcquire(h)
   if (fn == 0) { return 22 }

@@ -110,7 +110,14 @@ unsafe partial fun clever_jit_call4(jit: RawPtr, h: U64, a0: U64, a1: U64, a2: U
   res
 }
 
-unsafe partial fun clever_jit_call_mem(jit: RawPtr, h: U64, mem: RawPtr, len: U64, a0: U64, a1: U64): U64 {
+unsafe partial fun clever_jit_call_mem(
+  jit: RawPtr,
+  h: U64,
+  mem: RawPtr,
+  len: U64,
+  a0: U64,
+  a1: U64
+): U64 {
   advance(jit, 8, 1)
   val fn = jitAcquire(h)
   if (fn == 0) { return 0 }
@@ -183,7 +190,12 @@ unsafe partial fun clever_jit_alloc_guarded(jit: RawPtr, reserve: U64, initial: 
   p
 }
 
-unsafe partial fun clever_jit_grow_guarded(jit: RawPtr, base: U64, oldBytes: U64, newBytes: U64): Bool {
+unsafe partial fun clever_jit_grow_guarded(
+  jit: RawPtr,
+  base: U64,
+  oldBytes: U64,
+  newBytes: U64
+): Bool {
   advance(jit, 8, 1)
   if (base == 0 || newBytes < oldBytes || !guardAligned(newBytes)) { return false }
   val table = sysabi_guarded()
@@ -209,7 +221,14 @@ unsafe partial fun clever_jit_free_guarded(jit: RawPtr, base: U64, reserve: U64)
   sysio_unlock(table)
 }
 
-unsafe partial fun jitTransfer(jit: RawPtr, base: U64, off: U64, buf: RawPtr, len: U64, write: Bool): Bool {
+unsafe partial fun jitTransfer(
+  jit: RawPtr,
+  base: U64,
+  off: U64,
+  buf: RawPtr,
+  len: U64,
+  write: Bool
+): Bool {
   advance(jit, 8, 1)
   if (base == 0) { return false }
   val table = sysabi_guarded()
@@ -223,7 +242,19 @@ unsafe partial fun jitTransfer(jit: RawPtr, base: U64, off: U64, buf: RawPtr, le
   sysio_unlock(table)
   ok
 }
-unsafe partial fun clever_jit_write_guarded(jit: RawPtr, base: U64, off: U64, buf: RawPtr, len: U64): Bool =
+unsafe partial fun clever_jit_write_guarded(
+  jit: RawPtr,
+  base: U64,
+  off: U64,
+  buf: RawPtr,
+  len: U64
+): Bool =
   jitTransfer(jit, base, off, buf, len, true)
-unsafe partial fun clever_jit_read_guarded(jit: RawPtr, base: U64, off: U64, buf: RawPtr, len: U64): Bool =
+unsafe partial fun clever_jit_read_guarded(
+  jit: RawPtr,
+  base: U64,
+  off: U64,
+  buf: RawPtr,
+  len: U64
+): Bool =
   jitTransfer(jit, base, off, buf, len, false)

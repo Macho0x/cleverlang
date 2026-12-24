@@ -86,6 +86,19 @@ static char *clv_io_strdup(const char *s) {
   return copy;
 }
 
+/* Errors of the standard streams and files (SPEC-v3 §4.4, "I/O errors"): the first error
+ * number of standard input 0, output 1, error 2, and of a file operation that lost data 3;
+ * and why the last read of standard input found nothing (0: its end). */
+static _Atomic int clv_io_fault[4];
+static int clv_io_ended;
+static void clv_io_note(int k, int why) {
+  int none = 0;
+  atomic_compare_exchange_strong_explicit(&clv_io_fault[k], &none, why, memory_order_relaxed, memory_order_relaxed);
+}
+/* one transfer: macOS refuses 2 GiB and more, and a short one is always allowed */
+#define CLV_IO_CHUNK ((uint64_t)1 << 30)
+static size_t clv_io_chunk(uint64_t n) { return (size_t)(n < CLV_IO_CHUNK ? n : CLV_IO_CHUNK); }
+
 #include "clever_sys.inc"
 
 static bool sysabi_present(uint8_t *p) { return p != NULL; }
@@ -95,18 +108,38 @@ static void sysabi_copy(uint8_t *dst, uint8_t *src, uint64_t n) {
 
 /* Use the descriptor for all console transfers. Mixing fread with read
  * strands read-ahead bytes, and a buffered fwrite can hide a pipe reply.
- * console.clvr retries interrupted calls and loops for exact reads. */
-static uint64_t sysabi_stdio(ssize_t count) {
-  if (count < 0) return errno == EINTR ? UINT64_MAX - 2 : 0;
-  return (uint64_t)count;
+ * console.clvr retries interrupted calls and loops for exact reads. A descriptor that is
+ * O_NONBLOCK, set by whoever shares it with this process, is waited for, then retried. */
+static uint64_t sysabi_stdio(int fd, ssize_t count) {
+  if (count >= 0) return (uint64_t)count;
+  if (errno == EINTR) return UINT64_MAX - 2;
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    struct pollfd pf = {fd, fd == STDIN_FILENO ? POLLIN : POLLOUT, 0};
+    int r = poll(&pf, 1, -1);
+    if ((r > 0 && !(pf.revents & POLLNVAL)) || (r < 0 && errno == EINTR)) return UINT64_MAX - 2;
+    errno = EAGAIN;
+  }
+  return UINT64_MAX;
 }
 static uint64_t sysabi_output(uint64_t stream, uint8_t *p, uint64_t n) {
   int fd = stream == 2 ? STDERR_FILENO : STDOUT_FILENO;
-  return sysabi_stdio(n ? write(fd, p, n) : write(fd, "\n", 1));
+  uint64_t r = sysabi_stdio(fd, n ? write(fd, p, clv_io_chunk(n)) : write(fd, "\n", 1));
+  if (r != 0 && r != UINT64_MAX) return r;
+  clv_io_note(fd, r ? errno : EIO);
+  return 0;
 }
 static uint64_t sysabi_input(uint8_t *p, uint64_t n) {
-  return sysabi_stdio(read(STDIN_FILENO, p, n));
+  uint64_t r = sysabi_stdio(STDIN_FILENO, read(STDIN_FILENO, p, clv_io_chunk(n)));
+  clv_io_ended = r == UINT64_MAX ? errno : 0;
+  if (!clv_io_ended) return r;
+  clv_io_note(0, clv_io_ended);
+  return 0;
 }
+static uint64_t sysabi_ended(void) { return (uint64_t)clv_io_ended; }
+static uint64_t sysabi_fault(uint64_t k) {
+  return (uint64_t)atomic_load_explicit(&clv_io_fault[k], memory_order_relaxed);
+}
+uint64_t clever_io_out_error(uint8_t *log) { return sysabi_fault(clv_io_ld(log) == 2 ? 2 : 1); }
 void clever_io_print_u64(uint8_t *log, uint64_t x) {
   uint8_t buf[20];
   sysio_decimal(log, x, buf);
@@ -151,6 +184,22 @@ static void clv_io_say(const char *s) {
     s += r;
     n -= (size_t)r;
   }
+}
+static void sysabi_report(uint8_t *p, uint64_t n) {
+  while (n > 0) {
+    uint64_t r = sysabi_output(2, p, n);
+    if (r == 0) return;
+    if (r == UINT64_MAX - 2) continue;
+    p += r;
+    n -= r;
+  }
+}
+/* the normal end of an executable's `main`: its exit status, after a report of the I/O errors
+ * nobody looked at (console.clvr). C code linked into the program may have used stdio. */
+int clv_io_finish(int status) {
+  uint8_t line[128];
+  if (fflush(stdout) != 0) clv_io_note(1, errno);
+  return (int)sysio_finish((uint64_t)status, line);
 }
 static void clv_on_fatal(int sig) {
   if (clv_tty_raw && clv_tty_saved) {

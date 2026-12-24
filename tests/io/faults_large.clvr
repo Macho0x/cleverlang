@@ -1,0 +1,14 @@
+// One request of 2 GiB, which macOS refuses in one `read`: `readSome` must still answer the
+// bytes that are there. The pages stay untouched. Run by faults.py on the native routes.
+@limits(heap = 3072 MiB)
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var buf = Bytes.zeros(2147483648)
+  var n = inp.readSome(buf)
+  while (n != 0u64) {
+    out.write(buf.sub(0u64, n))
+    n = inp.readSome(buf)
+  }
+  0u8
+}

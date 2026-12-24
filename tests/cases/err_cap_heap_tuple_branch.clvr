@@ -1,0 +1,18 @@
+// SPEC-v3 §4.4: a capability moved on one path is gone after the join
+fun four(): Bytes {
+  var b = Buf<U8>()
+  b.resize(4u64, 7u8)
+  b
+}
+
+fun f(s: Fs): (Fs, Bytes) = (s, four())
+
+fun main(io: Io): U8 {
+  val (out, _, _, fs, _, _, _, _) = io
+  val (a, r) = f(fs)
+  if (r.len == 4u64) {
+    val (b, q) = f(a)
+  }
+  val (c, t) = f(a)
+  0u8
+}

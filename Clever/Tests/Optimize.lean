@@ -274,6 +274,118 @@ private partial def loopCount (xs : List Inst) : Nat := xs.foldl (fun n i => n +
   | .ite _ t e => loopCount t + loopCount e
   | _ => 0) 0
 
+/-- An `inline fun` with loops, called with constant flags from small functions (SPEC-v1 §4.7):
+the unspecialised one is not called, whoever calls those functions, and what is called has only
+the loop its flags select. -/
+private def kernelTests : IO Unit := do
+  let src :=
+    "inline fun kernel(h: &Slice<U8>, c: U8, fold: Bool, count: Bool): U64 {\n" ++
+    "  var n = 0u64\n" ++
+    "  if (fold) { for (i in 0u64 until h.len) { if ((h[i] | 32u8) == c) { if (!count) { return i }; n = n +% 1u64 } } }\n" ++
+    "  else { for (i in 0u64 until h.len) { if (h[i] == c) { if (!count) { return i }; n = n +% 1u64 } } }\n" ++
+    "  n\n" ++
+    "}\n" ++
+    "inline fun viaInline(h: &Slice<U8>, c: U8): U64 = kernel(h, c, true, false)\n" ++
+    "fun countPlain(h: &Slice<U8>, c: U8): U64 = kernel(h, c, false, true)\n" ++
+    "fun findFold(h: &Slice<U8>, c: U8): U64 = viaInline(h, c)\n" ++
+    "export fun both(h: &Slice<U8>, c: U8): U64 = countPlain(h, c) +% findFold(h, c)\n"
+  let .ok core := Clever.Driver.frontend src | throw (IO.userError "frontend failed")
+  let .ok raw := Lower.lowerProgram core | throw (IO.userError "raw lowering failed")
+  let .ok built := Clever.Driver.buildFlow core .c | throw (IO.userError "C pipeline failed")
+  for f in built.module.funcs do
+    check (!(Optimize.directCallees f.body).contains "kernel")
+      s!"{f.name} calls a kernel that was to be specialised"
+  let loops (n : String) := ((built.module.findFunc? n).map (loopCount ·.body)).getD 99
+  let rawLoops := ((raw.findFunc? "kernel").map (loopCount ·.body)).getD 0
+  check (rawLoops == 2) s!"the kernel has {rawLoops} loops"
+  check (loops "findFold" == 1) s!"findFold has {loops "findFold"} loops"
+  let mem := ByteArray.mk #[97, 65, 98, 97]
+  for c in [65, 97, 98, 99] do
+    check (same (Interp.callFunc raw "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)
+      (Interp.callFunc built.module "both" [.ptr 0, .bv .w64 4, .bv .w8 c] mem)) s!"both({c})"
+  for f in built.module.funcs do
+    if f.name != "kernel" then check (loopCount f.body ≤ 1) s!"{f.name} has {loopCount f.body} loops"
+  -- the facts of a caller reach the checks of a small function that calls a kernel
+  let src := src ++
+    "fun at(h: &Slice<U8>, i: U64): U64 { val q = kernel(h, 97u8, false, true)\n q +% h[i].toU64() }\n" ++
+    "fun atHalf(h: &Slice<U8>, i: U64): U64 = at(h, i >> 1)\n" ++
+    "export fun guarded(h: &Slice<U8>, i: U64): U64 = if (i < h.len) { at(h, i) +% atHalf(h, i) } else { 0u64 }\n"
+  let .ok core := Clever.Driver.frontend src | throw (IO.userError "frontend failed")
+  let build (opts : Optimize.Options) : IO Module := do
+    let .ok built := Clever.Driver.buildFlow core .c (opts := opts) | throw (IO.userError "C pipeline failed")
+    pure built.module
+  let sites (m : Module) : Nat := ((m.findFunc? "guarded").map fun f => (Optimize.trapSites f.body).length).getD 99
+  let m ← build { tvStrict := true }
+  check (sites m == 0) s!"guarded has {sites m} checks"
+  let guarded ← match m.findFunc? "guarded" with
+    | some f => pure f
+    | none => throw (IO.userError "no guarded")
+  let calls := Optimize.directCallees guarded.body
+  -- `at` is copied, and its copies share one kernel, whatever their number
+  check (calls.length == 2 && calls.eraseDups.length == 1 && calls.all (·.startsWith "kernel$with$"))
+    s!"guarded calls {calls}"
+  -- `--opt-off inline` turns this copying off with the rest of the heuristic inliner
+  let off ← build { off := ["inline"] }
+  check (((off.findFunc? "guarded").map (Optimize.directCallees ·.body)).getD [] == ["at", "atHalf"])
+    "--opt-off inline copies a caller of a kernel"
+  IO.println "inline kernels with constant flags: ok"
+
+/-- The bytes of the stack buffers of `f`. -/
+private def stackBytes (f : Func) : Nat := (Optimize.allInsts f.body #[]).foldl (fun n i => match i with
+  | .alloca _ k _ => n + k
+  | _ => n) 0
+
+/-- What is copied for a kernel, and how the stack buffers of inlined bodies share memory
+(`Flow/StackSlots.lean`, SPEC-v3 §2.5). -/
+private def stackSlotTests : IO Unit := do
+  let kernel := "inline fun kern(h: &Slice<U8>, c: U8, m: Bool): U64 {\n" ++
+    "  var n = 0u64\n  var t: Array<U8, 8192> = [0u8; 8192]\n" ++
+    "  for (i in 0u64 until h.len) {\n    t[i & 8191u64] = t[(i *% 7u64) & 8191u64] +% h[i]\n" ++
+    "    if (h[i] == c) { if (m) { n = n *% 3u64 +% i } else { n = n ^ i } }\n  }\n" ++
+    "  n +% t[n & 8191u64].toU64()\n}\n"
+  let lines (n : Nat) (call : Nat → String) : String :=
+    String.join ((List.range n).map fun k => s!"  r = r *% 3u64 +% {call k}\n")
+  let mem := ByteArray.mk #[97, 65, 98, 97, 97, 1, 2, 200]
+  let build (src : String) (t : Target := .c) : IO (Module × Module) := do
+    let .ok core := Clever.Driver.frontend src | throw (IO.userError "frontend failed")
+    let .ok raw := Lower.lowerProgram core | throw (IO.userError "raw lowering failed")
+    let .ok built := Clever.Driver.buildFlow core t (opts := { tvStrict := true })
+      | throw (IO.userError "pipeline failed")
+    for n in [0, 5, 8] do
+      check (same (Interp.callFunc raw "f" [.ptr 0, .bv .w64 n] mem)
+        (Interp.callFunc built.module "f" [.ptr 0, .bv .w64 n] mem)) s!"f({n}) changed"
+    pure (raw, built.module)
+  let func (m : Module) (n : String) : IO Func := match m.findFunc? n with
+    | some f => pure f
+    | none => throw (IO.userError s!"no {n}")
+  let head := "export fun f(h: &Slice<U8>): U64 {\n  var r = 0u64\n"
+  for t in [Target.c, .wasm] do
+    -- copies of a small caller of a kernel: no buffer moves into `f`, and the kernel is there once
+    let (_, m) ← build (kernel ++ "fun at(h: &Slice<U8>, i: U64): U64 = kern(h, 97u8, true) +% i\n" ++
+      head ++ lines 40 (fun k => s!"at(h, {k}u64)") ++ "  r\n}\n") t
+    check (stackBytes (← func m "f") == 0) s!"f has {stackBytes (← func m "f")} bytes of buffers"
+    let ks := m.funcs.filter fun f => (f.name.startsWith "kern$with$")
+    check (ks.length == 1) s!"{ks.length} specialised kernels"
+    -- direct calls of an `inline fun`, one after another, in a loop, in arms, one inside another
+    let (raw, m) ← build (kernel ++
+      "inline fun two(h: &Slice<U8>, c: U8): U64 {\n  var t: Array<U8, 4096> = [1u8; 4096]\n" ++
+      "  t[h.len & 4095u64] = c\n  val k = kern(h, 98u8, true)\n  kern(h, c, false) +% t[k & 4095u64].toU64()\n}\n" ++
+      head ++ lines 20 (fun k => s!"kern(h, {90 + k}u8, true)") ++
+      "  for (i in 0u64 until 3u64) { r = r *% 5u64 +% kern(h, i.truncU8(), false) +% two(h, 1u8) }\n" ++
+      "  if (h.len > 5u64) { r = r +% two(h, 97u8) } else { r = r ^ two(h, 65u8) }\n  r\n}\n") t
+    check (stackBytes (← func raw "f") == 0) "the raw f has buffers"
+    check (stackBytes (← func m "f") == 8192 + 4096) s!"f has {stackBytes (← func m "f")} bytes of buffers"
+  -- a buffer read after the call that follows it keeps its memory, and so does one that carries
+  -- a value round a loop
+  let (_, m) ← build ("inline fun fill(h: &Slice<U8>, c: U8): U64 {\n  var t: Array<U8, 8192> = [c; 8192]\n" ++
+    "  for (i in 0u64 until h.len) { t[i] = h[i] }\n  t[h.len].toU64() +% t[1].toU64()\n}\n" ++
+    "export fun f(h: &Slice<U8>): U64 {\n  if (h.len > 9u64) { return 0u64 }\n" ++
+    "  var a: Array<U8, 8192> = [3u8; 8192]\n  a[h.len] = 9u8\n  var r = fill(h, 7u8)\n" ++
+    "  for (i in 0u64 until 4u64) { a[i] = a[i +% 1u64] +% 1u8\n    r = r *% 3u64 +% fill(h, a[i]) }\n" ++
+    "  r +% a[h.len].toU64() +% a[2].toU64()\n}\n")
+  check (stackBytes (← func m "f") == 2 * 8192) s!"f has {stackBytes (← func m "f")} bytes of buffers"
+  IO.println "stack buffers of inlined bodies: ok"
+
 /-- The expansion cost model (`Flow/ExpandCost.lean`) and the `@unroll` / `@rolled` hints
 (SPEC-v2 §7.2): which loops Lower expands. A loop left in the lowered function shows as a
 `loop` instruction. -/
@@ -571,7 +683,7 @@ private def parallelTests : IO Unit := do
     let .ok (m, es, lg) := Optimize.optimizeFull lw.module wasm
       | throw (IO.userError "parallel test: optimizeFull failed")
     let m0 := if wasm then Optimize.inlineScalars lw.module else lw.module
-    let (m0, folded) := Optimize.switchFoldModule {} m0
+    let (m0, folded) := Optimize.prepareModule {} m0
     check (folded.contains "at") "switchFoldModule left the helper's `when` a chain"
     let (kept, vkept) := (Optimize.paramSets m0, Validate.paramUse m0)
     let mut sites := m0.sites
@@ -682,6 +794,8 @@ def main : IO Unit := do
   pipelineTests
   wasmStepTests
   loopBoundTests
+  kernelTests
+  stackSlotTests
   expandTests
   noAbortAndChecksTests
   factsAndProvenEnsuresTests

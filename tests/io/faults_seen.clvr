@@ -1,0 +1,60 @@
+// Programs that look: `Out.error`, `In.error`, `Fs.takeError` and the answers of the std
+// streams over them (SPEC-v3 §4.4, "I/O errors"). Run by faults.py on every route.
+import std.io.*
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  if (mode == b"out") {
+    // nothing written yet, nothing failed
+    err.printU64(out.error())
+    out.println(b"one line")
+    err.printU64(out.error())
+    out.println(b"another")
+    // the first reason stays
+    err.printU64(out.error())
+    val mine = err.error()
+    err.printU64(mine)
+  } else if (mode == b"in") {
+    var buf = Bytes.zeros(5)
+    out.printU64(inp.error())
+    var n = inp.readSome(buf)
+    while (n != 0u64) {
+      out.printU64(n)
+      n = inp.readSome(buf)
+    }
+    out.printU64(inp.error())
+    out.printU64(inp.read(buf))
+    out.printU64(inp.readByte())
+    out.printU64(inp.error())
+  } else if (mode == b"read") {
+    // the `Read` trait tells an error (`fsFail`) from the end (0)
+    var r = bufReaderWith(0u64, 16u64)
+    var all = Buf<U8>()
+    val n = r.readAll(inp, all)
+    out.println(if (n == fsFail) { b"failed" } else { b"ended" })
+    out.write(all)
+  } else if (mode == b"write") {
+    var w = bufWriterWith(0u64, 64u64)
+    val block = Bytes.zeros(48)
+    var bad = 0u64
+    for (i in 0u64 until 4u64) { if (w.write(out, block) == fsFail) { bad = bad + 1u64 } }
+    val last = w.flush(out)
+    err.printU64(bad)
+    err.println(if (last == fsFail) { b"failed" } else { b"written" })
+  } else if (mode == b"file") {
+    val h = fs.open(b"faults.out", 1u64)
+    val block = Bytes.zeros(3000)
+    var put = 0u64
+    for (i in 0u64 until 10u64) {
+      val n = fs.write(h, block)
+      if (n != fsFail) { put = put + n }
+    }
+    fs.close(h)
+    out.printU64(put)
+    // taken over: the end of the program does not report it again
+    out.printU64(fs.takeError())
+    out.printU64(fs.takeError())
+  } else { return 99u8 }
+  0u8
+}

@@ -750,6 +750,14 @@ def immAt? (st : Store) (t : Nat) : Option Nat := match st.nodes[t]? with
   | some (.imm n) => some n
   | _ => none
 
+/-- Did the path pass the overflow check of `a * b`: is the product's high half 0 on it
+(`mul_exact`)? -/
+def mulPassed (st : Store) (s : Side) (w : W) (a b : Nat) : Bool :=
+  let zero (n : Node) : Bool := match st.ix.get? n with
+    | some h => (rng st s h).hi == 0
+    | none => false
+  zero (.bin .mulhiU w a b) || zero (.bin .mulhiU w b a)
+
 /-- Term `t` as a linear form over terms, where the intervals and order facts of the path show
 that its operations are exact; otherwise itself. -/
 def form (st : Store) (s : Side) : Nat → Nat → Lin
@@ -759,15 +767,20 @@ def form (st : Store) (s : Side) : Nat → Nat → Lin
     match st.nodes[t]? with
     | some (.imm n) => Lin.ofInt n
     | some (.bin .add w a b) =>
-      if hi a + hi b ≤ w.mask then form st s fuel a + form st s fuel b else Lin.atom t
+      -- exact by the intervals, or because the path passed the overflow check: the sum is at
+      -- least one of its operands (`add_exact`)
+      if hi a + hi b ≤ w.mask || decideCmp s .ult t a == some false
+          || decideCmp s .ult t b == some false then
+        form st s fuel a + form st s fuel b
+      else Lin.atom t
     | some (.bin .sub _ a b) =>
       if hi b ≤ (rng st s a).lo || decideCmp s .ule b a == some true then
         form st s fuel a - form st s fuel b
       else Lin.atom t
     | some (.bin .mul w a b) =>
       match immAt? st a, immAt? st b with
-      | some k, _ => if hi b * k ≤ w.mask then (form st s fuel b).scale k else Lin.atom t
-      | _, some k => if hi a * k ≤ w.mask then (form st s fuel a).scale k else Lin.atom t
+      | some k, _ => if hi b * k ≤ w.mask || mulPassed st s w a b then (form st s fuel b).scale k else Lin.atom t
+      | _, some k => if hi a * k ≤ w.mask || mulPassed st s w a b then (form st s fuel a).scale k else Lin.atom t
       | _, _ => Lin.atom t
     | some (.bin .shl w a b) =>
       match immAt? st b with
@@ -801,6 +814,22 @@ def defFacts (st : Store) (s : Side) (t : Nat) : List LFact :=
     | _, _ => []
   | _ => []
 
+/-- What condition `a op b` says if it is the overflow check of a sum (`a + y < a`, `add_wraps`)
+or of a product by a constant (high half not 0, `mul_wraps`) and true: the exact result does not
+fit the width. -/
+def wrapCase (st : Store) (s : Side) (op : BinOp) (a b : Nat) : List LFact :=
+  let f := form st s formFuel
+  match op, st.nodes[a]? with
+  | .ult, some (.bin .add w x y) =>
+    if b == x || b == y then [LFact.le (Lin.ofInt (2 ^ w.bits : Nat)) (f x + f y)] else []
+  | .ne, some (.bin .mulhiU w x y) =>
+    if immAt? st b != some 0 then [] else
+      match immAt? st x, immAt? st y with
+      | some k, _ => [LFact.le (Lin.ofInt (2 ^ w.bits : Nat)) ((f y).scale k)]
+      | _, some k => [LFact.le (Lin.ofInt (2 ^ w.bits : Nat)) ((f x).scale k)]
+      | _, _ => []
+  | _, _ => []
+
 /-- The ways in which condition `c` can be `truth`: each a list of facts, all of them together
 covering every case. `fuel` bounds the structure looked into; past it a case says nothing. -/
 def cases (st : Store) (s : Side) : Nat → Nat → Bool → List (List LFact)
@@ -813,16 +842,22 @@ def cases (st : Store) (s : Side) : Nat → Nat → Bool → List (List LFact)
     match st.nodes[c]? with
     | some (.imm n) => if (n != 0) == truth then [[]] else []
     | some (.un 0 .w1 .w1 a) => cases st s fuel a (!truth)
+    -- a condition compared with 0, as the guard of a decided branch does (`Linear.guardDecided`)
+    | some (.bin .eq .w1 a b) => match immAt? st b with
+      | some 0 => cases st s fuel a (!truth)
+      | _ => [self]
     | some (.bin .and .w1 a b) =>
       if truth then both (cases st s fuel a true) (cases st s fuel b true)
       else cases st s fuel a false ++ cases st s fuel b false
     | some (.bin .or .w1 a b) =>
       if truth then cases st s fuel a true ++ cases st s fuel b true
       else both (cases st s fuel a false) (cases st s fuel b false)
-    | some (.bin op _ a b) => match cmpRel op truth with
-      | some (.ne, _) => [[LFact.lt (f a) (f b)], [LFact.lt (f b) (f a)]]
+    | some (.bin op _ a b) =>
+      let wrap := if truth then wrapCase st s op a b else []
+      match cmpRel op truth with
+      | some (.ne, _) => [wrap ++ [LFact.lt (f a) (f b)], wrap ++ [LFact.lt (f b) (f a)]]
       | some _ => match Linear.cmpFacts op (f a) (f b) truth with
-        | some fs => [fs]
+        | some fs => [wrap ++ fs]
         | none => [self]
       | none => [self]
     | _ => [self]
@@ -834,10 +869,17 @@ def takeMax : Nat := 48
 /-- The facts of the path: its order facts and what its conditions say, if in one way only. -/
 def pathFacts (st : Store) (s : Side) : Array LFact := Id.run do
   let f := form st s formFuel
+  -- the interval of a term that `form` takes apart: nothing else says it (`refuted` adds those of
+  -- the atoms)
+  let bound (t : Nat) : List LFact :=
+    let l := f t
+    if l.terms.isEmpty || l == Lin.atom t then [] else [LFact.le l (Lin.ofInt (rng st s t).hi)]
   let mut out : Array LFact := #[]
   for (a, rs) in s.rel do
+    unless rs.isEmpty do out := out ++ (bound a).toArray
     for (r, b) in rs do
       if out.size ≥ scanMax then return out
+      out := out ++ (bound b).toArray
       match r with
       | .lt => out := out.push (LFact.lt (f a) (f b))
       | .le => out := out.push (LFact.le (f a) (f b))
@@ -884,10 +926,22 @@ def refuted (st : Store) (s : Side) (path : Array LFact) (goal : List LFact) : B
     | .inl (.ok (some _)) => true
     | _ => false
 
+/-- `goal` for each way in which its sums that may wrap (two at most) can come out: exact, or
+one `2^w` less (`add_split`). -/
+def splitSums (st : Store) (s : Side) (goal : List LFact) : List (List LFact) :=
+  let f := form st s formFuel
+  let sums := (goal.flatMap LFact.atoms).eraseDups.filterMap fun (t : Nat) =>
+    match st.nodes[t]? with
+    | some (Node.bin .add w a b) => some (Lin.atom t, f a + f b, (2 ^ w.bits : Nat))
+    | _ => none
+  (sums.take 2).foldl (init := [goal]) fun gs (t, l, m) => gs.flatMap fun g =>
+    let eq (x y : Lin) : List LFact := [LFact.le x y, LFact.le y x]
+    [g ++ eq t l, g ++ eq (t.addConst m) l]
+
 /-- Can condition `c` not be true on this path? -/
 def neverTrue (st : Store) (s : Side) (c : Nat) : Bool :=
   let path := pathFacts st s
-  let cs := cases st s 8 c true
+  let cs := (cases st s 8 c true).flatMap (splitSums st s)
   cs.length ≤ 8 && cs.all (refuted st s path)
 
 end Recheck

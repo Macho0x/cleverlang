@@ -73,6 +73,12 @@ expect_exit 2 js tests/effects/noabort_ensures.clvr --require-noabort -o "$OUT/n
 expect_exit 0 check tests/effects/noabort_partial_recursion.clvr
 expect_exit 1 c tests/effects/noabort_partial_recursion.clvr --require-noabort -o "$OUT/npr.c"
 expect_exit 1 wasm tests/effects/noabort_partial_recursion.clvr --require-noabort -o "$OUT/npr.wasm"
+# the caller's facts reach a small function that calls a large `inline fun` with constants
+expect_exit 0 c tests/effects/noabort_kernel_caller.clvr --require-noabort -o "$OUT/nk.c"
+expect_exit 0 wasm tests/effects/noabort_kernel_caller.clvr --require-noabort -o "$OUT/nk.wasm"
+expect_exit 0 wasm --direct tests/effects/noabort_kernel_caller.clvr --require-noabort -o "$OUT/nk.wasm"
+# the copies of kernel callers leave the inliner's budget to the helper called beside them
+expect_exit 0 c tests/effects/noabort_kernel_budget.clvr --require-noabort -o "$OUT/nb.c"
 # the arithmetic `ensures` of noabort_ensures_expr is assumed at the call site
 expect_exit 0 c tests/effects/noabort_ensures_expr.clvr --use-proofs "$OUT/noabort_ensures_expr.proofs.json" --require-noabort -o "$OUT/nx.c"
 expect_exit 1 c tests/effects/noabort_ensures_expr.clvr --require-noabort -o "$OUT/nx.c"
@@ -151,6 +157,18 @@ for t in "" "--target c --use-proofs $OUT/ea.proofs.json" "--target wasm --use-p
   got=$("$CLEVER" run "$A" g 5 $t 2>&1)
   [[ $got == 111 ]] || { echo "clever run $A g 5 $t: $got, want 111"; bad=1; }
 done
+# a scalar `Bool` parameter is made valid without a trap on every target, one in memory is
+# checked: the strict obligation holds for the first and fails for the second
+B=tests/effects/noabort_bool.clvr
+for how in "c -o $OUT/nb.c" "wasm -o $OUT/nb.wasm" "wasm --direct -o $OUT/nbd.wasm"; do
+  expect_exit 0 $how "$B" --require-noabort
+  expect_exit 1 $how tests/effects/noabort_bool_mem.clvr --require-noabort
+done
+expect_exit 0 wasm "$B" --require-noabort -o "$OUT/nb.wasm"
+expect_exit 0 wasm --direct "$B" --require-noabort -o "$OUT/nbd.wasm"
+expect_exit 0 js "$B" -o "$OUT/nb.mjs"
+${NODE:-node} tests/effects/noabort_bool.mjs "$OUT/nb.wasm" "$OUT/nbd.wasm" "$OUT/nb.mjs" \
+  || { echo "$B: a Bool parameter outside 0 and 1"; bad=1; }
 # every other command rejects the flag
 for cmd in prove trust check run js wasm-c lean flow hash test build; do
   expect_exit 2 $cmd "$F" --require-noabort

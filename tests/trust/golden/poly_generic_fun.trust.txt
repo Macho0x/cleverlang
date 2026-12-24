@@ -4,7 +4,7 @@ proven     removed checks           4 (bounds 4)
 checked    trap sites               4 (bounds 4)
            scheduled order          7 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
            optimizer                28 of 28 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 28 of 28; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: none
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Mono, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Mono, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
 assumed    mono instances           16 (`.mono` theorems not checked: no manifest for this code)
 trusted    C compiler               the host's C compiler (identity left out: --no-env)
            CPU                      executes the instructions as documented

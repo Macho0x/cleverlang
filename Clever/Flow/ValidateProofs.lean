@@ -430,6 +430,69 @@ theorem decideCmpL_sound (look : Nat → List (Rel × Nat)) (ν : Nat → Nat)
     · rw [if_pos hf] at h; cases h; exact cmpSide_sound look ν hl op w a b false hf
     · rw [if_neg hf] at h; cases h
 
+/-- A wrapped sum that is at least one of its operands did not wrap (the overflow check of `+`;
+used by `Recheck.form`, for either operand by `add_comm`). -/
+theorem add_exact (w : W) (a b : Nat) (ha : a < 2 ^ w.bits) (hb : b < 2 ^ w.bits)
+    (h : binNat .ult w (binNat .add w a b) a = 0) : binNat .add w a b = a + b := by
+  have hm : (a + b) % 2 ^ w.bits = a + b ∨ (2 ^ w.bits ≤ a + b ∧ (a + b) % 2 ^ w.bits = a + b - 2 ^ w.bits) := by
+    by_cases hlt : a + b < 2 ^ w.bits
+    · exact .inl (Nat.mod_eq_of_lt hlt)
+    · refine .inr ⟨by omega, ?_⟩
+      rw [Nat.mod_eq_sub_mod (by omega)]
+      exact Nat.mod_eq_of_lt (by omega)
+  have h' : ¬ (a + b) % 2 ^ w.bits < a := by
+    intro hc
+    have : binNat .ult w (binNat .add w a b) a = 1 := by
+      show (decide _).toNat = 1
+      rw [decide_eq_true (show binNat .add w a b < a from hc)]; rfl
+    omega
+  show (a + b) % 2 ^ w.bits = a + b
+  omega
+
+/-- A sum is exact or wrapped once: the two cases of `Recheck.splitSums`. -/
+theorem add_split (w : W) (a b : Nat) (ha : a < 2 ^ w.bits) (hb : b < 2 ^ w.bits) :
+    binNat .add w a b = a + b ∨ binNat .add w a b + 2 ^ w.bits = a + b := by
+  by_cases hlt : a + b < 2 ^ w.bits
+  · exact .inl (Nat.mod_eq_of_lt hlt)
+  · right
+    have h : binNat .add w a b = a + b - 2 ^ w.bits := by
+      show (a + b) % 2 ^ w.bits = _
+      rw [Nat.mod_eq_sub_mod (by omega)]
+      exact Nat.mod_eq_of_lt (by omega)
+    omega
+
+/-- A wrapped sum below one of its operands did wrap: the other reading of the overflow check
+(`Recheck.wrapCase`). -/
+theorem add_wraps (w : W) (a b : Nat)
+    (h : binNat .ult w (binNat .add w a b) a = 1) : 2 ^ w.bits ≤ a + b := by
+  by_cases hlt : a + b < 2 ^ w.bits
+  · have hs : binNat .add w a b = a + b := Nat.mod_eq_of_lt hlt
+    rw [hs] at h
+    have h0 : binNat .ult w (a + b) a = 0 := by
+      show (decide _).toNat = 0
+      rw [decide_eq_false (by omega : ¬ a + b < a)]; rfl
+    omega
+  · omega
+
+/-- A product whose high half is 0 did not wrap (the overflow check of `*`; used by
+`Recheck.form`). -/
+theorem mul_exact (w : W) (a b : Nat) (ha : a < 2 ^ w.bits) (hb : b < 2 ^ w.bits)
+    (h : binNat .mulhiU w a b = 0) : binNat .mul w a b = a * b := by
+  have hm : 0 < 2 ^ w.bits := Nat.two_pow_pos _
+  have hq : a * b / 2 ^ w.bits < 2 ^ w.bits := Nat.div_lt_of_lt_mul (Nat.mul_lt_mul'' ha hb)
+  have h0 : a * b / 2 ^ w.bits = 0 := by
+    have h1 : a * b / 2 ^ w.bits % 2 ^ w.bits = 0 := h
+    rwa [Nat.mod_eq_of_lt hq] at h1
+  exact Nat.mod_eq_of_lt ((Nat.div_eq_zero_iff_lt hm).1 h0)
+
+/-- A product whose high half is not 0 did wrap (`Recheck.wrapCase`). -/
+theorem mul_wraps (w : W) (a b : Nat) (h : binNat .mulhiU w a b ≠ 0) : 2 ^ w.bits ≤ a * b := by
+  by_cases hlt : a * b < 2 ^ w.bits
+  · refine absurd ?_ h
+    show a * b / 2 ^ w.bits % 2 ^ w.bits = 0
+    rw [Nat.div_eq_of_lt hlt, Nat.zero_mod]
+  · omega
+
 theorem one_le_mask (w : W) : 1 ≤ w.mask := by cases w <;> decide
 
 theorem truthRng_hi (yes no : Bool) : (truthRng yes no).hi ≤ 1 := by

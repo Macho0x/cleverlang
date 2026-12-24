@@ -75,7 +75,10 @@ partial fun main(io: Io): U8 {
     err.println(b"FAIL sha256")
     return 1u8
   }
-  if (!hexIs(folded512(m), b"cba7be06896c94fbda148e2892e4bb90957e0cc4394537e696ea850c548fa2ccaf1eef75a34793ab42acdf7cd3e63acef6fdee9a23f4bd84df90b720e0a49d88")) {
+  if (!hexIs(
+    folded512(m),
+    b"cba7be06896c94fbda148e2892e4bb90957e0cc4394537e696ea850c548fa2ccaf1eef75a34793ab42acdf7cd3e63acef6fdee9a23f4bd84df90b720e0a49d88"
+  )) {
     err.println(b"FAIL sha512")
     return 2u8
   }

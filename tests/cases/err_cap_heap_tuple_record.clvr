@@ -1,0 +1,14 @@
+// SPEC-v3 §4.4: a destructured record is gone, its fields cannot be borrowed any more
+fun four(): Bytes {
+  var b = Buf<U8>()
+  b.resize(4u64, 7u8)
+  b
+}
+
+fun f(s: Fs): (Fs, Bytes) = (s, four())
+
+fun main(io: Io): U8 {
+  val (out, _, _, fs, _, _, _, _) = io
+  io.out.println("x")
+  0u8
+}

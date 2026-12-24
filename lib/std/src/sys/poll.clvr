@@ -1,6 +1,13 @@
 // Host-independent watch and readiness records are pairs of little-endian words.
 // The OS buffer is borrowed for a single batch. Darwin needs two slots per watch.
-extern fun sysabi_setWatch(scratch: RawPtr, i: U64, p: U64, h: U64, interest: U64, oracle: Bool): Bool
+extern fun sysabi_setWatch(
+  scratch: RawPtr,
+  i: U64,
+  p: U64,
+  h: U64,
+  interest: U64,
+  oracle: Bool
+): Bool
 extern fun sysabi_flushWatch(scratch: RawPtr, p: U64, count: U64): Bool
 extern fun sysabi_events(scratch: RawPtr, p: U64, cap: U64, ms: U64): U64
 extern fun sysabi_stopped(): Bool
@@ -80,7 +87,14 @@ unsafe fun sysio_watch(net: RawPtr, p: U64, h: U64, interest: U64, scratch: RawP
     sysabi_unlockNet()
     return if (ok) 0u64 else sysFail
   }
-  if (sysabi_socket(p) & 15 != 3 || !sysabi_setWatch(scratch, 0, p, h, interest, false)) { return sysFail }
+  if (sysabi_socket(p) & 15 != 3 || !sysabi_setWatch(
+    scratch,
+    0,
+    p,
+    h,
+    interest,
+    false
+  )) { return sysFail }
   if (sysabi_flushWatch(scratch, p, 1)) 0u64 else sysFail
 }
 
@@ -94,7 +108,14 @@ unsafe fun sysio_batch(net: RawPtr, p: U64, src: RawPtr, n: U64, scratch: RawPtr
   if (sysabi_socket(p) & 15 == 3) sysio_changes(p, src, n, scratch, false) else sysFail
 }
 
-unsafe partial fun sysio_poll(net: RawPtr, p: U64, dst: RawPtr, n: U64, ms: U64, scratch: RawPtr): U64 {
+unsafe partial fun sysio_poll(
+  net: RawPtr,
+  p: U64,
+  dst: RawPtr,
+  n: U64,
+  ms: U64,
+  scratch: RawPtr
+): U64 {
   if (sysio_netOp(net)) {
     sysabi_lockNet()
     val r = if (sysabi_kind(p) == 2) sysio_ready(p, dst, n / 16, sysabi_handleCount()) else sysFail

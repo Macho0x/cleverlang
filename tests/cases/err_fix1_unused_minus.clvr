@@ -1,9 +1,9 @@
 export fun g(a: I64, b: I64): I64 {
   val x = a
-  - b
+  -b
   x
 }
 export fun h(a: I64, b: I64): I64 {
   return a
-    - b
+  -b
 }
