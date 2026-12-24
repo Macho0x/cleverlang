@@ -14,8 +14,8 @@
 #         `lake build clever` and tools/difftest.py --tier full there, on every core of the
 #         host. The .lake of that repository stays, so later builds are incremental.
 #
-# --since REV: tools/run_sections.py has no such option, and the full tier runs everything
-# whatever changed. REV must exist, and goes to tests/run.sh as --base; it never skips a test.
+# --since REV: REV must exist; goes to tests/run.sh as both --base and --since so unchanged
+# `tier: full` sections (matching `inputs:` in tests/run.sh) can be skipped cleanly.
 #
 # The tree must be clean, or the two sides would test different sources. To queue behind other
 # heavy work on this machine, run it as `tools/heavy.sh tools/release_gate.sh`.
@@ -61,7 +61,7 @@ local_cmd=(tests/run.sh --tier full --jobs "$cores")
 if [[ -n $since ]]; then
   base=$(git rev-parse --verify --quiet --end-of-options "$since^{commit}") ||
     die "--since: no such revision: $since"
-  local_cmd+=(--base "$base")
+  local_cmd+=(--base "$base" --since "$base")
 fi
 
 # .lake may be a symlink, which the .gitignore entry `.lake/` does not match
@@ -69,7 +69,7 @@ changes() { git status --porcelain -- . ':(exclude).lake'; }
 dirty=$(changes)
 
 echo "release gate: commit $sha"
-[[ -z $since ]] || echo "  since   $since ($base); the full tier still runs everything"
+[[ -z $since ]] || echo "  since   $since ($base); unchanged tier: full sections skipped via inputs:"
 echo "  local   $(printf '%q ' "${local_cmd[@]}")"
 if ((skip_remote)); then
   echo "  remote  skipped (--skip-remote)"

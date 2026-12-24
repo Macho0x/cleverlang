@@ -40,6 +40,7 @@ export PATH="$HOME/.elan/bin:$PATH"
 tier=fast
 section_jobs=4
 jobs=10
+since=
 budget=300   # seconds the fast tier may take; over it the run says so
 dt_user=()
 kat_flags=()
@@ -51,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     --jobs=*) jobs=${1#--jobs=}; shift ;;
     --section-jobs) section_jobs=$2; shift 2 ;;
     --base) base=$2; shift 2 ;;
+    --since) since=$2; shift 2 ;;
+    --since=*) since=${1#--since=}; shift ;;
     --no-opt) kat_flags+=(--no-opt); dt_user+=("$1"); shift ;;
     *) dt_user+=("$1"); shift ;;
   esac
@@ -88,7 +91,9 @@ export DT_ARGS KAT_FLAGS
 
 start=$(date +%s)
 set +e
-python3 tools/run_sections.py --jobs "$section_jobs" --cores "$jobs" --tier "$tier" <<'SECTIONS'
+rs_args=(--jobs "$section_jobs" --cores "$jobs" --tier "$tier")
+[[ -z $since ]] || rs_args+=(--since "$since")
+python3 tools/run_sections.py "${rs_args[@]}" <<'SECTIONS'
 @@ differential run
 inputs: *
 weight: 1000
