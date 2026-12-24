@@ -32,6 +32,8 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 ### Fixed
 
 - **Wrong results on x86-64 (direct LLVM, the default for executables; also in 0.4.2):** a `@cold` function that returns a pair, a `U128`, a float or a vector gave its caller other values, because LLVM's `coldcc` restores the registers they come back in.
+- **`--release` refused correct programs (also in 0.4.2):** "translation validation: .. branch conditions differ" for a loop that writes some fields of a record on the stack and reads one it never writes, when the optimizer had used that field's value. The optimizer was right; the validator now knows such a field's value from the first walk of the loop, and checks at every back edge that the loop left it alone (`loop_keeps_cell`, SPEC-v3 §6.12.2).
+- **Dependencies whose proofs use their own laws as lemmas (also in 0.4.2):** `clever build` and `clever lock` stopped with "the proof of `dep::a` uses `b`, which is not a law of this program" when a dependency had `proof by exact b` or `rewrite b`.
 
 ### Performance
 

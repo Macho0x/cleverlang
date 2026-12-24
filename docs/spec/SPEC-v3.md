@@ -4529,7 +4529,10 @@ arguments and the same memory. (An input that is an interpreter error, such as a
   and the claim is checked on entry and at every back edge like the others; anywhere else a
   shadow is an ordinary local, so a read of a stale one makes the sides differ. A
   certificate cell that every back edge leaves as the head had it keeps its entry value (a
-  field the loop never writes, in a record it does write).
+  field the loop never writes, in a record it does write). The cells that no instruction
+  of the body seems to write have it from the first walk on, because the output may have been
+  folded with it (`entryKeep`, a guess from the addresses). Whichever way a cell was chosen,
+  the last walk checks that every back edge leaves it with its entry value (`checkKeep`).
 
 Anything the checker cannot match is a rejection with a reason (`clever c --tv=log` prints
 both functions and the last decisions of each side). The checker never repairs or guesses.
@@ -4540,7 +4543,10 @@ audited by `proofs/validate_audit.lean` in `proofs/check.sh` and the suite): eve
 fits its width, `binRng` holds the result for every operator, the refinement of an interval
 by a comparison with a constant, `x op x`, comparisons as order facts and the transitivity
 and symmetry rules, and the rewrites of the term builder (commutation, re-association of
-constants, `x + 0`, `zext(c) * y`). The walker is proven on a fragment, in
+constants, `x + 0`, `zext(c) * y`). The rule for the cells a loop keeps has its lemmas in
+`Clever/Flow/ValidateMemSem.lean`: `loop_keeps_cell` (a value held on entry and kept by every
+iteration that starts with it is held at every head) and `regCacheOK_head_cell` (a region with
+that cell recorded still describes the bytes). The walker is proven on a fragment, in
 `Clever/Flow/ValidateSound.lean` against `FlowSem` (`Clever/Flow/ValidateSem.lean`, a total
 semantics of Flow written from `Interp`, whose machine is a `partial def`; 231 theorems of
 both files in the same audit, standard axioms only): `checkFunc_sound` says that when the
@@ -5402,7 +5408,8 @@ sources, the `[build]` limits and budget of the manifest (parsed, not applied).
   clause, `tested` otherwise, and its statement), for what the package uses. The lock is a
   pure function of the sources and does not run the prover, so it never records `proven`: a
   proof clause is a claim until `clever prove` checks it, and `clever update --review`
-  re-proves a new version's laws (refusing `--accept` when one fails). (As built at v0.2.3:
+  re-proves a new version's laws (refusing `--accept` when one fails). The lemmas a
+  dependency's proof script names are looked up in the files of the build. (As built at v0.2.3:
   float operations are recorded as the `intrinsic prim.float` family and `unsafe` blocks have
   their own entries; comptime and macros are not in the lock yet.) `clever build` prints one line
   per difference (`dep: new extern ext_foo_version_1`, `dep: law dep::scale_zero changed from

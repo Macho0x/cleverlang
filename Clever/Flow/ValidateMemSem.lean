@@ -2067,6 +2067,43 @@ theorem regCacheOK_write_uncovered {eval : Nat → Nat} {r : Validate.Reg} {rm :
   rw [loadW_congr fun i h1 h2 => houtside i (by omega)]
   exact ⟨hld, hlt⟩
 
+/-! ## Cells a loop keeps (`Validate.entryKeep`, `Validate.checkKeep`) -/
+
+/-- `Validate.loopRound` gives a kept cell, at the head of a loop, the value `v` it had on
+entry, whatever the region's state term `st'` is there: if the bytes hold `v`, `RegCacheOK`
+still holds. (A head forgets the other cells and that the rest is zero: `clean = false`.) -/
+theorem regCacheOK_head_cell {eval : Nat → Nat} {r : Validate.Reg} {rm : RegMem}
+    (hok : RegCacheOK eval r rm) {o st' v : Nat} {w : W}
+    (hld : loadW rm.bytes o w = some (eval v)) (hv : eval v < w.modulus) :
+    RegCacheOK eval { r with state := st', cells := r.cells.insert o (w, v), clean := false } rm := by
+  refine ⟨hok.size_eq, hok.wf, fun o' wc' v' hc => ?_, fun h => by cases h⟩
+  simp only [treeMap_getElem?_insert_nat] at hc
+  by_cases heq : o = o'
+  · subst heq
+    simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hc
+    obtain ⟨rfl, rfl⟩ := hc
+    exact ⟨hld, hv⟩
+  · simp only [heq, ↓reduceIte] at hc
+    exact hok.cells o' wc' v' hc
+
+/-- The states of a buffer at the head of a loop: the one on entry, and what an iteration
+(`step`) from such a state leaves at a back edge. -/
+inductive HeadMem (step : RegMem → RegMem → Prop) (entry : RegMem) : RegMem → Prop where
+  | entry : HeadMem step entry entry
+  | back {rm rm' : RegMem} : HeadMem step entry rm → step rm rm' → HeadMem step entry rm'
+
+/-- What `Validate.checkKeep` rests on: if a cell holds `v` on entry, and an iteration that
+starts with `v` in it reaches every back edge with `v` in it (the walk, which supposes `v` at
+the head, finds the same term there), then it holds `v` at the head of every iteration. -/
+theorem loop_keeps_cell {step : RegMem → RegMem → Prop} {rm0 : RegMem} {o v : Nat} {w : W}
+    (hentry : loadW rm0.bytes o w = some v)
+    (hback : ∀ rm rm', loadW rm.bytes o w = some v → step rm rm' → loadW rm'.bytes o w = some v) :
+    ∀ rm, HeadMem step rm0 rm → loadW rm.bytes o w = some v := by
+  intro rm h
+  induction h with
+  | entry => exact hentry
+  | back _ hs ih => exact hback _ _ ih hs
+
 /-! ## Inlining replay soundness (`Validate.expandInlined` / `replay` / `renameCopy` / `mapSitesV`) -/
 
 theorem hashSet_foldl_contains {α : Type} [BEq α] [Hashable α] [EquivBEq α] [LawfulHashable α]
