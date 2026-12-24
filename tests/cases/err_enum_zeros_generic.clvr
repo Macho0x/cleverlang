@@ -1,0 +1,8 @@
+// Generic code: the element type is known only at the instance.
+enum K: U8 { A = 1, B = 2 }
+enum Z: U8 { P = 0, Q = 1 }
+fun <T> mk(n: U64): Buf<T> = Buf<T>.zeros(n)
+export fun ok(): U64 { val b = mk<Z>(4u64)
+  b.len }
+export fun f(): U64 { val b = mk<K>(4u64)
+  b.len }

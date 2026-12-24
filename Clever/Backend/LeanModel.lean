@@ -3085,16 +3085,31 @@ def variantRenders (d : DataDef) : List String :=
         s!"\"{d.name}.{v.name}(\" ++ \", \".intercalate [{", ".intercalate parts}] ++ \")\""
     s!"| {pat} => {body}\n"
 
+/-- The variants of an enum in the order of the model's constructors. Those with fields come
+first: Lean's runtime gives a constructor with fields a small tag (at most 244), the order of
+constructors means nothing else here. -/
+def ctorOrder (d : DataDef) : List VariantDef :=
+  d.variants.filter (!·.fields.isEmpty) ++ d.variants.filter (·.fields.isEmpty)
+
+/-- The `Inhabited` instance of an enum that is not recursive, when the derived one could be
+another value than `Buf<E>.zeros` makes: `default` is the variant with discriminant 0. `none`:
+derive it (the first constructor is that variant, or there is no such variant and `zeros` is
+refused). -/
+def zeroInhabited? (env : Env) (d : DataDef) : Option String := do
+  let v ← d.zeroVariant?
+  if d.tparams.isEmpty && (ctorOrder d).head?.any (·.name == v.name) then none
+  let (_, applied, _) := genericParts env d
+  let bs := String.join (d.tparams.map fun t => s!" \{{env.tv t} : Type} [Inhabited {env.tv t}]")
+  let args := String.join (v.fields.map fun _ => " default")
+  some s!"instance{bs} : Inhabited {applied} := ⟨{env.rname d.name}.{variantLean v.name}{args}⟩\n\n"
+
 /-- `data R` ↦ `structure R`, `enum E` ↦ `inductive E` with one constructor per variant,
 without the `deriving` clause. -/
 def emitTypeDecl (env : Env) (d : DataDef) (note : String := "") : String :=
   let rn := env.rname d.name
   let (binders, applied, _) := genericParts env d
   if d.isEnum then
-    -- variants with fields first: Lean's runtime gives a constructor with fields a small
-    -- tag (at most 244), the order of constructors means nothing else here
-    let ordered := d.variants.filter (!·.fields.isEmpty) ++ d.variants.filter (·.fields.isEmpty)
-    let ctors := ordered.map fun v =>
+    let ctors := (ctorOrder d).map fun v =>
       let args := v.fields.map fun f => tyStr env f.ty ++ " → "
       s!"  | {variantLean v.name} : {String.join args}{applied}\n"
     s!"/-- Clever: `enum {d.name}`{note} -/\ninductive {rn}{binders} where\n" ++ String.join ctors
@@ -3107,8 +3122,10 @@ def emitTypeDecl (env : Env) (d : DataDef) (note : String := "") : String :=
 §1.7 D4). -/
 def emitType (env : Env) (d : DataDef) (decEq : Bool := true) : String :=
   let (_, applied, rinst) := genericParts env d
+  let inh := if d.isEnum then zeroInhabited? env d else none
   emitTypeDecl env d ++
-    s!"  deriving Repr, BEq, {if decEq then "DecidableEq, " else ""}Inhabited\n\n" ++
+    s!"  deriving Repr, BEq{if decEq then ", DecidableEq" else ""}{if inh.isNone then ", Inhabited" else ""}\n\n" ++
+    inh.getD "" ++
     s!"instance{rinst} : Render {applied} where\n  render" ++
     (if d.isEnum then "\n" ++ String.join ((variantRenders d).map ("    " ++ ·))
       else s!" _r := {recordRender env d "_r"}\n")

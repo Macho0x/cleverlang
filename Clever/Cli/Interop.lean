@@ -75,8 +75,7 @@ partial def fieldTy (l : Lang) : Ty → Except String String
   | .array e n => do
     let t ← fieldTy l e
     pure (if l == .c then s!"{t}[{n}]" else s!"[{t}; {n}]")
-  | .record r => pure (if l == .c then s!"struct {r}" else r)
-  | t@(.adt ..) => pure (if l == .c then s!"struct {typeName t}" else typeName t)
+  | t@(.record _) | t@(.adt ..) => pure (if l == .c then s!"struct {typeName t}" else typeName t)
   | t => match scalar l t with
     | some s => pure s
     | none => throw s!"clever header: a field of type {t} has no C or Rust equivalent yet"
@@ -105,25 +104,26 @@ def emitType (l : Lang) (env : RecordEnv) (t : Ty) : Except String (List String)
   | .record r =>
     let some d := env.find? r | throw s!"clever header: unknown record {r}"
     let offs := fieldOffsets env d
+    let n := typeName t
     match l with
     | .c =>
       let fs ← d.fields.zipIdx.mapM fun (f, i) => do
         let al := if i == 0 && d.align > 1 then s!"_Alignas({align}) " else ""
         pure s!"  {al}{← cDecl f.ty (ident .c f.name)};"
-      pure ([s!"/* data {r} */", s!"struct {r} \{"] ++ fs ++ ["};",
-        s!"_Static_assert(sizeof(struct {r}) == {size}, \"{r}: size\");",
-        s!"_Static_assert(_Alignof(struct {r}) == {align}, \"{r}: alignment\");"] ++
+      pure ([s!"/* data {r} */", s!"struct {n} \{"] ++ fs ++ ["};",
+        s!"_Static_assert(sizeof(struct {n}) == {size}, \"{r}: size\");",
+        s!"_Static_assert(_Alignof(struct {n}) == {align}, \"{r}: alignment\");"] ++
         (d.fields.zip offs).map (fun (f, o) =>
-          s!"_Static_assert(offsetof(struct {r}, {ident .c f.name}) == {o}, \"{r}.{f.name}: offset\");") ++ [""])
+          s!"_Static_assert(offsetof(struct {n}, {ident .c f.name}) == {o}, \"{r}.{f.name}: offset\");") ++ [""])
     | .rust =>
       let fs ← d.fields.mapM fun f => do pure s!"    pub {ident .rust f.name}: {← fieldTy .rust f.ty},"
       let reprAttr := if d.align > 1 then s!"#[repr(C, align({align}))]" else "#[repr(C)]"
       pure ([s!"/// `data {r}`", reprAttr, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
-        s!"pub struct {r} \{"] ++ fs ++ ["}",
-        s!"const _: () = assert!(core::mem::size_of::<{r}>() == {size});",
-        s!"const _: () = assert!(core::mem::align_of::<{r}>() == {align});"] ++
+        s!"pub struct {n} \{"] ++ fs ++ ["}",
+        s!"const _: () = assert!(core::mem::size_of::<{n}>() == {size});",
+        s!"const _: () = assert!(core::mem::align_of::<{n}>() == {align});"] ++
         (d.fields.zip offs).map (fun (f, o) =>
-          s!"const _: () = assert!(core::mem::offset_of!({r}, {ident .rust f.name}) == {o});") ++ [""])
+          s!"const _: () = assert!(core::mem::offset_of!({n}, {ident .rust f.name}) == {o});") ++ [""])
   | t =>
     -- a sum type: an opaque block of its size and alignment (§1.3 gives the layout)
     let n := typeName t

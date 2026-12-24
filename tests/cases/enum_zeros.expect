@@ -1,0 +1,16 @@
+>>> first
+0
+>>> last
+30
+>>> lastGeneric
+30
+>>> mixed
+1
+>>> rec
+31
+>>> gen
+1
+>>> genPayload
+30
+>>> option
+1

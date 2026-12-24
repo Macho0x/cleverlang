@@ -1,0 +1,63 @@
+// A zero element of `Buf<E>.zeros(n)` is the variant with discriminant 0, in every target and
+// in the Lean model, wherever that variant is declared and whether or not others have fields.
+enum First: U8 { A = 0, B = 1 }
+enum Last: U8 { X = 2, Y = 1, Z = 0 }
+enum Mixed { Empty, Full(val v: U32) }
+enum Gen<T> { Nil, One(val v: T) }
+enum GenF<T> { Has(val v: T), Not }
+enum NoZero: U8 { P = 1, Q = 2 }
+data R(val n: U64, val l: Array<Last, 2>, val m: Mixed)
+
+fun firstIx(f: First): U8 = f.discriminant
+fun lastIx(l: Last): U32 = when (l) {
+  Last.X -> 10u32
+  Last.Y -> 20u32
+  Last.Z -> 30u32
+}
+fun mixedIx(m: Mixed): U32 = when (m) {
+  Mixed.Empty -> 1u32
+  is Mixed.Full -> 100u32 + m.v
+}
+fun <T> mk(n: U64): Buf<T> = Buf<T>.zeros(n)
+
+export fun first(): U8 {
+  val b = Buf<First>.zeros(3u64)
+  firstIx(b[1])
+}
+export fun last(): U32 {
+  val b = Buf<Last>.zeros(3u64)
+  lastIx(b[2])
+}
+export fun lastGeneric(): U32 {
+  val b = mk<Last>(3u64)
+  lastIx(b[2])
+}
+export fun mixed(): U32 {
+  val b = Buf<Mixed>.zeros(3u64)
+  mixedIx(b[0])
+}
+export fun rec(): U32 {
+  val b = mk<R>(2u64)
+  lastIx(b[1].l[1]) + mixedIx(b[1].m)
+}
+export fun gen(): U32 {
+  val b = Buf<Gen<U32>>.zeros(2u64)
+  val g = b[0]
+  when (g) {
+    Gen.Nil -> 1u32
+    is Gen.One -> 100u32 + g.v
+  }
+}
+export fun genPayload(): U32 {
+  val b = Buf<GenF<Last>>.zeros(2u64)
+  val g = b[0]
+  when (g) {
+    is GenF.Has -> lastIx(g.v)
+    GenF.Not -> 1u32
+  }
+}
+// `None` holds no `NoZero`, so this is fine
+export fun option(): U32 {
+  val b = Buf<Option<NoZero>>.zeros(2u64)
+  if (b[0] is None) 1u32 else 2u32
+}

@@ -2169,6 +2169,10 @@ def checkTyUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
 def zerosMsg (bt : Ty) : String :=
   s!"`{bt}.zeros(n)`: an element holds a value class with a `requires` invariant, which a zero value does not go through; use `{bt}.withCapacity(n)` and `push`, or `resize(n, fill)`"
 
+/-- `Buf<T>.zeros(n)` of an element type whose zero bytes hold a tag that is no variant of `en`. -/
+def zerosEnumMsg (bt en : Ty) : String :=
+  s!"`{bt}.zeros(n)`: enum `{en}` has no variant with discriminant 0, so a zero element is not a value of it; use `{bt}.withCapacity(n)` and `push`, or `resize(n, fill)`"
+
 def expectTy (p : Pos) (exp : Option Ty) (t : Ty) : ElabM Unit :=
   match exp with
   | some e => if e == t then pure () else
@@ -7507,6 +7511,7 @@ partial def elabBufStatic (p : Pos) (et : Ty) (m : String) (args : List Syntax.A
     if ← heapTyE et then
       throwAt p s!"`{bt}.zeros(n)`: a heap element has no zero value; use `{bt}.withCapacity(n)` and `push`, or `resize(n, fill)`"
     if ← tyHasValueReq p et then throwAt p (zerosMsg bt)
+    if let some en := Ty.noZeroEnum? (← get).datas et then throwAt p (zerosEnumMsg bt en)
     let n' ← elabExpr n (some .u64)
     expectTy p exp bt
     pure (.sliceOp bt p .bufZeros [] [n'] false)
@@ -10770,15 +10775,17 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     let p1 ← match (Mono.run p0 >>= Mono.runData).map (Mono.shareBorrowedReads ∘ Mono.resolvePlain) with
       | .ok p => pure p
       | .error e => throw e
-    -- `Buf<T>.zeros` in generic code, at an instance whose element holds such a class
-    unless reqClasses.isEmpty do
+    -- `Buf<T>.zeros` in generic code, at an instance whose element holds such a class or an
+    -- enum with no discriminant 0
+    if !reqClasses.isEmpty || p1.datas.any (fun d => d.isEnum && d.zeroVariant?.isNone) then
       for f in p1.funcs do
         for e in f.body.toList do
           let bad := foldExpr (fun acc x => acc <|> match x with
             | .sliceOp bt@(.buf et) p .bufZeros _ _ _ =>
-              if tyHasClass reqClasses p1.datas et then some (p, bt) else none
+              if tyHasClass reqClasses p1.datas et then some (p, zerosMsg bt)
+              else (Ty.noZeroEnum? p1.datas et).map fun en => (p, zerosEnumMsg bt en)
             | _ => none) none e
-          if let some (p, bt) := bad then throwAt p s!"{zerosMsg bt} (in `{f.name}`)"
+          if let some (p, msg) := bad then throwAt p s!"{msg} (in `{f.name}`)"
     let funcs ← match Recursion.check p1.funcs id p1.datas with
       | .ok fs => pure fs
       | .error e => throw e
