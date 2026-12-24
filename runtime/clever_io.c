@@ -43,6 +43,15 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+/* Under -std=c11 on Linux glibc, <stdlib.h> included earlier may hide waitpid macros. */
+#ifndef WNOHANG
+#define WNOHANG 1
+#endif
+#ifndef WIFSIGNALED
+#define WIFSIGNALED(s) (((signed char)(((s) & 0x7f) + 1) >> 1) > 0)
+#define WTERMSIG(s) ((s) & 0x7f)
+#define WEXITSTATUS(s) (((s) & 0xff00) >> 8)
+#endif
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
