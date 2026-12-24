@@ -154,7 +154,7 @@ unsafe fun sock(fd: U64): RawPtr = ptr(wordAt(sysabi_uring(), 8) +% fd *% 64)
 unsafe fun flagsOf(s: RawPtr): U64 = get32(s, sFlags)
 unsafe fun setFlags(s: RawPtr, bits: U64) { put32(s, sFlags, get32(s, sFlags) | bits) }
 unsafe fun clearFlags(s: RawPtr, bits: U64) { put32(s, sFlags, get32(s, sFlags) & ~bits) }
-unsafe fun userData(tag: U64, x: U64, gen: U64): U64 = (gen << 32) | (x << 3) | tag
+fun userData(tag: U64, x: U64, gen: U64): U64 = (gen << 32) | (x << 3) | tag
 unsafe fun ringed(fd: U64): Bool = ringPoller && wordAt(slot(fd), 24) & 32 != 0
 
 // Linux eventfds: they wake a ring's owner and the task reactor of linux.clvr.

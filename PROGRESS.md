@@ -116,8 +116,9 @@ Found on the way:
   does not spread the datagrams. `sendmsg_x`/`recvmsg_x` are not in Apple's public headers; without
   them the runtime sends and receives one at a time.
 
-- The reactor is in the C runtime only (`clever c --exe --via-c`). The default build uses
-  cleverlibc, which still has epoll only.
+- The reactor exists twice: `runtime/clever_uring.c` for `--via-c` builds, and
+  `lib/std/src/sys/cleverlibc/uring.clvr`, the same design in CleverLang, for the default build.
+  A change of behaviour belongs in both.
 - One thread waits on a ring poller; a second one gets `fsFail` and a message. The other differences
   from epoll are listed at the top of `runtime/clever_uring.c`.
 

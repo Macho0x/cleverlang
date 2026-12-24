@@ -373,7 +373,9 @@ unsafe partial fun clever_net_connect_check(net: RawPtr, h: U64): U64 {
   if (fd == sysFail) { return sysFail }
   val seen = edgesOf(fd)
   if (waitFd(fd, 4, 0) == 0) { blockedOn(fd, true, seen); return sysAgain }
-  if (connectionOk(fd)) 0u64 else sysFail
+  if (!connectionOk(fd)) { return sysFail }
+  mark(fd, 64, false)
+  0
 }
 // 0x4000 is MSG_NOSIGNAL, 64 MSG_DONTWAIT. In a task a blocking socket is
 // tried without blocking, then waited for: see waitFd in threads.clvr.
