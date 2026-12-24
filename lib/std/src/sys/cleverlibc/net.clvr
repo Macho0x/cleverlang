@@ -40,7 +40,8 @@ unsafe fun anySocketFd(h: U64): U64 {
 // Slot word 24 of a socket caches what the kernel was told: O_NONBLOCK (1; 2:
 // a task needed it), that a poller has it (4: a hint, see watch) and
 // TCP_NODELAY (8: set by the socket's creation only, cleared for good).
-// 16: the socket is an IPv6 one (UDP and listeners).
+// 16: the socket is an IPv6 one (UDP and listeners). 32: an io_uring poller has it, or is it
+// (uring.clvr). 64: connectStart left it connecting.
 unsafe partial fun mark(fd: U64, bits: U64, on: Bool) {
   val p = offset(slot(fd), 24)
   while (true) {
@@ -216,6 +217,14 @@ unsafe partial fun acceptFd(net: RawPtr, h: U64, report: Bool): U64 {
   // Bit 1: a task blocks on this listener, so the kernel must not.
   if (!nb && inTask() && wordAt(slot(fd), 24) & 3 == 0 && nonblock(fd, true)) { mark(fd, 2, true) }
   val polled = !nb && wordAt(slot(fd), 24) & 2 != 0
+  val ring = ringOf(fd)
+  if (ring != 0) {
+    val c = ringAccept(ptr(ring), fd)
+    if (c != sysFail) { return if (c != sysAgain) newStream(
+      c,
+      true
+    ) else if (report) sysAgain else 0u64 }
+  }
   while (true) {
     val seen = edgesOf(fd)
     val c = kernel(nr(242, 288), fd, 0, 0, (if (nb) 2048u64 else 0u64) | 0x80000, 0, 0)
@@ -298,10 +307,11 @@ unsafe partial fun userWait(ep: U64, count: U64, ms: U64): U64 {
   }
   0
 }
-unsafe fun clever_net_poller(net: RawPtr): U64 {
+unsafe partial fun clever_net_poller(net: RawPtr): U64 {
   realNet()
   netOp(net)
-  newSocket(epollNew(), 9, false)
+  val h = ringNew()
+  if (h != 0) h else newSocket(epollNew(), 9, false)
 }
 // O_NONBLOCK once per socket: every later call is a cached no-op (the async
 // helpers call this before each operation).
@@ -321,6 +331,7 @@ unsafe partial fun clever_net_watch(net: RawPtr, p: U64, h: U64, flags: U64): U6
     net,
     h
   ) != 0) { return sysFail }
+  if (ringed(ep)) { return ringWatch(ep, fd, h, flags) }
   val mask = (flags & 1) | ((flags & 2) << 1) | ((flags & 4) << 29) | 0x2000
   if (flags & 3 == 0) {
     mark(fd, 4, false)
@@ -354,6 +365,7 @@ unsafe partial fun clever_net_wait(net: RawPtr, p: U64, dst: RawPtr, n: U64, ms:
   val ep = pollerFd(p)
   if (ep == sysFail) { return sysFail }
   if (n < 16) { return 0 }
+  if (ringed(ep)) { return ringWait(ep, dst, n / 16, ms) }
   val got = userWait(ep, smaller(n / 16, 1024), ms)
   if (got == sysFail) { return sysFail }
   for (i in 0u64 until got) {
@@ -394,7 +406,9 @@ unsafe partial fun dial(net: RawPtr, host: RawPtr, n: U64, port: U64, ms: U64, a
     return 0
   }
   if (!async && !nonblock(fd, false)) { closeFd(fd); return 0 }
-  newStream(fd, async)
+  val h = newStream(fd, async)
+  if (h != 0 && r != 0 && async) { mark(fd, 64, true) }
+  h
 }
 unsafe partial fun clever_net_connect(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
   dial(net, host, n, port, sysFail, false)
@@ -413,7 +427,9 @@ unsafe partial fun clever_net_connect_check(net: RawPtr, h: U64): U64 {
   if (fd == sysFail) { return sysFail }
   val seen = edgesOf(fd)
   if (waitFd(fd, 4, 0) == 0) { blockedOn(fd, true, seen); return sysAgain }
-  if (connectionOk(fd)) 0u64 else sysFail
+  if (!connectionOk(fd)) { return sysFail }
+  mark(fd, 64, false)
+  0
 }
 // 0x4000 is MSG_NOSIGNAL, 64 MSG_DONTWAIT. In a task a blocking socket is
 // tried without blocking, then waited for: see waitFd in threads.clvr.
@@ -455,16 +471,24 @@ unsafe partial fun socketData(fd: U64, buf: RawPtr, n: U64, send: Bool, peer: U6
 unsafe partial fun clever_net_send(net: RawPtr, h: U64, p: RawPtr, n: U64): U64 {
   netOp(net)
   val fd = streamFd(h)
-  if (fd == sysFail) sysFail else socketData(fd, p, n, true, 0, 0)
+  if (fd == sysFail) { return sysFail }
+  val ring = ringOf(fd)
+  if (ring != 0) ringSend(ptr(ring), fd, p, n, p, 0) else socketData(fd, p, n, true, 0, 0)
 }
 unsafe partial fun clever_net_recv(net: RawPtr, h: U64, p: RawPtr, n: U64): U64 {
   netOp(net)
   val fd = streamFd(h)
-  if (fd == sysFail) sysFail else socketData(fd, p, n, false, 0, 0)
+  if (fd == sysFail) { return sysFail }
+  val ring = ringOf(fd)
+  if (ring != 0) ringRecv(ptr(ring), fd, p, n) else socketData(fd, p, n, false, 0, 0)
 }
 unsafe partial fun clever_net_recv_timeout(net: RawPtr, h: U64, p: RawPtr, n: U64, ms: U64): U64 {
   val fd = streamFd(h)
   if (fd == sysFail) { return sysFail }
+  if (ringed(fd)) {
+    val ready = ringReadable(fd, ms)
+    return if (ready == 1) clever_net_recv(net, h, p, n) else if (ready == 0) sysAgain else sysFail
+  }
   if (waitFd(fd, 1, ms) != 1) { return sysAgain }
   netOp(net)
   // Another task may have taken the bytes: never block past the deadline.
@@ -472,10 +496,13 @@ unsafe partial fun clever_net_recv_timeout(net: RawPtr, h: U64, p: RawPtr, n: U6
   while (r == interrupted) { r = socketCall(fd, p, n, false, 0, 0, 64) }
   if (r == wouldBlock) sysAgain else if (failed(r)) sysFail else r
 }
-unsafe fun clever_net_shutdown(net: RawPtr, h: U64): U64 {
+unsafe partial fun clever_net_shutdown(net: RawPtr, h: U64): U64 {
   netOp(net)
   val fd = streamFd(h)
-  if (fd != sysFail && k3(nr(210, 48), fd, 1, 0) == 0) 0u64 else sysFail
+  if (fd == sysFail) { return sysFail }
+  val ring = ringOf(fd)
+  if (ring != 0) { return ringShutdown(ptr(ring), fd) }
+  if (k3(nr(210, 48), fd, 1, 0) == 0) 0u64 else sysFail
 }
 unsafe partial fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
   netOp(net)
@@ -487,6 +514,14 @@ unsafe partial fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
 // Closing a descriptor removes its kernel registrations. Resume any
 // blocked operations so they observe the close rather than sleep forever.
 unsafe partial fun closeSocket(fd: U64, kind: U64): U64 {
+  if (ringed(fd)) {
+    if (kind == 0 || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }
+    val ring = ringOf(fd)
+    if (ring == 0) { return if (closeFd(fd) == 0) 0u64 else sysFail }
+    if (kind == 9) { return ringDrop(ptr(ring), fd) }
+    ringClose(ptr(ring), fd)
+    return 0
+  }
   if (!inTask()) { return dropFd(fd, kind) }
   sysio_taskLock(getPtr(team(tContext), 0))
   val result = dropFd(fd, kind)
@@ -815,6 +850,8 @@ unsafe partial fun clever_net_send2(
   netOp(net)
   val fd = streamFd(h)
   if (fd == sysFail) { return sysFail }
+  val ring = ringOf(fd)
+  if (ring != 0) { return ringSend(ptr(ring), fd, a, n, b, m) }
   val v = tls(2304)
   putWord(v, 0, addr(a))
   putWord(v, 8, n)
@@ -869,6 +906,11 @@ unsafe partial fun clever_net_send_file(net: RawPtr, h: U64, file: U64, off: U64
   val mode = kindOf(file -% 1)
   val fd = streamFd(h)
   if (fd == sysFail || (mode != 1 && mode != 4) || off > sysMax) { return sysFail }
+  val ring = ringOf(fd)
+  if (ring != 0) {
+    val k = ringFlush(ptr(ring), fd)
+    if (k != 0) { return k }
+  }
   // sendfile takes no MSG_NOSIGNAL: a peer's reset must not kill the process.
   sendFileSignals()
   putWord(tls(1408), 0, off)
@@ -878,6 +920,10 @@ unsafe partial fun clever_net_send_file(net: RawPtr, h: U64, file: U64, off: U64
   var k = interrupted
   while (k == interrupted) { k = kernel(nr(71, 40), fd, file -% 1, addr(tls(1408)), n, 0, 0) }
   if (wait) { endBlocking() }
+  if (k == wouldBlock) {
+    val at = ringOf(fd)
+    if (at != 0) { ringBlocked(ptr(at), fd) }
+  }
   if (k == wouldBlock) sysAgain else if (failed(k)) sysFail else k
 }
 

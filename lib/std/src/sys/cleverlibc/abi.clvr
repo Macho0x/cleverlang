@@ -10,6 +10,7 @@
 @sys_global Atomic<U64> 65536 sysabi_jit
 @sys_global Atomic<U64> 65536 sysabi_guarded
 @sys_global Atomic<U64> 128 sysabi_dns
+@sys_global Atomic<U64> 128 sysabi_uring
 @sys_global Atomic<U64> 4224 sysabi_stdout
 @sys_tls 262144 sysabi_tls
 @entry("_start") sysio_boot
