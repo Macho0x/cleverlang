@@ -128,6 +128,35 @@ System calls per request (keep-alive): 0.027 against 0.026. Memory at C100K: 20.
 No compiler primitive was missing; the compiler only passes `ringPoller`, so that programs whose
 tasks park on descriptors keep epoll. 87 lines with `unsafe` in the file, by cleverlibc's convention.
 
+### Against monoio
+
+monoio 0.2.4 (Rust, io_uring), every server built for the host's CPU (Zen 5, `-mcpu=native`; a normal
+build of ours is baseline x86-64). Medians of 5 rounds (6 at 100,000), [lowest..highest]; in a round
+each server runs once, back to back in one hold of the lock, and a round that anything disturbed is
+thrown away. The last column is monoio with 64 accepting tasks, DEFER_TASKRUN and TCP_NODELAY taken
+from the listener.
+
+| requests/s | cleverlibc uring | before | C uring | monoio | monoio, tuned |
+|---|---:|---:|---:|---:|---:|
+| C100K barrier | 138.0k [135..140] | 131.4k [126..134] | 130.9k [128..134] | 138.9k [134..141] | 134.8k [131..139] |
+| C10K barrier | 81.3k [78..83] | 78.8k [76..85] | 82.2k [76..83] | 84.4k [81..86] | 79.4k [72..85] |
+| C10K, 10 requests each | **225.7k** [216..227] | 224.6k [216..226] | 222.3k [216..227] | 207.5k [197..210] | 202.3k [194..205] |
+| keep-alive, 1024 connections | **629k** [624..631] | 607k [603..610] | 604k [598..606] | 584k [576..588] | 584k [580..588] |
+| keep-alive, 64 connections | 595k [594..599] | 580k [577..582] | 574k [571..576] | **607k** [598..609] | 607k [605..614] |
+| 16 pipelined, 1024 connections | **9.18M** [9.10..9.24] | 8.96M [8.86..9.03] | 8.66M [8.57..8.73] | 8.63M [8.45..8.85] | 8.88M [8.72..8.96] |
+
+C100K is a tie: of the 6 rounds each was ahead in 3. We spend 5.6 us of CPU for each connection there,
+monoio 6.5, and 20.6 MiB against 448 (its program keeps 4 KiB for each connection). monoio leads by 2 %
+with 64 connections. Two changes made the difference to "before":
+
+- The last output of a closing socket goes with MSG_MORE, so the end of the stream is in its last
+  segment rather than one more: the answering half of C100K went from 411 to 374 ms.
+- The kernel runs deferred completions 20 at a time, 40 in one call; a busy ring asks for 20 more.
+
+Tried and left out: looking for events before sleeping (no faster, and a whole core at 100,000 evenly
+spaced requests a second), submitting 32, 128 or 2048 sends at once instead of 512 (slower), taking
+all deferred completions (slower, 7 MiB more).
+
 ## Limits
 
 - No `UDP_GRO`: a received record is always one datagram. macOS lets workers share a UDP port but
