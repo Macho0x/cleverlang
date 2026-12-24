@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
 # Tests of Clever's kernel (SPEC-v3 §9.6). Run by tests/run.sh after the build.
 #
-# All independent sections run in parallel across $CLEVER_JOBS (default: host CPU count) with
-# isolated proof caches and per-section logs printed in deterministic order.
+# The sections and the two sweeps all run at once, one core token per process
+# (tools/jobserver.py): the pool of tests/run.sh, or, run by hand, one of $CLEVER_JOBS tokens
+# (default: host CPU count). The sections have isolated proof caches; every log is printed in
+# a fixed order.
 set -euo pipefail
 export PATH="$HOME/.elan/bin:$PATH"
 cd "$(dirname "$0")/../.."
 CLEVER=${CLEVER:-.lake/build/bin/clever}
 OUT=out/kernel
 rm -rf "$OUT"; mkdir -p "$OUT"
-JOBS=${CLEVER_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
 export CLEVER OUT
+if [[ -z "${CLEVER_JOBSERVER:-}" ]]; then
+  JOBS=${CLEVER_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
+  export CLEVER_JOBSERVER="$PWD/$OUT/jobserver"
+  mkfifo "$CLEVER_JOBSERVER"
+  exec 9<>"$CLEVER_JOBSERVER"  # keeps the pool open
+  printf "%${JOBS}s" "" >&9    # one byte per core
+fi
 
 # Helper shared across sections.
 nb() { grep -c 'index out of bounds' "$1" || true; }
@@ -320,23 +328,6 @@ export -f run_section
 SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache)
 SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache)
 
-# Cap parallel workers slightly below CPU count so solver watchdogs don't contend on load.
-SEC_JOBS=$JOBS
-(( SEC_JOBS > 12 )) && SEC_JOBS=12
-printf '%s\0' "${SECTIONS_DISPATCH[@]}" | xargs -0 -n 1 -P"$SEC_JOBS" bash -c 'run_section "$1"' _
-
-fail=0
-for sec in "${SECTIONS_ORDER[@]}"; do
-  cat "$OUT/sec-$sec.log"
-  [[ "$(cat "$OUT/sec-$sec.rc")" -eq 0 ]] || fail=1
-done
-
-echo "== fromCore against the interpreter (clever kernel diff)"
-if out=$(python3 tests/kernel/sweep.py diff "$CLEVER" lib/crypto/src/*/*.clvr examples/*.clvr tests/cases/*.clvr); then
-  echo "ok (${out##*$'\n'})"
-else echo "$out"; echo "FAIL: fromCore disagrees with the interpreter"; fail=1; fi
-
-echo "== the data kernel's translation against the interpreter (clever kernel rec-diff)"
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr
   tests/cases/heap_map.clvr tests/cases/poly_rec_measure.clvr"
@@ -345,8 +336,28 @@ for f in lib/crypto/src/*/*.clvr lib/std/src/*.clvr lib/std/src/*/*.clvr example
     tests/kernel/imperative.clvr tests/kernel/invariant.clvr; do
   [[ " $(echo $SLOW_REC) " == *" $f "* ]] || rec_files+=("$f")
 done
-if out=$(python3 tests/kernel/sweep.py rec-diff "$CLEVER" --n 10 --timeout 60 "${rec_files[@]}"); then
-  echo "ok (${out##*$'\n'})"
-else echo "$out"; echo "FAIL: the data kernel's translation disagrees with the interpreter"; fail=1; fi
+
+# CLEVER_JOBS (an even share of the cores) does not bound these: the tokens do.
+trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+printf 'run_section %s\n' "${SECTIONS_DISPATCH[@]}" | python3 tools/par.py & sec_pid=$!
+python3 tests/kernel/sweep.py diff "$CLEVER" lib/crypto/src/*/*.clvr examples/*.clvr tests/cases/*.clvr \
+  > "$OUT/sweep-diff.log" 2>&1 & diff_pid=$!
+python3 tests/kernel/sweep.py rec-diff "$CLEVER" --n 10 --timeout 60 "${rec_files[@]}" \
+  > "$OUT/sweep-rec-diff.log" 2>&1 & rec_pid=$!
+
+fail=0
+wait $sec_pid || { echo "FAIL: the kernel sections did not all run"; fail=1; }
+for sec in "${SECTIONS_ORDER[@]}"; do
+  cat "$OUT/sec-$sec.log" || true
+  [[ "$(cat "$OUT/sec-$sec.rc" || true)" == 0 ]] || fail=1
+done
+
+echo "== fromCore against the interpreter (clever kernel diff)"
+if wait $diff_pid; then echo "ok ($(tail -n 1 "$OUT/sweep-diff.log"))"
+else cat "$OUT/sweep-diff.log"; echo "FAIL: fromCore disagrees with the interpreter"; fail=1; fi
+
+echo "== the data kernel's translation against the interpreter (clever kernel rec-diff)"
+if wait $rec_pid; then echo "ok ($(tail -n 1 "$OUT/sweep-rec-diff.log"))"
+else cat "$OUT/sweep-rec-diff.log"; echo "FAIL: the data kernel's translation disagrees with the interpreter"; fail=1; fi
 
 [[ $fail -eq 0 ]] && echo "KERNEL OK" || { echo "KERNEL FAILED"; exit 1; }
