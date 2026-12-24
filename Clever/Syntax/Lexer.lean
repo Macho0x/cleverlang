@@ -44,6 +44,9 @@ structure LState where
   /-- The errors so far: the lexer skips past a bad character or the rest of the line of a
   malformed literal and goes on, so one run reports them all (SPEC-v3 §7.10). -/
   errs  : Array String := #[]
+  /-- Take the private forms of the compiler's sys unit (`@sys_global`, `@syscall`, ..) as
+  attributes: for the formatter, which prints them and compiles nothing. -/
+  privateForms : Bool := false
 
 namespace LState
 
@@ -475,7 +478,7 @@ def lexAttr (s : LState) : Except String LState :=
     let name := sliceStr src a j
     -- The compiler elaborates its private Linux forms before lexing. Reject
     -- them on all ordinary paths, including package sources and macro input.
-    if ["sys_global", "sys_tls", "syscall", "entry", "repr"].contains name then
+    if !s.privateForms && ["sys_global", "sys_tls", "syscall", "entry", "repr"].contains name then
       .error (p.errorAt s!"`@{name}` is private to the compiler-embedded sys unit") else
     -- `@limits(heap = 64 MiB)` (SPEC-v3 §2.1), `@budget(code = 200 KiB)` (§6.7): ordinary tokens
     if name == "limits" || name == "budget" || name == "sandbox" then .ok ((s.advTo j).push (.attr name none) p) else
@@ -657,8 +660,8 @@ def chars (src : String) : Array Char :=
 * Errors (unterminated block comment, bad character, malformed literal or suffix) are reported
   as `"line:col: message"` (see `Pos.errorAt`); after one, lexing goes on (`recover`) and all
   of them are reported, joined (`Diag.join`). -/
-def tokenize (src : String) : Except String (Array Token) :=
-  go { src := chars src }
+def tokenize (src : String) (privateForms : Bool := false) : Except String (Array Token) :=
+  go { src := chars src, privateForms }
 
 /-- Tokenize a piece of source that starts at `line:col` of its file (the code of a string
 template, SPEC-v3 §2.7). -/
