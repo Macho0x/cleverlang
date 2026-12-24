@@ -38,6 +38,7 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ### Fixed
 
+- **Maps with `String` keys inside arrays and lists:** `ms[f()].get(g())` ran `g` before `f`, so it could read another map when both have side effects. The index now comes first, as for every other key type.
 - **Wrong results on x86-64 (direct LLVM, the default for executables; also in 0.4.2):** a `@cold` function that returns a pair, a `U128`, a float or a vector gave its caller other values, because LLVM's `coldcc` restores the registers they come back in.
 - **Lost loop results (#93):** a loop that writes a copy-on-write buffer has a fast copy, and a `var` it carried from one turn to the next, or out of the loop, was read there before it was written and never written back.
 - **Map and Set in records and enums (#94):** such a field had size 0 and shared its memory with the fields after it.
