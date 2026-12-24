@@ -230,6 +230,15 @@ def isOpaque (proof : String) : Bool := Id.run do
     if (text.splitOn t).length > 1 then return true
   return hasHashCommand text
 
+/-- Does the text write `set_option debug.*`? Those options can switch Lean's checks off
+(`debug.skipKernelTC`), and no proof needs one. This is only an early, clear refusal: a
+metaprogram sets options without this syntax, and what stops it is the audit's kernel replay. -/
+def setsDebugOption (proof : String) : Bool := Id.run do
+  let ws := words (dropCommentLines proof)
+  for h : i in [0:ws.size] do
+    if ws[i] == "set_option" && ws[i + 1]? == some "debug" then return true
+  return false
+
 /-- A compiler-printed declaration without its comment lines (a doc comment on one line, `-- ..`):
 they carry source text and positions and mean nothing. -/
 def stripComments (text : String) : String :=
@@ -365,7 +374,8 @@ def deterministicFailure (proof message : String) : Bool :=
   let has (t : String) : Bool := (message.splitOn t).length > 1
   !(words proof).contains "bv_decide" &&
     !["timeout", "timed out", "time limit", "eartbeat", "memory", "interrupt", "stack overflow",
-      "recursion depth", "exited", "killed", "solver", "adds declaration"].any has
+      "recursion depth", "exited", "killed", "solver", "adds declaration",
+      "kernel rejects"].any has
 
 /-! ## Core -/
 

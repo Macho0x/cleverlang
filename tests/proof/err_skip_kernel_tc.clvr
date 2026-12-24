@@ -1,0 +1,6 @@
+// Regression test: `debug.skipKernelTC` makes Lean store a theorem its kernel never checked.
+// `clever prove` MUST refuse the option in proof text (and the audit replays the model anyway).
+law lie(): 1u64 == 2u64
+  proof by lean:
+    set_option debug.skipKernelTC true in
+    decide +kernel
