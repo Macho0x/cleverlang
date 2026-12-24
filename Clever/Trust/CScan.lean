@@ -112,6 +112,8 @@ def occurrences (text : String) (want : List String) : List Ident := Id.run do
         | _ => pure ()
     else if !conds.any id then
       for n in lineIdents l do
+        -- a host function under its private C name (`Backend.C.importCName`)
+        let n := if n.startsWith "clv_host_" then (n.drop 9).toString else n
         if want.contains n then out := out.push ⟨n, start + 1⟩
         else if let some hits := macros.lookup n then
           out := out ++ (hits.map fun h => (⟨s!"{h} (in {n})", start + 1⟩ : Ident)).toArray

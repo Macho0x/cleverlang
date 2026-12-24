@@ -542,8 +542,47 @@ export fun pinned(a: U64): U64 {
   h
 }")]
 
+/-! ## The passes after the validator (`Flow.PostCheck`) -/
+
+/-- `s = 0; for i in 0 until n { s = s + i }; return s`, the slot `s` (1) carried by the loop. -/
+def carried : Func :=
+  fn [0] [b64] [loc 0 b64, loc 1 b64 true, loc 2 b64 true, loc 3 b1, loc 4 b64]
+    [.mov 1 (i64 0), .mov 2 (i64 0), .block "x" [.loop "l" (sumBody 1 2 3 4 "x" "l")], .ret [lv 1]]
+where
+  sumBody (s i t u : Nat) (x l : String) : List Inst :=
+    [.bin t .uge .w64 (lv i) (lv 0), .brIf (lv t) x, .bin u .add .w64 (lv s) (lv i), .mov s (lv u),
+     .bin i .add .w64 (lv i) (i64 1), .br l]
+
+/-- `carried` with its loop versioned on `n <= 8`; the fast copy names the sum `s`, set to
+`init` first if given. Issue #93 is `s = 11` with no `init`. -/
+def versioned (s : Nat) (init : Option Operand := none) (tail : List Inst := []) : Func :=
+  let body := carried.sumBody
+  { carried with
+    locals := carried.locals ++ [loc 10 b1, loc 11 b64 true, loc 13 b1, loc 14 b64]
+    body := [.mov 1 (i64 0), .mov 2 (i64 0), .bin 10 .ule .w64 (lv 0) (i64 8),
+      .ite (lv 10) ((init.map (Inst.mov s ·)).toList ++
+          [.block "fx" [.loop "fl" (body s 2 13 14 "fx" "fl")]] ++ tail)
+        [.block "x" [.loop "l" (body 1 2 3 4 "x" "l")]],
+      .ret [lv 1]] }
+
+def postCases : List (String × Func × Func × Bool) := [
+  ("the same function", carried, carried, true),
+  ("a versioned loop that shares its variables", carried, versioned 1, true),
+  ("a partial sum added back", carried, versioned 11 (some (i64 0)) [.mov 1 (lv 11)], true),
+  ("a renamed variable read before it is written (issue #93)", carried, versioned 11, false),
+  ("a renamed variable whose result is lost", carried, versioned 11 (some (i64 0)), false),
+  ("a temp read after the arm that writes it", carried,
+    { carried with body := [.mov 1 (i64 0), .bin 3 .eq .w64 (lv 0) (i64 1),
+        .ite (lv 3) [.bin 4 .add .w64 (lv 0) (i64 1)] [], .ret [lv 4]] }, false),
+  ("a new trap", carried, { carried with body := [.trap .overflow 9] }, false),
+  ("a new call", carried, { carried with body := .call .direct [] "g" [] :: carried.body }, false)]
+
 def main : IO Unit := do
   for c in cases do runCase c
+  for (name, f, g, ok) in postCases do
+    match PostCheck.check f g with
+    | .ok _ => check ok s!"PostCheck: accepted {name}"
+    | .error e => check (!ok) s!"PostCheck: rejected {name}: {e}"
   -- the validator's and the optimizer's summaries of the same module, each its own code
   let (km, want) := keptModule
   let vk := Validate.keptParams km

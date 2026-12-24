@@ -456,6 +456,9 @@ private def hoistLoop? (f : Func) (allocas : Std.HashSet LocalId) (outsideReads 
           if a.index.isNone && a.scale == 0 &&
              (f.params.contains p || allocas.contains p) &&
              !innerWrites.contains p && p != iv &&
+             -- (an address of unsafe code is in `aliased`: it need not be valid before the
+             -- checks the body makes first)
+             !f.aliased.contains p &&
              !isWrittenFixed p a.offset 8 then
             if (← localTy? d) == some .ptr then
               pre := pre.push inst
@@ -464,7 +467,9 @@ private def hoistLoop? (f : Func) (allocas : Std.HashSet LocalId) (outsideReads 
         -- Invariant length load from a hoisted handle (`offset == 8`)
         if let some h := addrBaseId? a then
           let h' := resolveH h
+          -- only `Lower.lenOf` gives a word at `offLen` this bound: the block is a `Buf`'s
           if a.index.isNone && a.scale == 0 && a.offset == Heap.offLen &&
+             (dsts.contains h' || (← get).loadBounds.contains (d, Heap.maxCap)) &&
              hoistedHandles.contains h' then
             pre := pre.push (.load d .w64 { a with base := .local h' })
             hoistedLens := hoistedLens.insert d

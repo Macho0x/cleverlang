@@ -8,6 +8,7 @@ import Clever.Flow.CoWHoist
 import Clever.Flow.PushStrip
 import Clever.Flow.ByteLoop
 import Clever.Flow.SmallAgg
+import Clever.Flow.PostCheck
 import Clever.Par
 import Std.Data.HashMap
 
@@ -1982,6 +1983,9 @@ structure Options where
   tvStrict : Bool := false
   /-- Print each rejection as a note with the build's warnings (`--tv=log`). -/
   tvLog : Bool := false
+  /-- May `ByteLoop` put vectors into scalar loops? Off for the wasm routes when the program
+  has no `Vec` of its own: such a module promises wasm MVP (SPEC-v1 §7.4). -/
+  simd : Bool := true
 
 /-- The phase names `--opt-off` accepts (SPEC-v2 §7.2). -/
 def phases : List String := ["switch", "inline", "fold", "facts", "linear", "promote", "shadow", "expand", "sched"]
@@ -2965,12 +2969,14 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
     return (((withoutGhost pre0, []), { errors := lg.errors, tv }), sites)
   let lg := { lg with always := (a1 ++ a2 ++ a3).map (f.name, ·), tv }
   -- Post-TV structural & strength-reduction passes (PERF-CG-05, 06, 07, 12, 13, 14):
-  -- Preserve exact semantics, `--tv=strict`, `@noabort`, and `Secret<T>` CT.
+  -- Preserve exact semantics, `--tv=strict`, `@noabort`, and `Secret<T>` CT. The validator
+  -- relates loops one to one, so what it can say of these is `PostCheck`, below.
+  let validated := (f, ls, lg)
   let (f, ls, lg) := if opts.on "fold" then
       let (f, c14) := reduceU128Mod f
       let (f, c05) := CoWHoist.runFunc f
       let (f, c06) := PushStrip.runFunc ix.find? f
-      let (f, c07) := if !wasm then ByteLoop.runFunc (isSecretFunc m f.name) f else (f, false)
+      let (f, c07) := if !wasm && opts.simd then ByteLoop.runFunc (isSecretFunc m f.name) f else (f, false)
       let (f, ls, lg) := if c14 || c05 || c06 || c07 then
           let ((f, lp), ap) := foldFunc facts f
           (prune f, ls ++ lp, { lg with always := lg.always ++ ap.map (f.name, ·) })
@@ -2978,7 +2984,14 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
       -- last: it wants the guards and the moves the passes above leave behind folded. What the
       -- folder settles in the copy or its preheader is no removed (or failing) source check
       let (f, c12) := LoopVersion.runFunc (isSecretFunc m f.name) opts.checkElisions f
-      if c12 then (prune (foldFunc facts f).1.1, ls, lg) else (f, ls, lg)
+      let (f, ls, lg) := if c12 then (prune (foldFunc facts f).1.1, ls, lg) else (f, ls, lg)
+      if !opts.validate || !(c14 || c05 || c06 || c07 || c12) then (f, ls, lg) else
+      match PostCheck.check validated.1 f with
+      | .ok _ => (f, ls, lg)
+      | .error e =>
+        if opts.tvStrict then (f, ls, { lg with errors := lg.errors ++
+          [s!"translation validation: {f.name}: after the loop passes: {e}"] })
+        else validated
     else (f, ls, lg)
   if !wasm then return (((f, ls), lg), sites)
   let f := ifConvert f
@@ -3030,14 +3043,20 @@ def optimizeFull (m : Module) (wasm : Bool := false) (opts : Options := {}) :
       let why := if !v.ok then v.why else s!"inlining: {v.inlWhy}"
       throw s!"translation validation: {v.func}: {why}"
   -- Module-level small-aggregate register-return / scalar-param pass (PERF-CG-11)
-  let m := if opts.on "fold" then
+  let m ← if !opts.on "fold" then pure m else
       let (m', changed) := SmallAgg.runModule m
-      if changed.isEmpty then m'
+      let bad := if !opts.validate then none else (m.funcs.zip m'.funcs).findSome? fun (f, g) =>
+        if !changed.contains g.name then none else
+        match PostCheck.check f g with
+        | .ok _ => none
+        | .error e => some s!"translation validation: {g.name}: after SmallAgg: {e}"
+      if let some e := bad then
+        if opts.tvStrict then throw e else pure m
+      else if changed.isEmpty then pure m'
       else
         let facts : Facts := { boolSelect := wasm, useFacts := opts.on "facts" }
-        { m' with funcs := m'.funcs.map fun f =>
+        pure { m' with funcs := m'.funcs.map fun f =>
             if changed.contains f.name then prune (foldFunc facts f).1 else f }
-    else m
   Legalize.validate none m
   return (m, rs.flatMap (·.1.2), lg)
 
