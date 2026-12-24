@@ -1,0 +1,822 @@
+// Run the sections of tests/run.sh in parallel: the CleverScript port of tools/run_sections.py,
+// which describes the section table, the output and the shared cores (tools/jobserver.py).
+//
+//   clever promote tools/run_sections.clvs -o S.clvr && clever c S.clvr --exe -o run_sections
+//   ./run_sections [--jobs N] [--cores N] [--tier fast|full] [--since REF] < TABLE
+//
+// It runs in the root of the repository (or with CLEVER_ROOT set to it). Exit status: 0, 1 when
+// a section failed or the table is wrong, 2 for wrong usage.
+//
+// `--since REF` is not in run_sections.py: of the sections of the tier, only those run that have
+// an `inputs:` pattern for a file of `git diff --name-only REF..HEAD`, or no `inputs:` at all.
+// A pattern is a path, a directory, or has `*` and `?` (which match `/` too). Changes that are
+// not committed do not count, and `inputs:` is documentation: this is for a quick look only.
+//
+// What the language and `Proc` do not have (yet), and what is done instead:
+// * `clever script --native` does not link the runtime of `spawn`, and the interpreter has no
+//   `Proc`: the program must be built as above.
+// * A capability cannot be an element of a `Buf`, so `par for` cannot hand out a `Proc` each:
+//   the workers are tasks, each with its own half of a `Proc.split()`. A child blocks its
+//   worker's thread, so at most CLEVER_THREADS (default: one per core) sections run at once.
+// * `Fs.open` refuses a FIFO: a shell in the background keeps the token pool open. It ends
+//   with this process.
+// * `Proc` gives a child a process group of its own, so Ctrl-C does not reach the sections.
+// * A section whose bash is itself ended by signal n has the status 128 + n here, -n in Python.
+
+const lf: U8 = 10
+
+// ---- text ---------------------------------------------------------------------------------
+
+fun isSpace(c: U8): Bool = c == 32 || (c >= 9 && c <= 13)
+fun isDigit(c: U8): Bool = c >= 48 && c <= 57
+fun copyOf(b: &Bytes): Bytes = b.toBuf()
+
+fun startsWith(b: &Bytes, pat: &Bytes): Bool {
+  if (b.len < pat.len) { return false }
+  for (k in 0 until pat.len) { if (b[k] != pat[k]) { return false } }
+  true
+}
+
+// b[from..] without the white space around it
+fun trimmed(b: &Bytes, from: U64): Bytes {
+  var i = from
+  var j = b.len
+  while (i < j && isSpace(b[i])) decreases (j - i) { i = i + 1 }
+  while (i < j && isSpace(b[j - 1])) decreases (j - i) { j = j - 1 }
+  if (i >= j) { return Bytes() }
+  b.sub(i, j - i).toBuf()
+}
+
+// The parts of `b` that end with `sep`, and what follows the last one unless it is empty.
+fun split(b: &Bytes, sep: U8): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var from = 0
+  for (i in 0 until b.len) {
+    if (b[i] == sep) {
+      out.push(b.sub(from, i - from).toBuf())
+      from = i + 1
+    }
+  }
+  if (from < b.len) { out.push(b.sub(from, b.len - from).toBuf()) }
+  out
+}
+
+fun words(b: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var word = Bytes()
+  for (c in b) {
+    if (!isSpace(c)) { word.push(c) }
+    else if (word.len > 0) {
+      out.push(word)
+      word = Bytes()
+    }
+  }
+  if (word.len > 0) { out.push(word) }
+  out
+}
+
+// `\r\n` and `\r` as `\n`, as Python reads text
+fun plainLines(b: &Bytes): Bytes {
+  var out = Bytes()
+  for (i in 0 until b.len) {
+    if (b[i] == 13) { out.push(lf) } else if (b[i] != lf || i == 0 || b[i - 1] != 13) { out.push(b[i]) }
+  }
+  out
+}
+
+fun parseCount(b: &Bytes): U64? {
+  if (b.len == 0 || b.len > 9) { return null }
+  var v = 0
+  for (c in b) {
+    if (!isDigit(c)) { return null }
+    v = v * 10 + (c - 48).toU64()
+  }
+  Some(v)
+}
+
+// The position after the digits of b[from..]
+fun digitsEnd(b: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (!isDigit(b[i])) { return i } }
+  b.len
+}
+
+// A decimal number: `12`, `-0.5`, `1e3`. Null for anything else. (Digits past the 18th count
+// as zeros; exact enough to order sections by.)
+fun parseNumber(b: &Bytes): F64? {
+  val minus = b.len > 0 && b[0] == 45
+  val from = if (minus || (b.len > 0 && b[0] == 43)) 1u64 else 0u64
+  val whole = digitsEnd(b, from)
+  var end = whole
+  if (whole < b.len && b[whole] == 46) { end = digitsEnd(b, whole + 1) }
+  if (end - from == (if (end > whole) 1u64 else 0u64)) { return null }
+  var digits = 0u64
+  var value = 0u64
+  var up = 0u64
+  var down = 0u64
+  for (i in from until end) {
+    if (b[i] != 46) {
+      if (digits < 18) {
+        value = value * 10 + (b[i] - 48).toU64()
+        if (value > 0) { digits = digits + 1 }
+        if (i > whole) { down = down + 1 }
+      } else if (i < whole) { up = up + 1 }
+    }
+  }
+  if (end < b.len) {
+    if (b[end] | 32 != 101) { return null }
+    val signed = end + 1 < b.len && (b[end + 1] == 45 || b[end + 1] == 43)
+    val at = if (signed) end + 2 else end + 1
+    if (at > b.len) { return null }
+    val e = parseCount(b.sub(at, b.len - at))
+    if (e == null) { return null }
+    if (e > 400) { return null }
+    if (signed && b[end + 1] == 45) { down = down + e } else { up = up + e }
+  }
+  var x = value.toF64()
+  for (i in 0 until up) { x = x * 10.0 }
+  var scale = 1.0f64
+  for (i in 0 until down) { scale = scale * 10.0 }
+  x = x / scale
+  Some(if (minus) 0.0 - x else x)
+}
+
+fun pushDec(out: &mut Buf<U8>, v: U64) {
+  val s = "$v"
+  out.append(s.utf8)
+}
+
+// `ns` in seconds with one digit after the point
+fun seconds(ns: U64): Bytes {
+  val tenths = (ns + 50000000) / 100000000
+  var out = Bytes()
+  pushDec(out, tenths / 10)
+  out.push(46)
+  pushDec(out, tenths % 10)
+  out
+}
+
+fun padded(b: &Bytes, width: U64): Bytes {
+  var out = Bytes()
+  if (b.len < width) { for (i in 0 until width - b.len) { out.push(32) } }
+  out.append(b)
+  out
+}
+
+// Does the whole of `s` match `pat`, where `*` is any text and `?` any one byte?
+fun glob(pat: &Bytes, s: &Bytes): Bool {
+  // the positions of `pat` reachable after the bytes of `s` so far
+  var at = Buf<Bool>.zeros(pat.len + 1)
+  at[0] = true
+  for (j in 0 until pat.len) { if (at[j] && pat[j] == 42) { at[j + 1] = true } }
+  for (c in s) {
+    var to = Buf<Bool>.zeros(pat.len + 1)
+    for (j in 0 until pat.len) {
+      if (at[j] && pat[j] == 42) { to[j] = true }
+      else if (at[j] && (pat[j] == 63 || pat[j] == c)) { to[j + 1] = true }
+      if (to[j] && pat[j] == 42) { to[j + 1] = true }
+    }
+    at = to
+  }
+  at[pat.len]
+}
+
+fun covers(pat: &Bytes, path: &Bytes): Bool {
+  if (glob(pat, path)) { return true }
+  var dir = pat.toBuf()
+  if (dir.len > 0 && dir[dir.len - 1] != 47) { dir.push(47) }
+  dir.push(42)
+  glob(dir, path)
+}
+
+// ---- out/test-times.json: one object, title -> seconds ---------------------------------------
+
+fun hexValue(c: U8): U32 {
+  if (isDigit(c)) { return (c - 48).toU32() }
+  val low = c | 32
+  if (low >= 97 && low <= 102)(low - 87).toU32() else 16u32
+}
+
+// The code unit of the four hexadecimal digits at `i`, or 65536
+fun unitAt(b: &Bytes, i: U64): U32 {
+  if (i + 4 > b.len) { return 65536 }
+  var u = 0u32
+  for (k in i until i + 4) {
+    val d = hexValue(b[k])
+    if (d > 15) { return 65536 }
+    u = u * 16 + d
+  }
+  u
+}
+
+fun pushUtf8(out: &mut Buf<U8>, c: U32) {
+  if (c < 128) { out.push(c.truncU8()) }
+  else if (c < 2048) {
+    out.push((192 | (c >> 6)).truncU8())
+    out.push((128 | (c & 63)).truncU8())
+  } else {
+    if (c < 65536) { out.push((224 | (c >> 12)).truncU8()) }
+    else {
+      out.push((240 | (c >> 18)).truncU8())
+      out.push((128 | ((c >> 12) & 63)).truncU8())
+    }
+    out.push((128 | ((c >> 6) & 63)).truncU8())
+    out.push((128 | (c & 63)).truncU8())
+  }
+}
+
+// The string whose opening quote is before `from`: its text goes to `text`; the position after
+// the closing quote, or 0 when it is not a string.
+fun readString(b: &Bytes, from: U64, text: &mut Buf<U8>): U64 {
+  var i = from
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c == 34) { return i + 1 }
+    if (c < 32) { return 0 }
+    if (c != 92) {
+      text.push(c)
+      i = i + 1
+    } else {
+      if (i + 1 >= b.len) { return 0 }
+      val e = b[i + 1]
+      i = i + 2
+      if (e == 117) {
+        var u = unitAt(b, i)
+        if (u > 65535) { return 0 }
+        i = i + 4
+        if (u >= 55296 && u < 56320 && i + 6 <= b.len && b[i] == 92 && b[i + 1] == 117) {
+          val low = unitAt(b, i + 2)
+          if (low >= 56320 && low < 57344) {
+            u = 65536 + (u - 55296) * 1024 + (low - 56320)
+            i = i + 6
+          }
+        }
+        pushUtf8(text, u)
+      } else if (e == 34 || e == 92 || e == 47) { text.push(e) }
+      else if (e == 110) { text.push(10) }
+      else if (e == 116) { text.push(9) }
+      else if (e == 114) { text.push(13) }
+      else if (e == 98) { text.push(8) }
+      else if (e == 102) { text.push(12) }
+      else { return 0 }
+    }
+  }
+  0
+}
+
+fun skipSpace(b: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (!isSpace(b[i])) { return i } }
+  b.len
+}
+
+fun at(b: &Bytes, i: U64, c: U8): Bool = i < b.len && b[i] == c
+
+// The numbers of the object as they are written, by title; none when it is not such an object.
+fun parseTimes(b: &Bytes): Map<Bytes, Bytes> {
+  var times = Map<Bytes, Bytes>()
+  var i = skipSpace(b, 0)
+  if (!at(b, i, 123)) { return times }
+  i = skipSpace(b, i + 1)
+  if (at(b, i, 125)) { return times }
+  for (fuel in 0 until b.len) {
+    if (!at(b, i, 34)) { return Map<Bytes, Bytes>() }
+    var title = Bytes()
+    val end = readString(b, i + 1, title)
+    if (end == 0) { return Map<Bytes, Bytes>() }
+    i = skipSpace(b, end)
+    if (!at(b, i, 58)) { return Map<Bytes, Bytes>() }
+    i = skipSpace(b, i + 1)
+    var number = Bytes()
+    while (i < b.len && b[i] != 44 && b[i] != 125 && !isSpace(b[i])) decreases (b.len - i) {
+      number.push(b[i])
+      i = i + 1
+    }
+    if (parseNumber(number) == null) { return Map<Bytes, Bytes>() }
+    times.set(title, number)
+    i = skipSpace(b, i)
+    if (at(b, i, 125)) { return times }
+    if (!at(b, i, 44)) { return Map<Bytes, Bytes>() }
+    i = skipSpace(b, i + 1)
+  }
+  Map<Bytes, Bytes>()
+}
+
+fun pushUnit(out: &mut Buf<U8>, u: U32) {
+  out.append(b"\\u")
+  for (k in 0 until 4) {
+    val d = ((u >> (12 - 4 * k).truncU32()) & 15).truncU8()
+    out.push(if (d < 10) d + 48 else d + 87)
+  }
+}
+
+// `s` (UTF-8) as a JSON string in ASCII, as Python's json writes it
+fun pushQuoted(out: &mut Buf<U8>, s: &Bytes) {
+  out.push(34)
+  var i = 0
+  while (i < s.len) decreases (s.len - i) {
+    val c = s[i]
+    i = i + 1
+    if (c == 34 || c == 92) {
+      out.push(92)
+      out.push(c)
+    } else if (c == 9) { out.append(b"\\t") }
+    else if (c >= 32 && c < 127) { out.push(c) }
+    else if (c < 128) { pushUnit(out, c.toU32()) }
+    else {
+      var u = if (c >= 240)(c & 7).toU32() else if (c >= 224)(c & 15).toU32() else (c & 31).toU32()
+      while (i < s.len && s[i] & 192 == 128) decreases (s.len - i) {
+        u = ((u & 0x3ffff) << 6) | (s[i] & 63).toU32()
+        i = i + 1
+      }
+      if (u < 65536) { pushUnit(out, u) }
+      else {
+        val v = (u - 65536) & 0xfffff
+        pushUnit(out, 55296 + (v >> 10))
+        pushUnit(out, 56320 + (v & 1023))
+      }
+    }
+  }
+  out.push(34)
+}
+
+fun timesText(times: &Map<Bytes, Bytes>): Bytes {
+  var out = Bytes()
+  out.push(123)
+  var first = true
+  for ((title, number) in times) {
+    out.append(if (first) b"\n " else b",\n ")
+    first = false
+    pushQuoted(out, title)
+    out.append(b": ")
+    out.append(number)
+  }
+  if (!first) { out.push(lf) }
+  out.push(125)
+  out
+}
+
+// ---- the section table ----------------------------------------------------------------------
+
+data Table(
+  val titles: Buf<Bytes>,
+  val inputs: Buf<Bytes>,
+  val scripts: Buf<Bytes>,
+  val weights: Buf<F64>,
+  val exclusive: Buf<Bool>,
+  val full: Buf<Bool>
+)
+
+fun textOf(b: &Bytes): String = String(b.toBuf())
+
+fun parseTable(text: &Bytes): Result<Table, String> {
+  var titles = Buf<Bytes>()
+  var inputs = Buf<Bytes>()
+  var scripts = Buf<Bytes>()
+  var weights = Buf<F64>()
+  var exclusive = Buf<Bool>()
+  var full = Buf<Bool>()
+  // the fields of a section stand before its script
+  var inScript = false
+  val lines = split(text, lf)
+  for (n in 0 until lines.len) {
+    val line = lines[n].share()
+    val k = titles.len
+    if (startsWith(line, b"@@ ")) {
+      titles.push(trimmed(line, 3))
+      inputs.push(Bytes())
+      scripts.push(b"exec 2>&1; set -euo pipefail\n")
+      weights.push(1.0)
+      exclusive.push(false)
+      full.push(false)
+      inScript = false
+    } else if (k == 0) {
+      if (trimmed(
+        line,
+        0
+      ).len > 0) { return Err("text before the first section: '${textOf(line)}'") }
+    } else if (!inScript && startsWith(line, b"inputs:")) {
+      inputs[k - 1].append(line.sub(7, line.len - 7))
+      inputs[k - 1].push(32)
+    } else if (!inScript && startsWith(line, b"tier:")) {
+      val tier = trimmed(line, 5)
+      if (tier != b"fast" && tier != b"full") {
+        return Err("tier: is fast or full, not '${textOf(tier)}'")
+      }
+      full[k - 1] = tier == b"full"
+    } else if (!inScript && startsWith(line, b"exclusive:")) {
+      exclusive[k - 1] = trimmed(line, 10) == b"yes"
+    } else if (!inScript && startsWith(line, b"weight:")) {
+      val text = trimmed(line, 7)
+      val w = parseNumber(text)
+      if (w == null) { return Err("weight: is a number, not '${textOf(text)}'") }
+      weights[k - 1] = w
+    } else {
+      inScript = true
+      scripts[k - 1].append(line)
+      scripts[k - 1].push(lf)
+    }
+  }
+  Ok(Table(titles, inputs, scripts, weights, exclusive, full))
+}
+
+fun changedInput(inputs: &Bytes, files: &Buf<Bytes>): Bool {
+  val pats = words(inputs)
+  if (pats.len == 0) { return true }
+  for (i in 0 until pats.len) {
+    for (j in 0 until files.len) { if (covers(pats[i], files[j])) { return true } }
+  }
+  false
+}
+
+// ---- running --------------------------------------------------------------------------------
+
+fun bash(proc: &mut Proc, script: &Bytes, arg: &Bytes, root: &Bytes): ProcOutput? {
+  var args = Buf<Bytes>()
+  args.push(b"-c")
+  args.push(copyOf(script))
+  args.push(b"run_sections")
+  args.push(copyOf(arg))
+  proc.runIn(b"bash", args, root, procForever)
+}
+
+// Makes the FIFO of tools/jobserver.py with `$1` tokens and prints its path. The loop keeps it
+// open until it reads a line from `POOL.end`, or this program (`$PPID`) is gone.
+fun makePool(): Bytes {
+  var s = Bytes()
+  s.append(b"set -e; mkdir -p out; p=$PWD/out/jobserver.$PPID; rm -f \"$p\" \"$p.end\"\n")
+  s.append(b"mkfifo \"$p\" \"$p.end\"; exec 8<>\"$p.end\" 9<>\"$p\"\n")
+  s.append(b"printf '%*s' \"$1\" '' | tr ' ' + >&9\n")
+  s.append(b"( while kill -0 $PPID && ! read -r -t 2 -u 8 x; do :; done; rm -f \"$p\" \"$p.end\"\n")
+  s.append(b") < /dev/null > /dev/null 2>&1 &\n")
+  s.append(b"printf %s \"$p\"")
+  s
+}
+
+const endPool: Bytes = b"exec 8<>\"$1.end\"; echo >&8; rm -f \"$1\" \"$1.end\""
+
+// A finished section on its way to `main`: section, status and nanoseconds, then the output.
+fun report(k: U64, status: U64, ns: U64, text: &Bytes): Bytes {
+  var b = Bytes()
+  b.pushLe64(k)
+  b.pushLe64(status)
+  b.pushLe64(ns)
+  b.append(text)
+  b
+}
+
+fun runSection(
+  proc: &mut Proc,
+  clock: &mut Clock,
+  k: U64,
+  script: &Bytes,
+  env: &Buf<Bytes>,
+  root: &Bytes
+): Bytes {
+  var args = Buf<Bytes>()
+  for (i in 0 until env.len) { args.push(copyOf(env[i])) }
+  args.push(b"bash")
+  args.push(b"-c")
+  args.push(copyOf(script))
+  val start = clock.now()
+  val r = proc.runIn(b"env", args, root, procForever)
+  val ns = clock.now() - start
+  if (r == null) { return report(k, 127, ns, b"run_sections: cannot start bash\n") }
+  report(k, r.status, ns, plainLines(r.out))
+}
+
+fun sectionOf(r: &Bytes): U64 = r.loadLe64(0)
+fun statusOf(r: &Bytes): U64 = r.loadLe64(8)
+fun nanosOf(r: &Bytes): U64 = r.loadLe64(16)
+
+// One of the `--jobs`: runs the next section of `order` until there is none. Waiting for the
+// answer gives up the thread, so that `main` can print however few threads there are.
+suspend fun work(
+  proc: Proc,
+  clock: Clock,
+  next: &Atomic<U64>,
+  order: &Buf<U64>,
+  scripts: &Buf<Bytes>,
+  env: &Buf<Bytes>,
+  root: &Bytes,
+  done: &Channel<Bytes>,
+  printed: &Channel<U64>
+) {
+  var p = proc
+  var c = clock
+  for (i in 0 until order.len) {
+    val n = next.fetchAdd(1)
+    if (n >= order.len) { return }
+    done.send(runSection(p, c, order[n], scripts[order[n]], env, root))
+    printed.receive()
+  }
+}
+
+// Prints the block of a finished section.
+fun show(out: &mut Out, title: &Bytes, r: &Bytes, elapsed: U64) {
+  val status = statusOf(r)
+  val text = r.sub(24, r.len - 24).toBuf()
+  var b = Bytes()
+  b.append(b"== ")
+  b.append(title)
+  b.push(lf)
+  b.append(text)
+  if (text.len > 0 && text[text.len - 1] != lf) { b.push(lf) }
+  b.append(b"-- ")
+  b.append(title)
+  if (status == 0) { b.append(b": ok in ") }
+  else {
+    b.append(b": FAIL (exit ")
+    pushDec(b, status)
+    b.append(b") in ")
+  }
+  b.append(seconds(nanosOf(r)))
+  b.append(b"s [")
+  pushDec(b, (elapsed + 500000000) / 1000000000)
+  b.append(b"s elapsed]\n")
+  out.write(b)
+  out.error()
+}
+
+// The failed sections, and the last 40 lines of what the first of them printed (`r`).
+fun showFailures(out: &mut Out, titles: &Buf<Bytes>, failed: &Buf<U64>, r: &Bytes) {
+  var b = Bytes()
+  b.append(b"\nFAILED: ")
+  for (i in 0 until failed.len) {
+    if (i > 0) { b.append(b", ") }
+    b.append(titles[failed[i]])
+  }
+  b.append(b"\nfirst failure: ")
+  b.append(titles[failed[0]])
+  b.append(b" (exit ")
+  pushDec(b, statusOf(r))
+  b.append(b"); the end of its output:\n")
+  var end = r.len
+  while (end > 24 && r[end - 1] == lf) decreases (end) { end = end - 1 }
+  val lines = split(r.sub(24, end - 24), lf)
+  val shown = if (lines.len > 40) lines.len - 40 else 0u64
+  for (i in shown until lines.len) {
+    b.append(lines[i])
+    b.push(lf)
+  }
+  if (lines.len == 0) { b.push(lf) }
+  out.write(b)
+}
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes {
+  val size = fs.size(path)
+  if (size == fsFail) { return Bytes() }
+  val h = fs.open(path, 0)
+  if (h == 0) { return Bytes() }
+  var text = Bytes.zeros(size)
+  val n = fs.read(h, text)
+  fs.close(h)
+  if (n == size) text else Bytes()
+}
+
+fun readInput(inp: &mut In): Bytes {
+  var text = Bytes()
+  var chunk = Bytes.zeros(65536)
+  for (i in 0 until fsFail) {
+    val n = inp.read(chunk)
+    text.append(chunk.sub(0, n))
+    if (n < chunk.len) { return text }
+  }
+  text
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+data Options(val jobs: U64, val cores: U64, val full: Bool, val since: Bytes, val help: Bool)
+
+// The value of the option `name` when argument `i` is `name VALUE` or `name=VALUE`, else null.
+fun optionValue(args: &Args, i: U64, name: &Bytes): Bytes? {
+  val a = args.bytes(i)
+  if (a == name) { return if (i + 1 < args.len()) Some(args.bytes(i + 1)) else null }
+  var pre = name.toBuf()
+  pre.push(61)
+  if (startsWith(a, pre)) Some(a.sub(pre.len, a.len - pre.len).toBuf()) else null
+}
+
+fun parseOptions(args: &Args): Result<Options, String> {
+  var jobs = 6
+  var cores = args.cpus()
+  var full = true
+  var since = Bytes()
+  var i = 0
+  while (i < args.len()) decreases (args.len() - i) {
+    val a = args.bytes(i)
+    if (a == b"-h" || a == b"--help") { return Ok(Options(jobs, cores, full, since, true)) }
+    var known = false
+    var separate = true
+    for (c in a) { if (c == 61) { separate = false } }
+    val j = optionValue(args, i, b"--jobs")
+    if (j != null) {
+      val n = parseCount(j)
+      if (n == null) { return Err("argument --jobs: invalid int value: '${textOf(j)}'") }
+      jobs = n
+      known = true
+    }
+    val c = optionValue(args, i, b"--cores")
+    if (c != null) {
+      val n = parseCount(c)
+      if (n == null) { return Err("argument --cores: invalid int value: '${textOf(c)}'") }
+      cores = n
+      known = true
+    }
+    val t = optionValue(args, i, b"--tier")
+    if (t != null) {
+      if (t != b"full" && t != b"fast") {
+        return Err("argument --tier: invalid choice: '${textOf(t)}' (choose from full, fast)")
+      }
+      full = t == b"full"
+      known = true
+    }
+    val s = optionValue(args, i, b"--since")
+    if (s != null) {
+      if (s.len == 0) { return Err("argument --since: not a revision: ''") }
+      if (s[0] == 45) { return Err("argument --since: not a revision: '${textOf(s)}'") }
+      since = s
+      known = true
+    }
+    if (!known) {
+      if (a == b"--jobs" || a == b"--cores" || a == b"--tier" || a == b"--since") {
+        return Err("argument ${textOf(a)}: expected one argument")
+      }
+      return Err("unrecognized arguments: ${textOf(a)}")
+    }
+    i = if (separate) i + 2 else i + 1
+  }
+  Ok(Options(jobs, cores, full, since, false))
+}
+
+suspend fun main(io: Io, proc: Proc): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val usage =
+    "usage: run_sections [-h] [--jobs JOBS] [--cores CORES] [--tier {full,fast}] [--since REF]"
+  val parsed = parseOptions(args)
+  val o = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> {
+      err.println(usage)
+      err.println("run_sections: error: ${parsed.error}")
+      return 2
+    }
+  }
+  if (o.help) {
+    out.println(usage)
+    return 0
+  }
+  val root = args.env(b"CLEVER_ROOT") ?: Bytes()
+  val table = parseTable(plainLines(readInput(inp)))
+  val t = when (table) {
+    is Ok -> table.value.share()
+    is Err -> {
+      err.println("run_sections: ${table.error}")
+      return 1
+    }
+  }
+  val count = t.titles.len
+  val (tools, crew) = proc.split()
+  var shell = tools
+
+  // the sections to run
+  var run = Buf<Bool>()
+  var files = Buf<Bytes>()
+  if (o.since.len > 0) {
+    var range = o.since.share()
+    range.append(b"..HEAD")
+    var diff = words(b"diff --name-only -z")
+    diff.push(range)
+    diff.push(b"--")
+    val r = shell.runIn(b"git", diff, root, procForever)
+    if (r == null) {
+      err.println("run_sections: cannot start git")
+      return 1
+    }
+    if (r.status != 0) {
+      err.write(r.err)
+      err.println("run_sections: --since: git diff failed")
+      return 2
+    }
+    files = split(r.out, 0)
+  }
+  var running = 0
+  for (k in 0 until count) {
+    val on = (o.full || !t.full[k]) && (o.since.len == 0 || changedInput(t.inputs[k], files))
+    run.push(on)
+    if (on) { running = running + 1 }
+  }
+
+  // longest first; sections of equal length in the order of the table
+  val timesPath = b"out/test-times.json"
+  var times = parseTimes(readFile(fs, timesPath))
+  var order = Buf<U64>()
+  var cost = Buf<F64>()
+  for (k in 0 until count) {
+    val text = times.get(t.titles[k]) ?: Bytes()
+    cost.push(parseNumber(text) ?: t.weights[k])
+    if (run[k]) {
+      order.push(k)
+      var i = order.len - 1
+      while (i > 0 && cost[order[i - 1]] < cost[k]) decreases (i) {
+        order[i] = order[i - 1]
+        i = i - 1
+      }
+      order[i] = k
+    }
+  }
+  var alone = Buf<U64>()
+  var together = Buf<U64>()
+  for (i in 0 until order.len) {
+    if (t.exclusive[order[i]]) { alone.push(order[i]) } else { together.push(order[i]) }
+  }
+
+  val (c1, c2) = clock.split()
+  var time = c1
+  val t0 = time.now()
+  val jobs = if (o.jobs > 0) o.jobs else 1u64
+  val cores = if (o.cores > 0) o.cores else 1u64
+  var tokens = Bytes()
+  pushDec(tokens, cores)
+  val made = bash(shell, makePool(), tokens, root)
+  if (made == null) {
+    err.println("run_sections: cannot start bash")
+    return 1
+  }
+  if (made.status != 0) {
+    err.write(made.err)
+    err.println("run_sections: cannot make the token pool")
+    return 1
+  }
+  val pool = made.out.share()
+  var env = Buf<Bytes>()
+  var poolVar = copyOf(b"CLEVER_JOBSERVER=")
+  poolVar.append(pool)
+  env.push(poolVar)
+  var jobsVar = copyOf(b"CLEVER_JOBS=")
+  pushDec(jobsVar, if (cores / jobs > 2) cores / jobs else 2u64)
+  env.push(jobsVar)
+
+  var results = Buf<Bytes>()
+  for (k in 0 until count) { results.push(Bytes()) }
+  // the sections that failed, in the order they finished
+  var failed = Buf<U64>()
+  for (i in 0 until alone.len) {
+    val k = alone[i]
+    val r = runSection(shell, time, k, t.scripts[k], env, root)
+    show(out, t.titles[k], r, time.now() - t0)
+    if (statusOf(r) != 0) { failed.push(k) }
+    results[k] = r.share()
+  }
+  val next = Atomic<U64>(0)
+  val done = Channel<Bytes>(jobs)
+  val printed = Channel<U64>(jobs)
+  val crewSize = if (jobs < together.len) jobs else together.len
+  scope {
+    var procs = crew
+    var clocks = c2
+    for (w in 0 until crewSize) {
+      val (p, restProcs) = procs.split()
+      val (c, restClocks) = clocks.split()
+      procs = restProcs
+      clocks = restClocks
+      spawn { work(p, c, next, together, t.scripts, env, root, done, printed) }
+    }
+    for (i in 0 until together.len) {
+      val r = done.receive()
+      val k = sectionOf(r)
+      show(out, t.titles[k], r, time.now() - t0)
+      if (statusOf(r) != 0) { failed.push(k) }
+      results[k] = r.share()
+      printed.send(0)
+    }
+  }
+  bash(shell, endPool, pool, root)
+
+  for (k in 0 until count) {
+    if (run[k]) { times.set(t.titles[k].share(), seconds(nanosOf(results[k]))) }
+  }
+  val h = fs.open(timesPath, 1)
+  if (h != 0) {
+    fs.write(h, timesText(times))
+    fs.close(h)
+    fs.takeError()
+  }
+
+  out.println("\n== section times")
+  for (k in 0 until count) {
+    val title = textOf(t.titles[k])
+    if (run[k]) {
+      val word = if (statusOf(results[k]) == 0) "ok  " else "FAIL"
+      out.println("  $word  ${textOf(padded(seconds(nanosOf(results[k])), 6))}s  $title")
+    } else if (t.full[k] && !o.full) { out.println("  later          $title  (tier: full)") }
+    else { out.println("  later          $title  (unchanged since ${textOf(o.since)})") }
+  }
+  val tier = if (o.full) "full" else "fast"
+  val since = if (o.since.len > 0) ", since ${textOf(o.since)}" else ""
+  val wall = textOf(seconds(time.now() - t0))
+  out.println("${running - failed.len}/$running sections passed (${count - running} skipped, tier $tier$since, ${o.jobs} jobs) in ${wall}s")
+  if (failed.len == 0) { return 0 }
+
+  showFailures(out, t.titles, failed, results[failed[0]])
+  1
+}
