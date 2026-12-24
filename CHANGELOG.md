@@ -52,6 +52,8 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 - **A type without a memory layout is an internal error**, never a size of 0 (the class of #94).
 - **`clever wasm -g` with recursion:** a module with recursive functions gets a shadow stack of at least 1 MiB (64 KiB before), because its frames are larger than an optimized build's; a decoder of 1000 nested levels trapped only with `-g` (docs/guides/DEBUGGING.md).
 - **`clever fmt`** formats the runtime's own files that use `@sys_global`, `@syscall` and the like. Every other command still refuses them outside the runtime.
+- **`--release` refused correct programs (also in 0.4.2):** "translation validation: .. branch conditions differ" for a loop that writes some fields of a record on the stack and reads one it never writes, when the optimizer had used that field's value. The optimizer was right; the validator now knows such a field's value from the first walk of the loop, and checks at every back edge that the loop left it alone (`loop_keeps_cell`, SPEC-v3 §6.12.2).
+- **Dependencies whose proofs use their own laws as lemmas (also in 0.4.2):** `clever build` and `clever lock` stopped with "the proof of `dep::a` uses `b`, which is not a law of this program" when a dependency had `proof by exact b` or `rewrite b`.
 
 ### Checks of the compiler
 

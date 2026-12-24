@@ -1,0 +1,83 @@
+// A stack record in a loop that writes some of its fields and only reads another
+// (`Validate.entryKeep`): `take` is inlined, `end` is 0 all through the second loop, and the
+// optimizer drops the checks and additions with it. The validator has to know from the entry
+// that `end` stays 0; with a symbol for it, strict validation (every `--release` build)
+// refused the program: "branch conditions differ". `drainMark` is the same with a loop that
+// does write `end`, once and at any step. Expected values:
+// tests/models/expects/containers.py (plain Python, no compiler).
+import std.*
+
+data Rd(val end: U64, val src: U64, val eof: Bool, val slow: Bool, val held: U64)
+
+// up to `room` more bytes of `text`, at buf[r.end..]; the end: 0
+fun take(r: &mut Rd, buf: &mut Buf<U8>, text: &Bytes, room: U64): U64 {
+  if (r.src >= text.len) { return 0u64 }
+  var n = if (text.len - r.src < room) { text.len - r.src } else { room }
+  if (r.slow) {
+    if (r.held == 0u64) { r.held = 5u64 }
+    if (r.held < n) { n = r.held }
+    r.held = r.held - n
+  }
+  buf.sub(r.end, n).copyFrom(text.sub(r.src, n))
+  n
+}
+
+// three bytes, one read at a time
+fun head(r: &mut Rd, buf: &mut Buf<U8>, text: &Bytes): Bool {
+  var fuel = 3u64
+  while (r.end < 3u64 && !r.eof && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val n = take(r, buf, text, 3u64 - r.end)
+    if (n == 0u64) { r.eof = true }
+    r.end = r.end + n
+    r.src = r.src + n
+  }
+  r.end >= 2u64 && buf[0u64] == buf[1u64]
+}
+
+fun textOf(len: U64, k: U64): Buf<U8> {
+  var b = Buf<U8>()
+  for (i in 0u64 until len) { b.push((i *% k +% (i >> 3)).truncU8()) }
+  b
+}
+
+export partial fun drain(len: U64, k: U64, slow: Bool): U64 {
+  if (len > 1000u64) { return 0u64 }
+  val text = textOf(len, k)
+  var buf = Buf<U8>()
+  buf.resize(17u64, 0u8)
+  var r = Rd(0u64, 0u64, false, false, 0u64)
+  r.slow = slow && k != 9u64
+  if (!head(r, buf, text)) { return r.src +% 1000u64 *% r.end }
+  var sum = 0u64
+  for (i in 0u64 until r.end) { sum = sum *% 31u64 +% buf[i].toU64() }
+  r.end = 0u64
+  while (!r.eof) {
+    val n = take(r, buf, text, 16u64)
+    if (n == 0u64) { r.eof = true }
+    for (i in 0u64 until n) { sum = sum *% 31u64 +% buf[i].toU64() }
+    r.src = r.src + n
+  }
+  sum
+}
+
+export partial fun drainMark(len: U64, k: U64, slow: Bool, at: U64): U64 {
+  if (len > 1000u64) { return 0u64 }
+  val text = textOf(len, k)
+  var buf = Buf<U8>()
+  buf.resize(17u64, 0u8)
+  var r = Rd(0u64, 0u64, false, false, 0u64)
+  r.slow = slow && k != 9u64
+  if (!head(r, buf, text)) { return r.src +% 1000u64 *% r.end }
+  var sum = 0u64
+  for (i in 0u64 until r.end) { sum = sum *% 31u64 +% buf[i].toU64() }
+  r.end = 0u64
+  while (!r.eof) {
+    val n = take(r, buf, text, 16u64)
+    if (n == 0u64) { r.eof = true }
+    for (i in 0u64 until n) { sum = sum *% 31u64 +% buf[i].toU64() }
+    r.src = r.src + n
+    if (r.src >= at && r.end == 0u64) { r.end = 1u64 }
+  }
+  sum +% r.end
+}

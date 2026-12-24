@@ -47,7 +47,9 @@ whatever locals hold them (value numbering). Constants fold with the interpreter
   head of this iteration". The symbol is shared by both sides, for a local the output reads,
   and checked: equal on entry and at every back edge (the induction that makes sharing it
   sound). A buffer the output replaced by scalars is related cell by cell through the
-  certificate `promote` emits (output local ↦ buffer, offset, width).
+  certificate `promote` emits (output local ↦ buffer, offset, width). A certificate
+  cell the loop does not change keeps its entry value (`entryKeep`), checked at every back
+  edge (`checkKeep`).
 
 Anything the validator cannot match is a rejection, with a reason: it never guesses.
 
@@ -1537,6 +1539,114 @@ def checkLoopRel (k : LoopKeys) (a b : Side) (where_ : String) : M Unit := do
   worldDiff a b where_
 
 mutual
+/-- `xs` as one list: every instruction, at any depth, in order. -/
+def flatI : Inst → Array Inst → Array Inst
+  | .block _ b, acc | .loop _ b, acc => flatL b acc
+  | .ite _ t e, acc => flatL e (flatL t acc)
+  | .switch _ _ as d, acc => flatL d (flatA as acc)
+  | i, acc => acc.push i
+
+def flatL : List Inst → Array Inst → Array Inst
+  | [], acc => acc
+  | i :: rest, acc => flatL rest (flatI i acc)
+
+def flatA : List (List Nat × List Inst) → Array Inst → Array Inst
+  | [], acc => acc
+  | (_, b) :: rest, acc => flatA rest (flatL b acc)
+end
+
+/-- The ranges (offset, bytes) that the instructions `is` of `side` write in each of its
+buffers; `none`: somewhere, or a number of bytes, that is not fixed. `s`: the side before
+them, for the pointers they take from there. Only a guess (`entryKeep`): what it lets
+through is checked at the back edges. -/
+def cellWrites (side : Nat) (s : Side) (is : Array Inst) :
+    M (Array (LocalId × Option (Nat × Nat))) := do
+  let cfg ← read
+  let roots := cfg.roots[side]!
+  -- the fixed offset of each pointer in its buffer, if it has one; a pointer the
+  -- instructions do not make has the term it has in `s`
+  let mut offs : Std.HashMap LocalId (Option Nat) := {}
+  let mut out : Array (LocalId × Option (Nat × Nat)) := #[]
+  for i in is do
+    let offOf (o : Operand) : M (Option Nat) := do
+      let .local x := o | return none
+      if let some k := offs.get? x then return k
+      let some t := s.vals.get? x | return none
+      match ← node t with
+      | .alloc _ => return some 0
+      | .ptr _ k => immOf? k
+      | _ => return none
+    let addrOf (a : Addr) : M (Option Nat) := do
+      if a.index.isSome then return none
+      return (← offOf a.base).map (· + a.offset)
+    let write (a : Addr) (n : Option Nat) : M (Array (LocalId × Option (Nat × Nat))) := do
+      let .local x := a.base | return #[]
+      let some g := roots.get? x | return #[]
+      match ← addrOf a, n with
+      | some k, some n => return #[(g, some (k, n))]
+      | _, _ => return #[(g, none)]
+    match i with
+    | .mov d o =>
+      if roots.contains d then
+        let k ← offOf o
+        offs := offs.insert d (match offs.get? d with
+          | some k' => if k' == k then k else none
+          | none => k)
+    | .addr d a =>
+      if roots.contains d then offs := offs.insert d (← addrOf a)
+    | .alloca d .. => out := out.push (d, none)
+    | .store w a _ => out := out ++ (← write a (some w.bytes))
+    | .vstore lane n a _ => out := out ++ (← write a (some (lane.bytes * n)))
+    | .memset a _ n | .memcpy a _ n => out := out ++ (← write a (some n))
+    | .fillBytes a .. | .copyBytes a .. => out := out ++ (← write a none)
+    | .call _ _ callee args =>
+      for (v, k) in args.zipIdx do
+        if let .local x := v then
+          if let some g := roots.get? x then
+            if ((cfg.written.get? callee).map fun m => m &&& (1 <<< k) != 0).getD true then
+              out := out.push (g, none)
+    | _ => pure ()
+  return out
+
+/-- The cells of the certificate in the buffers `gIn` that no instruction of the loop
+bodies seems to write, on either side. The output may have been folded with the value such
+a cell has before the loop, so the walk needs that value the first time already: a walk with
+a symbol for it stops at the first branch the output decided by it. -/
+def entryKeep (body body' : List Inst) (a b : Side) (gIn : List LocalId) :
+    M (List (LocalId × Nat × W)) := do
+  let gs := setOf gIn
+  let cells := (← read).cert.toList.filterMap fun (_, (g, o, w)) =>
+    if gs.contains g && a.regs.contains g then some (g, o, w) else none
+  if cells.isEmpty then return []
+  let ws := (← cellWrites 0 a (flatL body #[])) ++ (← cellWrites 1 b (flatL body' #[]))
+  let mut keep : List (LocalId × Nat × W) := []
+  for (g, o, w) in cells do
+    let hit := ws.any fun (g', r) => g' == g && match r with
+      | some (o', n) => o' < o + w.bytes && o < o' + n
+      | none => true
+    -- (cells of one buffer may overlap: only disjoint ones are kept)
+    let over := keep.any fun (g', o', w') => g' == g && o' < o + w.bytes && o < o' + w'.bytes
+    unless hit || over do keep := (g, o, w) :: keep
+  return keep
+
+/-- Every back edge of a loop leaves each cell of `keep` with the value it had on entry (in
+the states `a`, `b`), which is the value the walk gave it at the head: so every iteration
+starts with that value (`loop_keeps_cell`, `regCacheOK_head_cell`). -/
+def checkKeep (keep : List (LocalId × Nat × W)) (a b : Side) (backs : Array (Side × Side))
+    (l : String) : M Unit := do
+  for (g, o, w) in keep do
+    let off ← mkImm o
+    for (s0, side) in [(a, 0), (b, 1)] do
+      let some r0 := s0.regs.get? g | continue
+      let v ← loadReg r0 off w
+      for (ba, bb) in backs do
+        let some r := (if side == 0 then ba else bb).regs.get? g
+          | throw s!"buffer {g} missing at a back edge of loop {l}"
+        let v' ← loadReg r off w
+        unless v' == v do
+          throw s!"buffer {g} at {o} changes in loop {l}: {← showTerm 4 v} against {← showTerm 4 v'}"
+
+mutual
 
 /-- Walk both sides from here to the end of these lists: the fallthrough states, if
 control can fall through. Branches out are recorded in `St.exits`. -/
@@ -1804,7 +1914,7 @@ def loopBoth : Nat → String → List Inst → List Inst → Side → Side → 
   let mut round := 0
   -- cells of the certificate (buffer, offset, width) that no iteration changes, although
   -- their buffer is written in the loop: they keep the value they had on entry
-  let mut keep : List (LocalId × Nat × W) := []
+  let keep ← if gIn.isEmpty || cfg.cert.isEmpty then pure [] else entryKeep body body' a b gIn
   loopRound fuel l body body' a b wIn wOut gIn gOut world round keep
 
 /-- One round of `loopBoth`: walk the body with the head symbols for what it may change
@@ -1954,6 +2064,7 @@ def loopRound : Nat → String → List Inst → List Inst → Side → Side →
     if fixWorld then world := false
     modify fun st => { st with exits := before }
     return ← loopRound fuel l body body' a b wIn wOut gIn gOut world round keep
+  checkKeep keep a b backs l
   for (ba, bb) in backs do
     checkLoopRel keys ba bb s!"at a back edge of loop {l}"
   return p

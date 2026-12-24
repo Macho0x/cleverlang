@@ -346,6 +346,39 @@ def shadowLoop (reload : Bool) : Case :=
   { name := s!"field shadow around a loop (reloaded {reload})", accept := reload, f, g,
     hints := { cert := [(9, 1, 8, .w64)], kept := keptOf 0, shadows := [9], shadowHeads := [("head", 9)] } }
 
+/-- What else the loop of `keptCell` writes: nothing, the cell the output folded, a part of
+it, or that cell through a pointer that points beside it in the first iteration only (the
+scan of the body, `entryKeep`, takes it for a write beside the cell: `checkKeep` must see it). -/
+inductive KeptWrite where
+  | none | cell | half | moving
+  deriving Repr, BEq
+
+/-- `n = 5; i = 0; while (!(n > x)) { i += 1 }; i` with `n` and `i` in one record: the loop
+writes `i` only, so the optimizer reads `n` as 5 in every iteration, and the output's exit
+test has no load left. The first walk already needs `n`'s value from the entry (it had a
+symbol for the whole record there and met `load > x` against `5 > x`). -/
+def keptCell (other : KeptWrite) : Case :=
+  let ls := [loc 0 b64, loc 1 .ptr, loc 2 b64, loc 3 b1, loc 4 b64, loc 5 b64, loc 6 .ptr true, loc 7 b64,
+             loc 8 .ptr, loc 9 b64 true]
+  let body (test : List Inst) : List Inst :=
+    [.alloca 1 16 8, .store .w64 (at_ 1) (i64 5), .store .w64 (at_ 1 8) (i64 0),
+     .addr 8 (at_ 1 8), .mov 6 (lv 8),
+     .block "end" [.loop "head" (test ++
+       [.brIf (lv 3) "end",
+        .load 4 .w64 (at_ 1 8), .bin 5 .add .w64 (lv 4) (i64 1), .store .w64 (at_ 1 8) (lv 5)] ++
+       (match other with
+        | .none => []
+        | .cell => [.store .w64 (at_ 1) (i64 9)]
+        | .half => [.store .w32 (at_ 1 4) (i32 9)]
+        | .moving => [.store .w64 (at_ 6) (i64 9), .mov 6 (lv 1)]) ++
+       [.br "head"])],
+     .load 7 .w64 (at_ 1 8), .ret [lv 7]]
+  { name := s!"record field a loop does not write, folded (the loop writes: {repr other})"
+    accept := other == .none
+    f := fn [0] [b64] ls (body [.load 2 .w64 (at_ 1), .bin 3 .ugt .w64 (lv 2) (lv 0)])
+    g := fn [0] [b64] ls (body [.bin 3 .ugt .w64 (i64 5) (lv 0)])
+    hints := { cert := [(9, 1, 0, .w64)], shadows := [9], shadowHeads := [("head", 9)] } }
+
 /-- A shadow that is stale at a loop's head (the body hands the record to a call and reads
 the field only after the loop): the optimizer claims nothing at that head (`shadowHeads`),
 so the shadow is reloaded before its read. `reload = false` reads it stale; `claim` says
@@ -507,6 +540,7 @@ def inlinedUnusedLocalCollision : Case :=
 def cases : List Case := [
   shadowCall true 0 true, shadowCall false 0 false, shadowCall true 1 false,
   shadowAlias true, shadowAlias false, shadowLoop true, shadowLoop false,
+  keptCell .none, keptCell .cell, keptCell .half, keptCell .moving,
   shadowOtherCall 0 true, shadowOtherCall 1 false,
   shadowReadOnly 0 true, shadowReadOnly 1 false,
   shadowStaleLoop true false true, shadowStaleLoop false false false, shadowStaleLoop true true false,

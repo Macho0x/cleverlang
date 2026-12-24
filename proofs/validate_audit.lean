@@ -275,6 +275,7 @@ def required : List Name := [
   `Clever.Flow.MemSem.regCacheOK_load_cell, `Clever.Flow.MemSem.regCacheOK_load_clean,
   `Clever.Flow.MemSem.dropCells_spec, `Clever.Flow.MemSem.regCacheOK_store,
   `Clever.Flow.MemSem.regCacheOK_memset_zero, `Clever.Flow.MemSem.regCacheOK_write_uncovered,
+  `Clever.Flow.MemSem.regCacheOK_head_cell, `Clever.Flow.MemSem.loop_keeps_cell,
   `Clever.Flow.MemSem.hashSet_foldl_contains, `Clever.Flow.MemSem.mem_dedup,
   `Clever.Flow.MemSem.string_append_left_inj, `Clever.Flow.MemSem.prefix_label_inj,
   `Clever.Flow.MemSem.execMod_append_ge, `Clever.Flow.MemSem.mapSitesV_execMod,
