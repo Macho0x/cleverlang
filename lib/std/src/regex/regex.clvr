@@ -1,0 +1,671 @@
+package std
+
+// Regular expressions over bytes, matched in linear time. `compile` turns a pattern into a
+// Thompson NFA; a search runs every state of it in lockstep over the text (Pike's
+// simulation), visiting each state at most once per offset, so `isMatch` and `find` take
+// O(text * pattern) time whatever the pattern: there is no backtracking. `findAll` and
+// `replaceAll` run one such search per match.
+//
+// Syntax: literal bytes; `.` (any byte but `\n`); `^` and `$` (the start and the end of the
+// whole text); classes `[a-z_]` and `[^...]` (a `]` right after the opening and a `-` first
+// or last are literal); `\d \w \s` and their complements `\D \W \S` (ASCII), also in
+// classes; `\n \r \t \f \v`; a backslash before ASCII punctuation or a space for that byte;
+// `*`, `+`, `?` (greedy); `|`; `(...)`, grouping only. Anything else is an error, never a
+// silent literal: counted repetition (an unescaped `{`), lazy quantifiers (`*?`), `\b`.
+//
+// The match found is the leftmost one and, among those, the one a backtracking matcher
+// prefers (the first alternative that works, the longest repetition), as in Perl, RE2 and
+// Rust. Offsets are byte offsets; a non-ASCII character is the sequence of its UTF-8 bytes,
+// so `.` and a class match one byte of it.
+
+@derive(Eq, Show)
+enum RegexErrorKind {
+  // a quantifier with nothing before it, or after another quantifier
+  NothingToRepeat, RepeatedQuantifier,
+  UnclosedGroup, UnmatchedParen, UnclosedClass,
+  // a range whose ends are out of order or not single bytes
+  BadRange,
+  BadEscape, TrailingBackslash,
+  // counted repetition `{`
+  Unsupported
+}
+
+// what is wrong with a pattern and the byte offset where
+@derive(Eq, Show)
+data RegexError(val at: U64, val kind: RegexErrorKind)
+
+// the bytes [start, end) of a text
+@derive(Eq, Show)
+data Match(val start: U64, val end: U64)
+
+// One state. `x` is the state after it; RX_SPLIT also goes to `y`, which it prefers; `arg`
+// is the byte of RX_BYTE or the offset in `sets` of the class of RX_SET.
+private data RegexInst(val op: U8, val arg: U64, val x: U64, val y: U64)
+
+// A compiled pattern: its states, the first one, and its classes (four words each, bit
+// `c % 64` of word `c / 64` for the byte `c`).
+data Regex(private val code: Buf<RegexInst>, private val sets: Buf<U64>, private val start: U64)
+
+private const RX_JUMP: U8 = 0u8
+private const RX_SPLIT: U8 = 1u8
+private const RX_BEGIN: U8 = 2u8
+private const RX_END: U8 = 3u8
+private const RX_BYTE: U8 = 4u8
+private const RX_SET: U8 = 5u8
+private const RX_MATCH: U8 = 6u8
+
+// ---- compilation --------------------------------------------------------------------------
+
+// A piece of the NFA under construction: its first state, the state whose `x` is still to be
+// set, and whether it can match nothing. `start == RX_NONE`: no piece.
+private data RegexFrag(val start: U64, val end: U64, val nullable: Bool)
+
+private const RX_NONE: U64 = 0xffffffffffffffffu64
+
+private fun rxNoFrag(): RegexFrag = RegexFrag(RX_NONE, RX_NONE, true)
+
+// append a state with no successor yet: its index
+private fun rxEmit(code: &mut Buf<RegexInst>, op: U8, arg: U64, y: U64): U64 {
+  code.push(RegexInst(op, arg, 0u64, y))
+  code.len - 1u64
+}
+
+private fun rxPatch(code: &mut Buf<RegexInst>, at: U64, x: U64) {
+  val i = code[at]
+  code[at] = RegexInst(i.op, i.arg, x, i.y)
+}
+
+// `a` then `b`
+private fun rxConcat(code: &mut Buf<RegexInst>, a: RegexFrag, b: RegexFrag): RegexFrag {
+  if (a.start == RX_NONE) { return b }
+  if (b.start == RX_NONE) { return a }
+  rxPatch(code, a.end, b.start)
+  RegexFrag(a.start, b.end, a.nullable && b.nullable)
+}
+
+// `a` or a jump that matches nothing
+private fun rxOrEmpty(code: &mut Buf<RegexInst>, a: RegexFrag): RegexFrag {
+  if (a.start != RX_NONE) { return a }
+  val j = rxEmit(code, RX_JUMP, 0u64, 0u64)
+  RegexFrag(j, j, true)
+}
+
+// `a|b`, `a` preferred; `b` when there is no `a`
+private fun rxAlt(code: &mut Buf<RegexInst>, a: RegexFrag, b0: RegexFrag): RegexFrag {
+  val b = rxOrEmpty(code, b0)
+  if (a.start == RX_NONE) { return b }
+  val s = rxEmit(code, RX_SPLIT, 0u64, a.start)
+  val j = rxEmit(code, RX_JUMP, 0u64, 0u64)
+  rxPatch(code, s, b.start)
+  rxPatch(code, a.end, j)
+  rxPatch(code, b.end, j)
+  RegexFrag(s, j, a.nullable || b.nullable)
+}
+
+private fun rxPlus(code: &mut Buf<RegexInst>, a: RegexFrag): RegexFrag {
+  val s = rxEmit(code, RX_SPLIT, 0u64, a.start)
+  rxPatch(code, a.end, s)
+  RegexFrag(a.start, s, a.nullable)
+}
+
+private fun rxOptional(code: &mut Buf<RegexInst>, a: RegexFrag): RegexFrag {
+  val s = rxEmit(code, RX_SPLIT, 0u64, a.start)
+  val j = rxEmit(code, RX_JUMP, 0u64, 0u64)
+  rxPatch(code, s, j)
+  rxPatch(code, a.end, j)
+  RegexFrag(s, j, true)
+}
+
+private fun rxStar(code: &mut Buf<RegexInst>, a: RegexFrag): RegexFrag {
+  // a body that can match nothing would come back to the loop's own split, already visited,
+  // and lose its preference over the rest of the body: `(a+)?` keeps it
+  if (a.nullable) {
+    val p = rxPlus(code, a)
+    return rxOptional(code, p)
+  }
+  val s = rxEmit(code, RX_SPLIT, 0u64, a.start)
+  rxPatch(code, a.end, s)
+  RegexFrag(s, s, true)
+}
+
+private fun rxIsDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+
+private fun rxIsAlpha(c: U8): Bool = (c | 32u8) >= 97u8 && (c | 32u8) <= 122u8
+
+// is `c` in the class of the escape letter `k` (`d`, `w` or `s`)?
+private fun rxInEscape(k: U8, c: U8): Bool {
+  if (k == 100u8) { return rxIsDigit(c) }
+  if (k == 119u8) { return rxIsDigit(c) || rxIsAlpha(c) || c == 95u8 }
+  c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+// is `\k` a class (`\d \w \s \D \W \S`)?
+private fun rxIsClassEscape(k: U8): Bool {
+  val l = k | 32u8
+  rxIsAlpha(k) && (l == 100u8 || l == 119u8 || l == 115u8)
+}
+
+// the byte that `\k` stands for, null when it stands for none
+private fun rxEscapeByte(k: U8): U8? {
+  if (k == 110u8) { return 10u8 }
+  if (k == 114u8) { return 13u8 }
+  if (k == 116u8) { return 9u8 }
+  if (k == 102u8) { return 12u8 }
+  if (k == 118u8) { return 11u8 }
+  if (k < 32u8 || k > 126u8 || rxIsDigit(k) || rxIsAlpha(k)) { return null }
+  k
+}
+
+// add the bytes lo..hi to the class at `at`
+private fun rxAddRange(sets: &mut Buf<U64>, at: U64, lo: U8, hi: U8) {
+  for (c in lo.toU64() until hi.toU64() + 1u64) {
+    val w = at + (c >> 6)
+    sets[w] = sets[w] | (1u64 << (c & 63u64))
+  }
+}
+
+// add the class `\k` to the class at `at`
+private fun rxAddEscape(sets: &mut Buf<U64>, at: U64, k: U8) {
+  val negated = k < 97u8
+  for (c in 0u64 until 256u64) {
+    val b = c.truncU8()
+    if (rxInEscape(k | 32u8, b) != negated) { rxAddRange(sets, at, b, b) }
+  }
+}
+
+// a new empty class: its offset
+private fun rxNewSet(sets: &mut Buf<U64>): U64 {
+  val at = sets.len
+  for (i in 0u64 until 4u64) { sets.push(0u64) }
+  at
+}
+
+private fun <T> rxErr(at: U64, kind: RegexErrorKind): Result<T, RegexError> =
+  Err(RegexError(at, kind))
+
+// Parse the class whose `[` is at `open` into the new class at `at`: the offset after its `]`.
+private fun rxParseClass(
+  p: &Bytes,
+  open: U64,
+  sets: &mut Buf<U64>,
+  at: U64
+): Result<U64, RegexError> {
+  var i = open + 1u64
+  val negated = i < p.len && p[i] == 94u8
+  if (negated) { i = i + 1u64 }
+  val first = i
+  while (i < p.len && (p[i] != 93u8 || i == first)) decreases (p.len - i) {
+    val item = i
+    var lo = p[i]
+    i = i + 1u64
+    var single = true
+    if (lo == 92u8) {
+      if (i >= p.len) { return rxErr(item, RegexErrorKind.TrailingBackslash) }
+      val k = p[i]
+      i = i + 1u64
+      if (rxIsClassEscape(k)) {
+        rxAddEscape(sets, at, k)
+        single = false
+      } else {
+        val e = rxEscapeByte(k)
+        if (e == null) { return rxErr(item, RegexErrorKind.BadEscape) }
+        lo = e
+      }
+    }
+    var hi = lo
+    // a `-` that is not the last of the class makes a range
+    if (i + 1u64 < p.len && p[i] == 45u8 && p[i + 1u64] != 93u8) {
+      if (!single) { return rxErr(item, RegexErrorKind.BadRange) }
+      hi = p[i + 1u64]
+      i = i + 2u64
+      if (hi == 92u8) {
+        if (i >= p.len) { return rxErr(i - 1u64, RegexErrorKind.TrailingBackslash) }
+        val k = p[i]
+        i = i + 1u64
+        if (rxIsClassEscape(k)) { return rxErr(item, RegexErrorKind.BadRange) }
+        val e = rxEscapeByte(k)
+        if (e == null) { return rxErr(i - 2u64, RegexErrorKind.BadEscape) }
+        hi = e
+      }
+      if (hi < lo) { return rxErr(item, RegexErrorKind.BadRange) }
+    }
+    if (single) { rxAddRange(sets, at, lo, hi) }
+  }
+  if (i >= p.len) { return rxErr(open, RegexErrorKind.UnclosedClass) }
+  if (negated) { for (w in at until at + 4u64) { sets[w] = sets[w] ^ 0xffffffffffffffffu64 } }
+  Ok(i + 1u64)
+}
+
+// an open group: where its `(` is, and the alternatives and the sequence before it
+private data RegexGroup(val at: U64, val alt: RegexFrag, val seq: RegexFrag)
+
+// The compiled form of `pattern`, or what is wrong with it and where. Groups are kept on a
+// stack of their own, so nesting is not limited by the program's stack.
+fun compile(pattern: &Bytes): Result<Regex, RegexError> {
+  val n = pattern.len
+  var code = Buf<RegexInst>()
+  var sets = Buf<U64>()
+  var groups = Buf<RegexGroup>()
+  // of the innermost open group: the alternatives before the last `|`, the sequence since,
+  // and the last item, which a quantifier applies to
+  var alt = rxNoFrag()
+  var seq = rxNoFrag()
+  var atom = rxNoFrag()
+  var quantified = false
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val at = i
+    val c = pattern[i]
+    i = i + 1u64
+    if (c == 42u8 || c == 43u8 || c == 63u8) {
+      if (atom.start == RX_NONE) { return rxErr(at, RegexErrorKind.NothingToRepeat) }
+      if (quantified) { return rxErr(at, RegexErrorKind.RepeatedQuantifier) }
+      atom = if (c == 42u8) { rxStar(code, atom) } else if (c == 43u8) { rxPlus(code, atom) } else {
+        rxOptional(code, atom)
+      }
+      quantified = true
+    } else {
+      seq = rxConcat(code, seq, atom)
+      atom = rxNoFrag()
+      quantified = false
+      if (c == 124u8) {
+        alt = rxAlt(code, alt, seq)
+        seq = rxNoFrag()
+      } else if (c == 40u8) {
+        groups.push(RegexGroup(at, alt, seq))
+        alt = rxNoFrag()
+        seq = rxNoFrag()
+      } else if (c == 41u8) {
+        val g = groups.pop()
+        if (g == null) { return rxErr(at, RegexErrorKind.UnmatchedParen) }
+        atom = rxAlt(code, alt, seq)
+        alt = g.alt
+        seq = g.seq
+      } else if (c == 94u8 || c == 36u8) {
+        val s = rxEmit(code, if (c == 94u8) { RX_BEGIN } else { RX_END }, 0u64, 0u64)
+        atom = RegexFrag(s, s, true)
+      } else {
+        // an item that matches one byte
+        var op = RX_BYTE
+        var arg = c.toU64()
+        if (c == 123u8) { return rxErr(at, RegexErrorKind.Unsupported) }
+        if (c == 46u8) {
+          op = RX_SET
+          arg = rxNewSet(sets)
+          rxAddRange(sets, arg, 0u8, 9u8)
+          rxAddRange(sets, arg, 11u8, 255u8)
+        } else if (c == 91u8) {
+          op = RX_SET
+          arg = rxNewSet(sets)
+          i = rxParseClass(pattern, at, sets, arg)?
+        } else if (c == 92u8) {
+          if (i >= n) { return rxErr(at, RegexErrorKind.TrailingBackslash) }
+          val k = pattern[i]
+          i = i + 1u64
+          if (rxIsClassEscape(k)) {
+            op = RX_SET
+            arg = rxNewSet(sets)
+            rxAddEscape(sets, arg, k)
+          } else {
+            val e = rxEscapeByte(k)
+            if (e == null) { return rxErr(at, RegexErrorKind.BadEscape) }
+            arg = e.toU64()
+          }
+        }
+        val s = rxEmit(code, op, arg, 0u64)
+        atom = RegexFrag(s, s, false)
+      }
+    }
+  }
+  val open = groups.pop()
+  if (open != null) { return rxErr(open.at, RegexErrorKind.UnclosedGroup) }
+  seq = rxConcat(code, seq, atom)
+  val all = rxAlt(code, alt, seq)
+  val m = rxEmit(code, RX_MATCH, 0u64, 0u64)
+  rxPatch(code, all.end, m)
+  Ok(Regex(code, sets, all.start))
+}
+
+// ---- search -------------------------------------------------------------------------------
+
+// The memory of a search in a program of `m` states: two lists of up to `m` threads (one
+// after the other in `pcs`, the offset where each began in `from`), most preferred first;
+// `mark[s] == gen` when state `s` was visited at the current offset; `steps` counts the
+// states looked at.
+private data RegexVm(
+  val pcs: Buf<U64>,
+  val from: Buf<U64>,
+  val mark: Buf<U64>,
+  val stack: Buf<U64>,
+  val gen: U64,
+  val steps: U64
+)
+
+private fun rxVm(re: &Regex): RegexVm {
+  val m = re.code.len
+  RegexVm(
+    Buf<U64>.zeros(2u64 * m),
+    Buf<U64>.zeros(2u64 * m),
+    Buf<U64>.zeros(m),
+    Buf<U64>(),
+    0u64,
+    0u64
+  )
+}
+
+// Add to the list that starts at `base` and has `count` threads those that state `pc` leads
+// to at offset `i` of a text of `n` bytes without reading a byte: the new count.
+private fun rxAdd(
+  re: &Regex,
+  vm: &mut RegexVm,
+  base: U64,
+  count: U64,
+  pc: U64,
+  from: U64,
+  i: U64,
+  n: U64
+): U64 {
+  var k = count
+  vm.stack.push(pc)
+  // each state is expanded at most once per `gen` and pushes at most two more, so the stack
+  // is empty after 2m + 1 steps
+  for (step in 0u64 until 2u64 * re.code.len + 1u64) {
+    val top = vm.stack.pop()
+    if (top == null) { break }
+    vm.steps = vm.steps + 1u64
+    if (vm.mark[top] != vm.gen) {
+      vm.mark[top] = vm.gen
+      val s = re.code[top]
+      if (s.op == RX_SPLIT) {
+        vm.stack.push(s.x)
+        vm.stack.push(s.y)
+      } else if (s.op == RX_JUMP || (s.op == RX_BEGIN && i == 0u64) || (s.op == RX_END && i == n)) {
+        vm.stack.push(s.x)
+      } else if (s.op >= RX_BYTE) {
+        vm.pcs[base + k] = top
+        vm.from[base + k] = from
+        k = k + 1u64
+      }
+    }
+  }
+  k
+}
+
+private inline fun rxAccepts(re: &Regex, s: &RegexInst, c: U8): Bool {
+  if (s.op == RX_BYTE) { return s.arg == c.toU64() }
+  (re.sets[s.arg + (c >> 6).toU64()] >> (c & 63u8).toU64()) & 1u64 != 0u64
+}
+
+// The preferred match that starts at or after `at`; any match when `any` (it stops at the
+// first offset where one ends).
+private fun rxSearch(re: &Regex, text: &Bytes, at: U64, vm: &mut RegexVm, any: Bool): Match? {
+  val n = text.len
+  val m = re.code.len
+  var best: Match? = null
+  var cur = 0u64
+  var count = 0u64
+  vm.gen = vm.gen + 1u64
+  for (i in at until n + 1u64) {
+    // a match may start here, less preferred than those that started before
+    if (best == null) { count = rxAdd(re, vm, cur, count, re.start, i, i, n) }
+    if (count == 0u64 && best != null) { return best }
+    vm.gen = vm.gen + 1u64
+    val next = m - cur
+    var nextCount = 0u64
+    for (t in cur until cur + count) {
+      val s = re.code[vm.pcs[t]]
+      val from = vm.from[t]
+      if (s.op == RX_MATCH) {
+        best = Match(from, i)
+        if (any) { return best }
+        // the threads after this one are less preferred
+        break
+      }
+      if (i < n && rxAccepts(re, s, text[i])) {
+        nextCount = rxAdd(re, vm, next, nextCount, s.x, from, i + 1u64, n)
+      }
+    }
+    cur = next
+    count = nextCount
+  }
+  best
+}
+
+// Does `re` match anywhere in `text`?
+fun isMatch(re: &Regex, text: &Bytes): Bool {
+  var vm = rxVm(re)
+  rxSearch(re, text, 0u64, vm, true) != null
+}
+
+// The leftmost match in `text`.
+fun find(re: &Regex, text: &Bytes): Option<Match> {
+  var vm = rxVm(re)
+  rxSearch(re, text, 0u64, vm, false)
+}
+
+// Every match from left to right, none overlapping: each search starts where the last match
+// ended. An empty match right at the end of the one before it is left out (`a*` in `baac`:
+// [0, 0), [1, 3), [4, 4)).
+fun findAll(re: &Regex, text: &Bytes): Buf<Match> {
+  var out = Buf<Match>()
+  var vm = rxVm(re)
+  var last = RX_NONE
+  var at = 0u64
+  while (at <= text.len) decreases (text.len + 1u64 - at) {
+    val m = rxSearch(re, text, at, vm, false)
+    if (m == null) { return out }
+    if (m.end == m.start && m.start == last) {
+      at = at + 1u64
+    } else {
+      out.push(m)
+      last = m.end
+      // past an empty match, or the next search would find it again
+      at = if (m.end == m.start) { m.end + 1u64 } else { m.end }
+    }
+  }
+  out
+}
+
+// `text` with every match of `findAll` replaced by the bytes `repl`, taken as they are.
+fun replaceAll(re: &Regex, text: &Bytes, repl: &Bytes): Bytes {
+  val ms = findAll(re, text)
+  var out = Bytes.withCapacity(text.len)
+  var at = 0u64
+  for (k in 0u64 until ms.len) {
+    val m = ms[k]
+    for (j in at until m.start) { out.push(text[j]) }
+    out.append(repl)
+    at = m.end
+  }
+  for (j in at until text.len) { out.push(text[j]) }
+  out
+}
+
+// ---- laws ---------------------------------------------------------------------------------
+
+// Tested by `clever test` (tests/regex/run.sh). Random bytes are rarely an interesting
+// pattern, so most laws take a seed and build a pattern and a text over the same few letters
+// from it.
+
+// a pattern of any bytes compiles to at most three states per byte and two more
+law regex_program_bounded(p: Bytes): rxProgramBounded(p)
+law regex_program_bounded_seeded(seed: U64): rxProgramBounded(rxPatternOf(seed))
+// linear time: a search looks at no more than 3m + 1 states at each of the n + 1 offsets
+law regex_search_linear(seed: U64): rxSearchLinear(rxPatternOf(seed), rxTextOf(seed))
+// 0 <= start <= end <= text.len for every match, in order, with no overlap
+law regex_match_bounds(seed: U64): rxMatchBounds(rxPatternOf(seed), rxTextOf(seed))
+// isMatch, find and findAll agree on whether there is a match, and on the first one
+law regex_searches_agree(seed: U64): rxSearchesAgree(rxPatternOf(seed), rxTextOf(seed))
+// replacing nothing but what matched: with no match the text stays
+law regex_replace_no_match(seed: U64): rxReplaceNoMatch(rxPatternOf(seed), rxTextOf(seed))
+// an escaped literal finds its first occurrence
+law regex_literal_find(a: Bytes, lit: Bytes, b: Bytes): rxLiteralFinds(a, lit, b)
+// a literal replaced by itself gives the text back
+law regex_replace_self(a: Bytes, lit: Bytes, b: Bytes): rxReplaceSelf(a, lit, b)
+
+private fun rxMix(s: U64): U64 {
+  var z = s +% 0x9e3779b97f4a7c15u64
+  z = (z ^ (z >> 30)) *% 13787848793156543929u64
+  z = (z ^ (z >> 27)) *% 10723151780598845931u64
+  z ^ (z >> 31)
+}
+
+// up to 12 items: letters, classes, anchors and balanced groups, many quantified
+private fun rxPatternOf(seed: U64): Bytes {
+  var p = Bytes()
+  var r = rxMix(seed)
+  var depth = 0u64
+  for (i in 0u64 until r % 13u64) {
+    r = rxMix(r)
+    val k = r % 12u64
+    var item = true
+    if (k < 4u64) { p.push(97u8 + k.truncU8() % 3u8) } else if (k == 4u64) { p.push(46u8) } else if (k == 5u64) {
+      p.append(b"[^a]")
+    } else if (k == 6u64) { p.append(b"[b-c]") } else if (k == 7u64) { p.append(b"\\w") } else if (k == 8u64) {
+      p.push(if (r & 4096u64 == 0u64) { 94u8 } else { 36u8 })
+    } else if (k == 9u64) {
+      p.push(124u8)
+      item = false
+    } else if (k == 10u64 || depth == 0u64) {
+      p.push(40u8)
+      depth = depth + 1u64
+      item = false
+    } else {
+      p.push(41u8)
+      depth = depth - 1u64
+    }
+    val q = (r >> 32) % 6u64
+    if (item && q < 3u64) { p.push(if (q == 0u64) { 42u8 } else if (q == 1u64) { 43u8 } else { 63u8 }) }
+  }
+  for (i in 0u64 until depth) { p.push(41u8) }
+  p
+}
+
+// up to 15 bytes of `a`, `b`, `c` and newline
+private fun rxTextOf(seed: U64): Bytes {
+  var t = Bytes()
+  var r = rxMix(seed ^ 0x5bd1e995u64)
+  val n = r % 16u64
+  for (i in 0u64 until n) {
+    r = rxMix(r)
+    val k = r % 7u64
+    t.push(if (k == 6u64) { 10u8 } else { 97u8 + (k % 3u64).truncU8() })
+  }
+  t
+}
+
+private fun rxProgramBounded(p: &Bytes): Bool {
+  val r = compile(p)
+  when (r) {
+    is Ok -> r.value.code.len <= 3u64 * p.len + 2u64
+    is Err -> r.error.at < p.len
+  }
+}
+
+private fun rxSearchLinear(p: &Bytes, t: &Bytes): Bool {
+  val r = compile(p)
+  when (r) {
+    is Ok -> {
+      var vm = rxVm(r.value)
+      val m = rxSearch(r.value, t, 0u64, vm, false)
+      vm.steps <= (3u64 * r.value.code.len + 1u64) * (t.len + 1u64)
+    }
+    is Err -> false
+  }
+}
+
+private fun rxMatchBounds(p: &Bytes, t: &Bytes): Bool {
+  val r = compile(p)
+  when (r) {
+    is Ok -> {
+      val ms = findAll(r.value, t)
+      var ok = true
+      var at = 0u64
+      for (k in 0u64 until ms.len) {
+        val m = ms[k]
+        if (m.start < at || m.end < m.start || m.end > t.len) { ok = false }
+        at = m.end
+      }
+      ok
+    }
+    is Err -> false
+  }
+}
+
+private fun rxSearchesAgree(p: &Bytes, t: &Bytes): Bool {
+  val r = compile(p)
+  when (r) {
+    is Ok -> {
+      val f = find(r.value, t)
+      val ms = findAll(r.value, t)
+      if (f == null) { ms.len == 0u64 && !isMatch(r.value, t) } else {
+        ms.len > 0u64 && f.start == ms[0u64].start && f.end == ms[0u64].end && isMatch(r.value, t)
+      }
+    }
+    is Err -> false
+  }
+}
+
+private fun rxReplaceNoMatch(p: &Bytes, t: &Bytes): Bool {
+  val r = compile(p)
+  when (r) {
+    is Ok -> isMatch(r.value, t) || replaceAll(r.value, t, b"!") == t
+    is Err -> false
+  }
+}
+
+// the pattern that matches just `lit`
+private fun rxQuote(lit: &Bytes): Bytes {
+  var p = Bytes()
+  for (i in 0u64 until lit.len) {
+    val c = lit[i]
+    if (c > 32u8 && c < 127u8 && !rxIsDigit(c) && !rxIsAlpha(c)) { p.push(92u8) }
+    p.push(c)
+  }
+  p
+}
+
+private fun rxAround(a: &Bytes, lit: &Bytes, b: &Bytes): Bytes {
+  var t = Bytes()
+  t.append(a)
+  t.append(lit)
+  t.append(b)
+  t
+}
+
+// is `lit` at offset `at` of `t`?
+private fun rxIsAt(t: &Bytes, at: U64, lit: &Bytes): Bool {
+  if (at + lit.len > t.len) { return false }
+  for (i in 0u64 until lit.len) { if (t[at + i] != lit[i]) { return false } }
+  true
+}
+
+private fun rxLiteralFinds(a: &Bytes, lit: &Bytes, b: &Bytes): Bool {
+  val r = compile(rxQuote(lit))
+  when (r) {
+    is Ok -> {
+      val t = rxAround(a, lit, b)
+      var first = 0u64
+      while (first < a.len && !rxIsAt(
+        t,
+        first,
+        lit
+      )) decreases (a.len - first) { first = first + 1u64 }
+      val f = find(r.value, t)
+      if (f == null) { return false }
+      f.start == first && f.end == first + lit.len
+    }
+    is Err -> false
+  }
+}
+
+private fun rxReplaceSelf(a: &Bytes, lit: &Bytes, b: &Bytes): Bool {
+  val r = compile(rxQuote(lit))
+  when (r) {
+    is Ok -> {
+      val t = rxAround(a, lit, b)
+      replaceAll(r.value, t, lit) == t
+    }
+    is Err -> false
+  }
+}
