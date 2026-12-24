@@ -77,7 +77,7 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
     return { sandbox, single := !u.sharedHeap
              flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
-  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.imports.toList.mergeSort}"
+  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.ringPoller} {inputs.imports.toList.mergeSort}"
   let numShards := match cgu with
     | some n => max 1 n
     | none => CGU.autoShards app

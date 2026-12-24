@@ -334,7 +334,7 @@ unsafe fun pollFds(fds: RawPtr, n: U64, ms: U64): U64 {
   kernel(nr(73, 271), addr(fds), n, if (ms == sysFail) 0u64 else addr(ts), 0, 8, 0)
 }
 
-unsafe fun sysio_boot(stack: RawPtr) {
+unsafe partial fun sysio_boot(stack: RawPtr) {
   val argc = wordAt(stack, 0)
   val proc = sysabi_process()
   putWord(proc, 0, if (argc == 0) 0u64 else argc -% 1)
@@ -349,6 +349,7 @@ unsafe fun sysio_boot(stack: RawPtr) {
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
   val code = sysabi_main()
   sysio_flush()
+  flushRings()
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   die(code)
 }

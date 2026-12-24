@@ -2134,6 +2134,15 @@ private partial def externsAndPar (acc : Array String × Bool) (xs : List Flow.I
     | .switch _ _ arms d => externsAndPar (arms.foldl (fun acc a => externsAndPar acc a.2) acc) d
     | _ => acc
 
+/-- Whether tasks of the module park on descriptors: it makes a wait key of that kind (Flow.Coro). -/
+def fdTasks (m : Flow.Module) : Bool :=
+  let ioKey : Flow.Operand → Bool
+    | .imm _ k => k == Flow.Executor.keyIoRead || k == Flow.Executor.keyIoWrite
+    | _ => false
+  m.funcs.any fun f => (Backend.C.flatInsts f.body).any fun
+    | .bin _ .or _ a b => ioKey a || ioKey b
+    | _ => false
+
 /-- What `linuxModules` reads of the program, which with the platform determines the runtime
 and its Flow module. -/
 structure LinuxInputs where
@@ -2144,6 +2153,9 @@ structure LinuxInputs where
   guarded : Bool
   /-- Foreign calls of the lowered program. -/
   imports : Std.HashSet String
+  /-- Whether `Net.poller` may be an io_uring: a Linux program that has a poller and no task
+  that parks on a descriptor. -/
+  ringPoller : Bool
 
 def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
     (directLLVM := false) (reached : Option Flow.Module := none) : Except String LinuxInputs := do
@@ -2164,14 +2176,16 @@ def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platfor
   let imports : Std.HashSet String := scans.foldl (init := {}) fun h (name, externs, _) =>
     if live.contains name then externs.foldl (·.insert ·) h else h
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
-  return { darwin, sharedHeap, guarded, imports }
+  let ringPoller := !darwin && imports.contains "clever_net_poller" && !fdTasks app
+  return { darwin, sharedHeap, guarded, imports, ringPoller }
 
 /-- Both native backends share the checked platform module and foreign-call boundary. -/
 def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
-  let { darwin, sharedHeap, guarded, imports } ← linuxInputs core m platform directLLVM
+  let { darwin, sharedHeap, guarded, imports, ringPoller } ← linuxInputs core m platform directLLVM
   let arm := platform.arch == "aarch64"
   let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
+    (ringPoller := ringPoller)
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>

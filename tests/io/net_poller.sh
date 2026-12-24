@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # tests/io/net_poller.clvr under every poller of this machine: the checks must hold and the
 # output be the same. On Linux also the io_uring poller (CLEVER_NET_POLLER=uring), with its
-# usual buffers and with so few that they run out, out of descriptors, at exit, and under
-# ASan, UBSan and TSan. BIN=DIR: use the builds there (net_poller, -asan, -tsan).
+# usual buffers and with so few that they run out, out of descriptors, at exit, and under ASan,
+# UBSan and TSan. `-llvm` is the default build, with cleverlibc's pollers; the others have the C
+# host's. BIN=DIR: use the builds there (net_poller, -llvm, -asan, -tsan, gaps, gaps-llvm).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${BIN:-$PWD/out/net-poller}
@@ -11,6 +12,7 @@ if [ -z "${BIN:-}" ]; then
   rm -rf "$OUT"; mkdir -p "$OUT"
   "$CLEVER" c tests/io/net_poller.clvr --exe --via-c --keep-c -o "$OUT/net_poller" || exit 1
   "$CLEVER" c tests/io/runtime_gaps.clvr --exe --via-c -o "$OUT/gaps" || exit 1
+  "$CLEVER" c tests/io/runtime_gaps.clvr --exe -o "$OUT/gaps-llvm" || exit 1
   "$CLEVER" c tests/io/net_poller.clvr --exe -o "$OUT/net_poller-llvm" 2>&1 | tee "$OUT/llvm.log"
   if grep -q "built through C" "$OUT/llvm.log"; then echo "FAIL net_poller-llvm: not a cleverlibc build"; exit 1; fi
   [ -x "$OUT/net_poller-llvm" ] || echo "skip net_poller-llvm (no LLVM)"
@@ -35,7 +37,7 @@ one() {  # one LABEL BINARY [NAME=VALUE ..]
 pids=()
 for b in net_poller net_poller-llvm net_poller-asan net_poller-tsan; do
   one "$b" $b CLEVER_NET_POLLER=epoll & pids+=($!)
-  [ -n "$uring" ] && [ $b != net_poller-llvm ] || continue
+  [ -n "$uring" ] || continue
   one "$b.uring" $b CLEVER_NET_POLLER=uring & pids+=($!)
   one "$b.uring-few" $b CLEVER_NET_POLLER=uring CLEVER_NET_BUFS=256 CLEVER_NET_BUF_SIZE=1024 & pids+=($!)
 done
@@ -43,18 +45,19 @@ bad=0
 for p in "${pids[@]}"; do wait "$p" || bad=1; done
 if [ -n "$uring" ]; then
   # a program whose tasks park on the poller's descriptor keeps epoll, and does not hang
-  for t in 1 4; do
-    mkdir -p "$OUT/root$t"
-    if CLEVER_ROOT="$OUT/root$t" CLEVER_THREADS=$t CLEVER_NET_POLLER=uring timeout 20 "$OUT/gaps" > "$OUT/gaps.out" 2>&1; then
-      echo "ok   net_poller parked tasks, $t threads"
-    else echo "FAIL net_poller parked tasks, $t threads"; cat "$OUT/gaps.out"; bad=1; fi
-  done
+  for g in gaps gaps-llvm; do for t in 1 4; do
+    [ -x "$OUT/$g" ] || continue
+    rm -rf "$OUT/root$t"; mkdir -p "$OUT/root$t"
+    if CLEVER_ROOT="$OUT/root$t" CLEVER_THREADS=$t CLEVER_NET_POLLER=uring timeout -k 1 20 "$OUT/$g" > "$OUT/gaps.out" 2>&1; then
+      echo "ok   net_poller parked tasks, $g, $t threads"
+    else echo "FAIL net_poller parked tasks, $g, $t threads"; cat "$OUT/gaps.out"; bad=1; fi
+  done; done
   # the poller really is an io_uring, and what a program queued before it ended still arrives
   python3 - "$OUT" <<'P' || bad=1
 import os, socket, subprocess, sys, hashlib
 d = sys.argv[1]
 for mode in ("epoll", "uring"):
-    for b in ("net_poller", "net_poller-asan"):
+    for b in ("net_poller", "net_poller-llvm", "net_poller-asan"):
         if not os.path.exists(f"{d}/{b}"): continue
         l = socket.create_server(("127.0.0.1", 0)); l.settimeout(20)
         p = subprocess.Popen([f"{d}/{b}", "exit", str(l.getsockname()[1])], env={**os.environ, "CLEVER_NET_POLLER": mode})
