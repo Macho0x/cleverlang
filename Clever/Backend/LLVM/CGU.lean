@@ -249,14 +249,16 @@ private def tyKey (ts : List VTy) : String :=
 executable: the runtime module and `numShards - 1` application modules. When `numShards ≤ 1`
 or `app` has one function, a 1-element array from `emitLLVM`.
 
-`runtime` is lowered only if a module is printed that needs it. `envKey` must determine it,
+`runtime` is lowered only if a module is printed that needs it, in a task of its own: a thread
+that waits for a thunk keeps its place in the pool, so when the thunk itself waited for tasks
+(`Par.parMap`) and the modules printed in parallel all waited for it, nothing could run them. `envKey` must determine it,
 `single` is its field of that name, and `args` and `sandbox` are its others. -/
-def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except String Runtime))
+def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Except String Runtime)))
     (envKey : String) (single : Bool) (args : List (Array UInt8)) (sandbox : Option Sandbox)
     (darwin := false) (opts : Options := {}) (numShards : Nat := 1) (mirror := true) :
     Except String (Array Part) := do
   if numShards ≤ 1 || app.funcs.length ≤ 1 then
-    return #[{ text := fun _ => do emitLLVM app arm (some (← runtime.get)) darwin opts }]
+    return #[{ text := fun _ => do emitLLVM app arm (some (← runtime.get.get)) darwin opts }]
   let eff := min (numShards - 1) app.funcs.length
   let shardOf := partition app eff
   let crypto := app.funcs.any (Crypto.supported arm)
@@ -417,7 +419,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     -- What the runtime exports, for the declarations of this module.
     let mut sysExports : Std.HashMap String Func := {}
     unless shardNeeds[k]!.externs.isEmpty do
-      let rt ← match runtime.get with
+      let rt ← match runtime.get.get with
         | .ok rt => pure rt
         | .error e => throw e
       for sf in rt.flow.funcs do
@@ -556,7 +558,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Except Str
     let (_, st) ← m.run {}
     return text st
   let runtimePart : Part :=
-    { key := some runtimeKey, text := fun _ => do render (runtimeModule (← runtime.get)) }
+    { key := some runtimeKey, text := fun _ => do render (runtimeModule (← runtime.get.get)) }
   return #[runtimePart] ++ (Array.range eff).map fun k =>
     { key := some keys[k]!.get, text := fun _ => render (appModule k) }
 

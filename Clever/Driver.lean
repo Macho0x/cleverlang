@@ -1143,6 +1143,11 @@ def compileCWarn (file src : String) (optimize : Bool := true)
   pure (← Backend.C.emitCWith .native b.module count host,
     frontWarnings file src core ++ b.warnings file)
 
+/-- `opts` for the lowered module `m` on a wasm route: no vectors in a program without `Vec`,
+whose module stays wasm MVP (SPEC-v1 §7.4). -/
+def wasmOpts (m : Flow.Module) (opts : Flow.Optimize.Options) : Flow.Optimize.Options :=
+  { opts with simd := opts.simd && Backend.WasmDirect.hasVec m }
+
 /-- Core → Flow for the LLVM wasm route (`clever wasm`, the default): lowered like the C path
 (small literal loops expanded, since clang schedules straight-line code well), optimized,
 legalized for `.wasm` keeping `mulhiU 64` (`Legalize.legalizeWasmC`: no 128-bit values,
@@ -1153,7 +1158,7 @@ def toFlowWasmC (core : Core.Program) (optimize : Bool := true)
   let core := { core with concSeed := opts.seed }
   let (m, _) ← Flow.Lower.lowerProgramWith core (optimize && opts.on "expand") false optimize
     (if optimize then proven else [])
-  let m ← if optimize then Flow.Optimize.optimize m false opts else pure m
+  let m ← if optimize then Flow.Optimize.optimize m false (wasmOpts m opts) else pure m
   let m ← Flow.Legalize.legalizeWasmC m
   let m ← if optimize then Flow.Optimize.cleanup m else pure m
   pure (Flow.TailCall.loops m)
@@ -1208,7 +1213,7 @@ def toFlowWasmDirect (core : Core.Program) (optimize : Bool := true)
     let opts := { opts with inlineKeep := intrinsics }
     let m ← if optimize then
         if flow == "hybrid" then do pure (← Flow.Optimize.optimizeFull m true opts).1
-        else Flow.Optimize.optimize m false opts
+        else Flow.Optimize.optimize m false (wasmOpts m opts)
       else pure m
     -- small copies of stack buffers as field moves, then `promote` again (`Flow.CopySplit`,
     -- what LLVM's SROA does on the other route)

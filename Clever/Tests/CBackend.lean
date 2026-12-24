@@ -558,7 +558,7 @@ open Clever.Core in
 #guard contains (outOf progsModule) "static uint64_t clv_f9_sq_1(uint64_t v0_x)"
 #guard contains (outOf progsModule) "void make_arr(uint8_t *restrict v0_sret, uint64_t v1_seed)"
 #guard contains (outOf progsModule) "struct clv_ret_u64_u64 divmod2("
-#guard contains (outOf progsModule) "extern uint64_t host_mix(uint64_t a0, uint32_t a1);"
+#guard contains (outOf progsModule) "extern uint64_t clv_host_host_mix(uint64_t a0, uint32_t a1) __asm__(CLV_ASM_SYM(\"host_mix\"));"
 #guard contains (outOf progsModule) "__builtin_trap(); /* index out of bounds */"
 -- a body that may fall off its end (it ends in a loop) gets a trap after it; one whose every
 -- path returns or traps (each function of `progsModule`) gets none (`mayFallOff`)

@@ -73,7 +73,7 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
       some { fs := caps.fs, net := caps.net, profile := Backend.Sandbox.seatbeltParts caps }
     else none
   -- lowering `cleverlibc` is a second front end: only for a module that is printed
-  let runtime : Thunk (Except String Runtime) := Thunk.mk fun _ => do
+  let runtime : Thunk (Task (Except String Runtime)) := Thunk.mk fun _ => Task.spawn fun _ => do
     let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
     return { sandbox, single := !u.sharedHeap
              flow := Backend.C.dropUnreachable sm, globals := u.globals, args }

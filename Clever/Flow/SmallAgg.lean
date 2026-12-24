@@ -284,6 +284,8 @@ private def buildPlans (m : Module) : Std.HashMap String FuncPlan := Id.run do
   for f in m.funcs do
     let (ps, cc) := scanModuleCalls f.body parSet callCounts
     parSet := ps; callCounts := cc
+    -- a tail call must stay the last thing its function does: no stores after it
+    if f.musttail then parSet := (callees f.body).foldl (·.insert ·) parSet
   let funcAllocs : Array (Func × Std.HashMap LocalId Nat) :=
     m.funcs.toArray.map fun f => (f, allocaSizes f.body)
   let mut plans : Std.HashMap String FuncPlan := {}

@@ -1,4 +1,5 @@
 import Clever.Prim.Base
+import Clever.Prim.Hw
 
 /-!
 # Clever.Prim.Vec — vector primitives (SPEC-v1 §7)
@@ -1202,8 +1203,7 @@ def neonInclude : List String := [neonIf, "#include <arm_neon.h>", "#endif"]
 
 /-- The x86-64 SIMD intrinsics, available only to hardware-enabled builds. -/
 def immintrinInclude : List String :=
-  ["#if defined(__x86_64__) && !defined(CLEVER_NO_HW)",
-   "#include <immintrin.h>", "#endif"]
+  Prim.Hw.x86Include "defined(__x86_64__) && !defined(CLEVER_NO_HW)" "immintrin.h"
 
 /-- The condition of the x86 arm of the byte-table lookups (`PSHUFB`, SSSE3 and later). -/
 def ssse3If : String := "#if defined(__SSSE3__) && !defined(CLEVER_NO_HW)"
@@ -1745,7 +1745,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) (headers := true) : List Strin
   let incl := if !headers then [] else (if used.any usesNeon then neonInclude else []) ++
     (if wideX86 || used.any (fun p => usesNeon p || usesX86 p) then immintrinInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p matches .compress ..) then
-      [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
+      Prim.Hw.x86Include "defined(__SSSE3__) && !defined(CLEVER_NO_HW)" "tmmintrin.h" else [])
   let muls := (used.filterMap fun
     | .bin op l n => if op == .mulHi || op == .mulHiDbl || op == .mulHiDblRound
         then some (op, l, n) else none

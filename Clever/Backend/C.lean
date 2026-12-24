@@ -650,12 +650,22 @@ def varArg (t : VTy) (signed : Bool) (x : String) : String :=
   | .ptr => s!"(void *){x}"
   | .vec .. => x
 
-/-- The C name a module uses for import `im`: its symbol, or for a variadic import a private
-name bound to the symbol by an assembler label (`variadicImportDecl`), so that a system
-header's own prototype of the same function (`open` in `<fcntl.h>`, which the runtime
-includes) never conflicts with Clever's. -/
+/-- Is `im` a function of the program's host, not of Clever's own runtime? -/
+def isHostImport (im : Import) : Bool :=
+  !["clever_", "sysabi_", "sysio_"].any fun p => im.name.startsWith p
+
+/-- The C name a module uses for import `im`: for a host function a private name bound to the
+symbol by an assembler label (`hostImportDecl`, `variadicImportDecl`), so that a system
+header's own prototype of the same function (`free` in `<stdlib.h>`, which the heap runtime
+includes; `open` in `<fcntl.h>`) never conflicts with Clever's; else its symbol. -/
 def importCName (im : Import) : String :=
-  if im.fixed.isSome then "clv_va_" ++ im.name else im.name
+  if im.fixed.isSome then "clv_va_" ++ im.name
+  else if isHostImport im then "clv_host_" ++ im.name else im.name
+
+/-- The C declaration of a fixed-arity import with the signature `sig`, which names it
+`importCName im`. -/
+def hostImportDecl (im : Import) (sig : String) : String :=
+  s!"extern {sig}" ++ (if isHostImport im then s!" __asm__(CLV_ASM_SYM(\"{im.name}\"))" else "") ++ ";"
 
 /-- The C declaration of a variadic import (native C): the fixed parameters, then `...`,
 under the private name `importCName`, with the symbol's assembler label (the target's user
@@ -664,8 +674,8 @@ def variadicImportDecl (im : Import) (k : Nat) : String :=
   let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
   s!"extern {retTyName im.results} {importCName im}({", ".intercalate (fixed ++ ["..."])}) __asm__(CLV_ASM_SYM(\"{im.name}\"));"
 
-/-- The macros `variadicImportDecl` uses. -/
-def variadicImportPrelude : List String := [
+/-- The macros `variadicImportDecl` and `hostImportDecl` use. -/
+def hostImportPrelude : List String := [
   "#define CLV_ASM_STR2(x) #x",
   "#define CLV_ASM_STR(x) CLV_ASM_STR2(x)",
   "#ifdef __USER_LABEL_PREFIX__",
@@ -2948,7 +2958,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       extImports.zip importSigs |>.map fun (im, sig) =>
         s!"__attribute__((import_module(\"{im.module}\"), import_name(\"{im.name}\"))) extern {sig};"
     else
-      (if extImports.any (·.fixed.isSome) then variadicImportPrelude else []) ++
+      (if extImports.any (fun im => im.fixed.isSome || isHostImport im) then hostImportPrelude else []) ++
       (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
         | some k => variadicImportDecl im k
         | none =>
@@ -2959,14 +2969,15 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
               ", ".intercalate parts.dropLast ++ ", ...)"
             else sig
             "extern " ++ decl ++ " __asm__(\"_" ++ symbol ++ "\");"
-          else (if systemUnit then "static " else "extern ") ++ sig ++ ";")
+          else if systemUnit then "static " ++ sig ++ ";"
+          else hostImportDecl im sig)
   let importDoc := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
-    else extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
+    else extImports.map fun im => match im.fixed with
       | some k =>
         let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
         s!"{retTyName im.results} {im.name}({", ".intercalate (fixed ++ ["..."])})"
-      | none => sig
+      | none => importSig im im.name
   -- data segments (only referenced ones, to stay warning-free)
   let refs := m.funcs.flatMap (dataRefs ·.body)
   let dataLines := m.datas.zipIdx.flatMap fun (d, k) =>
@@ -3276,7 +3287,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let importSig (im : Import) : String :=
     let ps := if im.params.isEmpty then "void"
       else ", ".intercalate (im.params.zipIdx.map fun (t, k) => declare t s!"a{k}")
-    s!"{retTyName im.results} {im.name}({ps})"
+    s!"{retTyName im.results} {importCName im}({ps})"
   -- the shared header
   let reserve := if guarded.isEmpty then 0 else stackReserve m guarded
   let stackLines := if guarded.isEmpty then [] else
@@ -3402,10 +3413,10 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
         structNames := structNames ++ [n]
         let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
         structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
-    let importDecls := (if ims.any (·.fixed.isSome) then variadicImportPrelude else []) ++
+    let importDecls := (if ims.any (fun im => im.fixed.isSome || isHostImport im) then hostImportPrelude else []) ++
       ims.map fun im => match im.fixed with
         | some k => variadicImportDecl im k
-        | none => "extern " ++ importSig im ++ ";"
+        | none => hostImportDecl im (importSig im)
     let dataUsed := (insts.filterMap fun | .dataAddr _ s => some s | _ => none).eraseDups
     let dataDecls := m.datas.filterMap fun d =>
       if dataUsed.contains d.name then (datas.get? d.name).map (dataDecl · d) else none

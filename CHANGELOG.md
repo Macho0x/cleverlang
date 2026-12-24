@@ -31,6 +31,19 @@ Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians 
 
 ---
 
+### Fixed
+
+- **Direct LLVM builds no longer hang on small machines.** With an empty object cache and 4 or fewer worker threads (`LEAN_NUM_THREADS`), every build deadlocked.
+- **x86 vectors next to host functions named `free` or `malloc`.** The generated C did not compile with gcc or clang: `<immintrin.h>` brings in `<stdlib.h>`. Host imports now have a private C name bound to their symbol.
+- **The byte-loop vectorizer reads only inside a known length.** In `unsafe` code whose scan ends at a sentinel, it could read up to 15 bytes past the block.
+- **`clever wasm` keeps its MVP promise.** A plain byte search no longer becomes SIMD in a module without `Vec`.
+- **`CLEVER_TV=strict` checks the passes after the validator** (`Flow.PostCheck`): undefined variables, lost results, new traps and calls, the class of #93.
+- **A type without a memory layout is an internal error**, never a size of 0 (the class of #94).
+
+### Language
+
+- **Map and Set fields and elements** can be read and changed in place: `r.m.get(k)`, `r.m.len`, `l[i].seen.add(x)`.
+
 ## [0.4.2] — 2026-12-23
 
 CleverLang 0.4.2 makes **Direct LLVM + `cleverlibc`** the default native executable backend, delivers a comprehensive compiler/runtime/GPU soundness overhaul (fixing all 18 audited P0s plus 100+ P1/P2 bugs across Core, Flow, Linear/Validate, LLVM, Wasm, GPU, `cleverlibc`, and Driver/Prover, and superseding PR #85 and PR #88), and ships major compiler, CLI, runtime, and codegen speedups.

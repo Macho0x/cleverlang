@@ -502,7 +502,14 @@ def atSite {α : Type} (pos : Pos) (text : String) (k : M α) : M α := do
   modify fun s => { s with here := saved }
   pure r
 
-def sizeOf (t : Ty) : M Nat := do pure (Core.Ty.sizeOf (← read).env t)
+/-- The size of a `t` in memory. A type without a layout is an error here and never a size
+of 0, which would lay the value over its neighbours (issue #94). -/
+def sizeOf (t : Ty) : M Nat := do
+  let env := (← read).env
+  let inner := match t with | .buf e => e | t => t
+  if let some u := Core.Ty.noLayout? env inner then
+    fail s!"internal error: no memory layout for type {u}{if u == t then "" else s!" (in {t})"}"
+  pure (Core.Ty.sizeOf env t)
 def alignOf (t : Ty) : M Nat := do pure (max 1 (Core.Ty.alignOf (← read).env t))
 
 /-- Fresh zero-filled stack memory for a value of type `t` (hoisted to the prologue). -/
