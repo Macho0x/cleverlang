@@ -1,0 +1,13 @@
+// Zero bytes are no value of an enum without a discriminant 0: directly, in a record or an
+// array, and in the payload of the variant that tag 0 selects.
+enum K: U8 { A = 1, B = 2 }
+data R(val n: U64, val ks: Array<K, 2>)
+enum P { X(val k: K), Y }
+export fun direct(n: U64): U64 { val b = Buf<K>.zeros(n)
+  b.len }
+export fun nested(n: U64): U64 { val b = Buf<R>.zeros(n)
+  b.len }
+export fun payload(n: U64): U64 { val b = Buf<P>.zeros(n)
+  b.len }
+export fun result(n: U64): U64 { val b = Buf<Result<K, U8>>.zeros(n)
+  b.len }

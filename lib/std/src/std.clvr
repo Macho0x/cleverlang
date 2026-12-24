@@ -13,5 +13,6 @@ public import self.log.*
 public import self.math.*
 public import self.mem.*
 public import self.path.*
+public import self.regex.*
 public import self.strings.*
 public import self.time.*

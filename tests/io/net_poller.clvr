@@ -1,0 +1,365 @@
+// What a program may rely on from `Net.poller`, whichever poller it is (epoll, kqueue, or the
+// io_uring one of CLEVER_NET_POLLER=uring): tests/io/net_poller.sh runs it under each and
+// compares the output. Both ends of every connection are this program's, on one loop.
+
+// waits until poller p reports any of `bits` for h (at most ~4 s): the flags, 0 if never
+partial fun waitFor(net: &mut Net, p: U64, h: U64, bits: U64): U64 {
+  var evs = Bytes.zeros(16u64 * 64u64)
+  for (t in 0u64 until 4000u64) {
+    val n = net.wait(p, evs, 1u64)
+    if (n == fsFail) { return 0u64 }
+    for (i in 0u64 until n) {
+      val f = evs.loadLe64(16u64 * i + 8u64)
+      if (evs.loadLe64(16u64 * i) == h && f & bits != 0u64) { return f }
+    }
+  }
+  0u64
+}
+// no event for h within ~20 ms
+partial fun quiet(net: &mut Net, p: U64, h: U64): Bool {
+  var evs = Bytes.zeros(16u64 * 64u64)
+  for (t in 0u64 until 20u64) {
+    val n = net.wait(p, evs, 1u64)
+    for (i in 0u64 until n) { if (evs.loadLe64(16u64 * i) == h) { return false } }
+  }
+  true
+}
+fun decimal(b: &Bytes): U64 {
+  var x = 0u64
+  for (i in 0u64 until b.len) { x = x *% 10u64 +% (b[i] -% 48u8).toU64() }
+  x
+}
+fun byteOf(i: U64, salt: U64): U8 =
+  ((i *% 131u64 +% (i >> 8u64) *% 7u64 +% salt) & 255u64).truncU8()
+
+// a connection through listener l: (client, server), both watched by p for reading
+partial fun link(net: &mut Net, p: U64, l: U64, port: U64): (U64, U64) {
+  val c = net.connect(b"127.0.0.1", port)
+  waitFor(net, p, l, 1u64)
+  var s = net.acceptNonBlock(l)
+  for (t in 0u64 until 2000u64) {
+    if (s != netAgain) { break }
+    waitFor(net, p, l, 1u64)
+    s = net.acceptNonBlock(l)
+  }
+  net.watch(p, c, 1u64)
+  net.watch(p, s, 1u64)
+  (c, s)
+}
+
+// sends n patterned bytes from a to b, b reading `gap` waits late: the bytes that came right
+partial fun stream(
+  net: &mut Net,
+  p: U64,
+  a: U64,
+  b: U64,
+  n: U64,
+  chunk: U64,
+  gap: U64,
+  fin: Bool
+): U64 {
+  var src = Bytes.zeros(chunk)
+  var dst = Bytes.zeros(50000u64)
+  var sent = 0u64
+  var got = 0u64
+  var good = 0u64
+  var stuck = 0u64
+  var closed = false
+  net.watch(p, a, 3u64)
+  while (got < n && stuck < 20000u64) {
+    var moved = false
+    for (r in 0u64 until 8u64) {
+      if (sent >= n) { break }
+      val k = if (n - sent < chunk) n - sent else chunk
+      for (i in 0u64 until k) { src[i] = byteOf(sent + i, 3u64) }
+      val w = net.send(a, src.sub(0u64, k))
+      if (w == fsFail) { return good }
+      if (w == netAgain) { break }
+      sent = sent + w
+      moved = true
+    }
+    if (sent == n && !closed) {
+      closed = true
+      if (fin) { net.close(a) } else { net.watch(p, a, 1u64) }
+    }
+    if (stuck >= gap || moved == false) {
+      val k = net.recv(b, dst)
+      if (k == fsFail || (k == 0u64 && got < n)) { return good }
+      if (k != netAgain) {
+        for (i in 0u64 until k) { if (dst[i] == byteOf(got + i, 3u64)) { good = good + 1u64 } }
+        got = got + k
+        moved = true
+      }
+    }
+    stuck = if (moved) 0u64 else stuck + 1u64
+    var evs = Bytes.zeros(256u64)
+    net.wait(p, evs, if (moved) 0u64 else 1u64)
+  }
+  good
+}
+
+fun say(out: &mut Out, name: &Bytes, ok: Bool): U64 {
+  out.write(if (ok) b"ok   " else b"FAIL ")
+  out.println(name)
+  if (ok) 0u64 else 1u64
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var bad = 0u64
+  var buf = Bytes.zeros(70000u64)
+  val l = net.listen(0u64)
+  val port = net.port(l)
+  val p = net.poller()
+  if (args.len() > 0u64) {
+    // `net_poller exit PORT`: queue output, close, and end without another wait
+    val c = net.connect(b"127.0.0.1", decimal(args.bytes(1u64)))
+    net.watch(p, c, 1u64)
+    var last = Bytes.zeros(12000u64)
+    for (i in 0u64 until last.len) { last[i] = 120u8 }
+    net.send(c, last)
+    net.close(c)
+    return 0u8
+  }
+  net.watch(p, l, 1u64)
+
+  // level: reported until it is read; a short read leaves the rest
+  val (c1, s1) = link(net, p, l, port)
+  net.send(c1, b"hello world")
+  var ok = waitFor(net, p, s1, 1u64) & 1u64 == 1u64 && waitFor(net, p, s1, 1u64) & 1u64 == 1u64
+  ok = ok && net.recv(s1, buf.sub(0u64, 5u64)) == 5u64 && waitFor(net, p, s1, 1u64) & 1u64 == 1u64
+  ok = ok && net.recv(s1, buf) == 6u64 && buf[0u64] == 32u8 && net.recv(s1, buf) == netAgain &&
+    quiet(net, p, s1)
+  bad = bad + say(out, b"level", ok)
+
+  // edge: once for each arrival. On sockets watched so from the start: kqueue keeps the level
+  // trigger of one it already watches.
+  val ce = net.connect(b"127.0.0.1", port)
+  waitFor(net, p, l, 1u64)
+  val se = net.acceptNonBlock(l)
+  net.watch(p, se, 1u64 | netEdge)
+  net.send(ce, b"abc")
+  ok = waitFor(net, p, se, 1u64) & 1u64 == 1u64 && quiet(net, p, se) && net.recv(se, buf) == 3u64
+  net.send(ce, b"de")
+  ok = ok && waitFor(net, p, se, 1u64) & 1u64 == 1u64 && net.recv(se, buf) == 2u64 &&
+    net.recv(se, buf) == netAgain
+  net.close(ce)
+  ok = ok && waitFor(net, p, se, 1u64) & 1u64 == 1u64 && net.recv(se, buf) == 0u64
+  net.close(se)
+  bad = bad + say(out, b"edge", ok)
+
+  // paused: nothing is reported, nothing is lost
+  net.watch(p, s1, 0u64)
+  net.send(c1, b"while paused")
+  ok = quiet(net, p, s1)
+  net.watch(p, s1, 1u64)
+  ok = ok && waitFor(net, p, s1, 1u64) & 1u64 == 1u64 && net.recv(s1, buf) == 12u64
+  bad = bad + say(out, b"pause", ok)
+
+  // writable when it is, with both interests
+  net.watch(p, s1, 3u64)
+  ok = waitFor(net, p, s1, 2u64) & 3u64 == 2u64
+  net.watch(p, s1, 1u64)
+  bad = bad + say(out, b"writable", ok)
+
+  // recvTimeout on a watched connection: what came, then the time passing
+  net.send(c1, b"xyz")
+  ok = net.recvTimeout(s1, buf, 2000u64) == 3u64 && net.recvTimeout(s1, buf, 20u64) == netAgain
+  bad = bad + say(out, b"recvTimeout", ok)
+
+  // order across small and large sends, send2, and a reader that lags
+  bad = bad +
+    say(out, b"stream small", stream(net, p, c1, s1, 300000u64, 700u64, 0u64, false) == 300000u64)
+  bad = bad + say(
+    out,
+    b"stream mixed",
+    stream(net, p, s1, c1, 5000000u64, 16000u64, 3u64, false) == 5000000u64
+  )
+  bad = bad + say(
+    out,
+    b"stream large",
+    stream(net, p, c1, s1, 20000000u64, 65536u64, 5u64, false) == 20000000u64
+  )
+  ok = net.send2(s1, b"head ", b"body") == 9u64 && waitFor(net, p, c1, 1u64) & 1u64 == 1u64 &&
+    net.recv(c1, buf) == 9u64 && buf[5u64] == 98u8
+  bad = bad + say(out, b"send2", ok)
+
+  // half close: the end of the stream one way, bytes the other
+  net.send(c1, b"last")
+  net.shutdown(c1)
+  ok = waitFor(net, p, s1, 4u64) & 4u64 == 4u64 && net.recv(s1, buf) == 4u64 &&
+    net.recv(s1, buf) == 0u64
+  net.send(s1, b"still here")
+  ok = ok && waitFor(net, p, c1, 1u64) & 1u64 == 1u64 && net.recv(c1, buf) == 10u64
+  net.close(s1)
+  ok = ok && waitFor(net, p, c1, 1u64) & 1u64 == 1u64 && net.recv(c1, buf) == 0u64
+  net.close(c1)
+  ok = ok && net.recv(c1, buf) == fsFail && net.send(c1, b"x") == fsFail && net.close(c1) == fsFail
+  bad = bad + say(out, b"half close", ok)
+
+  // closed with output the peer has not taken: it still gets every byte, then the end
+  val (c2, s2) = link(net, p, l, port)
+  ok = stream(net, p, s2, c2, 3000000u64, 16000u64, 50u64, true) == 3000000u64
+  ok = ok && waitFor(net, p, c2, 1u64) & 1u64 == 1u64 && net.recv(c2, buf) == 0u64
+  net.close(c2)
+  bad = bad + say(out, b"close after output", ok)
+
+  // 200 connections nobody reads, more bytes than a small ring's buffers; another still works
+  var cs = Buf<U64>()
+  var ss = Buf<U64>()
+  var fill = Bytes.zeros(20000u64)
+  for (i in 0u64 until fill.len) { fill[i] = byteOf(i, 9u64) }
+  for (k in 0u64 until 200u64) {
+    val (c, s) = link(net, p, l, port)
+    cs.push(c)
+    ss.push(s)
+    net.send(c, fill)
+  }
+  val (c3, s3) = link(net, p, l, port)
+  net.send(c3, b"through")
+  var n = netAgain
+  for (t in 0u64 until 4000u64) {
+    if (n != netAgain) { break }
+    waitFor(net, p, s3, 1u64)
+    n = net.recv(s3, buf)
+  }
+  ok = n == 7u64
+  for (k in 0u64 until 200u64) {
+    var at = 0u64
+    for (t in 0u64 until 4000u64) {
+      if (at >= fill.len) { break }
+      val r = net.recv(ss[k], buf.sub(0u64, 3000u64))
+      if (r == netAgain) { waitFor(net, p, ss[k], 1u64) }
+      else if (r == fsFail || r == 0u64) { break }
+      else {
+        for (i in 0u64 until r) { if (buf[i] != byteOf(at + i, 9u64)) { ok = false } }
+        at = at + r
+      }
+    }
+    if (at != fill.len) { ok = false }
+  }
+  bad = bad + say(out, b"unread connections", ok)
+  for (k in 0u64 until 200u64) { net.close(cs[k]); net.close(ss[k]) }
+
+  // a peer that resets: an error or an end, never silence
+  net.close(c3)
+  ok = waitFor(net, p, s3, 1u64) & 1u64 == 1u64 && net.recv(s3, buf) == 0u64
+  net.close(s3)
+  bad = bad + say(out, b"peer gone", ok)
+
+  // datagrams: level, then edge
+  val u = net.udpBind(b"127.0.0.1", 0u64)
+  val v = net.udpBind(b"127.0.0.1", 0u64)
+  var who = Bytes.zeros(64u64)
+  val up = net.udpPort(u)
+  net.watch(p, u, 1u64)
+  ok = quiet(net, p, u)
+  net.udpSendTo(v, b"127.0.0.1", up, b"one")
+  net.udpSendTo(v, b"127.0.0.1", up, b"three")
+  ok = ok && waitFor(net, p, u, 1u64) & 1u64 == 1u64 && net.udpRecvFrom(u, buf, who) == 3u64
+  ok = ok && waitFor(net, p, u, 1u64) & 1u64 == 1u64 && net.udpRecvFrom(u, buf, who) == 5u64 &&
+    net.udpRecvFrom(u, buf, who) == netAgain
+  ok = ok && quiet(net, p, u)
+  val w = net.udpBind(b"127.0.0.1", 0u64)
+  val wp = net.udpPort(w)
+  net.watch(p, w, 1u64 | netEdge)
+  net.udpSendTo(v, b"127.0.0.1", wp, b"four")
+  ok = ok && waitFor(net, p, w, 1u64) & 1u64 == 1u64 && quiet(net, p, w) &&
+    net.udpRecvFrom(w, buf, who) == 4u64
+  net.udpClose(w)
+  net.udpClose(u)
+  net.udpClose(v)
+  bad = bad + say(out, b"datagrams", ok)
+
+  // one socket in two pollers, taken out of the second: the first still has it, and a change of
+  // interest there still works. (An io_uring poller refuses to share a socket.)
+  val p4 = net.poller()
+  val (c6, s6) = link(net, p, l, port)
+  ok = true
+  if (net.watch(p4, s6, 1u64) == 0u64) {
+    ok = net.watch(p4, s6, 0u64) == 0u64 && net.watch(p, s6, 3u64) == 0u64 &&
+      waitFor(net, p, s6, 2u64) & 2u64 == 2u64
+    ok = ok && net.watch(p, s6, 1u64) == 0u64 && net.watch(p4, s6, 1u64) == 0u64
+    net.send(c6, b"both")
+    ok = ok && waitFor(net, p, s6, 1u64) & 1u64 == 1u64 && waitFor(net, p4, s6, 1u64) & 1u64 == 1u64
+  }
+  ok = ok && net.setNoDelay(c6, 1u64) == 0u64 && net.setNoDelay(c6, 0u64) == 0u64 &&
+    net.setNoDelay(c6, 1u64) == 0u64
+  net.close(c6)
+  net.close(s6)
+  net.close(p4)
+  bad = bad + say(out, b"two pollers", ok)
+
+  // a poller closed under its sockets: they keep their bytes and go on, alone or on another one
+  val p3 = net.poller()
+  val c5 = net.connect(b"127.0.0.1", port)
+  waitFor(net, p, l, 1u64)
+  val s5 = net.acceptNonBlock(l)
+  net.watch(p3, s5, 1u64)
+  net.send(c5, b"before")
+  ok = waitFor(net, p3, s5, 1u64) & 1u64 == 1u64
+  net.send(s5, b"queued")
+  ok = ok && net.close(p3) == 0u64 && net.recv(s5, buf) == 6u64 && buf[0u64] == 98u8
+  ok = ok && net.recvTimeout(c5, buf, 2000u64) == 6u64
+  net.watch(p, s5, 1u64)
+  net.send(c5, b"after")
+  ok = ok && waitFor(net, p, s5, 1u64) & 1u64 == 1u64 && net.recv(s5, buf) == 5u64
+  net.close(c5)
+  net.close(s5)
+  bad = bad + say(out, b"poller closed", ok)
+
+  // another thread wakes the loop through a pair, and writes to and closes a watched socket
+  val two = net.pair()
+  val a = two >> 32u64
+  val b = two & 0xffffffffu64
+  // its own poller: one thread waits on a poller
+  val p2 = net.poller()
+  val c4 = net.connect(b"127.0.0.1", port)
+  waitFor(net, p, l, 1u64)
+  val s4 = net.acceptNonBlock(l)
+  net.watch(p2, a, 1u64)
+  net.watch(p2, c4, 1u64)
+  val (n1, n2) = net.split()
+  val res = Channel<U64>(4u64)
+  scope {
+    spawn {
+      var mine = n1
+      var evs = Bytes.zeros(1024u64)
+      var tmp = Bytes.zeros(65536u64)
+      var pings = 0u64
+      var bytes = 0u64
+      var ended = false
+      for (t in 0u64 until 20000u64) {
+        if (pings >= 1000u64 && ended) { break }
+        val k = mine.wait(p2, evs, 100u64)
+        if (k == fsFail) { break }
+        for (i in 0u64 until k) {
+          val h = evs.loadLe64(16u64 * i)
+          val r = mine.recv(h, tmp)
+          if (r != netAgain && r != fsFail) {
+            if (h == a) { pings = pings + r }
+            if (h == c4) { bytes = bytes + r; if (r == 0u64) { ended = true; mine.watch(
+              p2,
+              c4,
+              0u64
+            ) } }
+          }
+        }
+      }
+      res.send(if (pings == 1000u64 && bytes == 500000u64) 1u64 else 0u64)
+    }
+    spawn {
+      var other = n2
+      for (i in 0u64 until 1000u64) {
+        other.send(b, b"!")
+        val q = other.send(s4, fill.sub(0u64, 500u64))
+        if (q != 500u64) { break }
+      }
+      other.close(s4)
+    }
+  }
+  ok = res.receive() == 1u64
+  out.write(if (ok) b"ok   " else b"FAIL ")
+  out.println(b"threads")
+  if (bad == 0u64 && ok) 0u8 else 1u8
+}

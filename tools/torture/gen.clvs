@@ -1,0 +1,1433 @@
+// clever-torture program generator: deterministic, seed-driven, type- and ownership-valid
+// `.clvr` programs aimed at the heap / ownership / control-flow corners of the compiler. The
+// CleverScript port of tools/torture/gen.py; for a seed and a profile it writes the same
+// bytes, so the two must change together (it also draws the numbers of Python's `random`).
+//
+//   clever script --native tools/torture/gen.clvs [--root DIR] -- SEED
+//       [--profile mix|heap|arith|ctl] [-o OUT.clvr] [--calls CALLS]
+//
+// The program goes to standard output, or to OUT.clvr; `--calls` also writes the calls to run,
+// one `fn args..` a line. Both paths are relative to DIR (default `.`), as `Fs` has them. The
+// interpreter (no `--native`) keeps files only with `--root`. Exit status: 0, 1 when a file
+// cannot be written, 2 for wrong usage.
+//
+// What the programs are, which traps they may take and why every loop ends is described in
+// tools/torture/gen.py. In short: every program has 1-3 `export fun eK(..): U64` whose result
+// is a checksum of every value computed on the way; a heap variable is moved at most once, and
+// never inside a loop unless the same statement reassigns it.
+//
+// Every choice draws from one random stream, so the order of evaluation is part of the
+// output: a list of forms is built in full, then one of them is drawn.
+
+// ---- types ------------------------------------------------------------------------------
+
+// The integers in the order gen.py draws them, `Bool`, then the heap types.
+const tU8: U8 = 0
+const tU16: U8 = 1
+const tU32: U8 = 2
+const tU64: U8 = 3
+const tU128: U8 = 4
+const tI8: U8 = 5
+const tI16: U8 = 6
+const tI32: U8 = 7
+const tI64: U8 = 8
+const tI128: U8 = 9
+const tBool: U8 = 10
+const tBytes: U8 = 11
+const tBuf: U8 = 12
+const tString: U8 = 13
+const tH: U8 = 14
+const tMsg: U8 = 15
+const tOptBytes: U8 = 16
+const tBufP: U8 = 17
+const tMap: U8 = 18
+const tList: U8 = 19
+const tBufBytes: U8 = 20
+const tOptMsg: U8 = 21
+const tOuter: U8 = 22
+const tBufH: U8 = 23
+
+fun typeName(t: U8): String = when (t) {
+  0 -> "U8"
+  1 -> "U16"
+  2 -> "U32"
+  3 -> "U64"
+  4 -> "U128"
+  5 -> "I8"
+  6 -> "I16"
+  7 -> "I32"
+  8 -> "I64"
+  9 -> "I128"
+  10 -> "Bool"
+  11 -> "Bytes"
+  12 -> "Buf<U64>"
+  13 -> "String"
+  14 -> "H"
+  15 -> "Msg"
+  16 -> "Bytes?"
+  17 -> "Buf<P>"
+  18 -> "Map<U64, U64>"
+  19 -> "List"
+  20 -> "Buf<Bytes>"
+  21 -> "Msg?"
+  22 -> "Outer"
+  else -> "Buf<H>"
+}
+
+fun isUnsigned(t: U8): Bool = t < 5
+fun isSigned(t: U8): Bool = t >= 5 && t < 10
+fun isHeap(t: U8): Bool = t > tBool
+// the bits of an integer type
+fun width(t: U8): U64 = 8u64 << (t % 5)
+// the unsigned type as wide as integer type `t`
+fun unsignedOf(t: U8): U8 = t % 5
+// the largest value of `w` bits
+fun maxOf(w: U64): U128 = ~0u128 >> (128 - w)
+
+// ---- Python's random.Random -----------------------------------------------------------------
+
+// The state of MT19937 is a `Buf<U32>`: 624 words, then the position of the next one. (Not a
+// record: `copy` cannot keep a record of heap values in `Gen` yet.)
+
+fun seeded(seed: U64): Buf<U32> {
+  var mt = Buf<U32>()
+  mt.push(19650218)
+  for (i in 1u64 until 624) {
+    val p = mt[i - 1]
+    mt.push((p ^ (p >> 30)) *% 1812433253u32 +% i.truncU32())
+  }
+  // `init_by_array` with the 32-bit words of the seed
+  val low = seed.truncU32()
+  val high = (seed >> 32).truncU32()
+  val words = if (high == 0) 1u64 else 2u64
+  var i = 1u64
+  var j = 0u64
+  for (k in 0u64 until 624) {
+    val p = mt[i - 1]
+    val key = if (j == 0) low else high
+    mt[i] = (mt[i] ^ ((p ^ (p >> 30)) *% 1664525u32)) +% key +% j.truncU32()
+    i = i + 1
+    j = (j + 1) % words
+    if (i == 624) {
+      mt[0] = mt[623]
+      i = 1
+    }
+  }
+  for (k in 0u64 until 623) {
+    val p = mt[i - 1]
+    mt[i] = (mt[i] ^ ((p ^ (p >> 30)) *% 1566083941u32)) -% i.truncU32()
+    i = i + 1
+    if (i == 624) {
+      mt[0] = mt[623]
+      i = 1
+    }
+  }
+  mt[0] = 0x80000000u32
+  mt.push(624)
+  mt
+}
+
+fun word(mt: &mut Buf<U32>): U32 {
+  if (mt[624] == 624) {
+    for (i in 0u64 until 624) {
+      val y = (mt[i] & 0x80000000u32) | (mt[(i + 1) % 624] & 0x7fffffffu32)
+      val odd = if (y & 1 == 0) 0u32 else 0x9908b0dfu32
+      val x = mt[(i + 397) % 624] ^ (y >> 1) ^ odd
+      mt[i] = x
+    }
+    mt[624] = 0
+  }
+  val at = mt[624]
+  mt[624] = at + 1
+  var y = mt[at.toU64()]
+  y = y ^ (y >> 11)
+  y = y ^ ((y << 7) & 0x9d2c5680u32)
+  y = y ^ ((y << 15) & 0xefc60000u32)
+  y ^ (y >> 18)
+}
+
+// `random()`: a float in [0, 1) with 53 random bits
+fun unit(mt: &mut Buf<U32>): F64 {
+  val a = (word(mt) >> 5).toU64()
+  val b = (word(mt) >> 6).toU64()
+  (a * 67108864 + b).toF64() / 9007199254740992.0f64
+}
+
+// `randrange(n)`, for 0 < n < 2^32
+partial fun below(mt: &mut Buf<U32>, n: U64): U64 {
+  val shift = clz(n.truncU32()).toU32()
+  var r = word(mt) >> shift
+  while (r.toU64() >= n) { r = word(mt) >> shift }
+  r.toU64()
+}
+
+// `randrange(1 << w)` for a type's width `w`: Python draws w + 1 bits, the low words first,
+// until the top bit is clear
+partial fun bits(mt: &mut Buf<U32>, w: U64): U128 {
+  while (true) {
+    var r = 0u128
+    var have = 0u64
+    while (w + 1 - have > 32) {
+      r = r | (word(mt).toU128() << have)
+      have = have + 32
+    }
+    val rest = w + 1 - have
+    val last = word(mt) >> (32 - rest).truncU32()
+    if (last >> (rest - 1).truncU32() == 0) { return if (have < 128) r | (last.toU128() << have) else r }
+  }
+  0
+}
+
+// ---- the generator --------------------------------------------------------------------------
+
+data Var(val name: String, val ty: U8, val mut_: Bool, val depth: U64)
+data Fn(val name: String, val params: Buf<U8>, val ret: U8)
+
+// The typed environment: `vars` in order of declaration, `alive[k]` until variable k is
+// moved, `scopes` the number of variables before each open scope, `helpers` the scalar
+// functions that expressions may call.
+data Gen(val rng: Buf<U32>, val vars: Buf<Var>, val alive: Buf<Bool>, val scopes: Buf<U64>,
+  val helpers: Buf<Fn>, val names: U64, val loopDepth: U64, val inEntry: Bool,
+  val budget: I64, val heapWeight: F64)
+
+fun Gen.fresh(&mut this, prefix: &String): String {
+  this = this.copy(names = this.names + 1)
+  "$prefix${this.names}"
+}
+
+fun Gen.chance(&mut this, p: F64): Bool = unit(this.rng) < p
+partial fun Gen.below(&mut this, n: U64): U64 = below(this.rng, n)
+
+partial fun Gen.pick(&mut this, forms: &Buf<String>): String = forms[this.below(forms.len)].share()
+partial fun Gen.pickVar(&mut this, vars: &Buf<U64>): U64 = vars[this.below(vars.len)]
+
+fun Gen.name(&this, v: U64): String = this.vars[v].name.share()
+fun Gen.last(&this): U64 = this.vars.len - 1
+
+fun Gen.declare(&mut this, name: &String, ty: U8, mut_: Bool): U64 {
+  this.vars.push(Var(name.share(), ty, mut_, this.scopes.len))
+  this.alive.push(true)
+  this.vars.len - 1
+}
+
+fun Gen.openScope(&mut this) { this.scopes.push(this.vars.len) }
+fun Gen.closeScope(&mut this) {
+  val n = this.scopes.pop() ?: 0u64
+  this.vars.truncate(n)
+  this.alive.truncate(n)
+}
+fun Gen.newFunction(&mut this) {
+  this.vars.clear()
+  this.alive.clear()
+  this.scopes.clear()
+  this.scopes.push(0)
+}
+
+// the live variables of type `t`
+fun Gen.ofType(&this, t: U8): Buf<U64> {
+  var out = Buf<U64>()
+  for (k in 0 until this.vars.len) { if (this.alive[k] && this.vars[k].ty == t) { out.push(k) } }
+  out
+}
+
+fun Gen.heaps(&this): Buf<U64> {
+  var out = Buf<U64>()
+  for (k in 0 until this.vars.len) { if (this.alive[k] && isHeap(this.vars[k].ty)) { out.push(k) } }
+  out
+}
+
+fun Gen.mutableScalars(&this): Buf<U64> {
+  var out = Buf<U64>()
+  for (k in 0 until this.vars.len) {
+    if (this.alive[k] && !isHeap(this.vars[k].ty) && this.vars[k].mut_) { out.push(k) }
+  }
+  out
+}
+
+fun Gen.helpersOf(&this, ret: U8): Buf<U64> {
+  var out = Buf<U64>()
+  for (k in 0 until this.helpers.len) { if (this.helpers[k].ret == ret) { out.push(k) } }
+  out
+}
+
+fun emit(out: &mut Buf<String>, ind: U64, line: &String) {
+  var text = Bytes()
+  for (k in 0 until ind) { text.append(b"  ") }
+  text.append(line.utf8)
+  out.push(String(text))
+}
+
+fun mixin(out: &mut Buf<String>, ind: U64, e: &String) { emit(out, ind, "h = mix(h, $e)") }
+
+fun varOrVal(isVar: Bool): String = if (isVar) "var" else "val"
+
+// ---- scalar expressions -----------------------------------------------------------------------
+
+// a suffixed literal of an unsigned type of `w` bits
+fun unsignedText(v: U128, w: U64): String = "${v}u$w"
+fun signedText(v: I128, w: U64): String = if (v >= 0) "${v}i$w" else "(${v}i$w)"
+
+// `randrange(lo, hi + 1)` over all values of a signed type
+partial fun Gen.anySigned(&mut this, w: U64): I128 =
+  (bits(this.rng, w) -% (1u128 << (w - 1))).truncI128()
+
+partial fun Gen.around(&mut this, n: U64): I128 = this.below(2 * n).toI128() - n.toI128()
+
+// A small literal of type t.
+partial fun Gen.small(&mut this, t: U8): String {
+  if (t == tBool) { return this.literal(t) }
+  if (isUnsigned(t)) { return unsignedText(this.below(17).toU128(), width(t)) }
+  signedText(this.below(17).toI128() - 8, width(t))
+}
+
+// A literal of type t (boundary values often).
+partial fun Gen.literal(&mut this, t: U8): String {
+  if (t == tBool) { return if (this.below(2) == 0) "true" else "false" }
+  val w = width(t)
+  val top = maxOf(w)
+  val half = 1u128 << (w - 1)
+  if (isUnsigned(t)) {
+    val any = bits(this.rng, w)
+    val byte = this.below(256).toU128() & top
+    val middle = (1u128 << (w / 2)) + this.below(3).toU128() - 1
+    val values = [0u128, 1, 2, 3, 7, top, half, half - 1, any, byte, middle]
+    return unsignedText(values[this.below(11)], w)
+  }
+  val hi = (half - 1).truncI128()
+  val lo = -hi - 1
+  val any = this.anySigned(w)
+  val near = this.around(300)
+  val values = [0i128, 1, -1, 2, -2, lo, hi, lo + 1, any, near]
+  val v = values[this.below(10)]
+  signedText(if (v < lo) lo else if (v > hi) hi else v, w)
+}
+
+fun asU64(e: &String, t: U8): String =
+  if (t == tU64) e.share()
+else if (t == tU128) "f128($e)"
+else if (t == tI64) "$e.truncU64()"
+else if (t == tI128) "f128($e.truncU128())"
+else if (isSigned(t)) "$e.toI64().truncU64()"
+else "$e.toU64()"
+
+partial fun Gen.call(&mut this, helpers: &Buf<U64>, d: I64): String {
+  val h = helpers[this.below(helpers.len)]
+  val params = this.helpers[h].params.share()
+  var list = Bytes()
+  for (k in 0 until params.len) {
+    if (k > 0) { list.append(b", ") }
+    val e = this.expr(params[k], d)
+    list.append(e.utf8)
+  }
+  "${this.helpers[h].name}(${String(list)})"
+}
+
+partial fun Gen.expr(&mut this, t: U8, d: I64): String {
+  if (t == tBool) { return this.boolExpr(d) }
+  if (d <= 0 || this.chance(0.25)) { return this.leaf(t) }
+  val k = unit(this.rng)
+  val w = width(t)
+  val e = d - 1
+  if (k < 0.30) {
+    val ops = ["+%", "-%", "*%", "^", "&", "|", "+%", "^"]
+    val op = ops[this.below(8)].share()
+    return "(${this.expr(t, e)} $op ${this.expr(t, e)})"
+  }
+  if (k < 0.38) {
+    // checked arithmetic: usually on operands whose range excludes overflow (what the
+    // check-elision analyses reason about), sometimes on anything (a trap)
+    val ops = ["+", "-", "*"]
+    val o = this.below(3)
+    val op = ops[o].share()
+    val a = this.expr(t, e)
+    val b = this.small(t)
+    if (this.chance(0.12) || w < 16) { return "($a $op $b)" }
+    if (isSigned(t)) { return "($a.truncI8().to${typeName(t)}() $op $b)" }
+    return if (o == 1) "(($a | 16u$w) - ($b & 15u$w))" else "(($a & 255u$w) $op ($b & 15u$w))"
+  }
+  if (k < 0.45) {
+    val op = if (this.below(2) == 0) "/" else "%"
+    val a = this.expr(t, e)
+    if (!this.chance(0.85)) { return "($a $op ${this.expr(t, e)})" }
+    if (isSigned(t)) { return "($a $op (${this.expr(t, e)} | 1i$w))" }
+    // (gen.py draws a first divisor that it does not use)
+    this.expr(t, e)
+    this.small(t)
+    return "($a $op (${this.expr(t, e)} | 1u$w))"
+  }
+  if (k < 0.53) {
+    // the unsigned types up to w bits
+    val u = this.below((unsignedOf(t) + 1).toU64()).truncU8()
+    var amount = "(${this.expr(u, e)} & ${w - 1}u${width(u)})"
+    if (this.chance(0.04)) { amount = this.expr(u, e) }  // may be out of range: shift trap
+    val op = if (this.below(2) == 0) "<<" else ">>"
+    return "(${this.expr(t, e)} $op $amount)"
+  }
+  if (k < 0.57 && isUnsigned(t)) {
+    val f = if (this.below(2) == 0) "rotl" else "rotr"
+    return if (w >= 32) "$f(${this.expr(t, e)}, ${this.expr(tU32, e)} & 31u32)"
+    else "$f(${this.expr(t, e)}, ${this.small(tU8)})"
+  }
+  if (k < 0.60) { return "(~${this.expr(t, e)})" }
+  if (k < 0.62 && isSigned(t) && this.chance(0.3)) { return "(-${this.expr(t, e)})" }
+  if (k < 0.72) { return this.castTo(t, d) }
+  if (k < 0.78) { return "(if (${this.boolExpr(e)}) ${this.expr(t, e)} else ${this.expr(t, e)})" }
+  if (k < 0.81) { return "select(${this.boolExpr(e)}, ${this.expr(t, e)}, ${this.expr(t, e)})" }
+  if (k < 0.86) {
+    val hs = this.helpersOf(t)
+    if (hs.len > 0) { return this.call(hs, e) }
+  }
+  if (k < 0.89 && t == tU128) { return "mulWide(${this.expr(tU64, e)}, ${this.expr(tU64, e)})" }
+  if (k < 0.91 && t == tI128) { return "mulWide(${this.expr(tI64, e)}, ${this.expr(tI64, e)})" }
+  if (k < 0.93 && (t == tU64 || t == tI64)) { return "mulHi(${this.expr(t, e)}, ${this.expr(t, e)})" }
+  if (k < 0.95) { return "id(${this.expr(t, e)})" }
+  if (k < 0.97) { return "Box(${this.expr(t, e)}).v" }
+  if (t != tU64) { return this.castTo(t, d) }
+  val hv = this.heaps()
+  if (hv.len > 0 && this.chance(0.8)) {
+    val v = this.pickVar(hv)
+    return this.observe(v, e)
+  }
+  this.miscU64(e)
+}
+
+// A variable or literal of type t (template interpolations stay one line).
+partial fun Gen.leaf(&mut this, t: U8): String {
+  val vs = this.ofType(t)
+  if (vs.len > 0 && this.chance(0.7)) {
+    val v = this.pickVar(vs)
+    return this.name(v)
+  }
+  this.literal(t)
+}
+
+// A conversion into t from some other integer type.
+partial fun Gen.castTo(&mut this, t: U8, d: I64): String {
+  val k = this.below(10).truncU8()
+  val s = if (k == 9) tBool else if (k < t) k else k + 1
+  val e = this.expr(s, d - 1)
+  val to = typeName(t)
+  if (s == tBool) {
+    if (isUnsigned(t)) { return "$e.to$to()" }
+    return if (width(t) > 8) "$e.toU8().to$to()" else "$e.toU8().checked$to()"
+  }
+  val ws = width(s)
+  val wt = width(t)
+  if (ws < wt && (isUnsigned(s) || isSigned(t))) { return "$e.to$to()" }
+  if (ws >= wt && this.chance(0.9)) { return "$e.trunc$to()" }
+  if (ws < wt && this.chance(0.85)) {
+    // signed to unsigned cannot be widened losslessly: go through the bits
+    return "$e.trunc${typeName(unsignedOf(s))}().to${typeName(unsignedOf(t))}().trunc$to()"
+  }
+  "$e.checked$to()"  // traps when out of range
+}
+
+partial fun Gen.boolExpr(&mut this, d: I64): String {
+  if (d <= 0 || this.chance(0.15)) {
+    val vs = this.ofType(tBool)
+    if (vs.len > 0 && this.chance(0.6)) {
+      val v = this.pickVar(vs)
+      return this.name(v)
+    }
+    return this.literal(tBool)
+  }
+  val k = unit(this.rng)
+  val e = d - 1
+  if (k < 0.40) {
+    val i = this.below(12)
+    val t = if (i == 10) tU64 else if (i == 11) tU32 else i.truncU8()
+    val ops = ["<", "<=", ">", ">=", "==", "!="]
+    val op = ops[this.below(6)].share()
+    return "(${this.expr(t, e)} $op ${this.expr(t, e)})"
+  }
+  if (k < 0.55) {
+    val op = if (this.below(2) == 0) "&&" else "||"
+    return "(${this.boolExpr(e)} $op ${this.boolExpr(e)})"
+  }
+  if (k < 0.60) { return "(!${this.boolExpr(e)})" }
+  if (k < 0.80) { return this.heapCond(e) }
+  if (k < 0.85) { return "isEven(${this.expr(tU32, e)} % 40u32, 64u32)" }
+  if (k < 0.90) {
+    val hs = this.helpersOf(tBool)
+    if (hs.len > 0) { return this.call(hs, e) }
+  }
+  "((${this.expr(tU64, e)} & 1u64) == 0u64)"
+}
+
+fun lower(d: I64): I64 = if (d > 0) d - 1 else 0i64
+
+// A Bool built around a heap temporary, often in a short-circuit position (the temporary
+// exists on one path only).
+partial fun Gen.heapCond(&mut this, d: I64): String {
+  val c = if (d > 0) this.boolExpr(d - 1) else this.literal(tBool)
+  val n = this.expr(tU64, lower(d))
+  val f = if (d > 0) this.boolExpr(d - 1) else "true"
+  var forms = Buf<String>()
+  forms.push("($c && mkOpt($f, $n) == null)")
+  forms.push("($c || mkOpt($f, $n) != null)")
+  forms.push("(mkBytes($n, 3u64).len > ${this.small(tU64)})")
+  forms.push("($c && sumB(mkBytes($n, 5u64)) != 0u64)")
+  forms.push("($c || mkStr($n).len == 4u64)")
+  forms.push("chain($n).isOk()")
+  forms.push("($c && mkRes($n).isErr())")
+  forms.push("(mkOpt($f, $n) != null)")
+  forms.push("($c && weigh(mkMsg($n)) > 50u64)")
+  forms.push("(id(mkBytes($n, 1u64)).len == 3u64)")
+  forms.push("($c && optLen($f, $n) != null)")
+  val hv = this.heaps()
+  if (hv.len > 0) {
+    val v = this.pickVar(hv)
+    forms.push("($c && ${this.observe(v, d)} > ${this.small(tU64)})")
+    // (not `x == null` itself as a condition: the else arm would smart-cast x)
+    if (this.vars[v].ty == tString) {
+      val other = this.pickVar(this.ofType(tString))
+      forms.push("(${this.name(v)} == ${this.name(other)})")
+    }
+  }
+  this.pick(forms)
+}
+
+partial fun Gen.miscU64(&mut this, d: I64): String {
+  val n = this.expr(tU64, d)
+  val e = lower(d)
+  var forms = Buf<String>()
+  forms.push("(optLen(${this.boolExpr(e)}, $n) ?: 13u64)")
+  forms.push("(mkOpt(${this.boolExpr(e)}, $n)?.len ?: 21u64)")
+  forms.push("resVal($n)")
+  forms.push("chain($n).unwrapOr(99u64)")
+  forms.push("weigh(mkMsg($n))")
+  forms.push("eatB(mkBytes($n, 7u64))")
+  forms.push("sumU(mkBuf($n, 5u64))")
+  forms.push("lsum(mkList($n), 64u32)")
+  forms.push("recF($n, (${this.expr(tU32, e)} % 24u32))")
+  forms.push("(if (${this.heapCond(e)}) ${this.literal(tU64)} else $n)")
+  forms.push("(when (mkMsg($n)) { Msg.Nil -> 3u64\n else -> 4u64 })")
+  forms.push("pick(${this.boolExpr(e)}, mkBytes($n, 2u64), mkBytes(3u64, $n)).len")
+  forms.push("mkStr($n).len")
+  forms.push(if (this.inEntry) "\"k\${${this.leaf(tU64)}}-\$h\".len" else "mkStr($n).len")
+  forms.push("mkMap($n).len")
+  forms.push("(mkMap($n).get(${this.leaf(tU64)} % 16u64) ?: 31u64)")
+  forms.push("(if (mkSet($n).contains(${this.leaf(tU64)} % 10u64)) 1u64 else 0u64)")
+  forms.push("(mkSet($n).first() ?: 77u64)")
+  forms.push("id(mkMap($n)).len")
+  forms.push("pick(${this.boolExpr(e)}, mkMap($n), mkMap(3u64)).len")
+  forms.push("deepVal($n)")
+  forms.push("(optChain(${this.boolExpr(e)}, $n) ?: 6u64)")
+  forms.push("tri($n)")
+  forms.push("mkH($n).body.len")
+  forms.push("(mkH($n).name.len +% sumB(mkH($n).body))")
+  forms.push("mkOuter($n).inner.body.len")
+  forms.push("(if (mkOuter($n).extra.len > 0u64) mkOuter($n).extra[0u64] else 1u64)")
+  forms.push("mkH($n).body.share().len")
+  forms.push("mkH($n).body[${this.leaf(tU64)} % 4u64].toU64()")
+  this.pick(forms)
+}
+
+// ---- heap values ------------------------------------------------------------------------------
+
+// A U64 read out of the heap variable v.
+partial fun Gen.observe(&mut this, v: U64, d: I64): String {
+  val x = this.name(v)
+  val t = this.vars[v].ty
+  val n = if (d > 0) this.expr(tU64, d - 1) else "1u64"
+  var forms = Buf<String>()
+  if (t == tBytes) {
+    forms.push("$x.len")
+    forms.push("sumB($x)")
+    forms.push("(if ($x.len > 0u64) $x[$n % $x.len].toU64() else 3u64)")
+    forms.push(if (this.chance(0.3)) "$x[$n % 6u64].toU64()" else "$x.len")
+  } else if (t == tBuf) {
+    forms.push("$x.len")
+    forms.push("sumU($x)")
+    forms.push("(if ($x.len > 0u64) $x[$n % $x.len] else 5u64)")
+    forms.push(if (this.chance(0.3)) "$x[$n % 5u64]" else "$x.len")
+  } else if (t == tString) {
+    forms.push("$x.len")
+    forms.push("(if ($x == mkStr(1u64)) 1u64 else 2u64)")
+    forms.push("\"<\$$x>\".len")
+  } else if (t == tH) {
+    forms.push("$x.tag")
+    forms.push("$x.body.len")
+    forms.push("$x.name.len")
+    forms.push("sumB($x.body)")
+    forms.push("($x.tag ^ sumB($x.body))")
+  } else if (t == tMsg) {
+    return "weigh($x)"
+  } else if (t == tOptBytes) {
+    forms.push("($x?.len ?: 11u64)")
+    forms.push("(if ($x == null) 1u64 else 2u64)")
+  } else if (t == tBufP) {
+    forms.push("$x.len")
+    forms.push("sumP($x)")
+    forms.push("(if ($x.len > 0u64) $x[0u64].a else 6u64)")
+  } else if (t == tMap) {
+    forms.push("$x.len")
+    forms.push("($x.get($n % 8u64) ?: 12u64)")
+  } else if (t == tList) {
+    return "lsum($x, 64u32)"
+  } else if (t == tBufBytes) {
+    forms.push("$x.len")
+    forms.push("(if ($x.len > 0u64) $x[0u64].len else 8u64)")
+    forms.push("(if ($x.len > 1u64) sumB($x[1u64]) else 9u64)")
+    forms.push("(if ($x.len > 0u64) (firstOf($x[$x.len - 1u64]) ?: 3u8).toU64() else 2u64)")
+  } else if (t == tOptMsg) {
+    forms.push("(if ($x == null) 1u64 else 2u64)")
+  } else if (t == tOuter) {
+    forms.push("$x.inner.body.len")
+    forms.push("($x.inner.tag ^ $x.k.toU64())")
+    forms.push("sumU($x.extra)")
+    forms.push("(sumB($x.inner.body) +% $x.inner.name.len)")
+  } else {
+    forms.push("$x.len")
+    forms.push("(if ($x.len > 0u64) $x[0u64].body.len +% $x[0u64].tag else 4u64)")
+    forms.push("(if ($x.len > 1u64) sumB($x[$x.len - 1u64].body) else 5u64)")
+  }
+  this.pick(forms)
+}
+
+// An owned value of heap type t (never moves an existing variable).
+partial fun Gen.ctor(&mut this, t: U8, d: I64): String {
+  val n = this.expr(tU64, lower(d))
+  if (t != tMap) {
+    val same = this.ofType(t)
+    if (same.len > 0 && this.chance(0.2) && (t == tBytes || t == tBuf || t == tString || t == tBufP)) {
+      val v = this.pickVar(same)
+      return "${this.name(v)}.share()"
+    }
+  }
+  var forms = Buf<String>()
+  if (t == tBytes) {
+    forms.push("mkBytes($n, ${this.expr(tU64, 0)})")
+    forms.push("Bytes()")
+    forms.push("Bytes.zeros($n % 5u64)")
+    forms.push("id(mkBytes($n, 9u64))")
+    forms.push("(mkOpt(${this.boolExpr(0)}, $n) ?: Bytes())")
+    forms.push("(if (${this.boolExpr(lower(d))}) mkBytes($n, 2u64) else Bytes())")
+    forms.push("b\"tort\"")
+    val hs = this.ofType(tH)
+    if (hs.len > 0) {
+      val v = this.pickVar(hs)
+      forms.push("${this.name(v)}.body.share()")
+    }
+  } else if (t == tBuf) {
+    forms.push("mkBuf($n, ${this.expr(tU64, 0)})")
+    forms.push("Buf<U64>()")
+    forms.push("pick(${this.boolExpr(0)}, mkBuf($n, 1u64), Buf<U64>())")
+  } else if (t == tString) {
+    forms.push("mkStr($n)")
+    forms.push("\"t\${${this.leaf(tU64)}}x\"")
+    forms.push("\"lit\"")
+    forms.push("id(mkStr($n))")
+  } else if (t == tH) {
+    return "H($n, ${this.ctor(tBytes, d - 1)}, ${this.ctor(tString, d - 1)})"
+  } else if (t == tMsg) {
+    forms.push("mkMsg($n)")
+    forms.push("Msg.Nil")
+    forms.push("Msg.Num($n)")
+    forms.push("Msg.Blob(${this.ctor(tBytes, d - 1)}, ${this.expr(tU32, 0)})")
+    forms.push("Msg.Pair(${this.ctor(tString, d - 1)}, ${this.ctor(tBuf, d - 1)})")
+  } else if (t == tOptBytes) {
+    forms.push("mkOpt(${this.boolExpr(0)}, $n)")
+    forms.push("null")
+    forms.push("Some(${this.ctor(tBytes, d - 1)})")
+  } else if (t == tList) {
+    forms.push("mkList($n)")
+    forms.push("List.End")
+    forms.push("List.Cons($n, mkList(3u64))")
+  } else if (t == tOptMsg) {
+    forms.push("msgOpt($n)")
+    forms.push("null")
+    forms.push("Some(${this.ctor(tMsg, d - 1)})")
+  } else if (t == tOuter) {
+    return "Outer(${this.ctor(tH, d - 1)}, ${this.expr(tU32, 0)}, ${this.ctor(tBuf, d - 1)})"
+  } else {
+    // Buf<P>, Map<U64, U64>, Buf<Bytes>, Buf<H>: made empty, filled by statements
+    return "${typeName(t)}()"
+  }
+  this.pick(forms)
+}
+
+// ---- statements ---------------------------------------------------------------------------------
+
+partial fun Gen.stmts(&mut this, out: &mut Buf<String>, ind: U64, n: U64) {
+  for (k in 0 until n) { this.stmt(out, ind) }
+}
+
+partial fun Gen.block(&mut this, out: &mut Buf<String>, ind: U64) {
+  val n = 1 + this.below(3)
+  this.openScope()
+  this.stmts(out, ind, n)
+  this.closeScope()
+}
+
+// The body of a loop after its first line, up to the closing brace.
+partial fun Gen.loopBody(&mut this, out: &mut Buf<String>, ind: U64) {
+  val n = 1 + this.below(3)
+  this.stmts(out, ind + 1, n)
+  if (this.chance(0.2)) { emit(out, ind + 1, "if (${this.boolExpr(1)}) { break }") }
+  this.closeScope()
+  this = this.copy(loopDepth = this.loopDepth - 1)
+  emit(out, ind, "}")
+}
+
+fun Gen.openLoop(&mut this) {
+  this = this.copy(loopDepth = this.loopDepth + 1)
+  this.openScope()
+}
+
+partial fun Gen.stmt(&mut this, out: &mut Buf<String>, ind: U64) {
+  this = this.copy(budget = this.budget - 1)
+  if (this.budget < 0) {
+    mixin(out, ind, this.expr(tU64, 2))
+    return
+  }
+  val nested = this.scopes.len - 1  // 0 at the function's top level
+  val r = unit(this.rng)
+  if (this.chance(this.heapWeight)) {
+    this.heapStmt(out, ind)
+    return
+  }
+  if (r < 0.22) {
+    val t = this.scalarType(tU64, tU64, tU32, 14)
+    val name = this.fresh("v")
+    val isVar = this.chance(0.5)
+    val ann = if (this.chance(0.3)) ": ${typeName(t)}" else ""
+    emit(out, ind, "${varOrVal(isVar)} $name$ann = ${this.expr(t, 3)}")
+    this.declare(name, t, isVar)
+    if (this.chance(0.6)) { mixin(out, ind, asU64(name, t)) }
+    return
+  }
+  if (r < 0.32) {
+    val vs = this.mutableScalars()
+    if (vs.len > 0) {
+      val v = this.pickVar(vs)
+      val x = this.name(v)
+      val t = this.vars[v].ty
+      if (t != tBool && this.chance(0.4)) {
+        val k = this.below(26)
+        val ops = ["+%=", "-%=", "*%=", "^=", "|=", "&=", "+=", "-="]
+        val op = ops[if (k < 24) k % 6 else k - 18].share()
+        emit(out, ind, "$x $op ${if (k < 24) this.expr(t, 2) else this.small(t)}")
+      } else {
+        emit(out, ind, "$x = ${this.expr(t, 3)}")
+      }
+      mixin(out, ind, asU64(x, t))
+      return
+    }
+  }
+  if (r < 0.45) {
+    val t = this.below(11).truncU8()
+    mixin(out, ind, asU64("(${this.expr(t, 3)})", t))
+    return
+  }
+  if (r < 0.58 && nested < 3) {
+    emit(out, ind, "if (${this.boolExpr(2)}) {")
+    this.block(out, ind + 1)
+    if (this.chance(0.6)) {
+      emit(out, ind, "} else {")
+      this.block(out, ind + 1)
+    }
+    emit(out, ind, "}")
+    return
+  }
+  if (r < 0.68 && nested < 3) {
+    val i = this.fresh("i")
+    val lo = if (this.chance(0.7)) this.small(tU64) else "0u64"
+    val hi =
+      if (this.chance(0.6)) "(${this.expr(tU64, 1)} % ${1 + this.below(8)}u64)" else this.small(tU64)
+    emit(out, ind, "for ($i in $lo until $hi) {")
+    this.openLoop()
+    this.declare(i, tU64, false)
+    mixin(out, ind + 1, i)
+    this.loopBody(out, ind)
+    return
+  }
+  if (r < 0.76 && nested < 3) {
+    val f = this.fresh("fuel")
+    emit(out, ind, "var $f = ${this.below(12)}u32")
+    emit(out, ind, "while ($f > 0u32 && ${this.boolExpr(1)}) decreases ($f) {")
+    emit(out, ind + 1, "$f = $f - 1u32")
+    this.openLoop()
+    this.loopBody(out, ind)
+    mixin(out, ind, "$f.toU64()")
+    return
+  }
+  if (r < 0.80 && this.inEntry && nested > 0) {
+    emit(out, ind, "if (${this.boolExpr(1)}) { return mix(h, ${this.expr(tU64, 1)}) }")
+    return
+  }
+  if (r < 0.86) {
+    this.arrayStmt(out, ind)
+    return
+  }
+  if (r < 0.90) {
+    val a = this.fresh("tp")
+    val b = this.fresh("tq")
+    val ta = this.below(10).truncU8()
+    val tb = this.below(11).truncU8()
+    emit(out, ind, "val ($a, $b) = (${this.expr(ta, 3)}, ${this.expr(tb, 3)})")
+    this.declare(a, ta, false)
+    this.declare(b, tb, false)
+    mixin(out, ind, "(${asU64(a, ta)} ^ ${asU64(b, tb)})")
+    return
+  }
+  if (r < 0.94) {
+    this.whenStmt(out, ind)
+    return
+  }
+  if (r < 0.97) {
+    this.parStmt(out, ind)
+    return
+  }
+  mixin(out, ind, this.miscU64(2))
+}
+
+// `choice(INTS + ["Bool", a, b, c][:n - 10])`
+partial fun Gen.scalarType(&mut this, a: U8, b: U8, c: U8, n: U64): U8 {
+  val k = this.below(n)
+  if (k == 11) a else if (k == 12) b else if (k == 13) c else k.truncU8()
+}
+
+partial fun Gen.arrayStmt(&mut this, out: &mut Buf<String>, ind: U64) {
+  val types = [tU64, tU32, tI16, tU8]
+  val t = types[this.below(4)]
+  val name = this.fresh("arr")
+  val n = 2u64 << this.below(3)
+  if (this.chance(0.5)) {
+    var list = Bytes()
+    for (k in 0 until n) {
+      if (k > 0) { list.append(b", ") }
+      val e = this.expr(t, 1)
+      list.append(e.utf8)
+    }
+    emit(out, ind, "var $name = [${String(list)}]")
+  } else {
+    emit(out, ind, "var $name = [${this.expr(t, 1)}; $n]")
+  }
+  emit(out, ind, "$name[(${this.expr(tU64, 1)} & ${n - 1}u64)] = ${this.expr(t, 1)}")
+  mixin(out, ind, asU64("$name[${this.expr(tU64, 1)} & ${n - 1}u64]", t))
+  if (this.chance(0.15)) {
+    mixin(out, ind, asU64("$name[${this.expr(tU64, 1)} % ${n + 1}u64]", t))  // may trap
+  }
+}
+
+// A `when` over a Msg temporary bound by `val` (smart casts), every arm giving a U64.
+partial fun Gen.whenStmt(&mut this, out: &mut Buf<String>, ind: U64) {
+  val m = this.fresh("m")
+  emit(out, ind, "val $m = mkMsg(${this.expr(tU64, 2)})")
+  val w = this.fresh("w")
+  emit(out, ind, "val $w = when ($m) {")
+  if (this.inEntry && this.chance(0.3)) {
+    emit(out, ind + 1, "Msg.Nil -> return mix(h, ${this.expr(tU64, 1)})")
+  } else {
+    emit(out, ind + 1, "Msg.Nil -> ${this.expr(tU64, 1)}")
+  }
+  emit(out, ind + 1, "is Msg.Num -> $m.v +% ${this.expr(tU64, 1)}")
+  emit(out, ind + 1, "is Msg.Blob -> {")
+  emit(out, ind + 2, "val q = $m.b.len")
+  emit(out, ind + 2, "if (q > 2u64) q else $m.n.toU64()")
+  emit(out, ind + 1, "}")
+  emit(out, ind + 1, "is Msg.Pair -> $m.s.len +% $m.t.len")
+  emit(out, ind, "}")
+  mixin(out, ind, w)
+}
+
+// Fork-join (SPEC-v3 §10.4): a parallel `let` of pure scalar calls, or a `par for` over the
+// chunks of an array or a Buf; every target must give the sequential meaning.
+partial fun Gen.parStmt(&mut this, out: &mut Buf<String>, ind: U64) {
+  var forms = Buf<String>()
+  if (this.chance(0.5)) {
+    val a = this.fresh("pa")
+    val b = this.fresh("pb")
+    emit(out, ind, "val $a = ${this.expr(tU64, 2)}")
+    emit(out, ind, "val $b = ${this.expr(tU64, 2)}")
+    forms.push("sq($a)")
+    forms.push("recF($b, ${this.below(9)}u32)")
+    forms.push("tri($a ^ $b)")
+    forms.push("sq($b +% $a)")
+    forms.push("recF($a, 3u32)")
+    val x = this.fresh("px")
+    val y = this.fresh("py")
+    emit(out, ind, "val ($x, $y) = par(${this.pick(forms)}, ${this.pick(forms)})")
+    mixin(out, ind, "$x ^ ($y *% 3u64)")
+    return
+  }
+  val arr = this.fresh("pf")
+  val n = 4 * (1 + this.below(3))
+  val k = 1u64 << this.below(3)
+  if (this.chance(0.5)) {
+    emit(out, ind, "var $arr = [${this.expr(tU64, 1)}; $n]")
+  } else {
+    emit(out, ind, "var $arr = mkBuf(${this.expr(tU64, 1)} % 13u64, 5u64)")
+  }
+  val i = this.fresh("pi")
+  val c = this.fresh("pc")
+  val j = this.fresh("pj")
+  emit(out, ind, "par for ($i, $c in $arr.chunks(${k}u64)) {")
+  emit(out, ind + 1, "for ($j in 0u64 until $c.len) {")
+  forms.push("sq($c[$j] ^ $i)")
+  forms.push("$c[$j] *% ${1 + this.below(98)}u64 +% $i")
+  forms.push("recF($i +% $j, 4u32)")
+  forms.push("tri($c[$j]) ^ $j")
+  emit(out, ind + 2, "$c[$j] = ${this.pick(forms)}")
+  emit(out, ind + 1, "}")
+  emit(out, ind, "}")
+  emit(out, ind, "for ($j in 0u64 until $arr.len) { h = mix(h, $arr[$j]) }")
+}
+
+// A new heap variable; the collections that start empty get a few elements.
+partial fun Gen.newHeap(&mut this, out: &mut Buf<String>, ind: U64) {
+  val t = tBytes + this.below(13).truncU8()
+  val x = this.fresh("x")
+  val isVar = this.chance(0.6) || t == tBufP || t == tMap || t == tBufBytes || t == tBufH
+  val ann = if (t == tOptBytes || t == tOptMsg || this.chance(0.2)) ": ${typeName(t)}" else ""
+  emit(out, ind, "${varOrVal(isVar)} $x$ann = ${this.ctor(t, 2)}")
+  val v = this.declare(x, t, isVar)
+  if (t == tBufP || t == tBufBytes || t == tMap || t == tBufH) {
+    val n = this.below(if (t == tMap) 5 else if (t == tBufH) 3 else 4)
+    for (k in 0 until n) { this.insert(v, out, ind) }
+  }
+  mixin(out, ind, this.observe(v, 1))
+}
+
+// One more element for a collection.
+partial fun Gen.insert(&mut this, v: U64, out: &mut Buf<String>, ind: U64) {
+  val x = this.name(v)
+  val t = this.vars[v].ty
+  if (t == tBufP) { emit(out, ind, "$x.push(P(${this.expr(tU64, 1)}, ${this.expr(tI32, 1)}))") }
+  else if (t == tMap) { emit(
+    out,
+    ind,
+    "$x.set(${this.expr(tU64, 1)} % 8u64, ${this.expr(tU64, 1)})"
+  ) }
+  else if (t == tBufBytes) { emit(out, ind, "$x.push(${this.ctor(tBytes, 1)})") }
+  else { emit(out, ind, "$x.push(${this.ctor(tH, 1)})") }
+}
+
+partial fun Gen.heapStmt(&mut this, out: &mut Buf<String>, ind: U64) {
+  val hv = this.heaps()
+  val r = unit(this.rng)
+  if (hv.len == 0 || r < 0.22) {
+    this.newHeap(out, ind)
+    return
+  }
+  val v = this.pickVar(hv)
+  val x = this.name(v)
+  val t = this.vars[v].ty
+  val isVar = this.vars[v].mut_
+  if (r < 0.40) {
+    mixin(out, ind, this.observe(v, 2))
+    return
+  }
+  if (r < 0.55 && isVar) {
+    this.mutate(v, out, ind)
+    return
+  }
+  if (r < 0.62 && (t == tBytes || t == tBuf || t == tString || t == tBufP)) {
+    // share, then write one side: copy-on-write must keep the other intact
+    val y = this.fresh("sh")
+    val shareIsVar = this.chance(0.5)
+    emit(out, ind, "${varOrVal(shareIsVar)} $y = $x.share()")
+    val s = this.declare(y, t, shareIsVar)
+    if (isVar && this.chance(0.6)) { this.mutate(v, out, ind) }
+    else if (shareIsVar) { this.mutate(s, out, ind) }
+    mixin(out, ind, "(${this.observe(v, 1)} ^ ${this.observe(s, 1)})")
+    return
+  }
+  if (r < 0.70) {
+    this.moveOut(v, out, ind)
+    return
+  }
+  if (r < 0.76 && isVar) {
+    // reassign (drops the old value), possibly from a value derived from it
+    if (t == tH && this.chance(0.5)) {
+      emit(out, ind, "$x = $x.copy(tag = $x.tag +% ${this.expr(tU64, 1)})")
+    } else if (t == tString && this.chance(0.5)) {
+      emit(out, ind, "$x = \"\${$x}+\${${this.leaf(tU64)}}\"")
+    } else if (t == tOptBytes && this.chance(0.4)) {
+      emit(out, ind, "$x = null")
+    } else {
+      emit(out, ind, "$x = ${this.ctor(t, 2)}")
+    }
+    mixin(out, ind, this.observe(v, 1))
+    return
+  }
+  if (r < 0.84) {
+    this.optionStmt(out, ind)
+    return
+  }
+  if (r < 0.90 && t == tMsg && !isVar) {
+    emit(out, ind, "when ($x) {")
+    emit(out, ind + 1, "is Msg.Blob -> {")
+    emit(out, ind + 2, "h = mix(h, sumB($x.b))")
+    if (this.chance(0.5)) {
+      val k = this.fresh("kb")
+      emit(out, ind + 2, "val $k = $x.b.share()")
+      emit(out, ind + 2, "h = mix(h, $k.len)")
+    }
+    emit(out, ind + 1, "}")
+    emit(out, ind + 1, "is Msg.Pair -> { h = mix(h, $x.s.len +% sumU($x.t)) }")
+    emit(out, ind + 1, "else -> { h = mix(h, ${this.small(tU64)}) }")
+    emit(out, ind, "}")
+    return
+  }
+  if (r < 0.95) {
+    // a heap value chosen by a branch: temporaries in both arms
+    val y = this.fresh("c")
+    val types = [tBytes, tString, tBuf, tH, tMsg]
+    val ty = types[this.below(5)]
+    emit(out, ind, "val $y = if (${this.boolExpr(1)}) ${this.ctor(ty, 1)} else ${this.ctor(ty, 1)}")
+    val c = this.declare(y, ty, false)
+    mixin(out, ind, this.observe(c, 1))
+    return
+  }
+  // heap temporaries in a while condition
+  val f = this.fresh("fuel")
+  emit(out, ind, "var $f = ${this.below(9)}u32")
+  emit(out, ind, "while ($f > 0u32 && ${this.heapCond(1)}) decreases ($f) {")
+  emit(out, ind + 1, "$f = $f - 1u32")
+  emit(out, ind + 1, "h = mix(h, $f.toU64())")
+  emit(out, ind, "}")
+}
+
+partial fun Gen.moveOut(&mut this, v: U64, out: &mut Buf<String>, ind: U64) {
+  val x = this.name(v)
+  val t = this.vars[v].ty
+  val isVar = this.vars[v].mut_
+  // declared outside the loop body it would be moved in?
+  val outer = this.loopDepth > 0 && this.vars[v].depth < this.scopes.len
+  if (outer && !isVar) {
+    mixin(out, ind, this.observe(v, 1))
+    return
+  }
+  mixin(out, ind, when (t) {
+    11 -> "eatB($x)"
+    13 -> "eatS($x)"
+    14 -> "eatH($x)"
+    15 -> "weigh(id($x))"
+    16 -> "($x ?: Bytes()).len"
+    19 -> "lsum(id($x), 8u32)"
+    21 -> "weigh(id($x) ?: Msg.Nil)"
+    22 -> "id($x).inner.body.len"
+    else -> "id($x).len"
+  })
+  this.alive[v] = false  // the new value cannot be built from the moved one
+  // moved inside a loop: reassigned in the same iteration
+  if (outer || (isVar && this.chance(0.4))) {
+    emit(out, ind, "$x = ${this.ctor(t, 2)}")
+    this.alive[v] = true
+  }
+}
+
+// An elvis with an early exit, an Option smart cast, a `when` over a Result, or `!!`.
+partial fun Gen.optionStmt(&mut this, out: &mut Buf<String>, ind: U64) {
+  val k = unit(this.rng)
+  val y = this.fresh("o")
+  val n = this.expr(tU64, 2)
+  if (k < 0.35 && this.inEntry) {
+    val exit =
+      if (this.loopDepth > 0 && this.chance(0.5)) "break" else "return mix(h, ${this.small(tU64)})"
+    emit(out, ind, "val $y = mkOpt(${this.boolExpr(1)}, $n) ?: $exit")
+    this.declare(y, tBytes, false)
+    mixin(out, ind, "sumB($y)")
+  } else if (k < 0.6) {
+    emit(out, ind, "val $y = mkRes($n)")
+    emit(out, ind, "when ($y) {")
+    emit(out, ind + 1, "is Ok -> { h = mix(h, sumB($y.value)) }")
+    emit(out, ind + 1, "is Err -> { h = mix(h, faultCode($y.error)) }")
+    emit(out, ind, "}")
+  } else if (k < 0.8) {
+    emit(out, ind, "val $y = mkOpt(${this.boolExpr(1)}, $n)")
+    emit(out, ind, "if ($y != null) {")
+    emit(out, ind + 1, "h = mix(h, $y.len +% sumB($y))")
+    emit(out, ind, "} else {")
+    emit(out, ind + 1, "h = mix(h, ${this.small(tU64)})")
+    emit(out, ind, "}")
+  } else {
+    // !! traps on null (a trap every backend must reproduce)
+    val f = if (this.chance(0.3)) this.boolExpr(1) else "true"
+    mixin(out, ind, "mkOpt($f, $n)!!.len")
+  }
+}
+
+partial fun Gen.mutate(&mut this, v: U64, out: &mut Buf<String>, ind: U64) {
+  val x = this.name(v)
+  val t = this.vars[v].ty
+  if (t == tBytes) {
+    val k = unit(this.rng)
+    if (k < 0.4) { emit(out, ind, "$x.push(${this.expr(tU8, 1)})") }
+    else if (k < 0.6) { emit(out, ind, "bumpB($x, ${this.expr(tU8, 1)})") }
+    else if (k < 0.8) {
+      emit(out, ind, "if ($x.len > ${this.small(tU64)}) { $x[0u64] = ${this.expr(tU8, 1)} }")
+    } else { emit(out, ind, "$x.fill(${this.expr(tU8, 1)})") }
+  } else if (t == tBuf) {
+    val k = unit(this.rng)
+    if (k < 0.4) { emit(out, ind, "$x.push(${this.expr(tU64, 1)})") }
+    else if (k < 0.7) { emit(out, ind, "bump($x, ${this.expr(tU64, 1)})") }
+    else { emit(out, ind, "if ($x.len > 0u64) { $x[$x.len - 1u64] = ${this.expr(tU64, 1)} }") }
+  } else if (t == tBufP || t == tMap || t == tBufBytes || t == tBufH) {
+    this.insert(v, out, ind)
+  } else if (t == tString) {
+    emit(out, ind, "$x = \"\${$x}\${${this.leaf(tU8)}}\"")
+  } else if (t == tList) {
+    emit(out, ind, "$x = List.Cons(${this.expr(tU64, 1)}, $x)")
+  } else {
+    emit(out, ind, "$x = ${this.ctor(t, 1)}")
+  }
+}
+
+// ---- functions ------------------------------------------------------------------------------------
+
+// `p0: T0, p1: T1, ..`, each declared
+fun Gen.declareParams(&mut this, prefix: &String, types: &Buf<U8>): String {
+  this.newFunction()
+  var list = Bytes()
+  for (k in 0 until types.len) {
+    val name = "$prefix$k"
+    val param = "$name: ${typeName(types[k])}"
+    if (k > 0) { list.append(b", ") }
+    list.append(param.utf8)
+    this.declare(name, types[k], false)
+  }
+  String(list)
+}
+
+partial fun Gen.helper(&mut this, idx: U64, out: &mut Buf<String>) {
+  val count = 1 + this.below(3)
+  var params = Buf<U8>()
+  for (k in 0 until count) { params.push(this.scalarType(tU64, tU32, tU32, 13)) }
+  val ret = this.scalarType(tU64, tU64, tU64, 13)
+  val attrs = if (this.chance(0.15)) "@inline(always)\n" else ""
+  val list = this.declareParams("p", params)
+  out.push("${attrs}fun g$idx($list): ${typeName(ret)} {")
+  emit(out, 1, "var h = 0x51ed270b2a8c4f13u64")
+  val budget = 2 + this.below(5)
+  this = this.copy(budget = budget.truncI64(), inEntry = false)
+  val n = 1 + this.below(4)
+  this.stmts(out, 1, n)
+  if (ret == tBool) { emit(out, 1, "(h & 1u64) == 0u64 || ${this.boolExpr(1)}") }
+  else if (ret == tU64) { emit(out, 1, "h ^ ${this.expr(tU64, 2)}") }
+  else if (ret < tU64) { emit(out, 1, "h.trunc${typeName(ret)}() ^ ${this.expr(ret, 2)}") }
+  else { emit(out, 1, this.expr(ret, 2)) }
+  out.push("}")
+  out.push("")
+  this.helpers.push(Fn("g$idx", params, ret))
+}
+
+// A `@noabort` function whose every trap is excluded by a guard.
+fun noabortHelper(out: &mut Buf<String>) {
+  out.push("@noabort")
+  out.push("fun guardedAt(a: &Array<U64, 8>, i: U64, d: U64): U64 {")
+  out.push("  val x = if (i < 8u64) a[i] else 0u64")
+  out.push("  if (d == 0u64) x else x / d +% (x % d)")
+  out.push("}")
+  out.push("")
+}
+
+// An entry point; its parameter types.
+partial fun Gen.entry(&mut this, idx: U64, hasNoabort: Bool, out: &mut Buf<String>): Buf<U8> {
+  val count = 1 + this.below(3)
+  val types = [tU64, tU64, tU32, tU8, tBool, tI32, tI64, tU128, tI8]
+  var params = Buf<U8>()
+  for (k in 0 until count) { params.push(types[this.below(9)]) }
+  val list = this.declareParams("a", params)
+  out.push("export fun e$idx($list): U64 {")
+  emit(out, 1, "var h = 14695981039346656037u64")
+  for (k in 0 until count) { mixin(out, 1, asU64("a$k", params[k])) }
+  val budget = 10 + this.below(30)
+  this = this.copy(budget = budget.truncI64(), inEntry = true)
+  while (this.budget > 0) { this.stmt(out, 1) }
+  if (hasNoabort && this.chance(0.5)) {
+    mixin(
+      out,
+      1,
+      "guardedAt([1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64], ${this.expr(tU64, 1)}, ${this.expr(tU64, 1)})"
+    )
+  }
+  emit(out, 1, "h")
+  out.push("}")
+  out.push("")
+  this = this.copy(inEntry = false)
+  params
+}
+
+// An argument in `clever run` syntax (no suffix; signed with a leading `-`).
+partial fun Gen.argument(&mut this, t: U8): String {
+  if (t == tBool) { return this.literal(t) }
+  val w = width(t)
+  val top = maxOf(w)
+  val half = 1u128 << (w - 1)
+  if (isUnsigned(t)) {
+    val low = this.below(64).toU128()
+    val any = bits(this.rng, w)
+    val values = [0u128, 1, 2, 3, 5, 7, 11, 13, 35, 77, top, half, low, any]
+    return "${values[this.below(14)]}"
+  }
+  val hi = (half - 1).truncI128()
+  val near = this.around(64)
+  val any = this.anySigned(w)
+  val values = [0i128, 1, -1, 5, -7, -hi - 1, hi, near, any]
+  "${values[this.below(9)]}"
+}
+
+// The program's lines, and the calls to run, one a line.
+partial fun Gen.program(&mut this, seed: &String, profile: &String, out: &mut Buf<String>,
+  calls: &mut Buf<String>) {
+  val inl = if (this.chance(0.3)) "@inline(always)\n" else ""
+  out.push("// clever-torture seed $seed profile $profile")
+  out.push("// generated by tools/torture/gen.py: do not edit")
+  if (this.chance(0.4)) { out.push("@limits(heap = ${64u64 << (2 * this.below(3))} KiB)") }
+  prelude(out, inl)
+  val hasNoabort = this.chance(0.3)
+  if (hasNoabort) { noabortHelper(out) }
+  val helpers = this.below(4)
+  for (k in 0 until helpers) { this.helper(k, out) }
+  val count = 1 + this.below(3)
+  var entries = Buf<Buf<U8>>()
+  for (k in 0 until count) { entries.push(this.entry(k, hasNoabort, out)) }
+  for (k in 0 until count) {
+    for (i in 0 until 5) {
+      var call = Bytes()
+      val name = "e$k"
+      call.append(name.utf8)
+      for (j in 0 until entries[k].len) {
+        val a = this.argument(entries[k][j])
+        call.push(32)
+        call.append(a.utf8)
+      }
+      calls.push(String(call))
+    }
+  }
+}
+
+// The declarations that every program starts with.
+fun prelude(out: &mut Buf<String>, inl: &String) {
+  out.push("")
+  out.push("data P(val a: U64, val b: I32)")
+  out.push("data H(val tag: U64, val body: Bytes, val name: String)")
+  out.push("data Outer(val inner: H, val k: U32, val extra: Buf<U64>)")
+  out.push("data Box<T>(val v: T)")
+  out.push("enum Msg { Nil, Num(val v: U64), Blob(val b: Bytes, val n: U32), Pair(val s: String, val t: Buf<U64>) }")
+  out.push("enum List { End, Cons(val head: U64, val tail: List) }")
+  out.push("enum Fault { Bad(val code: U8), Gone, Many(val why: String) }")
+  out.push("")
+  out.push("${inl}fun mix(h: U64, v: U64): U64 = (h ^ v) *% 1099511628211u64")
+  out.push("fun f128(x: U128): U64 = x.truncU64() ^ (x >> 64u32).truncU64()")
+  out.push("fun mkBytes(n: U64, s: U64): Bytes {")
+  out.push("  var b = Bytes()")
+  out.push("  for (i in 0u64 until n % 24u64) { b.push((i *% s +% 7u64).truncU8()) }")
+  out.push("  b")
+  out.push("}")
+  out.push("fun mkBuf(n: U64, s: U64): Buf<U64> {")
+  out.push("  var b = Buf<U64>()")
+  out.push("  for (i in 0u64 until n % 24u64) { b.push(i *% s ^ 0x9e3779b97f4a7c15u64) }")
+  out.push("  b")
+  out.push("}")
+  out.push("fun mkStr(k: U64): String = \"s\${k % 1000u64}-\${k % 7u64}\"")
+  out.push("fun mkOpt(flag: Bool, n: U64): Bytes? = if (flag) Some(mkBytes(n, 3u64)) else null")
+  out.push("fun optLen(flag: Bool, n: U64): U64? {")
+  out.push("  val a = mkOpt(flag, n)?")
+  out.push("  a.len + 1u64")
+  out.push("}")
+  out.push("fun mkRes(x: U64): Result<Bytes, Fault> {")
+  out.push("  if (x % 5u64 == 0u64) return Err(Fault.Bad(x.truncU8()))")
+  out.push("  if (x % 7u64 == 0u64) return Err(Fault.Gone)")
+  out.push("  if (x % 11u64 == 0u64) return Err(Fault.Many(mkStr(x)))")
+  out.push("  Ok(mkBytes(x % 9u64, x))")
+  out.push("}")
+  out.push("fun faultCode(f: &Fault): U64 = when (f) {")
+  out.push("  is Fault.Bad -> f.code.toU64() + 1u64")
+  out.push("  Fault.Gone -> 2000u64")
+  out.push("  is Fault.Many -> 3000u64 + f.why.len")
+  out.push("}")
+  out.push("fun chain(x: U64): Result<U64, Fault> {")
+  out.push("  val a = mkRes(x)?")
+  out.push("  val b = mkRes(x +% 1u64)?")
+  out.push("  Ok(a.len * 31u64 +% b.len)")
+  out.push("}")
+  out.push("fun resVal(x: U64): U64 {")
+  out.push("  val r = chain(x)")
+  out.push("  when (r) {")
+  out.push("    is Ok -> r.value")
+  out.push("    is Err -> faultCode(r.error)")
+  out.push("  }")
+  out.push("}")
+  out.push("fun sumB(b: &Bytes): U64 {")
+  out.push("  var s = 0u64")
+  out.push("  for (x in b) { s = s *% 31u64 +% x.toU64() }")
+  out.push("  s")
+  out.push("}")
+  out.push("fun sumU(b: &Buf<U64>): U64 {")
+  out.push("  var s = 0u64")
+  out.push("  for (i in 0u64 until b.len) { s = mix(s, b[i]) }")
+  out.push("  s")
+  out.push("}")
+  out.push("fun sumP(b: &Buf<P>): U64 {")
+  out.push("  var s = 0u64")
+  out.push("  for (i in 0u64 until b.len) { s = mix(s, b[i].a ^ b[i].b.toI64().truncU64()) }")
+  out.push("  s")
+  out.push("}")
+  out.push("fun bump(b: &mut Buf<U64>, x: U64) {")
+  out.push("  b.push(x)")
+  out.push("  if (b.len > 1u64) { b[0u64] = b[0u64] +% x }")
+  out.push("}")
+  out.push("fun bumpB(b: &mut Buf<U8>, x: U8) {")
+  out.push("  if (b.len > 0u64) { b[b.len - 1u64] = b[b.len - 1u64] ^ x } else { b.push(x) }")
+  out.push("}")
+  out.push("fun eatB(b: Bytes): U64 = sumB(b) +% b.len")
+  out.push("fun eatS(s: String): U64 = s.len * 3u64")
+  out.push("fun eatH(r: H): U64 = r.tag ^ r.body.len ^ r.name.len")
+  out.push("fun mkMsg(k: U64): Msg {")
+  out.push("  if (k % 4u64 == 0u64) return Msg.Nil")
+  out.push("  if (k % 4u64 == 1u64) return Msg.Num(k)")
+  out.push("  if (k % 4u64 == 2u64) return Msg.Blob(mkBytes(k, k), k.truncU32())")
+  out.push("  Msg.Pair(mkStr(k), mkBuf(k, 3u64))")
+  out.push("}")
+  out.push("fun weigh(m: &Msg): U64 = when (m) {")
+  out.push("  Msg.Nil -> 1u64")
+  out.push("  is Msg.Num -> m.v *% 3u64")
+  out.push("  is Msg.Blob -> sumB(m.b) +% m.n.toU64()")
+  out.push("  is Msg.Pair -> m.s.len * 100u64 +% sumU(m.t)")
+  out.push("}")
+  out.push("fun mkList(n: U64): List {")
+  out.push("  var l = List.End")
+  out.push("  for (i in 0u64 until n % 40u64) { l = List.Cons(i *% 7u64, l) }")
+  out.push("  l")
+  out.push("}")
+  out.push("fun lsum(l: &List, fuel: U32): U64 decreases (fuel) = when (l) {")
+  out.push("  List.End -> 17u64")
+  out.push("  is List.Cons -> if (fuel == 0u32) 0u64 else mix(lsum(l.tail, fuel - 1u32), l.head)")
+  out.push("}")
+  out.push("fun recF(n: U64, fuel: U32): U64 decreases (fuel) = if (fuel == 0u32) n else mix(recF(n +% 1u64, fuel - 1u32), n)")
+  out.push("fun isEven(n: U32, fuel: U32): Bool decreases (fuel, 1u32) = if (n == 0u32 || fuel == 0u32) true else isOdd(n - 1u32, fuel - 1u32)")
+  out.push("fun isOdd(n: U32, fuel: U32): Bool decreases (fuel, 0u32) = if (n == 0u32 || fuel == 0u32) false else isEven(n - 1u32, fuel - 1u32)")
+  out.push("fun <T> id(x: T): T = x")
+  out.push("fun <T> pick(c: Bool, a: T, b: T): T = if (c) a else b")
+  out.push("fun sq(x: U64): U64 = x *% x +% 1u64")
+  out.push("fun mkH(k: U64): H = H(k, mkBytes(k, 3u64), mkStr(k))")
+  out.push("fun mkOuter(k: U64): Outer = Outer(mkH(k), k.truncU32(), mkBuf(k, 7u64))")
+  out.push("fun tri(n: U64): U64 {")
+  out.push("  var s = 0u64")
+  out.push("  for (i in 0u64 until n % 50u64) { s = s +% i *% i }")
+  out.push("  s")
+  out.push("}")
+  out.push("fun mkMap(k: U64): Map<U64, U64> {")
+  out.push("  var m = Map<U64, U64>()")
+  out.push("  for (i in 0u64 until k % 9u64) { m.set(i *% k % 16u64, i +% k) }")
+  out.push("  m")
+  out.push("}")
+  out.push("fun mkSet(k: U64): Set<U64> {")
+  out.push("  var s = Set<U64>()")
+  out.push("  s.add(k % 10u64)")
+  out.push("  s.add(k / 3u64 % 10u64)")
+  out.push("  s")
+  out.push("}")
+  out.push("fun firstOf(b: &Bytes): U8? = if (b.len == 0u64) null else b[0u64]")
+  out.push("fun msgOpt(k: U64): Msg? = if (k % 3u64 == 0u64) null else Some(mkMsg(k))")
+  out.push("fun deepRes(x: U64): Result<U64, Fault> {")
+  out.push("  val c = chain(x)?")
+  out.push("  val o = msgOpt(x) ?: return Err(Fault.Gone)")
+  out.push("  Ok(c +% weigh(o))")
+  out.push("}")
+  out.push("fun deepVal(x: U64): U64 = deepRes(x).unwrapOr(4242u64)")
+  out.push("fun optChain(f: Bool, n: U64): U64? {")
+  out.push("  val b = mkOpt(f, n)?")
+  out.push("  val c = firstOf(b)?")
+  out.push("  c.toU64() + 1u64")
+  out.push("}")
+  out.push("")
+}
+
+// ---- the command line -----------------------------------------------------------------------------
+
+fun lines(list: &Buf<String>): Bytes {
+  var text = Bytes()
+  for (k in 0 until list.len) {
+    text.append(list[k].utf8)
+    text.push(10)
+  }
+  text
+}
+
+fun writeFile(fs: &mut Fs, path: &Bytes, text: &Bytes): Bool {
+  val h = fs.open(path, 1)
+  if (h == 0) { return false }
+  val n = fs.write(h, text)
+  fs.close(h) == 0 && n == text.len
+}
+
+fun parseSeed(b: &Bytes): U64? {
+  if (b.len == 0) { return null }
+  var v = 0u128
+  for (c in b) {
+    if (c < 48 || c > 57) { return null }
+    v = v * 10 + (c - 48).toU128()
+    if (v >> 64 != 0) { return null }
+  }
+  Some(v.truncU64())
+}
+
+fun profileName(k: U64): String = when (k) {
+  0 -> "mix"
+  1 -> "heap"
+  2 -> "arith"
+  else -> "ctl"
+}
+
+fun usage(err: &mut Out, why: &String): U8 {
+  err.println("gen.clvs: $why")
+  err.println("usage: clever script --native tools/torture/gen.clvs [--root DIR] -- SEED [--profile mix|heap|arith|ctl] [-o OUT] [--calls CALLS]")
+  2
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var seed: U64? = null
+  var profile = 4u64
+  var target = Bytes()
+  var callsTarget = Bytes()
+  var k = 0
+  while (k < args.len()) {
+    val a = args.bytes(k)
+    if (a == b"--profile" || a == b"-o" || a == b"--calls") {
+      if (k + 1 == args.len()) { return usage(err, "${String(a)} needs a value") }
+      val value = args.bytes(k + 1)
+      if (a == b"-o") { target = value }
+      else if (a == b"--calls") { callsTarget = value }
+      else {
+        val name = String(value)
+        profile = 4
+        for (p in 0 until 4) { if (name == profileName(p)) { profile = p } }
+        if (profile == 4) { return usage(err, "no profile $name") }
+      }
+      k = k + 2
+    } else {
+      if (seed != null) { return usage(err, "one seed, please") }
+      seed = parseSeed(a)
+      if (seed == null) { return usage(err, "the seed is a number from 0 to 2^64 - 1") }
+      k = k + 1
+    }
+  }
+  val s = seed ?: return usage(err, "no seed")
+  if (profile == 4) { profile = s % 4 }
+  val weight = when (profile) {
+    0 -> 0.5f64
+    1 -> 0.75f64
+    2 -> 0.25f64
+    else -> 0.55f64
+  }
+  var g = Gen(seeded(s), Buf<Var>(), Buf<Bool>(), Buf<U64>(), Buf<Fn>(), 0, 0, false, 0, weight)
+  var program = Buf<String>()
+  var calls = Buf<String>()
+  g.program("$s", profileName(profile), program, calls)
+  if (target.len == 0) { out.write(lines(program)) }
+  else if (!writeFile(fs, target, lines(program))) {
+    err.println("gen.clvs: cannot write ${String(target)}")
+    return 1
+  }
+  if (callsTarget.len > 0 && !writeFile(fs, callsTarget, lines(calls))) {
+    err.println("gen.clvs: cannot write ${String(callsTarget)}")
+    return 1
+  }
+  0
+}

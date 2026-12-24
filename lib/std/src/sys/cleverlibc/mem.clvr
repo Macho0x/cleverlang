@@ -106,10 +106,19 @@ unsafe partial fun chargeExact(n: U64) {
 unsafe partial fun refund(n: U64) {
   if (!sharedHeap) { putWord(sysabi_heap(), 0, wordAt(sysabi_heap(), 0) -% n); return }
   val total = sysabi_heap()
-  if (sysabi_load(heapWord(256), relaxed) != 0) { sysabi_fetchAdd(total, 0u64 -% n, relaxed); return }
+  if (sysabi_load(heapWord(256), relaxed) != 0) { sysabi_fetchAdd(
+    total,
+    0u64 -% n,
+    relaxed
+  ); return }
   val credit = localRecord()
   val have = sysabi_load(credit, relaxed)
-  if (n <= creditMax && have +% n <= creditMax && sysabi_cas(credit, have, have +% n, relaxed)) { return }
+  if (n <= creditMax && have +% n <= creditMax && sysabi_cas(
+    credit,
+    have,
+    have +% n,
+    relaxed
+  )) { return }
   val all = sysabi_xchg(credit, 0, relaxed) +% n
   val keep = smaller(all, creditBatch)
   sysabi_fetchAdd(total, keep -% all, relaxed)
@@ -125,7 +134,10 @@ unsafe fun mapPages(n: U64): RawPtr {
 }
 unsafe fun unmap(p: RawPtr, n: U64) { k3(nr(215, 11), addr(p), n, 0) }
 unsafe partial fun mapHeap(n: U64): U64 {
-  if (sysabi_load(sysabi_heap(), relaxed) +% sysabi_load(cachedBytes(), relaxed) > heapLimit) { flushMappings() }
+  if (sysabi_load(
+    sysabi_heap(),
+    relaxed
+  ) +% sysabi_load(cachedBytes(), relaxed) > heapLimit) { flushMappings() }
   var p = mapTry(n)
   if (failed(p)) {
     flushMappings()
@@ -258,7 +270,8 @@ unsafe fun swapWord(p: RawPtr, old: U64, v: U64): Bool {
   putWord(p, 0, v)
   true
 }
-unsafe fun addWord(p: RawPtr, v: U64): U64 = if (sharedHeap) sysabi_fetchAdd(p, v, relaxed) else advance(p, 0, v)
+unsafe fun addWord(p: RawPtr, v: U64): U64 =
+  if (sharedHeap) sysabi_fetchAdd(p, v, relaxed) else advance(p, 0, v)
 unsafe fun countCached(n: U64): Bool {
   if (addWord(cachedBytes(), n) +% n <= cacheLimit()) { return true }
   addWord(cachedBytes(), 0u64 -% n)
@@ -266,7 +279,8 @@ unsafe fun countCached(n: U64): Bool {
 }
 
 unsafe fun globalSlot(k: U64): RawPtr = heapWord(1936u64 +% (k -% largeMinK) *% 16)
-fun globalCount(k: U64): U64 = if (k <= 18) 32u64 else if (k <= 20) 12u64 else if (k <= 22) 4u64 else 1u64
+fun globalCount(k: U64): U64 =
+  if (k <= 18) 32u64 else if (k <= 20) 12u64 else if (k <= 22) 4u64 else 1u64
 
 unsafe partial fun flushMappings() {
   for (id in 0u64 until heapWorkers()) {

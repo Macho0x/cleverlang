@@ -1,0 +1,68 @@
+# The programs of the `-g` differential run (tests/debug/run.sh, step 5): one name of
+# tests/cases per line, then what it covers. Each must have calls that run on C, wasm and JS
+# (the run fails if one is not compared on all three). `tests/debug/run.sh --exhaustive` runs
+# every program instead. Programs with a .err are left out: they only run `clever check`,
+# which `-g` does not reach.
+
+# control flow
+loop_while                     while loops
+loop_break                     break, continue
+w2_loops_push                  loops that carry a growing buffer
+diverging                      diverging expressions
+fix3_early_exit                early exits
+switch_int                     switches
+evalorder                      evaluation order
+musttail_cycle                 tail calls
+partial_recursion              recursion
+stack_overflow                 unbounded recursion, its trap
+
+# scalars
+arith_checked                  overflow checks and their traps
+arith_wrap                     wrapping arithmetic
+divrem                         division and its traps
+casts                          conversions
+flt_arith_64                   floats
+
+# structs, tuples, enums, errors
+rec_mut_fields                 records with mutable fields
+view_records                   views of records
+tup_basic                      tuples
+adt_enum                       enums, match
+adt_sugar                      Option sugar
+adt_named                      named variant fields
+adt_result                     Result, error propagation
+adt_rec_tree                   recursive enums: trees
+adt_rec_list                   recursive enums: lists
+derive_show                    derived Show
+derive_codec                   derived codecs
+
+# closures and inlining
+poly_lambda_heap_scalar_field  lambdas over heap records
+fix2_lambda_names              names in lambdas
+std_receiver_lambda            lambdas with a receiver
+inl_basic                      inline functions
+
+# generics and traits
+poly_generic_fun               generic functions
+poly_generic_adt               generic enums
+poly_trait                     traits
+poly_stored                    stored generic values
+gen_instances                  module instances
+
+# heap: Buf, Bytes, String, Map, Set
+heap_basic                     buffers
+heap_cow                       copy on write
+heap_iter                      iteration
+bytes_read_temp                Bytes
+heap_string                    String
+heap_str_utf8_dx               UTF-8
+cond_temp_drop                 drops of temporaries
+map_set_fields                 Map and Set in records
+heap_map_update                Map updates
+std_hashmap                    HashMap
+mem_limit_small                out of memory, its trap
+
+# slices, vectors, concurrency
+sl_basic                       slices
+vec_ops                        Vec (SIMD)
+conc_tasks                     tasks

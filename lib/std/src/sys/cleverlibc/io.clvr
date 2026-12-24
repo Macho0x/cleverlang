@@ -1,6 +1,6 @@
 // Process words: argc, argv, envp, clock flag/value, seed flag/value, root 56,
 // stop flag 64, signals trapped 88; on Linux the vDSO clock 72, AT_EXECFN 80;
-// on Darwin the CPU count 96, once `--sandbox` has read it.
+// on Darwin the CPU count 96, once `--sandbox` has read it; the lock of proc.clvr 104.
 unsafe fun stopFlag(): RawPtr = offset(sysabi_process(), 64)
 unsafe fun sysabi_argc(): U64 = wordAt(sysabi_process(), 0)
 unsafe fun sysabi_arg(i: U64): RawPtr = getPtr(getPtr(sysabi_process(), 8), i *% 8)
@@ -42,14 +42,21 @@ unsafe fun initOracle(p: RawPtr, base: U64) {
   putWord(sysabi_process(), base, 1)
   putWord(sysabi_process(), base +% 8, x)
 }
-unsafe fun sysabi_fixed(seed: Bool): Bool = wordAt(sysabi_process(), if (seed) 40u64 else 24u64) != 0
+unsafe fun sysabi_fixed(seed: Bool): Bool =
+  wordAt(sysabi_process(), if (seed) 40u64 else 24u64) != 0
 unsafe fun sysabi_value(seed: Bool): U64 = wordAt(sysabi_process(), if (seed) 48u64 else 32u64)
 
 unsafe fun sysabi_clock(wall: Bool): U64 {
   val ts = tls(80)
   if (targetOs() == "linux") {
     val fn = wordAt(sysabi_process(), 72)
-    if (fn != 0 && sysabi_jit_call4(fn, if (wall) 0u64 else 1u64, addr(ts), 0, 0) & 0xffffffff == 0) {
+    if (fn != 0 && sysabi_jit_call4(
+      fn,
+      if (wall) 0u64 else 1u64,
+      addr(ts),
+      0,
+      0
+    ) & 0xffffffff == 0) {
       return wordAt(ts, 0) *% 1000000000 +% wordAt(ts, timespec_nsec)
     }
   }
@@ -69,11 +76,45 @@ unsafe fun sysabi_entropy(dst: RawPtr, n: U64) {
 }
 unsafe fun clever_io_random(log: RawPtr): U64 = sysio_random(log, tls(112))
 
-fun stdioResult(k: U64): U64 =
-  if (k == interrupted) sysIntr else if (k > sysMax) 0u64 else k
+// Errors of the standard streams and files, words of sysabi_stdout: 24 why the
+// last read of standard input found nothing; from 32 the first error of each kind
+// (sysabi_fault), which stays. Error numbers, 0 for none.
+unsafe fun faultWord(k: U64): RawPtr = offset(sysabi_stdout(), 32u64 +% k *% 8)
+unsafe fun sysabi_fault(k: U64): U64 = sysabi_load(faultWord(k), relaxed)
+unsafe fun sysabi_ended(): U64 = wordAt(sysabi_stdout(), 24)
+unsafe fun noteFault(k: U64, why: U64) { sysabi_cas(faultWord(k), 0, why, relaxed) }
+unsafe fun sysabi_report(p: RawPtr, n: U64) { writeAll(2, p, n) }
+// Note r, the failure of an operation on an open file, for data may be lost.
+// Not the errors that say that the file cannot do this at all (a pipe has no
+// offsets), or not now; the program asked, and has its answer: EINTR, EBADF,
+// EISDIR, ESPIPE, EPIPE, EAGAIN. `whole`: the operation is on the file and not
+// on bytes of it (truncate, sync), where a file of the wrong kind is EINVAL,
+// ENOTSUP, EOPNOTSUPP or EROFS. As clv_file_result of runtime/clever_sys.c.
+unsafe fun fileFault(r: U64, whole: Bool) {
+  val why = 0u64 -% r
+  val mac = targetOs() == "darwin"
+  if (why == 4 || why == 9 || why == 21 || why == 29 || why == 32 || r == wouldBlock) { return }
+  if (whole && (why == 22 || why == 30 || why == (if (mac) 45u64 else 95u64) || (mac && why == 102))) { return }
+  noteFault(3, why)
+}
+unsafe fun clever_fs_take_error(fs: RawPtr): U64 {
+  advance(fs, 16, 1)
+  sysabi_xchg(faultWord(3), 0, relaxed)
+}
+
+// One transfer. Darwin refuses 2 GiB and more; a short one is always allowed.
+const ioChunk: U64 = 0x40000000
 unsafe fun sysabi_input(p: RawPtr, n: U64): U64 {
   sysio_flush()
-  stdioResult(k3(nr(63, 0), 0, addr(p), n))
+  val k = k3(nr(63, 0), 0, addr(p), smaller(n, ioChunk))
+  if (k == interrupted) { return sysIntr }
+  // O_NONBLOCK, set by whoever shares the descriptor: wait for bytes or the end.
+  if (k == wouldBlock && pollFor(0, 1, sysFail, sysFail) == 1) { return sysIntr }
+  val why = if (failed(k)) 0u64 -% k else 0u64
+  putWord(sysabi_stdout(), 24, why)
+  if (why == 0) { return k }
+  noteFault(0, why)
+  0
 }
 
 // Standard output. A terminal gets each print at once, text and line break in
@@ -116,7 +157,7 @@ unsafe fun flushAside() {
   }
 }
 // With the lock held. Bytes nobody can take (a closed pipe, a full disk) are
-// dropped, as an unbuffered write would drop them.
+// dropped, as an unbuffered write would drop them; writeAll keeps the reason.
 unsafe fun drainOut() {
   val n = wordAt(outWord(16), 0)
   if (n != 0) {
@@ -124,18 +165,18 @@ unsafe fun drainOut() {
     sysabi_store(outWord(16), 0, relaxed)
   }
 }
-// How many bytes of p descriptor fd took: n unless it failed. It may be
-// O_NONBLOCK, set by whoever shares it with this process: wait for room then.
+// How many bytes of p descriptor fd (1 or 2) took: n unless it failed, which is
+// noted. It may be O_NONBLOCK, set by whoever shares it with this process: wait for room then.
 unsafe fun writeAll(fd: U64, p: RawPtr, n: U64): U64 {
   var done = 0u64
   for (i in 0u64 until sysMax) {
     if (done >= n) { break }
-    val k = k3(nr(64, 1), fd, addr(p) +% done, n -% done)
-    if (k == wouldBlock) {
-      if (pollFor(fd, 4, sysFail, sysFail) != 1) { break }
-    } else if (k == 0 || failed(k)) {
-      if (k != interrupted) { break }
-    } else { done = done +% k }
+    val k = k3(nr(64, 1), fd, addr(p) +% done, smaller(n -% done, ioChunk))
+    if (k != 0 && !failed(k)) { done = done +% k }
+    else if (k != interrupted && (k != wouldBlock || pollFor(fd, 4, sysFail, sysFail) != 1)) {
+      noteFault(fd, if (k == 0) 5u64 else 0u64 -% k)
+      break
+    }
   }
   done
 }
@@ -221,6 +262,10 @@ unsafe fun output(log: RawPtr, p: RawPtr, n: U64, newline: Bool) {
 
 unsafe partial fun clever_io_print_u64(log: RawPtr, x: U64) { sysio_decimal(log, x, tls(128)) }
 unsafe partial fun clever_io_read_byte(log: RawPtr): U64 = sysio_readByte(log, tls(152))
+unsafe fun clever_io_out_error(log: RawPtr): U64 {
+  sysio_flush()
+  sysabi_fault(if (wordAt(log, 0) == 2) 2u64 else 1u64)
+}
 unsafe fun clever_io_term(log: RawPtr): U64 =
   if (k3(nr(29, 16), wordAt(log, 0), 0x5401, addr(tls(160))) == 0) 1u64 else 0u64
 

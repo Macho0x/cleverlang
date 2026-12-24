@@ -30,6 +30,11 @@ fun ioDigits(x: U64): U64 {
   n
 }
 
+// the reason output stream `stream` has failed by the time `bytes` bytes were written to it: 0
+// while it has not, else the host's error number
+pure extern fun ioOutError(stream: U64, bytes: U64): U64
+
+fun OutLog.error(&mut this): U64 = ioOutError(this.stream, this.bytes)
 // the model's output is not a terminal
 fun OutLog.term(&mut this): U64 = 0u64
 fun OutLog.write(&mut this, b: &Bytes) {
@@ -55,6 +60,11 @@ cap class Out models OutLog {
   // `x` in decimal and a line break
   @symbol("clever_io_print_u64")
   extern fun printU64(&mut this, x: U64)
+  // Everything written so far is handed to the system; then 0, or, once a write to this stream
+  // has failed, why the first one did: the system's error number (`ioNoSpace`, ..). A program
+  // need not ask: when a write to standard output failed, a normal end of the program says so
+  // on standard error and its exit status is not 0 (SPEC-v3 §4.4, "I/O errors").
+  extern fun error(&mut this): U64 = "clever_io_out_error"
   // the terminal this stream writes to: rows << 32 | columns, or 0 when it is not a terminal
   extern fun term(&mut this): U64 = "clever_io_term"
   // whether this stream writes to a terminal (`isatty` of its descriptor, 1 or 2); never
@@ -62,20 +72,35 @@ cap class Out models OutLog {
   fun isTty(&mut this): Bool = this.term() != 0u64
 }
 
+// Error numbers of `Out.error`, `In.error` and `Fs.takeError` that macOS and Linux share (they
+// are the system's `errno`; others differ between systems).
+const ioFailed: U64 = 5u64      // EIO: the device failed
+const ioBadHandle: U64 = 9u64   // EBADF: the descriptor is closed, or open the other way
+const ioIsDir: U64 = 21u64      // EISDIR: the input is a directory
+const ioTooLarge: U64 = 27u64   // EFBIG: the file may not grow further
+const ioNoSpace: U64 = 28u64    // ENOSPC: the disk is full
+const ioClosedPipe: U64 = 32u64 // EPIPE: nobody reads the other end
+
 // ---- input ----------------------------------------------------------------------------
 
 // the world's input: the byte at position `pos` of input stream `stream`, or 256 when the
 // stream has ended there
 pure extern fun ioInput(stream: U64, pos: U64): U64
 
-// an input stream (0 standard input), and how many bytes were read from it
-data InPos(val stream: U64, val pos: U64)
+// why input stream `stream` ended at position `pos`: 0 at its real end, else the host's error
+// number of the read that failed there
+pure extern fun ioInputError(stream: U64, pos: U64): U64
+
+// an input stream (0 standard input), how many bytes were read from it, and why the last read
+// that found nothing did (0: the end of the input, or no such read yet)
+data InPos(val stream: U64, val pos: U64, val fault: U64)
 
 // the model's input is not a terminal
 fun InPos.raw(&mut this, on: U64): U64 = 0xffffffffffffffffu64
 fun InPos.readByte(&mut this): U64 {
   val b = ioInput(this.stream, this.pos)
-  if (b < 256) { this = InPos(this.stream, this.pos + 1) }
+  this = if (b < 256) { InPos(this.stream, this.pos + 1, this.fault) }
+  else { InPos(this.stream, this.pos, ioInputError(this.stream, this.pos)) }
   b
 }
 
@@ -94,16 +119,23 @@ fun InPos.read(&mut this, buf: &mut Bytes): U64 {
     }
   }
   val n = p - this.pos
-  this = InPos(this.stream, p)
+  this = InPos(this.stream, p, if (ended) { ioInputError(this.stream, p) } else { this.fault })
   n
 }
 
 // A closed snapshot has its entire remaining prefix available immediately.
-fun InPos.readSome(&mut this, buf: &mut Bytes): U64 = this.read(buf)
+// A chunk that is not empty says nothing yet about why the input ends after it.
+fun InPos.readSome(&mut this, buf: &mut Bytes): U64 {
+  val fault = this.fault
+  val n = this.read(buf)
+  if (n != 0) { this = InPos(this.stream, this.pos, fault) }
+  n
+}
 
 @world
 cap class In models InPos {
-  // the next byte, or 256 at the end of the input
+  // the next byte, or 256 when there is none: at the end of the input, or because the read
+  // failed, which `error` tells apart (so for `read` and `readSome`, which answer 0 then)
   @symbol("clever_io_read_byte")
   extern fun readByte(&mut this): U64
   // standard input as a stream: `buf` filled from it, as far as the input goes; how many
@@ -111,6 +143,11 @@ cap class In models InPos {
   extern fun read(&mut this, buf: &mut Bytes): U64 = "clever_io_read"
   // One available chunk. May return short before EOF. An empty buffer consumes nothing.
   extern fun readSome(&mut this, buf: &mut Bytes): U64 = "clever_io_read_some"
+  // Why the last read that found nothing did: 0 at the end of the input (or when every read
+  // so far found something), else the system's error number (`ioIsDir`, ..). A program need
+  // not ask: after a failed read, a normal end of the program says so on standard error and
+  // its exit status is not 0 (SPEC-v3 §4.4, "I/O errors").
+  fun error(&this): U64 = this.fault
   // `on` != 0: keys arrive one at a time, unechoed (a terminal's raw mode); 0: as before.
   // Restored at exit. fsFail when the input is not a terminal.
   extern fun raw(&mut this, on: U64): U64 = "clever_io_raw"
@@ -229,9 +266,9 @@ enum FileSize {
 
 // what `Fs.stat` answers: the entry's kind (`fsKindFile`, `fsKindDir`, `fsKindLink` or
 // `fsKindOther`), its size in bytes (a symbolic link's: the length of its target; a
-// directory's is the host's), its permission bits (POSIX `st_mode & 0o7777`; the interpreter's
-// tree has 0o644 for a file, 0o755 for a directory) and when it was last modified (as `mtime`:
-// wall-clock nanoseconds since the Unix epoch)
+// directory's is the host's), its permission bits (POSIX `st_mode & 0o7777`: 384 is 0o600,
+// `rw-------`; without `--root` the interpreter gives a new file 0o644 and a new directory
+// 0o755) and when it was last modified (as `mtime`: wall-clock nanoseconds since the Unix epoch)
 data FsStat(val kind: U8, val size: U64, val mode: U32, val mtime: U64)
 
 // the kinds of `FsStat` (and of the records of `Fs.scanRead`)
@@ -263,9 +300,13 @@ fun FsAt.answerInto(&mut this, buf: &mut Bytes): U64 {
   r
 }
 fun FsAt.open(&mut this, path: &Bytes, mode: U64): U64 = this.answer()
+fun FsAt.create(&mut this, path: &Bytes, perm: U64): U64 = this.answer()
+fun FsAt.setMode(&mut this, path: &Bytes, perm: U64): U64 = this.answer()
+fun FsAt.copyOwner(&mut this, from: &Bytes, to: &Bytes): U64 = this.answer()
 fun FsAt.read(&mut this, h: U64, buf: &mut Bytes): U64 = this.answerInto(buf)
 fun FsAt.write(&mut this, h: U64, src: &Bytes): U64 = this.answer()
 fun FsAt.close(&mut this, h: U64): U64 = this.answer()
+fun FsAt.takeError(&mut this): U64 = this.answer()
 fun FsAt.size(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.fileSizeCode(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.isDir(&mut this, path: &Bytes): U64 = this.answer()
@@ -285,7 +326,8 @@ fun FsAt.scanAnswer(&mut this, buf: &mut Bytes): U64 {
   this = FsAt(this.dir, this.ro, this.ops + 1, this.stream)
   r
 }
-fun FsAt.scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 = this.scanAnswer(buf)
+fun FsAt.scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 =
+  this.scanAnswer(buf)
 fun FsAt.scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 = this.scanAnswer(buf)
 fun FsAt.scanReadNames(&mut this, h: U64, buf: &mut Bytes): U64 = this.scanAnswer(buf)
 fun FsAt.scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 = this.scanAnswer(buf)
@@ -302,6 +344,7 @@ fun FsAt.sync(&mut this, h: U64): U64 = this.answer()
 fun FsAt.syncDir(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.rename(&mut this, from: &Bytes, to: &Bytes): U64 = this.answer()
 fun FsAt.mtime(&mut this, path: &Bytes): U64 = this.answer()
+fun FsAt.links(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.mapOpen(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.mapLen(&mut this, id: U64): U64 = this.answer()
 fun FsAt.mapDirect(&mut this, id: U64): U64 = this.answer()
@@ -324,11 +367,32 @@ cap class Fs models FsAt {
   // every write goes to the end), 3 reads and writes (created if missing, not truncated);
   // its handle, 0 on failure. A handle has a position, where `read` and `write` start.
   extern fun open(&mut this, path: &Bytes, mode: U64): U64 = "clever_fs_open"
+  // a new file, open to read and write (as mode 3): its handle, 0 on failure, also when
+  // anything has the name already, even a symbolic link to nothing. It has the permission bits
+  // `perm` (0 to 511, 0o777) from its first moment, less those the process's umask takes away:
+  // with 384 (0o600) nobody else can ever open it. (`open` gives new files 0o666 less the umask.)
+  extern fun create(&mut this, path: &Bytes, perm: U64): U64 = "clever_fs_create"
+  // the permission bits of a file or directory set to `perm` (0 to 4095, 0o7777; the umask does
+  // not matter, and an open handle keeps what it may do): 0, or fsFail, also for a symbolic link,
+  // which is never followed, for a file of another user and in a read-only view. The system may
+  // leave out the set-ID bits without saying so; `stat` tells.
+  extern fun setMode(&mut this, path: &Bytes, perm: U64): U64 = "clever_fs_set_mode"
+  // the owner and group of the file or directory `from` given to `to`, neither followed when it is
+  // a symbolic link: 0 when `to` has both now, fsFail - 1 when it has only the group (as only root
+  // may give files away), else fsFail. The system may clear the set-ID bits of `to`, so call
+  // `setMode` after it.
+  extern fun copyOwner(&mut this, from: &Bytes, to: &Bytes): U64 = "clever_fs_copy_owner"
   // up to `buf.len` bytes at the file's position into `buf`: how many (0 at the end)
   extern fun read(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_read"
   // `src` at the file's position: how many bytes were written
   extern fun write(&mut this, h: U64, src: &Bytes): U64 = "clever_fs_write"
   extern fun close(&mut this, h: U64): U64 = "clever_fs_close"
+  // Why the first read, write, `truncate`, `sync` or `close` that lost data did, in any view,
+  // since the last call: the system's error number for a full disk or quota, a file at its size
+  // limit or a failed device (0: none did). Taking it makes it the program's to handle. One
+  // nobody took is reported at the normal end of the program, with an exit status that is not
+  // 0 (SPEC-v3 §4.4, "I/O errors").
+  extern fun takeError(&mut this): U64 = "clever_fs_take_error"
   // the size of a file, or fsFail on failure
   extern fun size(&mut this, path: &Bytes): U64 = "clever_fs_size"
   // Host ABI of fileSize. The top two U64 values encode Failed and Missing.
@@ -363,17 +427,20 @@ cap class Fs models FsAt {
   extern fun scanRead(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read"
   // As scanRead, with bit 62 set at EOF (the final batch may contain records).
   // withMtime = 0 leaves the timestamp field zero. Check bit 63 for errors first.
-  extern fun scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 = "clever_fs_scan_read_full"
+  extern fun scanReadFull(&mut this, h: U64, buf: &mut Bytes, withMtime: U64): U64 =
+    "clever_fs_scan_read_full"
   // Same flags as scanReadFull. Each name follows kind u8, length u16 and
   // size u64 (zero unless withSize != 0 and the entry is a regular file).
-  extern fun scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 = "clever_fs_scan_read_slim"
+  extern fun scanReadSlim(&mut this, h: U64, buf: &mut Bytes, withSize: U64): U64 =
+    "clever_fs_scan_read_slim"
   // Read names and types without fetching file sizes. Pass a buffer of at least
   // 4096 bytes. Check fsFail first. Bit 62 signals EOF, bit 61 selects the native
   // layout for scanNameEntry, and the low 61 bits give the initialized byte count.
   extern fun scanReadNames(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read_names"
   // Read up to buf.len bytes of one regular file, starting at byte zero.
   // As scanOpenFile, but directories also return fsFail - 3. No handle escapes.
-  extern fun scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 = "clever_fs_scan_read_file"
+  extern fun scanReadFile(&mut this, h: U64, name: &Bytes, buf: &mut Bytes): U64 =
+    "clever_fs_scan_read_file"
   extern fun scanClose(&mut this, h: U64): U64 = "clever_fs_scan_close"
   // the entry `name` in the directory of scan handle `h` (0: the view's own directory) removed:
   // a directory (empty) when `dir` is 1, else anything but a directory (a symbolic link
@@ -426,6 +493,9 @@ cap class Fs models FsAt {
   // when a file or directory was last modified: wall-clock nanoseconds since the Unix epoch
   // (fsFail: no such file)
   extern fun mtime(&mut this, path: &Bytes): U64 = "clever_fs_mtime"
+  // how many names (hard links) the entry `path` has, a symbolic link itself and not what it
+  // names; fsFail: no such entry. A `rename` over a file with several leaves the others behind.
+  extern fun links(&mut this, path: &Bytes): U64 = "clever_fs_links"
 
   // metadata (SPEC-v3 §4.4, 2026-12-10). The host half of `stat`: the 24-byte record of the
   // entry `path` (`.`: the view's own directory) into `rec`, as far as it fits: kind u8, three
@@ -618,6 +688,17 @@ fun NetAt.udpRecvFrom(&mut this, s: U64, buf: &mut Bytes, peer: &mut Bytes): U64
   this = NetAt(this.stream, this.ops + 1)
   r
 }
+fun NetAt.udpBindReusePort(&mut this, addr: &Bytes, port: U64): U64 = this.answer()
+fun NetAt.udpSendBatch(&mut this, s: U64, msgs: &Bytes, src: &Bytes): U64 = this.answer()
+fun NetAt.udpRecvBatch(&mut this, s: U64, msgs: &mut Bytes, buf: &mut Bytes): U64 {
+  val r = ioNetAnswer(this.stream, this.ops)
+  for (k in 0u64 until buf.len) { buf[k] = ioNetByte(this.stream, this.ops, k).truncU8() }
+  for (k in 0u64 until msgs.len) {
+    msgs[k] = ioNetByte(this.stream, this.ops, buf.len +% k).truncU8()
+  }
+  this = NetAt(this.stream, this.ops + 1)
+  r
+}
 fun NetAt.udpPort(&mut this, s: U64): U64 = this.answer()
 fun NetAt.udpClose(&mut this, s: U64): U64 = this.answer()
 fun NetAt.listenReusePort(&mut this, addr: &Bytes, port: U64): U64 = this.answer()
@@ -697,6 +778,29 @@ cap class Net models NetAt {
   // non-blocking and empty, or `fsFail` on error
   extern fun udpRecvFrom(&mut this, s: U64, buf: &mut Bytes, peer: &mut Bytes): U64 =
     "clever_net_udp_recv_from"
+  // `udpBind` with `SO_REUSEPORT`: several sockets, one for each worker, on one address and
+  // port. Linux gives every datagram of one peer address to the same socket; macOS does not
+  // spread them. All of the sockets must be bound this way.
+  extern fun udpBindReusePort(&mut this, addr: &Bytes, port: U64): U64 =
+    "clever_net_udp_bind_reuseport"
+  // Many datagrams in one system call (`sendmmsg` with segmentation offload on Linux,
+  // `sendmsg_x` on macOS). `msgs` holds 32-byte records of four little-endian words:
+  //   0, 8  the peer's address, 16 bytes in network order (IPv4 as `::ffff:a.b.c.d`)
+  //   16    its port | an IPv6 scope id << 16 | segment << 32
+  //   24    where the payload begins in `src` | its length << 32
+  // With `segment` not 0 the payload is sent as datagrams of that many bytes, the last one
+  // possibly shorter: one record for all that goes to one peer is the fastest form on Linux.
+  // How many datagrams were sent, counted through the records in order: fewer than asked when
+  // the socket would block, or at a record that is wrong or refused. With none sent:
+  // `netAgain`, `fsFail`, or 0 for no records.
+  extern fun udpSendBatch(&mut this, s: U64, msgs: &Bytes, src: &Bytes): U64 =
+    "clever_net_udp_send_batch"
+  // Up to `msgs.len / 32` datagrams (64 at most in one call) in one system call. `buf` is
+  // divided evenly among the records of `msgs`, a longer datagram is cut; each datagram
+  // writes a record as above, with segment 0, that can be sent back as it is. How many came;
+  // a blocking socket waits for the first only. `netAgain` or `fsFail` when none did.
+  extern fun udpRecvBatch(&mut this, s: U64, msgs: &mut Bytes, buf: &mut Bytes): U64 =
+    "clever_net_udp_recv_batch"
   // the port a UDP socket is bound to (0 on failure)
   extern fun udpPort(&mut this, s: U64): U64 = "clever_net_udp_port"
   // closes a UDP socket (0 on success, `fsFail` on error)
@@ -886,7 +990,8 @@ fun JitAt.readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Boo
   }
   ok
 }
-fun JitAt.callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 = this.answer()
+fun JitAt.callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 =
+  this.answer()
 fun JitAt.callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 {
   for (k in 0u64 until ctx.len) { ctx[k] = ioJitWord(this.stream, this.ops, k) }
   this.callMem(h, stack, 0, 0)
@@ -903,7 +1008,8 @@ cap class Jit models JitAt {
   extern fun call4(&mut this, h: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64 = "clever_jit_call4"
   // Validate handle `h` and invoke `((uint64_t(*)(uint8_t*,uint64_t,uint64_t,uint64_t))ptr)(mem.data, mem.len, a0, a1)`
   // directly on `mem` with zero copies. Returns 0 if `h` is invalid or freed.
-  extern fun callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 = "clever_jit_call_mem"
+  extern fun callMem(&mut this, h: U64, mem: &mut Bytes, a0: U64, a1: U64): U64 =
+    "clever_jit_call_mem"
   // Unmap and invalidate handle `h` (0 on success, `fsFail` on invalid/already-freed handle).
   extern fun freeExec(&mut this, h: U64): U64 = "clever_jit_free"
 
@@ -913,31 +1019,184 @@ cap class Jit models JitAt {
   extern fun writeExec(&mut this, h: U64, bytes: &Bytes): Bool = "clever_jit_write_exec"
   // Page-aligned sizes (64 KiB works on every target). The committed prefix is
   // zero-initialized RW; the rest cannot be accessed. Allocation failure returns 0.
-  extern fun allocGuarded(&mut this, reserveBytes: U64, initialCommitBytes: U64): U64 = "clever_jit_alloc_guarded"
-  extern fun growGuarded(&mut this, base: U64, oldBytes: U64, newBytes: U64): Bool = "clever_jit_grow_guarded"
+  extern fun allocGuarded(&mut this, reserveBytes: U64, initialCommitBytes: U64): U64 =
+    "clever_jit_alloc_guarded"
+  extern fun growGuarded(&mut this, base: U64, oldBytes: U64, newBytes: U64): Bool =
+    "clever_jit_grow_guarded"
   extern fun freeGuarded(&mut this, base: U64, reserveBytes: U64) = "clever_jit_free_guarded"
   // Copy bytes.len bytes. Outside the committed prefix, fail without copying.
-  extern fun writeGuarded(&mut this, base: U64, offset: U64, bytes: &Bytes): Bool = "clever_jit_write_guarded"
-  extern fun readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Bool = "clever_jit_read_guarded"
+  extern fun writeGuarded(&mut this, base: U64, offset: U64, bytes: &Bytes): Bool =
+    "clever_jit_write_guarded"
+  extern fun readGuarded(&mut this, base: U64, offset: U64, bytes: &mut Bytes): Bool =
+    "clever_jit_read_guarded"
   // Direct LLVM + cleverlibc. Enter at execAddr(h) + byte offset, passing
   // (ctxPtr, arg0, arg1). Normal return is unchanged; reserve results 4 for a
   // memory fault, 2 for x86 integer division faults, 22 for invalid entry/setup.
-  extern fun callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 = "clever_jit_call_guarded"
+  extern fun callGuarded(&mut this, codePtr: U64, ctxPtr: U64, arg0: U64, arg1: U64): U64 =
+    "clever_jit_call_guarded"
   // Zero-copy entry at handle h, passing (ctx.data, stack.data, stack.len).
-  extern fun callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 = "clever_jit_call_guarded_vm"
+  extern fun callGuardedVm(&mut this, h: U64, ctx: &mut Slice<U64>, stack: &mut Bytes): U64 =
+    "clever_jit_call_guarded_vm"
 
   // Two independent JIT capabilities for concurrent users (attenuation: consumes this one).
   fun split(this): (Jit, Jit) =
     (Jit(2u64 *% this.stream +% 1u64, 0), Jit(2u64 *% this.stream +% 2u64, 0))
 }
 
+// ---- processes --------------------------------------------------------------------------
+
+// The world's answers about child processes, as for the file system.
+pure extern fun ioProcAnswer(stream: U64, n: U64): U64
+pure extern fun ioProcByte(stream: U64, n: U64, k: U64): U64
+
+data ProcAt(val stream: U64, val ops: U64)
+
+fun ProcAt.answer(&mut this): U64 {
+  val r = ioProcAnswer(this.stream, this.ops)
+  this = ProcAt(this.stream, this.ops +% 1)
+  r
+}
+fun ProcAt.start(
+  &mut this,
+  argv: &Bytes,
+  count: U64,
+  path: &Bytes,
+  cwd: &Bytes,
+  ms: U64,
+  rec: &mut Bytes
+): U64 = this.answer()
+fun ProcAt.next(&mut this, rec: &mut Bytes, buf: &mut Bytes): U64 {
+  for (k in 0u64 until buf.len) { buf[k] = ioProcByte(this.stream, this.ops, k).truncU8() }
+  this.answer()
+}
+fun ProcAt.finish(&mut this, rec: &mut Bytes, late: U64): U64 = this.answer()
+
+// What a finished child process left: its exit status (128 + n when signal n ended it, as a
+// shell says it), what it wrote to standard output and to standard error, and whether it was
+// killed because its time had passed (`out` and `err` are then what had been read by then).
+data ProcOutput(val status: U64, val out: Bytes, val err: Bytes, val timedOut: Bool)
+
+// `Proc.runIn` without a time limit
+const procForever: U64 = 18446744073709551615u64
+
+// `s` and a zero byte appended to `dst`; false when `s` has a zero byte itself, which would
+// end the string early
+fun procString(dst: &mut Buf<U8>, s: &Bytes): Bool {
+  for (i in 0u64 until s.len) { if (s[i] == 0u8) { return false } }
+  dst.append(s)
+  dst.push(0u8)
+  true
+}
+
+// Child processes. Not a field of `Io`: a program asks for it as `main(io: Io, proc: Proc)`.
+// Under `--sandbox` the kernel refuses to start any. The interpreter and wasm have none.
+@world
+cap class Proc models ProcAt {
+  // The host half of `runIn`. `rec` (128 bytes) is the host's record of the child between
+  // `start` and `finish`: never outside `runIn`, since it names descriptors and a process.
+  // starts `path` with the `count` zero-ended strings of `argv`: 0, or the system's error number
+  private extern fun start(
+    &mut this,
+    argv: &Bytes,
+    count: U64,
+    path: &Bytes,
+    cwd: &Bytes,
+    ms: U64,
+    rec: &mut Bytes
+  ): U64 = "clever_io_proc_start"
+  // the next output into `buf`: its length | (1 standard output, 2 standard error) << 32; 0 when
+  // both have ended, fsFail when the time has passed
+  private extern fun next(&mut this, rec: &mut Bytes, buf: &mut Bytes): U64 = "clever_io_proc_next"
+  // waits for the child, which is killed when `late` is 1 or its time passes, and reaps it: its
+  // status | (1 when it was killed so) << 8; fsFail when the system has no status of it
+  private extern fun finish(&mut this, rec: &mut Bytes, late: U64): U64 = "clever_io_proc_finish"
+
+  // `runIn` in this process's directory, without a time limit
+  fun run(&mut this, program: &Bytes, args: &Buf<Bytes>): ProcOutput? =
+    this.runIn(program, args, b"", procForever)
+
+  // Runs `program` with the arguments `args` (not counting the program's name) and waits for
+  // it; `null` when it could not be started. No shell is involved: each argument arrives as it
+  // is. A name without `/` is looked up in the absolute directories of `PATH`. The child has
+  // the directory `cwd` (empty: this process's; a relative `program` starts there), this
+  // process's environment, an empty standard input and no other open file of the program.
+  // After `ms` milliseconds (`procForever`: no limit) it is killed, with every process it
+  // started that is still in its process group. All output is kept in memory.
+  fun runIn(
+    &mut this,
+    program: &Bytes,
+    args: &Buf<Bytes>,
+    cwd: &Bytes,
+    ms: U64
+  ): ProcOutput? {
+    var argv = Bytes()
+    var dir = Bytes()
+    if (program.len == 0u64 || !procString(argv, program) || !procString(dir, cwd)) { return null }
+    for (i in 0u64 until args.len) { if (!procString(argv, args[i])) { return null } }
+    val count = args.len +% 1u64
+    var rec = Bytes.zeros(128)
+    var direct = false
+    for (i in 0u64 until program.len) { if (program[i] == 47u8) { direct = true } }
+    var why = 2u64
+    if (direct) {
+      var path = Bytes()
+      procString(path, program)
+      why = this.start(argv, count, path, dir, ms, rec)
+    } else {
+      val n = ioEnvLen(b"PATH")
+      var dirs = Bytes()
+      if (n == fsFail) { dirs.append(b"/usr/bin:/bin") }
+      else { for (k in 0u64 until n) { dirs.push(ioEnvByte(b"PATH", k).truncU8()) } }
+      dirs.push(58u8)
+      var path = Bytes()
+      for (k in 0u64 until dirs.len) {
+        if (dirs[k] != 58u8) { path.push(dirs[k]) }
+        else {
+          // not found, not executable or not a directory: the next one
+          if (path.len != 0u64 && (why == 2u64 || why == 13u64 || why == 20u64)) {
+            if (path[0] == 47u8) {
+              path.push(47u8)
+              procString(path, program)
+              why = this.start(argv, count, path, dir, ms, rec)
+            }
+          }
+          path = Bytes()
+        }
+      }
+    }
+    if (why != 0u64) { return null }
+    var out = Bytes()
+    var err = Bytes()
+    var buf = Bytes.zeros(65536)
+    var late = 0u64
+    var more = true
+    // each step reads some output or ends: `fuel` only bounds the loop
+    var fuel = fsFail
+    while (more && fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val r = this.next(rec, buf)
+      val n = r & 0xffffffffu64
+      if (r == fsFail) { late = 1u64 }
+      if (r == fsFail || n == 0u64 || n > buf.len) { more = false }
+      else if (r >> 32 == 1u64) { out.append(buf.sub(0u64, n)) }
+      else { err.append(buf.sub(0u64, n)) }
+    }
+    val st = this.finish(rec, late)
+    if (st == fsFail) { return null }
+    ProcOutput(st & 255u64, out, err, st >> 8 != 0u64)
+  }
+
+  // two capabilities for two concurrent users (attenuation: consumes this one)
+  fun split(this): (Proc, Proc) =
+    (Proc(2u64 *% this.stream +% 1u64, 0), Proc(2u64 *% this.stream +% 2u64, 0))
+}
+
 // ---- the root ---------------------------------------------------------------------------
 
-// what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` via `main(io: Io, jit: Jit)`)
+// what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` or `Proc` via
+// `main(io: Io, jit: Jit)`)
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
-
-
 
 // Decode a borrowed entry from Fs.scanReadNames. Only offsets escape the borrow.
 // Pass the byte count without flags as end. Darwin stores an aligned record length

@@ -85,11 +85,12 @@ def build (core : Core.Program) (r : Route) (optimize : Bool)
     -- `Driver.toFlowWasmC`, with the optimizer's log
     let (m, notes) ← Flow.Lower.lowerProgramWith core (optimize && opts.on "expand") false
       optimize (if optimize then proven else [])
-    let (m, elisions, linear) ← if optimize then Flow.Optimize.optimizeFull m false opts
+    let (m, elisions, linear) ← if optimize then Flow.Optimize.optimizeFull m false (Driver.wasmOpts m opts)
       else pure (m, [], {})
     let pre := m
     let m ← Flow.Legalize.legalizeWasmC m
     let m ← if optimize then Flow.Optimize.cleanup m else pure m
+    let m := if optimize then Flow.StackSlots.run m else m
     pure { built := { module := m, notes, elisions, linear }, preLegal := pre }
 
 /-! ## Facts about a module -/
@@ -837,6 +838,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
       "loop expansion in Lower" ++ (if tv.any (·.switchFold) then ", switch folding" else "") ++
       ": not validated)"] else []) ++
     (if built.sched.isEmpty then [] else ["Sched"]) ++ ["Legalize"] ++
+    (if i.optimize then ["StackSlots"] else []) ++
     [match i.route with
      | .c => "C printer" | .wasmC => "C printer (wasm32)"]
   rs := add { sec := "tested", label := "passes",
@@ -906,9 +908,12 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
         | "clever_fs_file_size" | "clever_fs_size" => "sysio_size"
         | "clever_fs_stat" => "sysio_stat"
         | "clever_fs_mtime" => "sysio_mtime"
+        | "clever_fs_links" => "sysio_links"
         | "clever_fs_read_link" => "sysio_readLink"
         | "clever_fs_rename" => "sysio_rename"
         | "clever_fs_is_dir" => "sysio_isDir"
+        | "clever_fs_set_mode" => "sysio_setMode"
+        | "clever_fs_copy_owner" => "sysio_copyOwner"
         | "clever_fs_mkdir" | "clever_fs_remove" => "sysio_mutate"
         | "clever_fs_map_read" => "sysio_mapRead"
         | "clever_net_send_file" => "sysio_sendFile"

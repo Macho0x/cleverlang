@@ -142,9 +142,10 @@ npm run package     # clever-lang.vsix
 code --install-extension clever-lang.vsix
 ```
 
-`npm test` reads `Clever/Syntax/*.lean` and fails when a keyword, contextual keyword,
-operator, literal suffix or attribute of the lexer or parser is missing from
-`scripts/grammar.mjs`. The snapshots in `test/grammar/` are tokenizations (by
+The grammar is generated from `Clever/Syntax/*.lean`: after adding a reserved word or a literal
+suffix there, run `npm run grammar`; a new `@attribute` needs nothing. `npm test` fails when the
+committed grammar is out of date with those files, or when a contextual keyword or operator of
+the lexer or parser is missing from `scripts/grammar.mjs`. The snapshots in `test/grammar/` are tokenizations (by
 `vscode-textmate`, the engine VS Code uses) of copies of `lib/crypto/sha256.clvr`,
 `lib/crypto/weierstrass.clvr`, `tests/cases/heap_map_laws.clvr`, `tests/script/laws.clvs`
 and a syntax tour that `clever check` accepts. `tests/run.sh` runs all of this as the

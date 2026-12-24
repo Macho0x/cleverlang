@@ -75,11 +75,14 @@ def _primes(n):
 
 
 def _icbrt(n):
-    x = int(round(n ** (1 / 3)))
-    while x ** 3 > n:
-        x -= 1
-    while (x + 1) ** 3 <= n:
-        x += 1
+    """The integer cube root, by Newton's method from above (a float is off by too much)."""
+    x = 1 << -(-n.bit_length() // 3)
+    while True:
+        y = (2 * x + n // (x * x)) // 3
+        if y >= x:
+            break
+        x = y
+    assert x ** 3 <= n < (x + 1) ** 3
     return x
 
 

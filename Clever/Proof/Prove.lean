@@ -462,10 +462,15 @@ def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool 
     | false, some fp => DepKey.leanKeys fp ver cache.audit.get parts
     | _, _ => ksAll.map fun _ => none
   let (ks, dks) := ((ksAll.zip dksAll).filter (inRun ·.1)).unzip
+  let refused (k : Keyed) : Bool := DepKey.setsDebugOption ("\n".intercalate k.law.proof)
   -- unproved laws need no Lean; the others may be in the cache
   let mut cached : List (Option Entry) := []
   for (k, dk?) in ks.zip dks do
     if k.law.unproved then cached := cached ++ [some (entryOf k "unproven" [])]
+    -- (refused unread: cut out of the model below, so a proof that uses it rests on `sorry`)
+    else if refused k then
+      cached := cached ++ [some (entryOf k "failed" []
+        "proof text sets a `debug.*` option, which can switch off Lean's checks")]
     else
       let hit ← match dk? with
         | none => pure none
@@ -479,7 +484,7 @@ def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool 
           else none
         | _ => none]
   let hits := (ks.zip cached).filterMap fun (k, c?) =>
-    if c?.isSome && !k.law.unproved then some k.law.name else none
+    if c?.isSome && !k.law.unproved && !refused k then some k.law.name else none
   if cached.all (·.isSome) then return (ver, cached.filterMap id, false, parts, ks, hits)
   if let .error why := found then throw (IO.userError (leanNotFound why))
   -- Slice `Model.lean` to keep only uncached Lean proofs and their transitive proven dependencies

@@ -53,4 +53,26 @@ for addr in 127.0.0.1 ::1; do
     || { cat "$OUT/lb.out" "$OUT/lb.err"; fail "UDP loopback on $addr output differs"; }
   udp=$((udp + 1))
 done
-echo "io udp: $n oracle runs agree (interp twice, native, wasm); UDP loopback: $udp address families"
+# batches and shared ports (tests/io/udpbatch.clvr): the same oracle on every host, then sockets
+# with each native runtime, on Linux also under the io_uring poller
+B=tests/io/udpbatch.clvr
+"$CLEVER" c $B --exe -o "$OUT/batch" > "$OUT/batch.log" 2>&1 &
+"$CLEVER" c $B --exe --via-c --keep-c -o "$OUT/batch.c.exe" & wait
+if grep "built through C" "$OUT/batch.log"; then fail "the batch test did not build with cleverlibc"; fi
+"$CLEVER" wasm $B -o "$OUT/batch.wasm"
+export CLEVER_NET=$PWD/$S/udp.net
+"$CLEVER" run $B main --net $S/udp.net -- oracle > "$OUT/b.interp.out" 2> "$OUT/b.interp.err"
+"$OUT/batch.c.exe" oracle > "$OUT/b.native.out" 2> "$OUT/b.native.err"
+"$NODE" tests/io/main.mjs "$OUT/batch.wasm" oracle > "$OUT/b.wasm.out" 2> "$OUT/b.wasm.err"
+unset CLEVER_NET
+for h in interp native wasm; do
+  diff $S/udpbatch.out "$OUT/b.$h.out" && diff $S/udpbatch.err "$OUT/b.$h.err" || fail "batch oracle ($h) differs"
+  n=$((n + 1))
+done
+for v in 4 6; do
+  [ $v = 6 ] && [ $udp -lt 2 ] && continue
+  for b in batch batch.c.exe; do for m in epoll uring; do
+    CLEVER_NET_POLLER=$m "$OUT/$b" loopback $v > "$OUT/lb.out" 2>&1 || { cat "$OUT/lb.out"; fail "$b over IPv$v, $m failed"; }
+  done; done
+done
+echo "io udp: $n oracle runs agree (interp twice, native, wasm; batches); UDP loopback: $udp address families"

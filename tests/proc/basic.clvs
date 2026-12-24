@@ -1,0 +1,82 @@
+// `Proc`: child processes. Prints one line for each case; basic.want has the
+// expected lines, written by hand.
+fun show(out: &mut Out, name: &Bytes, r: ProcOutput?) {
+  out.write(name)
+  if (r == null) {
+    out.println(b": not started")
+    return
+  }
+  out.write(b": status ")
+  out.printU64(r.status)
+  out.write(b"out[")
+  out.write(r.out)
+  out.write(b"] err[")
+  out.write(r.err)
+  out.println(if (r.timedOut) b"] timed out" else b"]")
+}
+
+fun list(a: &Bytes, b: &Bytes): Buf<Bytes> {
+  var l = Buf<Bytes>()
+  l.push(a.toBuf())
+  l.push(b.toBuf())
+  l
+}
+
+fun main(io: Io, proc: Proc) {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val none = Buf<Bytes>()
+  show(out, b"echo", proc.run(b"/bin/echo", list(b"hello", b"world")))
+  show(out, b"stderr", proc.run(b"/bin/sh", list(b"-c", b"echo err >&2; exit 7")))
+  show(out, b"PATH", proc.run(b"echo", list(b"by", b"name")))
+  // no shell between: spaces, quotes and metacharacters arrive as they are
+  show(out, b"verbatim", proc.run(b"/bin/echo", list(b"a  b; exit 9", b"$(id) `id` '\"* > x")))
+  show(out, b"empty", proc.run(b"/bin/echo", list(b"", b"")))
+  show(out, b"stdin", proc.run(b"/bin/cat", none))
+  show(out, b"signal", proc.run(b"/bin/sh", list(b"-c", b"kill -TERM $$")))
+  show(out, b"cwd", proc.runIn(b"/bin/pwd", none, b"/usr/bin", procForever))
+  show(out, b"in time", proc.runIn(b"/bin/echo", list(b"in", b"time"), b"", 60000))
+  show(out, b"missing", proc.run(b"/no/such/program", none))
+  show(out, b"missing name", proc.run(b"no-such-program-anywhere", none))
+  show(out, b"missing cwd", proc.runIn(b"/bin/echo", none, b"/no/such/dir", procForever))
+  show(out, b"zero byte", proc.run(b"/bin/echo", list(b"a\0b", b"")))
+
+  // killed: a child, one whose own child holds the pipes, one that closed its output, one
+  // that never stops writing
+  val before = clock.now()
+  show(out, b"sleep", proc.runIn(b"/bin/sleep", list(b"86391", b"0"), b"", 200))
+  show(
+    out,
+    b"group",
+    proc.runIn(b"/bin/sh", list(b"-c", b"echo first; sleep 86392 & wait"), b"", 200)
+  )
+  show(out, b"closed", proc.runIn(b"/bin/sh", list(b"-c", b"exec >&- 2>&-; sleep 86393"), b"", 200))
+  val y = proc.runIn(b"/bin/sh", list(b"-c", b"while :; do echo y; done"), b"", 200)
+  out.println(if (y != null && y.timedOut && y.out.len > 0) b"endless: timed out" else b"endless: wrong")
+  out.println(if (clock.now() - before < 20000000000) b"killed at once" else b"killed too late")
+
+  // more than a pipe holds on both streams at once
+  val both =
+    b"i=0; while [ $i -lt 20000 ]; do echo 0123456789; echo 0123456789 >&2; i=$((i+1)); done"
+  val big = proc.run(b"/bin/sh", list(b"-c", both))
+  if (big != null) {
+    out.printU64(big.out.len)
+    out.printU64(big.err.len)
+  }
+
+  // neither descriptors nor processes are left behind
+  var ok = 0
+  for (i in 0 until 400) {
+    val r = proc.run(b"/bin/echo", none)
+    if (r != null) { if (r.status == 0 && r.out.len == 1) { ok = ok + 1 } }
+    if (proc.run(b"/no/such/program", none) == null) { ok = ok + 1 }
+  }
+  out.printU64(ok)
+  // the children of this process that ended and were not reaped (a zombie's state is Z)
+  val zombies =
+    b"ps -A -o ppid= -o stat= | awk -v p=$PPID '$1 == p && $2 ~ /^Z/ { n++ } END { print n + 0 }'"
+  val z = proc.run(b"/bin/sh", list(b"-c", zombies))
+  if (z != null) {
+    out.write(b"zombies: ")
+    out.write(z.out)
+  }
+}

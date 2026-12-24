@@ -1279,8 +1279,13 @@ needs the tree of `Map<K, U64>`. -/
 def instancesOf (toks : Array Syntax.Token) (known : List String := [])
     (ordered : List String := []) : List (String × Option String) := Id.run do
   let mut out : List (String × Option String) := []
+  -- most programs name neither: one pass, no copy of the tokens
+  unless toks.any (fun tk => match tk.tok with | .ident "Map" | .ident "Set" => true | _ => false) do
+    return out
   -- `Map<K, Buf<Buf<U64>>>` ends in `>>` and `>`: split the `>>`
-  let toks := toks.flatMap fun tk => if tk.tok == .shr then #[{ tk with tok := .gt }, { tk with tok := .gt }] else #[tk]
+  let toks := toks.foldl (fun a tk => match tk.tok with
+    | .shr => (a.push { tk with tok := .gt }).push { tk with tok := .gt }
+    | _ => a.push tk) (Array.mkEmpty toks.size)
   let t (i : Nat) : Syntax.Tok := (toks[i]?.map (·.tok)).getD .eof
   for i in [0:toks.size] do
     match t i, t (i + 1), t (i + 2), t (i + 3) with

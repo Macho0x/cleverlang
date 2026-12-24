@@ -118,11 +118,12 @@ suspend fun main(io: Io): U8 {
   var evs = Bytes.zeros(64u64)
   // Batched watch for both cli (write) and l1 (read)
   var chg = Bytes.zeros(32u64)
-  chg[0u64] = (cli & 255u64).truncU8()
-  chg[1u64] = ((cli >> 8u64) & 255u64).truncU8()
+  // every byte of a handle: its high ones may hold a generation
+  for (i in 0u64 until 8u64) {
+    chg[i] = ((cli >> (8u64 * i)) & 255u64).truncU8()
+    chg[16u64 + i] = ((l1 >> (8u64 * i)) & 255u64).truncU8()
+  }
   chg[8u64] = 2u8
-  chg[16u64] = (l1 & 255u64).truncU8()
-  chg[17u64] = ((l1 >> 8u64) & 255u64).truncU8()
   chg[24u64] = 1u8
   if (net.watchBatch(p, chg) != 2u64) { err.println(b"watchBatch failed"); return 1u8 }
   net.wait(p, evs, 1000u64)
@@ -203,8 +204,7 @@ suspend fun main(io: Io): U8 {
         if (nev == 0u64) {
           clvWaitRead(rpp - 1u64)
         } else {
-          val h = ev[0u64].toU64() | (ev[1u64].toU64() << 8u64) | (ev[2u64].toU64() << 16u64) |
-            (ev[3u64].toU64() << 24u64)
+          val h = ev.loadLe64(0u64)
           val c = sn.acceptNonBlock(h)
           if (c != 0u64 && c != netAgain) {
             var b = Bytes.zeros(8u64)

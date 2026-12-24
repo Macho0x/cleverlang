@@ -1,0 +1,18 @@
+// SPEC-v3 §10.2, §10.12: a lock guards its own state, not a value lent to the member
+locked class K(var n: U64) {
+  fun scan(b: &Buf<Bytes>): U64 {
+    var o = Buf<Bytes>()
+    o.append(b)
+    n = n +% o.len
+    n
+  }
+}
+export suspend fun f(): U64 {
+  var b = Buf<Bytes>()
+  b.push(b"ab")
+  val k = K(0u64).share()
+  scope {
+    spawn { k.scan(b) }
+  }
+  b[0].len
+}

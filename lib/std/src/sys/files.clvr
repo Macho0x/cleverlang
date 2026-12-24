@@ -55,7 +55,8 @@ unsafe fun sysio_releasePins() {
 extern fun sysabi_mode(h: U64): U64
 extern fun sysabi_writerLock()
 extern fun sysabi_writerUnlock(opened: Bool)
-extern fun sysabi_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64
+// Mode 4 makes a new file with the permissions perm, open as mode 3.
+extern fun sysabi_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64, perm: U64): U64
 
 unsafe fun sysio_fsOp(fs: RawPtr): U64 {
   sysio_releasePins()
@@ -66,18 +67,42 @@ unsafe fun sysio_fsOp(fs: RawPtr): U64 {
 unsafe fun clever_fs_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64 {
   val ro = sysio_fsOp(fs)
   if (mode > 3 || (mode != 0 && ro != 0)) { return 0 }
-  if (mode == 0) { return sysabi_open(fs, p, n, mode) }
+  if (mode == 0) { return sysabi_open(fs, p, n, mode, 0) }
+  openWriter(fs, p, n, mode, 438)
+}
+
+unsafe fun openWriter(fs: RawPtr, p: RawPtr, n: U64, mode: U64, perm: U64): U64 {
   sysabi_writerLock()
-  val h = sysabi_open(fs, p, n, mode)
+  val h = sysabi_open(fs, p, n, mode, perm)
   sysabi_writerUnlock(h != 0)
   h
 }
 
-extern fun sysabi_transfer(h: U64, p: RawPtr, n: U64, off: U64, writing: Bool, positioned: Bool): U64
+unsafe fun clever_fs_create(fs: RawPtr, p: RawPtr, n: U64, perm: U64): U64 {
+  val ro = sysio_fsOp(fs)
+  if (ro != 0 || perm > 511) 0u64 else openWriter(fs, p, n, 4, perm)
+}
+
+extern fun sysabi_transfer(
+  h: U64,
+  p: RawPtr,
+  n: U64,
+  off: U64,
+  writing: Bool,
+  positioned: Bool
+): U64
 fun progress(done: U64, err: U64): U64 = if (done == 0) err else done
 
 // One operation even on rejection or retries. Never wrap a signed off_t.
-unsafe partial fun transfer(fs: RawPtr, h: U64, p: RawPtr, n: U64, off: U64, writing: Bool, positioned: Bool): U64 {
+unsafe partial fun transfer(
+  fs: RawPtr,
+  h: U64,
+  p: RawPtr,
+  n: U64,
+  off: U64,
+  writing: Bool,
+  positioned: Bool
+): U64 {
   val ro = sysio_fsOp(fs)
   val mode = sysabi_mode(h)
   if (off > sysMax || mode > 3) { return sysFail }
@@ -136,9 +161,16 @@ unsafe partial fun clever_fs_sync(fs: RawPtr, h: U64): U64 {
 
 // The name is already NUL-terminated and held for the entire retry.
 // Errors leave errno intact for the ABI's operation-specific translation.
-extern fun sysabi_openAt(fd: U64, name: RawPtr, flags: U64, beneath: Bool): U64
-unsafe partial fun sysio_openAt(fd: U64, name: RawPtr, flags: U64, beneath: Bool): U64 {
+// perm is for a file that the call creates.
+extern fun sysabi_openAt(fd: U64, name: RawPtr, flags: U64, perm: U64, beneath: Bool): U64
+unsafe partial fun sysio_openAt(
+  fd: U64,
+  name: RawPtr,
+  flags: U64,
+  perm: U64,
+  beneath: Bool
+): U64 {
   var result = sysIntr
-  while (result == sysIntr) { result = sysabi_openAt(fd, name, flags, beneath) }
+  while (result == sysIntr) { result = sysabi_openAt(fd, name, flags, perm, beneath) }
   result
 }

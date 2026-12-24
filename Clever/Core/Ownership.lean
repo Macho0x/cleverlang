@@ -28,7 +28,7 @@ inductive Binder where
   deriving Repr, BEq, Inhabited
 
 structure Ctx where
-  funcs : List Func := []
+  funcs : Std.HashMap String Func := {}
   where_ : String := ""
   /-- Pairs of range views (v2 §4.2) whose overlap check (`SliceOp.disjoint`) immediately
   precedes the call or `copyFrom` being checked: these may share a root. -/
@@ -315,7 +315,7 @@ partial def chkS (p : Pos) (s : Stmt) : OwnM Unit := do
 partial def chkCall (p : Pos) (f : String) (args : List CallArg)
     (pairs : List (Place × Place)) : OwnM Unit := do
   -- the callee's parameter modes must match the argument kinds
-  match (← read).funcs.find? (·.name == f) with
+  match (← read).funcs[f]? with
   | none => err p s!"call to unknown function `{f}`"
   | some fn =>
     if fn.params.length != args.length then
@@ -386,7 +386,8 @@ end
 
 Returns `.ok ()` or the first violation as `"line:col: message"`. -/
 def checkProgram (p : Program) : Except String Unit := do
-  let ctx (w : String) : Ctx := { funcs := p.funcs, where_ := w }
+  let funcs := p.funcIndex
+  let ctx (w : String) : Ctx := { funcs, where_ := w }
   -- every function on its own, in parallel tasks (the first error in program order is the
   -- error, as one after the other)
   let checkFunc (f : Func) : Except String Unit := do

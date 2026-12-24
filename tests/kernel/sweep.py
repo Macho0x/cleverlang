@@ -17,6 +17,16 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import jobserver  # noqa: E402
 
+# The programs that take longest, longest first. They start first, so that none is left
+# running alone at the end. Only the order depends on this list: every file given runs.
+SLOW = """plain_sort std_collections std_json montfield bn254_fixed_pairing heap_map_edges
+  std_hashmap ecdsa heap_map derive_json_opt_record derive_json_generic_heap std_strings
+  heap_map_tree heap_elem_records bn254_sparse_cyclotomic heap_elem_strings
+  heap_generic_borrow_share heap_sort_memory std_hash groth16 bn254 bls12381 map_set_fields
+  vesta-sqrt vesta pasta std_path collections gpu_msm fix1_module_names poseidon2 strings
+  heap_map_keys std_hashmap_share w2_rt_stdlib""".split()
+RANK = {name: i for i, name in enumerate(SLOW)}
+
 
 def main(argv):
     ap = argparse.ArgumentParser()
@@ -41,6 +51,7 @@ def main(argv):
         return f, code, out
 
     files = [f for f in o.files if not os.path.basename(f).startswith("err_")]
+    files.sort(key=lambda f: RANK.get(os.path.basename(f).removesuffix(".clvr"), len(RANK)))
     funs = calls = large = undescribed = 0
     timeouts = []
     bad = []

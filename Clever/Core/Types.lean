@@ -546,7 +546,7 @@ def RecordEnv.find? (env : RecordEnv) (name : String) : Option DataDef :=
 calling thread's slot while that slot holds `env`. `compute` must be a function of
 `(env, kind, t)` only, and each `kind` is used with one result type (the queries of this
 file: 0 `Ty.sizeOf`, 1 `Ty.alignOf`, 2 `handleOffsets`, 3 `isHeapEnum`, 4 `holdsHeap`,
-5 `dropItems`, 6 `resetOffsets`). -/
+5 `dropItems`, 6 `resetOffsets`, 7 `Ty.noLayout?`). -/
 unsafe def RecordEnv.memoImpl {α : Type} (env : RecordEnv) (kind : UInt8) (t : Ty)
     (compute : Unit → α) : α :=
   if RecordEnv.light env 32 then compute () else
@@ -686,6 +686,50 @@ partial def Ty.alignOf (env : RecordEnv) : Ty → Nat
     | some d => d.variants.foldl (fun al v => v.fields.foldl (fun al f =>
         max al (if f.boxed then 8 else Ty.alignOf env f.ty)) al) d.tagWidth.bytes
 end
+
+/-- The variant whose tag is all zero bytes: the one with discriminant 0, wherever declared. -/
+def DataDef.zeroVariant? (d : DataDef) : Option VariantDef :=
+  d.variants.find? (·.discr == 0)
+
+/-- The first enum in a value of type `t` made of zero bytes whose tag 0 is no variant. Only
+the fields of the variant with discriminant 0 are part of such a value (`None` holds no `T`).
+`none`: there is none, or it depends on a type parameter (checked again after Mono). -/
+partial def Ty.noZeroEnum? (env : RecordEnv) (t : Ty) (seen : List Ty := []) : Option Ty :=
+  if seen.contains t then none else
+  let fields (fs : List FieldDef) := fs.findSome? fun f => Ty.noZeroEnum? env f.ty (t :: seen)
+  match t with
+  | .array e n => if n == 0 then none else Ty.noZeroEnum? env e seen
+  | .tuple ts => ts.findSome? (Ty.noZeroEnum? env · seen)
+  | .record r => (env.find? r).bind (fields ·.fields)
+  | .adt .. =>
+    match env.genericRecord? t with
+    | some d => fields d.fields
+    | none => match env.enumDef? t with
+      | some d => match d.zeroVariant? with
+        | some v => fields v.fields
+        | none => some t
+      | none => none
+  -- an empty `Buf`, slice or string has no element
+  | .buf _ | .slice _ | .str | .bool | .uint _ | .sint _ | .float .. | .unit | .vec ..
+  | .tvar _ | .rawPtr => none
+
+/-- The first type inside `t` that has no layout (`Ty.sizeOf` answers 0 for it), so that a
+value of type `t` would overlap its neighbours in memory: an unknown record or sum type, a
+type parameter, a borrow or a bare tuple. `none`: every part has its place. Boxed fields and
+`Buf`s are pointers, so a recursive type ends there. -/
+partial def Ty.noLayout? (env : RecordEnv) : Ty → Option Ty
+  | .bool | .uint _ | .sint _ | .float .. | .unit | .vec .. | .buf _ | .str | .rawPtr => none
+  | .array e _ => Ty.noLayout? env e
+  | t@(.slice _) | t@(.tuple _) | t@(.tvar _) => some t
+  | t@(.record r) => RecordEnv.memo env 7 t fun _ =>
+    match env.find? r with
+    | none => some t
+    | some d => d.fields.findSome? fun f => if f.boxed then none else Ty.noLayout? env f.ty
+  | t@(.adt ..) => RecordEnv.memo env 7 t fun _ =>
+    match env.enumDef? t with
+    | none => some t
+    | some d => d.variants.findSome? fun v => v.fields.findSome? fun f =>
+        if f.boxed then none else Ty.noLayout? env f.ty
 
 /-- Alignment of a field in memory: a boxed field (SPEC-v3 §1.7 D4) is a pointer. -/
 def FieldDef.alignIn (env : RecordEnv) (f : FieldDef) : Nat :=
@@ -945,7 +989,8 @@ partial def hasType (env : RecordEnv) : Value → Ty → Bool
   | .str bs, .str => bs.all (· < 256)
   | _, _ => false
 
-/-- The zero value of a type (`false`, `0`, `()`, arrays/records of zeros). -/
+/-- The zero value of a type (`false`, `0`, `()`, arrays/records of zeros, the variant with
+discriminant 0). -/
 partial def zero (env : RecordEnv) : Ty → Value
   | .bool => .bool false
   | .uint w => .uint w 0
@@ -962,7 +1007,7 @@ partial def zero (env : RecordEnv) : Ty → Value
   | .tuple ts => .tuple (ts.map (zero env))
   | t@(.adt ..) =>
     match env.enumDef? t with
-    | some d => match d.variants.head? with
+    | some d => match d.zeroVariant? <|> d.variants.head? with
       | some v => .variant t v.name (v.fields.map (zero env ·.ty))
       | none => .variant t "" []
     | none => .variant t "" []

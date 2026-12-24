@@ -132,7 +132,15 @@ unsafe fun gnuSymbols(t: RawPtr): U64 {
 unsafe fun stackFloor(stack: RawPtr): U64 {
   val limit = tls(1472)
   var size = 8388608u64
-  if (kernel(nr(261, 302), 0, 3, 0, addr(limit), 0, 0) == 0) { size = smaller(wordAt(limit, 0), 1073741824) }
+  if (kernel(
+    nr(261, 302),
+    0,
+    3,
+    0,
+    addr(limit),
+    0,
+    0
+  ) == 0) { size = smaller(wordAt(limit, 0), 1073741824) }
   val name = wordAt(sysabi_process(), 80)
   val top = if (name > addr(stack)) name else addr(stack)
   val floor = top -% size +% smaller(size / 8, 1048576)
@@ -206,7 +214,8 @@ unsafe fun installFilter(net: Bool) {
 unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
   val abi = k3(444, 0, 0, 1)
   if (failed(abi) || abi == 0) { sandboxFailed() }
-  val mask = if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
+  val mask =
+    if (abi >= 5) 65535u64 else if (abi >= 3) 32767u64 else if (abi == 2) 16383u64 else 8191u64
   val attr = tls(352)
   putWord(attr, 0, mask)
   putWord(attr, 8, if (net == 0) 3u64 else 0u64)
@@ -219,7 +228,10 @@ unsafe partial fun sysio_sandbox(fs: U64, net: U64) {
     if (failed(root) || statAt(cwd, path, 0) != 0) { sandboxRootFailed() }
     val ino = wordAt(tls(1024), 32)
     val dev = wordAt(tls(1024), 136)
-    if (!statFd(root) || (ino == wordAt(tls(1024), 32) && dev == wordAt(tls(1024), 136))) { sandboxFailed() }
+    if (!statFd(root) || (ino == wordAt(
+      tls(1024),
+      32
+    ) && dev == wordAt(tls(1024), 136))) { sandboxFailed() }
     allowPath(rs, root, mask -% 1)
   }
   if (net != 0) {
@@ -249,7 +261,12 @@ unsafe fun launch(id: U64, epoch: U64): Bool {
   putWord(t, 56, epoch)
   // 64 KiB inaccessible guard below the 8 MiB child stack.
   // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
-  if (k3(nr(226, 10), base, 65536, 0) != 0 || sysabi_clone(nr(220, 56), 0xd0f00, addr(t), addr(t)) < 0i64) {
+  if (k3(nr(226, 10), base, 65536, 0) != 0 || sysabi_clone(
+    nr(220, 56),
+    0xd0f00,
+    addr(t),
+    addr(t)
+  ) < 0i64) {
     unmap(ptr(base), size)
     return false
   }
@@ -260,11 +277,6 @@ unsafe fun launch(id: U64, epoch: U64): Bool {
 // write is a new edge, so nobody has to read the counter down. Its payload
 // has the top bit set, which no descriptor does.
 const wakerPayload: U64 = 0x8000000000000000
-unsafe fun eventFd(): U64 = k3(nr(19, 290), 0, 0x80800, 0)
-unsafe fun signalFd(fd: U64) {
-  putWord(tls(1472), 0, 1)
-  k3(nr(64, 1), fd, addr(tls(1472)), 8)
-}
 unsafe fun openReactor(): Bool {
   val ep = epollNew()
   if (failed(ep)) { return false }
@@ -334,7 +346,7 @@ unsafe fun pollFds(fds: RawPtr, n: U64, ms: U64): U64 {
   kernel(nr(73, 271), addr(fds), n, if (ms == sysFail) 0u64 else addr(ts), 0, 8, 0)
 }
 
-unsafe fun sysio_boot(stack: RawPtr) {
+unsafe partial fun sysio_boot(stack: RawPtr) {
   val argc = wordAt(stack, 0)
   val proc = sysabi_process()
   putWord(proc, 0, if (argc == 0) 0u64 else argc -% 1)
@@ -347,8 +359,10 @@ unsafe fun sysio_boot(stack: RawPtr) {
   putWord(t, 32, stackFloor(stack))
   initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
-  val code = sysabi_main()
+  var code = sysabi_main()
   sysio_flush()
+  code = sysio_finish(code, tls(3584))
+  flushRings()
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   die(code)
 }
@@ -364,7 +378,6 @@ unsafe fun sysabi_cpus(): U64 {
   }
   if (count == 0) 1u64 else count
 }
-
 
 // Linux termios. Save once for the process and restore on normal exit.
 unsafe fun ttySet(raw: Bool): U64 {
@@ -432,5 +445,31 @@ unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool =
   k3(nr(226, 10), p, mapped, 3) == 0 && jitPublish(p, src, len, mapped)
 
 // Linux uses the generic getdents64 + statx loop in scan.clvr.
-unsafe partial fun scanBatchFast(fd: U64, buf: RawPtr, room: U64, full: Bool, detail: Bool, eof: Bool): U64 =
+unsafe partial fun scanBatchFast(
+  fd: U64,
+  buf: RawPtr,
+  room: U64,
+  full: Bool,
+  detail: Bool,
+  eof: Bool
+): U64 =
   sysAgain
+
+// What proc.clvr needs of the kernel. A plain fork: SIGCHLD and no shared memory.
+unsafe fun procFork(): U64 = kernel(nr(220, 56), 17, 0, 0, 0, 0, 0)
+unsafe fun procPipe(p: RawPtr): U64 = k3(nr(59, 293), addr(p), 0x80000, 0)
+unsafe fun procDup(fd: U64, to: U64): U64 = k3(nr(24, 292), fd, to, 0)
+unsafe fun procChdir(path: RawPtr): U64 = k3(nr(49, 80), addr(path), 0, 0)
+unsafe fun procExec(path: RawPtr, argv: RawPtr, env: RawPtr): U64 =
+  k3(nr(221, 59), addr(path), addr(argv), addr(env))
+unsafe fun procWait(pid: U64, st: RawPtr, flags: U64): U64 =
+  kernel(nr(260, 61), pid, addr(st), flags, 0, 0, 0)
+// SIGKILL for the process group.
+unsafe fun procKill(pid: U64) { k3(nr(129, 62), 0u64 -% pid, 9, 0) }
+// In the child: a process group of its own, SIGPIPE as by default, no signal blocked.
+unsafe fun procReset(scratch: RawPtr) {
+  k3(nr(154, 109), 0, 0, 0)
+  sysio_memset(scratch, 0, 32)
+  kernel(nr(134, 13), 13, addr(scratch), 0, 8, 0, 0)
+  kernel(nr(135, 14), 2, addr(scratch), 0, 8, 0, 0)
+}

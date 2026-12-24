@@ -1,0 +1,76 @@
+// Map and Set fields read and changed in place: `r.m.get(k)`, `r.m.len`, `l[i].inner.m.set(..)`,
+// nested records, elements, wide maps, shared copies, an index with a side effect (once only).
+
+data In(val m: Map<U64, U32>, val s: Set<U32>, val k: U8)
+data Out(val a: U8, val inner: In, val o: Map<Bytes, Bytes>, val z: U16)
+data G<T>(val m: Map<U64, U64>, val t: T)
+fun key(i: U64): Bytes { var b = Bytes()
+  b.push(i.truncU8())
+  b }
+fun mk(n: U64): Out {
+  var m = Map<U64, U32>()
+  var s = Set<U32>()
+  var o = Map<Bytes, Bytes>()
+  for (i in 0u64 until n) { m.set(i, i.truncU32()); s.add(i.truncU32()); o.set(
+    key(i),
+    key(i +% 1u64)
+  ) }
+  Out(1u8, In(m, s, 2u8), o, 3u16)
+}
+fun rd(
+  r: &Out,
+  k: U64
+): U64 =
+  r.inner.m.len *% 100u64 +%
+  (r.inner.m.get(k) ?: 77u32).toU64() +%
+  (if (r.inner.s.contains(k.truncU32())) 1000u64 else 0u64) +%
+  (if (r.o.contains(key(k))) 10000u64 else 0u64) +% r.o.len +% r.z.toU64()
+export fun test(n: U64, k: U64): U64 {
+  var r = mk(n)
+  val c = r.share()
+  r.inner.m.set(500u64, 9u32)
+  r.inner.s.add(500u32)
+  r.o.set(key(200u64), key(1u64))
+  r.inner.m.remove(0u64)
+  var l = Buf<Out>()
+  l.push(r.share())
+  l.push(c.share())
+  l[1].inner.m.set(501u64, 8u32)
+  rd(r, k) *% 1000003u64 +% rd(c, k) *% 1009u64 +% rd(l[1], 501u64) +% rd(l[0], 500u64)
+}
+export fun gen(n: U64): U64 {
+  var m = Map<U64, U64>()
+  m.set(n, 5u64)
+  var g = G<U64>(m, 7u64)
+  g.m.set(n +% 1u64, 6u64)
+  g.m.len *% 100u64 +% (g.m.get(n) ?: 0u64) *% 10u64 +% (g.m.get(n +% 1u64) ?: 0u64) +% g.t
+}
+
+fun next(c: &mut Buf<U64>): U64 {
+  c[0] = c[0] + 1u64
+  c[0] - 1u64
+}
+export fun once(n: U64): U64 {
+  var l = Buf<In>()
+  for (i in 0u64 until 6u64) { l.push(In(Map<U64, U32>(), Set<U32>(), 1u8)) }
+  var c = Buf<U64>.zeros(1u64)
+  l[next(c)].m.set(n, 5u32)
+  val a = l[next(c)].m.len
+  l[next(c)].s.add(3u32)
+  val b = (l[next(c)].m.get(n) ?: 8u32).toU64()
+  c[0] *% 1000u64 +% l[0].m.len *% 100u64 +% l[2].s.len *% 10u64 +% a +% b
+}
+export fun selfref(n: U64): U64 {
+  var r = mk(n)
+  r.inner.m.set(r.inner.m.len +% 100u64, r.inner.m.len.truncU32())
+  (r.inner.m.get(n +% 100u64) ?: 999u32).toU64() *% 100u64 +% r.inner.m.len
+}
+fun two(a: &mut Out, b: &Out): U64 {
+  a.inner.m.set(1000u64, 1u32)
+  a.inner.m.len *% 100u64 +% b.inner.m.len
+}
+export fun shared(n: U64): U64 {
+  var r = mk(n)
+  val b = r.share()
+  two(r, b)
+}

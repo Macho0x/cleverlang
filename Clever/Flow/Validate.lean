@@ -47,7 +47,9 @@ whatever locals hold them (value numbering). Constants fold with the interpreter
   head of this iteration". The symbol is shared by both sides, for a local the output reads,
   and checked: equal on entry and at every back edge (the induction that makes sharing it
   sound). A buffer the output replaced by scalars is related cell by cell through the
-  certificate `promote` emits (output local ↦ buffer, offset, width).
+  certificate `promote` emits (output local ↦ buffer, offset, width). A certificate
+  cell the loop does not change keeps its entry value (`entryKeep`), checked at every back
+  edge (`checkKeep`).
 
 Anything the validator cannot match is a rejection, with a reason: it never guesses.
 
@@ -667,12 +669,12 @@ def callRegions (side : Nat) (s : Side) (kind : CallKind) (callee : String)
       | none => regionPtr? s t
     if let some g := g? then
       let keeps := kind != .direct || match cfg.kept.get? callee with
-        | some km => km &&& (1 <<< k) != 0
+        | some km => km.testBit k
         | none => true
       if keeps then throw s!"buffer {g} escapes through the call of {callee}"
       unless gs.contains g do gs := gs.push g
       let writes := match cfg.written.get? callee with
-        | some wm => wm &&& (1 <<< k) != 0
+        | some wm => wm.testBit k
         | none => true
       if writes && !ws.contains g then ws := ws.push g
     k := k + 1
@@ -750,6 +752,14 @@ def immAt? (st : Store) (t : Nat) : Option Nat := match st.nodes[t]? with
   | some (.imm n) => some n
   | _ => none
 
+/-- Did the path pass the overflow check of `a * b`: is the product's high half 0 on it
+(`mul_exact`)? -/
+def mulPassed (st : Store) (s : Side) (w : W) (a b : Nat) : Bool :=
+  let zero (n : Node) : Bool := match st.ix.get? n with
+    | some h => (rng st s h).hi == 0
+    | none => false
+  zero (.bin .mulhiU w a b) || zero (.bin .mulhiU w b a)
+
 /-- Term `t` as a linear form over terms, where the intervals and order facts of the path show
 that its operations are exact; otherwise itself. -/
 def form (st : Store) (s : Side) : Nat → Nat → Lin
@@ -759,15 +769,20 @@ def form (st : Store) (s : Side) : Nat → Nat → Lin
     match st.nodes[t]? with
     | some (.imm n) => Lin.ofInt n
     | some (.bin .add w a b) =>
-      if hi a + hi b ≤ w.mask then form st s fuel a + form st s fuel b else Lin.atom t
+      -- exact by the intervals, or because the path passed the overflow check: the sum is at
+      -- least one of its operands (`add_exact`)
+      if hi a + hi b ≤ w.mask || decideCmp s .ult t a == some false
+          || decideCmp s .ult t b == some false then
+        form st s fuel a + form st s fuel b
+      else Lin.atom t
     | some (.bin .sub _ a b) =>
       if hi b ≤ (rng st s a).lo || decideCmp s .ule b a == some true then
         form st s fuel a - form st s fuel b
       else Lin.atom t
     | some (.bin .mul w a b) =>
       match immAt? st a, immAt? st b with
-      | some k, _ => if hi b * k ≤ w.mask then (form st s fuel b).scale k else Lin.atom t
-      | _, some k => if hi a * k ≤ w.mask then (form st s fuel a).scale k else Lin.atom t
+      | some k, _ => if hi b * k ≤ w.mask || mulPassed st s w a b then (form st s fuel b).scale k else Lin.atom t
+      | _, some k => if hi a * k ≤ w.mask || mulPassed st s w a b then (form st s fuel a).scale k else Lin.atom t
       | _, _ => Lin.atom t
     | some (.bin .shl w a b) =>
       match immAt? st b with
@@ -801,6 +816,22 @@ def defFacts (st : Store) (s : Side) (t : Nat) : List LFact :=
     | _, _ => []
   | _ => []
 
+/-- What condition `a op b` says if it is the overflow check of a sum (`a + y < a`, `add_wraps`)
+or of a product by a constant (high half not 0, `mul_wraps`) and true: the exact result does not
+fit the width. -/
+def wrapCase (st : Store) (s : Side) (op : BinOp) (a b : Nat) : List LFact :=
+  let f := form st s formFuel
+  match op, st.nodes[a]? with
+  | .ult, some (.bin .add w x y) =>
+    if b == x || b == y then [LFact.le (Lin.ofInt (2 ^ w.bits : Nat)) (f x + f y)] else []
+  | .ne, some (.bin .mulhiU w x y) =>
+    if immAt? st b != some 0 then [] else
+      match immAt? st x, immAt? st y with
+      | some k, _ => [LFact.le (Lin.ofInt (2 ^ w.bits : Nat)) ((f y).scale k)]
+      | _, some k => [LFact.le (Lin.ofInt (2 ^ w.bits : Nat)) ((f x).scale k)]
+      | _, _ => []
+  | _, _ => []
+
 /-- The ways in which condition `c` can be `truth`: each a list of facts, all of them together
 covering every case. `fuel` bounds the structure looked into; past it a case says nothing. -/
 def cases (st : Store) (s : Side) : Nat → Nat → Bool → List (List LFact)
@@ -813,16 +844,22 @@ def cases (st : Store) (s : Side) : Nat → Nat → Bool → List (List LFact)
     match st.nodes[c]? with
     | some (.imm n) => if (n != 0) == truth then [[]] else []
     | some (.un 0 .w1 .w1 a) => cases st s fuel a (!truth)
+    -- a condition compared with 0, as the guard of a decided branch does (`Linear.guardDecided`)
+    | some (.bin .eq .w1 a b) => match immAt? st b with
+      | some 0 => cases st s fuel a (!truth)
+      | _ => [self]
     | some (.bin .and .w1 a b) =>
       if truth then both (cases st s fuel a true) (cases st s fuel b true)
       else cases st s fuel a false ++ cases st s fuel b false
     | some (.bin .or .w1 a b) =>
       if truth then cases st s fuel a true ++ cases st s fuel b true
       else both (cases st s fuel a false) (cases st s fuel b false)
-    | some (.bin op _ a b) => match cmpRel op truth with
-      | some (.ne, _) => [[LFact.lt (f a) (f b)], [LFact.lt (f b) (f a)]]
+    | some (.bin op _ a b) =>
+      let wrap := if truth then wrapCase st s op a b else []
+      match cmpRel op truth with
+      | some (.ne, _) => [wrap ++ [LFact.lt (f a) (f b)], wrap ++ [LFact.lt (f b) (f a)]]
       | some _ => match Linear.cmpFacts op (f a) (f b) truth with
-        | some fs => [fs]
+        | some fs => [wrap ++ fs]
         | none => [self]
       | none => [self]
     | _ => [self]
@@ -834,10 +871,17 @@ def takeMax : Nat := 48
 /-- The facts of the path: its order facts and what its conditions say, if in one way only. -/
 def pathFacts (st : Store) (s : Side) : Array LFact := Id.run do
   let f := form st s formFuel
+  -- the interval of a term that `form` takes apart: nothing else says it (`refuted` adds those of
+  -- the atoms)
+  let bound (t : Nat) : List LFact :=
+    let l := f t
+    if l.terms.isEmpty || l == Lin.atom t then [] else [LFact.le l (Lin.ofInt (rng st s t).hi)]
   let mut out : Array LFact := #[]
   for (a, rs) in s.rel do
+    unless rs.isEmpty do out := out ++ (bound a).toArray
     for (r, b) in rs do
       if out.size ≥ scanMax then return out
+      out := out ++ (bound b).toArray
       match r with
       | .lt => out := out.push (LFact.lt (f a) (f b))
       | .le => out := out.push (LFact.le (f a) (f b))
@@ -884,10 +928,22 @@ def refuted (st : Store) (s : Side) (path : Array LFact) (goal : List LFact) : B
     | .inl (.ok (some _)) => true
     | _ => false
 
+/-- `goal` for each way in which its sums that may wrap (two at most) can come out: exact, or
+one `2^w` less (`add_split`). -/
+def splitSums (st : Store) (s : Side) (goal : List LFact) : List (List LFact) :=
+  let f := form st s formFuel
+  let sums := (goal.flatMap LFact.atoms).eraseDups.filterMap fun (t : Nat) =>
+    match st.nodes[t]? with
+    | some (Node.bin .add w a b) => some (Lin.atom t, f a + f b, (2 ^ w.bits : Nat))
+    | _ => none
+  (sums.take 2).foldl (init := [goal]) fun gs (t, l, m) => gs.flatMap fun g =>
+    let eq (x y : Lin) : List LFact := [LFact.le x y, LFact.le y x]
+    [g ++ eq t l, g ++ eq (t.addConst m) l]
+
 /-- Can condition `c` not be true on this path? -/
 def neverTrue (st : Store) (s : Side) (c : Nat) : Bool :=
   let path := pathFacts st s
-  let cs := cases st s 8 c true
+  let cs := (cases st s 8 c true).flatMap (splitSums st s)
   cs.length ≤ 8 && cs.all (refuted st s path)
 
 end Recheck
@@ -1257,7 +1313,7 @@ def memWritesI (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap Stri
     let wm := written.get? callee
     (args.zipIdx.foldl (fun gs (v, k) => match v with
       | .local x => match roots.get? x with
-        | some g => if (wm.map fun m => m &&& (1 <<< k) != 0).getD true then gs.push g else gs
+        | some g => if (wm.map fun m => m.testBit k).getD true then gs.push g else gs
         | none => gs
       | _ => gs) gs, true)
   | .halloc .., (gs, _) | .hfree .., (gs, _) | .hrealloc .., (gs, _) | .par .., (gs, _)
@@ -1481,6 +1537,114 @@ def checkLoopRel (k : LoopKeys) (a b : Side) (where_ : String) : M Unit := do
       let sb ← match b.regs.get? g with | some r => showTerm 7 r.state | none => pure "-"
       throw s!"buffer {g} differs {where_}: {sa} against {sb}"
   worldDiff a b where_
+
+mutual
+/-- `xs` as one list: every instruction, at any depth, in order. -/
+def flatI : Inst → Array Inst → Array Inst
+  | .block _ b, acc | .loop _ b, acc => flatL b acc
+  | .ite _ t e, acc => flatL e (flatL t acc)
+  | .switch _ _ as d, acc => flatL d (flatA as acc)
+  | i, acc => acc.push i
+
+def flatL : List Inst → Array Inst → Array Inst
+  | [], acc => acc
+  | i :: rest, acc => flatL rest (flatI i acc)
+
+def flatA : List (List Nat × List Inst) → Array Inst → Array Inst
+  | [], acc => acc
+  | (_, b) :: rest, acc => flatA rest (flatL b acc)
+end
+
+/-- The ranges (offset, bytes) that the instructions `is` of `side` write in each of its
+buffers; `none`: somewhere, or a number of bytes, that is not fixed. `s`: the side before
+them, for the pointers they take from there. Only a guess (`entryKeep`): what it lets
+through is checked at the back edges. -/
+def cellWrites (side : Nat) (s : Side) (is : Array Inst) :
+    M (Array (LocalId × Option (Nat × Nat))) := do
+  let cfg ← read
+  let roots := cfg.roots[side]!
+  -- the fixed offset of each pointer in its buffer, if it has one; a pointer the
+  -- instructions do not make has the term it has in `s`
+  let mut offs : Std.HashMap LocalId (Option Nat) := {}
+  let mut out : Array (LocalId × Option (Nat × Nat)) := #[]
+  for i in is do
+    let offOf (o : Operand) : M (Option Nat) := do
+      let .local x := o | return none
+      if let some k := offs.get? x then return k
+      let some t := s.vals.get? x | return none
+      match ← node t with
+      | .alloc _ => return some 0
+      | .ptr _ k => immOf? k
+      | _ => return none
+    let addrOf (a : Addr) : M (Option Nat) := do
+      if a.index.isSome then return none
+      return (← offOf a.base).map (· + a.offset)
+    let write (a : Addr) (n : Option Nat) : M (Array (LocalId × Option (Nat × Nat))) := do
+      let .local x := a.base | return #[]
+      let some g := roots.get? x | return #[]
+      match ← addrOf a, n with
+      | some k, some n => return #[(g, some (k, n))]
+      | _, _ => return #[(g, none)]
+    match i with
+    | .mov d o =>
+      if roots.contains d then
+        let k ← offOf o
+        offs := offs.insert d (match offs.get? d with
+          | some k' => if k' == k then k else none
+          | none => k)
+    | .addr d a =>
+      if roots.contains d then offs := offs.insert d (← addrOf a)
+    | .alloca d .. => out := out.push (d, none)
+    | .store w a _ => out := out ++ (← write a (some w.bytes))
+    | .vstore lane n a _ => out := out ++ (← write a (some (lane.bytes * n)))
+    | .memset a _ n | .memcpy a _ n => out := out ++ (← write a (some n))
+    | .fillBytes a .. | .copyBytes a .. => out := out ++ (← write a none)
+    | .call _ _ callee args =>
+      for (v, k) in args.zipIdx do
+        if let .local x := v then
+          if let some g := roots.get? x then
+            if ((cfg.written.get? callee).map fun m => m &&& (1 <<< k) != 0).getD true then
+              out := out.push (g, none)
+    | _ => pure ()
+  return out
+
+/-- The cells of the certificate in the buffers `gIn` that no instruction of the loop
+bodies seems to write, on either side. The output may have been folded with the value such
+a cell has before the loop, so the walk needs that value the first time already: a walk with
+a symbol for it stops at the first branch the output decided by it. -/
+def entryKeep (body body' : List Inst) (a b : Side) (gIn : List LocalId) :
+    M (List (LocalId × Nat × W)) := do
+  let gs := setOf gIn
+  let cells := (← read).cert.toList.filterMap fun (_, (g, o, w)) =>
+    if gs.contains g && a.regs.contains g then some (g, o, w) else none
+  if cells.isEmpty then return []
+  let ws := (← cellWrites 0 a (flatL body #[])) ++ (← cellWrites 1 b (flatL body' #[]))
+  let mut keep : List (LocalId × Nat × W) := []
+  for (g, o, w) in cells do
+    let hit := ws.any fun (g', r) => g' == g && match r with
+      | some (o', n) => o' < o + w.bytes && o < o' + n
+      | none => true
+    -- (cells of one buffer may overlap: only disjoint ones are kept)
+    let over := keep.any fun (g', o', w') => g' == g && o' < o + w.bytes && o < o' + w'.bytes
+    unless hit || over do keep := (g, o, w) :: keep
+  return keep
+
+/-- Every back edge of a loop leaves each cell of `keep` with the value it had on entry (in
+the states `a`, `b`), which is the value the walk gave it at the head: so every iteration
+starts with that value (`loop_keeps_cell`, `regCacheOK_head_cell`). -/
+def checkKeep (keep : List (LocalId × Nat × W)) (a b : Side) (backs : Array (Side × Side))
+    (l : String) : M Unit := do
+  for (g, o, w) in keep do
+    let off ← mkImm o
+    for (s0, side) in [(a, 0), (b, 1)] do
+      let some r0 := s0.regs.get? g | continue
+      let v ← loadReg r0 off w
+      for (ba, bb) in backs do
+        let some r := (if side == 0 then ba else bb).regs.get? g
+          | throw s!"buffer {g} missing at a back edge of loop {l}"
+        let v' ← loadReg r off w
+        unless v' == v do
+          throw s!"buffer {g} at {o} changes in loop {l}: {← showTerm 4 v} against {← showTerm 4 v'}"
 
 mutual
 
@@ -1750,7 +1914,7 @@ def loopBoth : Nat → String → List Inst → List Inst → Side → Side → 
   let mut round := 0
   -- cells of the certificate (buffer, offset, width) that no iteration changes, although
   -- their buffer is written in the loop: they keep the value they had on entry
-  let mut keep : List (LocalId × Nat × W) := []
+  let keep ← if gIn.isEmpty || cfg.cert.isEmpty then pure [] else entryKeep body body' a b gIn
   loopRound fuel l body body' a b wIn wOut gIn gOut world round keep
 
 /-- One round of `loopBoth`: walk the body with the head symbols for what it may change
@@ -1900,6 +2064,7 @@ def loopRound : Nat → String → List Inst → List Inst → Side → Side →
     if fixWorld then world := false
     modify fun st => { st with exits := before }
     return ← loopRound fuel l body body' a b wIn wOut gIn gOut world round keep
+  checkKeep keep a b backs l
   for (ba, bb) in backs do
     checkLoopRel keys ba bb s!"at a back edge of loop {l}"
   return p
@@ -2256,6 +2421,12 @@ def bodyReplaced (f : Func) : Bool :=
   f.hw.isSome || f.name == "clv$dispatch" ||
     ["clv$atomic$", "clv$locked$", "clv$sched$"].any fun pre => f.name.startsWith pre
 
+/-- `1 <<< k`, the set holding parameter `k` alone. In machine words below 62: compiled
+`Nat` shifts go through GMP even when the result is small, and the fixpoints over these
+sets showed it (read a bit with `Nat.testBit`, which shifts right and does not). -/
+@[inline] def paramBit (k : Nat) : Nat :=
+  if k < 62 then ((1 : UInt64) <<< k.toUInt64).toNat else 1 <<< k
+
 /-- What the functions of a module may do with their pointer parameters, as sets of
 positions (bit `k`). `kept`: keep a pointer derived from the parameter. `written`: write
 memory through one, or keep it (then the write can come later). -/
@@ -2277,7 +2448,7 @@ def closeUnderCalls (own : Std.HashMap String Nat) (calls : Array (String × Str
       let mut k := 0
       for src in srcs do
         let has := match ck with
-          | some km => km &&& (1 <<< k) != 0
+          | some km => km.testBit k
           | none => true
         if has then add := add ||| src
         k := k + 1
@@ -2297,7 +2468,7 @@ def paramUseOf (f : Func) : Nat × Nat × Array (String × String × List Nat) :
   let mut from_ : Std.HashMap LocalId Nat := {}
   let mut k := 0
   for p in f.params do
-    from_ := from_.insert p (from_.getD p 0 ||| (1 <<< k))
+    from_ := from_.insert p (from_.getD p 0 ||| paramBit k)
     k := k + 1
   let mut grew := true
   while grew do
@@ -2433,7 +2604,7 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
       -- an argument of a direct call whose callee keeps no pointer to that parameter is
       -- the buffer lent for the call (`callRegions`): not an escape
       | .call .direct _ g vs => match kept.get? g with
-        | some km => (vs.zipIdx.filter fun (_, k) => km &&& (1 <<< k) != 0).map (·.1)
+        | some km => (vs.zipIdx.filter fun (_, k) => km.testBit k).map (·.1)
         | none => vs
       | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
       | .par _ c n => [c, n]

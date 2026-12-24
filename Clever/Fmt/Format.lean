@@ -132,7 +132,7 @@ partial def gapComments (src : Array Char) (ls : Lines) (a b : Nat) : Array Item
 
 /-- Tokens (without newlines) and comments of `src`, in source order. -/
 def items (src : String) : Except String (Array Item) := do
-  let toks ← Lexer.tokenize src
+  let toks ← Lexer.tokenize src (privateForms := true)
   let cs := src.toList.toArray
   let ls := Lines.make cs
   let mut out : Array Item := #[]
@@ -654,7 +654,7 @@ def formatRaw (src : String) : Except String String := do
 
 /-- Tokens without newlines, and the set of token indices followed by a newline. -/
 def tokShape (src : String) : Except String (Array Tok × Array Bool) := do
-  let toks ← Lexer.tokenize src
+  let toks ← Lexer.tokenize src (privateForms := true)
   let mut ts : Array Tok := #[]
   let mut nlAfter : Array Bool := #[]
   for t in toks do

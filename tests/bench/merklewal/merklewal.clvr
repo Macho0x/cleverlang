@@ -100,7 +100,15 @@ partial fun payload(b: &mut Buf<U8>, kind: U8, k: &Bytes, v: &Bytes) {
   b.append(k)
   if (kind == 1) { b.append(v) }
 }
-partial fun frame(log: &mut Log, b: &mut Buf<U8>, t: &Buf<U32>, kind: U8, k: &Bytes, v: &Bytes, count: U64) {
+partial fun frame(
+  log: &mut Log,
+  b: &mut Buf<U8>,
+  t: &Buf<U32>,
+  kind: U8,
+  k: &Bytes,
+  v: &Bytes,
+  count: U64
+) {
   val start = b.len
   b.push(160u8 + kind)
   b.pushLe64(log.seq + 1)
@@ -120,13 +128,13 @@ partial fun frame(log: &mut Log, b: &mut Buf<U8>, t: &Buf<U32>, kind: U8, k: &By
   log.size = log.size + (b.len - start)
 }
 
-fun change(m: &mut Map<Bytes,Bytes>, kind: U8, k: Bytes, v: Bytes) {
+fun change(m: &mut Map<Bytes, Bytes>, kind: U8, k: Bytes, v: Bytes) {
   if (kind == 1) { m.set(k, v) } else { m.remove(k) }
 }
 
 // First walk the payload without allocating. Replay the same bytes into
 // the live map only after all checks, including the batch trailer, pass.
-fun walk(m: &mut Map<Bytes,Bytes>, b: &Bytes, start: U64, tag: U8, count: U64, apply: Bool): U64? {
+fun walk(m: &mut Map<Bytes, Bytes>, b: &Bytes, start: U64, tag: U8, count: U64, apply: Bool): U64? {
   var p = Cursor(start)
   if (count == 0 || count > b.len - start) { return null }
   for (i in 0u64 until count) {
@@ -151,7 +159,7 @@ fun walk(m: &mut Map<Bytes,Bytes>, b: &Bytes, start: U64, tag: U8, count: U64, a
   p.pos
 }
 
-fun replay(m: &mut Map<Bytes,Bytes>, log: &mut Log, b: &Bytes, t: &Buf<U32>): Bool {
+fun replay(m: &mut Map<Bytes, Bytes>, log: &mut Log, b: &Bytes, t: &Buf<U32>): Bool {
   val start = log.size
   if (b.len - start < 46 || b[start] < 161 || b[start] > 163) { return false }
   if (b.loadLe64(start + 1) != log.seq + 1) { return false }
@@ -162,7 +170,12 @@ fun replay(m: &mut Map<Bytes,Bytes>, log: &mut Log, b: &Bytes, t: &Buf<U32>): Bo
   val end = walk(m, b, p.pos, tag, count, false) ?: return false
   if (b.len - end < 36 || readHash(b, end) != log.chain) { return false }
   val h = hash(b, start, end, true, log.chain)
-  if (readHash(b, end + 16) != h || crc(t, b, start, end + 32) != b.loadLe32(end + 32)) { return false }
+  if (readHash(b, end + 16) != h || crc(
+    t,
+    b,
+    start,
+    end + 32
+  ) != b.loadLe32(end + 32)) { return false }
   walk(m, b, p.pos, tag, count, true)
   log.size = end + 36
   log.seq = log.seq + 1
@@ -170,7 +183,13 @@ fun replay(m: &mut Map<Bytes,Bytes>, log: &mut Log, b: &Bytes, t: &Buf<U32>): Bo
   true
 }
 
-partial fun recover(fs: &mut Fs, path: &Bytes, log: &mut Log, m: &mut Map<Bytes,Bytes>, t: &Buf<U32>): U8 {
+partial fun recover(
+  fs: &mut Fs,
+  path: &Bytes,
+  log: &mut Log,
+  m: &mut Map<Bytes, Bytes>,
+  t: &Buf<U32>
+): U8 {
   val n = fs.size(path)
   if (n == fsFail) { return 2u8 }
   if (n == 0) {
@@ -197,7 +216,13 @@ fun flushLog(fs: &mut Fs, log: &Log, b: &mut Buf<U8>): Bool {
   true
 }
 
-partial fun compact(fs: &mut Fs, path: &Bytes, log: &mut Log, m: &Map<Bytes,Bytes>, t: &Buf<U32>): Bool {
+partial fun compact(
+  fs: &mut Fs,
+  path: &Bytes,
+  log: &mut Log,
+  m: &Map<Bytes, Bytes>,
+  t: &Buf<U32>
+): Bool {
   var tmp = Bytes()
   tmp.append(path)
   tmp.append(b".compact.tmp")
@@ -205,7 +230,7 @@ partial fun compact(fs: &mut Fs, path: &Bytes, log: &mut Log, m: &Map<Bytes,Byte
   if (fd == 0) { return false }
   var fresh = Log(fd, 0, 16, zeroHash())
   var buf = header()
-  for ((k,v) in m) {
+  for ((k, v) in m) {
     frame(fresh, buf, t, 1, k, v, 0)
     if (buf.len >= 65536 && !flushLog(fs, fresh, buf)) { return false }
   }
@@ -268,11 +293,11 @@ fun parent(b: &mut Buf<U8>, tree: &Buf<Digest>, start: U64, n: U64, i: U64): Dig
 }
 
 // Levels packed consecutively, with odd siblings duplicated implicitly.
-partial fun buildTree(m: &Map<Bytes,Bytes>, tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>) {
+partial fun buildTree(m: &Map<Bytes, Bytes>, tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>) {
   if (tree.len != 0) { return }
   keys.clear()
   var b = Bytes()
-  for ((k,v) in m) {
+  for ((k, v) in m) {
     tree.push(leaf(b, k, v))
     keys.push(k.share())
   }
@@ -299,7 +324,13 @@ partial fun position(keys: &Buf<Bytes>, k: Bytes): U64 {
 
 // An overwrite preserves every sorted index. Only its ancestors change.
 // Inserting or removing a key can shift the entire suffix, so rebuild lazily.
-partial fun updateTree(tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>, kind: U8, k: Bytes, v: &Bytes) {
+partial fun updateTree(
+  tree: &mut Buf<Digest>,
+  keys: &mut Buf<Bytes>,
+  kind: U8,
+  k: Bytes,
+  v: &Bytes
+) {
   if (tree.len == 0) { return }
   var n = keys.len
   var idx = position(keys, k.share())
@@ -346,7 +377,14 @@ fun row(dst: &mut Buf<U8>, k: &Bytes, v: &Bytes) {
   hex(dst, v)
   dst.push(10)
 }
-fun scan(dst: &mut Buf<U8>, m: &Map<Bytes,Bytes>, lo: Bytes, hi: Bytes, openEnd: Bool, limit: U64) {
+fun scan(
+  dst: &mut Buf<U8>,
+  m: &Map<Bytes, Bytes>,
+  lo: Bytes,
+  hi: Bytes,
+  openEnd: Bool,
+  limit: U64
+) {
   var rows = Bytes()
   var n = 0u64
   var upper = hi
@@ -357,7 +395,7 @@ fun scan(dst: &mut Buf<U8>, m: &Map<Bytes,Bytes>, lo: Bytes, hi: Bytes, openEnd:
     upper.push(0)
   }
   if (lo < upper) {
-    for ((k,v) in m.range(lo, upper)) {
+    for ((k, v) in m.range(lo, upper)) {
       row(rows, k, v)
       n = n + 1
       if (n == limit) { break }
@@ -394,8 +432,8 @@ fun badHex(dst: &mut Buf<U8>): U8 {
 
 // Return 0 to continue, 1 for QUIT, 2 on a storage error.
 partial fun command(line: &Bytes, dst: &mut Buf<U8>, fs: &mut Fs, path: &Bytes,
-    log: &mut Log, wal: &mut Buf<U8>, t: &Buf<U32>, m: &mut Map<Bytes,Bytes>,
-    txn: &mut Txn, ops: &mut Buf<U8>, tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>): U8 {
+  log: &mut Log, wal: &mut Buf<U8>, t: &Buf<U32>, m: &mut Map<Bytes, Bytes>,
+  txn: &mut Txn, ops: &mut Buf<U8>, tree: &mut Buf<Digest>, keys: &mut Buf<Bytes>): U8 {
   var p = Cursor(0)
   val cmd = token(line, p)
   if (cmd.len == 0) { return 0u8 }
@@ -485,7 +523,7 @@ partial fun main(io: Io): U8 {
   val fd = fs.open(path, 3)
   if (fd == 0) { return 1u8 }
   var log = Log(fd, 0, 16, zeroHash())
-  var m = Map<Bytes,Bytes>()
+  var m = Map<Bytes, Bytes>()
   val t = crcTable()
   val status = recover(fs, path, log, m, t)
   if (status != 0) {

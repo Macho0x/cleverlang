@@ -620,6 +620,16 @@ def Place.ty : Place → Ty
   | .var t .. | .const t .. | .index t .. | .field t .. | .sub t .. | .records t ..
   | .variantField t .. => t
 
+/-- The place `p` seen as a `t` (a map as the bytes or the record it is in memory). -/
+def Place.withTy (t : Ty) : Place → Place
+  | .var _ n m => .var t n m
+  | .const _ n => .const t n
+  | .index _ p b i c => .index t p b i c
+  | .field _ b r n i => .field t b r n i
+  | .sub _ p b o n c => .sub t p b o n c
+  | .records _ p b o n c => .records t p b o n c
+  | .variantField _ b v f => .variantField t b v f
+
 /-- The variable (or `const`) at the root of a place (`a` in `a[i][j]`). -/
 def Place.root : Place → String
   | .var _ n _ => n
@@ -993,6 +1003,9 @@ namespace Program
 def recordEnv (p : Program) : RecordEnv := p.datas
 
 def findFunc? (p : Program) (n : String) : Option Func := p.funcs.find? (·.name == n)
+/-- `findFunc?` as a table, for a pass that looks up every call. -/
+def funcIndex (p : Program) : Std.HashMap String Func :=
+  p.funcs.foldr (fun f m => m.insert f.name f) {}
 def findConst? (p : Program) (n : String) : Option Const := p.consts.find? (·.name == n)
 def findData? (p : Program) (n : String) : Option DataDef := RecordEnv.find? p.datas n
 def findLaw? (p : Program) (n : String) : Option Law := p.laws.find? (·.name == n)

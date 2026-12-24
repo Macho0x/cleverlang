@@ -88,3 +88,15 @@ For bulk work, flush once after the loop, batch file writes and reuse buffers wi
 For binary input, allocate `Bytes.zeros(65536)` and process only the prefix returned by
 `readSome`. A short read is normal. Zero on a nonempty buffer signals end of input.
 Use `read` when you need the buffer filled up to EOF.
+
+I/O errors need no checks for safety: a program that ends normally after a failed write to
+standard output, a failed read of standard input or a file operation that lost data prints
+`error: ..` and exits with 1 (quietly with 141 for a closed pipe). To act earlier, ask
+`out.error()`, `inp.error()` (after a read answered 0) or `fs.takeError()`: 0 or the system's
+error number (`ioNoSpace`, `ioIsDir`, ..). `BufWriter` and `BufReader` answer `fsFail`.
+
+To replace a file safely, write a new one beside it and rename it. `fs.create(tmp, 384u64)`
+(0o600; there are no octal literals) makes a file nobody else can read, 0 when the name is
+taken; then `fs.copyOwner(path, tmp)`, `fs.setMode(tmp, old.mode.toU64())` with `old` from
+`fs.stat(path)`, `fs.close`, `fs.rename(tmp, path)`. `fs.open(path, 1u64)` gives a new file
+0o666 less the umask.

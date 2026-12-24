@@ -65,11 +65,66 @@ a=$(wc -c < "$T/plain"); b=$(wc -c < "$T/viac")
 for f in --dev --release; do exe p$f $f; built "clever c --exe $f" llvm "$T/p$f" "$WANT" $ST; done
 exe kl --keep-ll; built "--keep-ll without --llvm" llvm "$T/kl" "$WANT" $ST
 ls "$T"/kl*.ll > /dev/null 2>&1 && grep -q "^define" "$T"/kl*.ll && ok "it keeps the modules" || no "no kl*.ll" "$(ls "$T")"
+# --cpu: the x86-64 level, in the IR of the program's functions; refused for another machine or by C
+ir() { log=$("$C" c tests/cases/vec_reduce.clvr --llvm "$@" -o "$T/cpu.ll" 2>&1); }
+ir --platform linux-x86_64; grep -q target-cpu "$T/cpu.ll" && no "x86-64 without --cpu names a CPU" || ok "x86-64 without --cpu is the baseline"
+ir --platform linux-x86_64 --cpu x86-64-v3
+defs=$(grep '^define' "$T/cpu.ll" | grep -v '@clv\.')  # (not the runtime's own stubs, such as the trap)
+[[ -n $defs && -z $(grep -v '"target-cpu"="x86-64-v3"' <<<"$defs") ]] && ok "--cpu x86-64-v3 marks every function of the program" || no "--cpu x86-64-v3" "$log"
+ir --platform linux-arm64 --cpu x86-64-v3; want "--cpu x86-64-v3 for arm64" "the program is built for linux-arm64" "$log"
+ir --platform linux-x86_64 --cpu haswell; want "--cpu haswell" "expected x86-64, x86-64-v2" "$log"
+log=$("$C" c $S --exe --via-c --cpu x86-64-v3 -o "$T/cpuc" 2>&1); want "--cpu with --via-c" "choose one backend" "$log"
 for f in "" --dev --release; do
   exe cgu$f --cgu 4 --keep-ll $f; built "--cgu 4 $f" llvm "$T/cgu$f" "$WANT" $ST
   n=$(ls "$T/cgu$f".*ll | wc -l | tr -d ' ')
   [[ $n == 4 ]] && ok "--cgu 4 $f: four modules" || no "--cgu 4 $f: $n modules"
 done
+# secret computations in several modules: each has the function that erases their stack (SPEC-v1 §9.7)
+{
+  for i in 1 2 3 4 5 6 7 8; do
+    cat << EOF
+fun tag$i(b: &Bytes): U8 {
+  var k: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { k[i] = b[i % b.len] }
+  var acc: Secret<U8> = ${i}u8
+  for (i in 0u64 until 32u64) { acc = (acc ^ k[i]) +% k[(i +% ${i}u64) & 31u64] }
+  declassify(acc)
+}
+EOF
+  done
+  echo 'fun main(io: Io): U8 {'
+  echo '  val (out, err, inp, fs, clock, rng, net, args) = io'
+  for i in 1 2 3 4 5 6 7 8; do echo "  out.printU64(tag$i(b\"secret key\").toU64())"; done
+  echo '  0u8'
+  echo '}'
+} > "$T/sec.clvr"
+SW=$("$C" run "$T/sec.clvr" main < /dev/null 2> /dev/null); SS=$?
+for f in "" --dev --release; do
+  rm -f "$T/sec$f"; log=$("$C" c "$T/sec.clvr" --exe --cgu 4 --keep-ll $f -o "$T/sec$f" 2>&1)
+  built "secrets, --cgu 4 $f" llvm "$T/sec$f" "$SW" $SS
+  n=$(grep -lE 'call void @clv\.stack\.scrub' "$T/sec$f".*ll 2> /dev/null | wc -l | tr -d ' ')
+  [[ $n -ge 2 ]] && ok "secrets, --cgu 4 $f: $n modules erase" || no "secrets, --cgu 4 $f: $n modules erase"
+done
+# libLLVM in the compiler's process (macOS) writes the executable that opt and llc write
+if [[ $(uname -s) == Darwin ]]; then
+  for f in --dev "--release --cgu 1"; do
+    # shellcheck disable=SC2086
+    mkdir -p "$T/in" "$T/out"; CLEVER_BUILD_CACHE=$T/c-in "$C" c $S --exe $f --no-cache -o "$T/in/x" > "$T/log" 2>&1
+    # shellcheck disable=SC2086
+    CLEVER_LLVM_INPROC=0 CLEVER_BUILD_CACHE=$T/c-out "$C" c $S --exe $f --no-cache -o "$T/out/x" >> "$T/log" 2>&1
+    cmp -s "$T/in/x" "$T/out/x" && ok "in-process LLVM $f: the tools' executable" || no "in-process LLVM $f differs" "$(cat "$T/log")"
+  done
+fi
+# the function that erases a secret computation's stack is in one unit, its callers in all
+for f in 1 2 4; do
+  rm -f "$T/ss"; log=$("$C" c tests/llvm/secret_shards.clvr --exe --cgu $f -o "$T/ss" 2>&1)
+  built "secrets with --cgu $f" llvm "$T/ss" 3430075841960750253 0
+done
+# a name looked up before anything is opened (no server on port 9: the name is not found)
+rm -f "$T/dns"; log=$("$C" c tests/llvm/dns_first.clvr --exe -o "$T/dns" 2>&1)
+export CLEVER_DNS=127.0.0.1 CLEVER_DNS_PORT=9
+built "connect to a name before any other descriptor" llvm "$T/dns" no 0
+unset CLEVER_DNS CLEVER_DNS_PORT
 exe bl --backend llvm; built "--backend llvm" llvm "$T/bl" "$WANT" $ST
 if [[ $(uname -s) == Darwin ]]; then
   mkdir "$T/root"
@@ -189,6 +244,11 @@ fi
 L=tests/cases/vec_compress.clvr
 "$C" c $L -o "$T/lib.c" > "$T/log" 2>&1; grep -q "#include" "$T/lib.c" && ok "without --exe: C" || no "without --exe" "$(cat "$T/log")"
 "$C" c $L --backend llvm -o "$T/lib.ll" > "$T/log" 2>&1; grep -q "^target triple" "$T/lib.ll" && ok "--backend llvm: IR" || no "IR" "$(cat "$T/log")"
+# x86-64's coldcc restores RDX and XMM0, so only one integer may come back by it
+"$C" c tests/cases/cold_results.clvr --llvm --platform linux-x86_64 -o "$T/cold.ll" > "$T/log" 2>&1
+cold=$(grep -oE '^define internal coldcc .*@' "$T/cold.ll" | sed 's/^define internal coldcc //; s/ @$//')
+if grep -qw i64 <<< "$cold" && ! grep -vqE '^(void|i1|i8|i16|i32|i64)$' <<< "$cold"; then ok "x86-64: coldcc only for results in RAX"
+else no "x86-64: coldcc with the results" "$cold$(cat "$T/log")"; fi
 
 # 7
 "$C" c tests/io/echo_server.clvr --exe -o "$T/echo" > /dev/null 2>&1

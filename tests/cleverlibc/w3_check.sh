@@ -27,8 +27,10 @@ t_bytes() {
   lim "$b" sizes | cat >piped; cmp want piped || die "sizes to a pipe"
   got=0; lim "$b" exit >file || got=$?
   [ $got = 7 ] && [ "$(cat file)" = "no line break" ] || die "exit: $got"
-  # a closed descriptor and a reader that leaves end the program, or are ignored
-  lim "$b" lines 1000 >&- 2>/dev/null || die "closed: exit $?"
+  # a closed descriptor is a write error (SPEC-v3 §4.4); a reader that leaves ends the program
+  got=0; lim "$b" lines 1000 >&- 2>closed || got=$?
+  [ $got = 1 ] || die "closed: exit $got"
+  echo "error: cannot write standard output: bad file descriptor" | cmp - closed || die "closed: message"
   [ "$(lim "$b" lines 10000000 2>/dev/null | head -n 1)" = 1 ] || die "head"
 }
 t_order() { lim "$b" err >both 2>&1 || die "exit $?"; seq 0 399 | cmp - both || die "standard error overtook"; }

@@ -589,6 +589,16 @@ out-of-range tag would fall through the dispatch into the last arm and read the
 payload of the wrong variant, a value the Lean `inductive` cannot represent). Padding
 bytes of received values are not read and need not be zero.
 
+A scalar `Bool` parameter of an `export` (passed by value, not in memory) is made valid
+instead of checked: 0 is `false` and every other value is `true`, which is what C does when
+an integer is passed for a `bool`. On the C and LLVM targets the host's own `bool` does it; on
+wasm and JS, where the host hands over a 32-bit integer, the export starts with one compare
+with 0 (`Legalize.checkExportBools`), for `Secret<Bool>` too, without a branch. So such a
+parameter costs no `boundary` trap and an export that takes one can be `@noabort(strict)`
+(§4.3) on every target. (Up to 0.4.2 wasm and JS trapped `boundary` on a value above 1, and
+wasm passed a `Secret<Bool>` on as it came.) A `Bool` in memory (`&Bool`, a record, an array,
+an enum payload) and a `Bool` result of an `extern` are still checked.
+
 Evaluation: constructor arguments left to right (as written, §1.2), then the object is
 built. `when`: subject, then patterns in order (literal patterns compare, variant patterns
 test the tag), then the chosen body. `x?.m(a)`: `x`, then the test, then `a` and the call.
@@ -614,7 +624,7 @@ of the expressions involved.
 | Claim | Status |
 |---|---|
 | Exhaustiveness, smart-cast soundness (a `variantField` is read only under its tag) | tested (Elab is not proven). *Designed, not built* (§1.8): `Inst.refAssert` does not exist, so today this rests on Elab's tests alone. The design: the interpreter reports reading a field of another variant as an **error**: Lower emits `Inst.refAssert (tag == V)` before every `variantField` in every build, the interpreter (which `tests/run.sh` runs on every case) fails on it, and it is never a fact and never reaches C, wasm or Metal, so an Elab bug cannot become a dropped check or `__builtin_assume` |
-| Enum tags and `Bool` bytes from the host are valid | checked (trap `boundary` at the boundary, §1.3) |
+| Enum tags and `Bool` bytes from the host are valid | checked (trap `boundary` at the boundary, §1.3); a `Bool` parameter passed by value is normalized (nonzero is `true`), tested on wasm and JS by `tests/effects/noabort_bool.mjs` |
 | Value-class invariants hold for every value in scope | checked at every entry point listed in §1.2; tested (planned as `adt_vc_boundary_*`, which does not exist at v0.2.3) |
 | Layout identical on all targets | tested (`tools/clvsig.py` round-trips every enum case across C and wasm) |
 | `?`, `?.`, `?:` desugaring equals its definition | tested by `tests/cases/adt_sugar` (one file) comparing with the hand-written `when` |
@@ -993,6 +1003,9 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
   memory` point between runs. Error: `par for bodies may not allocate (line:col: <what
   allocates>)`. Bodies may read captured heap values through `&`; `share()` and drops of
   captured values are errors (so reference counts are never touched from two threads).
+  A `Bytes` or `String` literal, or a constant of those types, may be lent to a call
+  (`g(c, b"abc")`) or bound to a `val`: it is an immortal static block (§2.3, *Static values*), so
+  nothing is allocated and no count is written.
 
 ### 2.4 Reference semantics in Flow
 
@@ -1231,10 +1244,19 @@ every backend computes identically:
   strongly connected component of the Core call graph. `frameCost(f) = 32 + alignUp(Σ
   slot(t), 16)` over `f`'s parameters and local bindings (`val`/`var`, tuple components,
   loop variables, chunk bindings; Core types; a heap handle or a borrow is 8, a slice 16, a
-  tuple the sum of its components). `chainCost(f)` for a check point `f` is the maximum,
+  tuple the sum of its components), plus the most bytes of temporaries that hold an array, record
+  or enum at one time (`StackCost.temps`: a call's result lent to another call, the value of an
+  assignment from a call, an enum being built; a by-value argument is a parameter of the callee).
+  `chainCost(f)` for a check point `f` is the maximum,
   over call paths that start at `f` and stop before the next check point, of the sum of
   `frameCost`s on the path (an `extern` costs 0). A program without recursion therefore
   checks once per export, at compile time.
+- An `inline fun` (and an `@inline(always)` function) is code of its caller, so its arrays, records
+  and enums are in the caller's frame while that lives, not only during the call. `held(f)` is the
+  most of them, in bytes, that calls expanded in `f` have at one time (calls one after another
+  share them, see "Shared stack buffers" below). A path that goes from `f`, through expanded calls
+  or none, to a function that is not expanded counts `held(f)` there if that is more than the
+  frames of the expanded functions on the path; the report names them, `f (with k inline) -> g`.
 - `N` is per program (one `@limits`, as for the heap), at least 1 B and at most 1 MiB (the
   default stack). A chain is at least 32 B, so at most 32768 recursive calls fit (65536 Flow
   calls with `requires` wrappers): the abstract check comes before the interpreter's own limit
@@ -1273,6 +1295,17 @@ every backend computes identically:
   The native C build runs on the calling thread's stack, still guarded by the real-stack check
   of recursive functions below; running exports on a thread of `8 × N + 1 MiB` is not built.
   A real stack overflow before the abstract one is a bug (`ERROR`).
+- **Shared stack buffers** (`Clever/Flow/StackSlots.lean`, last on every optimized route but the
+  GPU kernels). `Lower` and the inliner put each stack buffer of a function in its prologue, so a
+  function with twenty calls of an `inline fun` with a table had twenty tables where the costs
+  count one. Buffers whose lifetimes do not meet now share memory: a lifetime goes from the first
+  to the last statement that uses a pointer to the buffer, or, if its address is kept (a `par for`
+  context, a record), over the whole expanded body it belongs to; a buffer is filled with zeros
+  where its lifetime begins if its memory may have been used before. A function in which this
+  would save less than 4 KiB keeps separate buffers, and so does a buffer of less than 256 bytes
+  that is only used at fixed offsets: the C compiler and LLVM turn most of those into registers.
+  By what is left separate, a real frame can be larger than its cost, as it can by scalars and
+  spills. Builds without the optimizer (`--no-opt`) share nothing.
 - `clever c --check-stack F` prints one line per check point: kind (`export`, `recursive`,
   `recursive export`), `frameCost`, `chainCost` and the deepest chain, `ok` or `EXCEEDS the
   limit by K B` for exports, and exits 1 if an export exceeds `N` or the program has a shape
@@ -1281,7 +1314,9 @@ every backend computes identically:
   check` fails. The trust-report half
   (compiling with `-fstack-usage` and comparing the real frames along each abstract chain with
   the real stack) is not built. Tests: `tests/cases/stack_limit*`, `err_stack_limit_*`,
-  `tests/stack/check_stack.sh` (with `limit_tests.clvr`, `limit_main.clvr`).
+  `tests/stack/check_stack.sh` (with `limit_tests.clvr`, `limit_main.clvr`), and
+  `tests/stack/frames.py`, which runs exports with large arrays on threads of their chain plus
+  48 KiB and compares the buffers in the C and LLVM output with the chain.
 - **Lean model**: resources are not modelled (a law says nothing about runs that trap
   `out of memory` or `stack overflow`). `tools/difftest.py` reports the lean target as
   `skip: resource trap` when the interpreter's result is one of these traps.
@@ -2820,6 +2855,95 @@ walker, Lower and the backends are right.
   opened `O_NOFOLLOW` beneath the view), so neither member reaches or describes anything
   outside the root; the kernel sandbox counts them as `Fs` (`clever_fs_stat`,
   `clever_fs_read_link`).
+- **Amended 2026-12-24: permissions.** So that a program can replace a file safely, or write
+  one that nobody else may read. `perm` is POSIX permission bits, as `FsStat.mode`; there are no
+  octal literals, so 0o600 (`rw-------`) is written 384 and 0o644 is 420.
+  - `Fs.create(path, perm): U64`: a new file, open to read and write (a handle as of `open` with
+    mode 3), 0 on failure. It never opens what is there: any entry of that name, a symbolic link
+    to nothing too, is a failure. The file has the bits `perm` less the process's umask from the
+    call that makes it (`O_CREAT | O_EXCL` with that mode), so no other program can open a file
+    made with 0o600 even at its start. `perm` is at most 0o777. `Fs.open` still gives a new file
+    0o666 less the umask.
+  - `Fs.setMode(path, perm): U64`: the bits of a file or directory set to `perm`, at most
+    0o7777, whatever the umask: 0, or `fsFail`. A symbolic link in the last component is refused:
+    neither it nor what it names changes, also when another program puts one there during the
+    call. An open handle keeps what it may do. The system decides who may (the
+    owner, or root), and may leave out the set-ID bits without an error (for a group the program
+    is not in; in a program with `--sandbox` on macOS).
+  - `Fs.copyOwner(from, to): U64`: the owner and group of the file or directory `from` given to
+    `to`, no link followed: 0 when `to` has both afterwards, `fsFail - 1` when it has only the
+    group, else `fsFail`. The system lets only root give a file away; when that is refused the
+    group alone is tried. It may clear set-ID bits, so `setMode` comes after it.
+  - `Fs.links(path): U64`: how many names (hard links) an entry has, a symbolic link itself and
+    not what it names; `fsFail` when there is none. A rename over a file with several names
+    leaves the others with the old text. In the interpreter it is the count of the tree, 1 for
+    what the run made.
+  - The first three fail in a read-only view (`create` with 0) and confine the path as the other members
+    do. None of them is an I/O error in the sense of the next item: no data is lost.
+  - A replacement that keeps a private file private: `create(beside, 384)`, write, `sync`,
+    `copyOwner(path, beside)`, `setMode(beside, old.mode)`, `close`, `rename(beside, path)`. When
+    `copyOwner` answers `fsFail`, the bits of the group would be for another group.
+  - The interpreter keeps the bits of its tree and reports them, and does not enforce them. With
+    `--root` it reads them and the process's umask, and gives them to the files it writes back; a
+    file the run made with bits of its own has them there from its first moment. Without `--root`
+    the umask is 0o022. It has one owner, so `copyOwner` of two entries is 0. `clever js` has no
+    `main(io: Io)` (§4.5).
+  - Tested by `tests/io/modes.py` on the routes of `faults.py`, under several umasks.
+- **Amended, unreleased: I/O errors.** An I/O error is never silent. A program that ends
+  normally (`main` returns) after an error that lost data reports it, whether or not it ever
+  looked:
+
+  | what failed | line on standard error | exit status when `main` gave 0 |
+  |---|---|---|
+  | a write to standard output | `error: cannot write standard output: REASON` | 1 |
+  | the same, because nobody reads the pipe (`EPIPE`) | none | 141 |
+  | a read of standard input | `error: cannot read standard input: REASON` | 1 |
+  | a read, write, `truncate`, `sync` or `close` of an open file, or a read of a mapped one, for any reason but those below | `error: a file operation failed: REASON` | 1 |
+
+  There is one line for each kind, for its first error, in this order: input, output, files.
+  A status other than 0 that `main` chose stays. `REASON` is `input/output error`, `bad file
+  descriptor`, `is a directory`, `file too large`, `no space left on device`, or `error
+  number N`. A file operation is not reported when the error says that the file cannot do this at
+  all, or not now: `EINTR`, `EAGAIN`, `EBADF`, `EISDIR`, `ESPIPE` (a pipe has no offsets) and
+  `EPIPE`, and for `truncate` and `sync` also `EINVAL`, `ENOTSUP`, `EOPNOTSUPP` and `EROFS`.
+  Every other error is. Up to 0.4.2 the native and simulated programs ended with status 0 and no
+  message, and a failed read looked like the end of the input.
+  - **Closed pipes** end a program quietly, as for other command-line tools: `SIGPIPE` keeps
+    its default action, so the signal ends the program. Where it is ignored (by the parent
+    process, by the runtime once a program uses the network, in Node), the write fails, the
+    program goes on, and its normal end is quiet with status 141 (128 + `SIGPIPE`).
+  - `Out.error(): U64` hands everything written so far to the system and answers 0, or why the
+    first write to this stream that failed did. Model: `ioOutError(stream, bytes)`, an oracle
+    over what was written. As it takes `&mut this`, bind its answer before it is printed to the
+    same stream.
+  - `In.error(): U64` is why the last read that found nothing did: 0 at the end of the input,
+    else the reason. `readByte` answers 256 and `read` and `readSome` answer 0 in both cases, so
+    a program that does not ask treats an error as the end, and its own end reports it. `InPos`
+    keeps the answer in a third field, `fault`; its model is `ioInputError(stream, pos)`. A
+    host that builds `Io` itself gives `In` 24 bytes instead of 16.
+  - `Fs.takeError(): U64` is why the first file operation that lost data did since the last
+    call, in any view (0: none did), and takes it over: the end of the program does not report
+    it any more. The operations answer `fsFail` as before; an operation the file cannot do at
+    all (`readAt` of a pipe) is only that answer. A count smaller than the buffer means the end
+    of the file or an error: the next call tells which.
+  - Reasons are the system's error numbers. The prelude names those that macOS and Linux share:
+    `ioFailed` (5), `ioBadHandle` (9), `ioIsDir` (21), `ioTooLarge` (27), `ioNoSpace` (28),
+    `ioClosedPipe` (32).
+  - A failed write to standard error can be asked for (`io.err.error()`) but does not change the
+    status: there is nowhere to report it, and the output is whole.
+  - A descriptor that is only not ready (`O_NONBLOCK`, set by whoever shares it) is waited for;
+    this is neither an error nor the end of the input. One transfer is at most 1 GiB, as macOS
+    refuses 2 GiB and more; `readSome` may answer less than the buffer in any case.
+  - The interpreter keeps its files in memory, so there `takeError` answers 0 and an error of
+    writing `--root` back ends the run. It writes output after a run or before it waits for
+    input; when that fails before an `Out.error`, it replays the run with the answer. Lean and
+    Node open `/dev/null` or fail differently on standard descriptors that are closed at the
+    start, so a closed one is a tested error only for native programs.
+  - The compiler keeps the same rule for its own output (`clever c F`, `clever fmt --stdout`, the
+    value of `main` in `clever run` and `clever script`): it checks the last write too, and exits
+    with 1 and a message when it failed.
+  - Tested by `tests/io/faults.py` on the interpreter, direct LLVM, cleverlibc through C, libc
+    through C, and wasm through clang and `--direct`.
 
 ### 4.5 No ambient authority
 
@@ -3121,7 +3245,9 @@ Landed by stream `lang-effects` (2026-11-12):
   (`Core/Moves.lean`) in its capability mode before the model is substituted, so a use after a
   move (on any path, loops to a fixed point) is ``x was moved at L:C: a capability is affine, so
   it cannot be used after a move``; moving a capability out of a borrow (`&`/`&mut` parameter)
-  or out of a field or an element is refused. A binding that owns a capability (a `val`, a
+  or out of a field or an element is refused. One call cannot borrow a capability, or a field
+  that holds one, and move it in another argument (`f(io.fs, io.fs)`, whatever the order and the
+  borrow); sibling fields are independent (`f(io.out, io.fs)`). A binding that owns a capability (a `val`, a
   by-value parameter, a destructured component) may lend it `&mut` to its members, as §4.1's
   `val (out, ..) = io; out.println(..)` does (Elab binds it as a `var`; it cannot be reassigned
   through a `val` name). There is still no `share()` and no copy.
@@ -3129,7 +3255,9 @@ Landed by stream `lang-effects` (2026-11-12):
   this, ..)` besides its `extern fun` members; only they may build the class
   (`Budget(used, limit)`, the model's fields) and read its fields. `fun capped(this, n): Budget`
   consumes its parent; `fun split(this): (Budget, Budget)` returns a tuple of capabilities,
-  bound by destructuring (`tests/cases/eff_moves.clvr`). In model mode the instance of a
+  bound by destructuring (`tests/cases/eff_moves.clvr`). Destructuring a tuple moves its
+  capabilities out one by one and leaves the rest, so a tuple may mix capabilities and heap
+  values (`tests/io/cap_tuple.clvr`, `tests/cases/err_cap_heap_tuple_*`). In model mode the instance of a
   generic record over capabilities is renamed to its models' (`Tuple$2<Quota, Quota>`).
   `--caps=host` builds refuse a non-world capability passed, bound or returned by value (an
   erased capability has no value to move; not built).
@@ -3248,8 +3376,10 @@ an ordinary model.
   | `In.read` | `ioInput` bytes | standard input | repeated `read` | repeated `readSync` |
   | `In.readSome` | available prefix | one chunk | one `read` with EINTR retry | one `readSync` with EINTR retry |
   | `Args.env` | `ioEnvLen`/`ioEnvByte` | only `--env NAME=VALUE` (hermetic) | `getenv` | `process.env` |
-  | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: files 0o644, directories 0o755 and size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
+  | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: its permission bits (without `--root` new files 0o644, directories 0o755), directories of size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
+  | `Fs.create/setMode/copyOwner/links` (2026-12-24) | `answer` | in-memory tree: bits kept, not enforced; one owner | `openat(O_CREAT \| O_EXCL)`; `fchmodat2`, on older Linux `chmod` through an `O_PATH` descriptor, on macOS `fchmodat(AT_SYMLINK_NOFOLLOW)`; `fchownat`; `fstatat` | `openSync`, `chmodSync`, `lchownSync`, `lstatSync` |
   | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
+  | `Out.error`, `In.error`, `Fs.takeError` (unreleased; §4.4, "I/O errors") | `ioOutError`, `ioInputError`, `answer` | errors of the interpreter's own descriptors; files never fail | `errno` | `errno` of the exception |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |
   | exit status of `main(io: Io): U8` | — | exit code | `return` of `main` | `process.exitCode` |
 
@@ -4434,7 +4564,10 @@ arguments and the same memory. (An input that is an interpreter error, such as a
   and the claim is checked on entry and at every back edge like the others; anywhere else a
   shadow is an ordinary local, so a read of a stale one makes the sides differ. A
   certificate cell that every back edge leaves as the head had it keeps its entry value (a
-  field the loop never writes, in a record it does write).
+  field the loop never writes, in a record it does write). The cells that no instruction
+  of the body seems to write have it from the first walk on, because the output may have been
+  folded with it (`entryKeep`, a guess from the addresses). Whichever way a cell was chosen,
+  the last walk checks that every back edge leaves it with its entry value (`checkKeep`).
 
 Anything the checker cannot match is a rejection with a reason (`clever c --tv=log` prints
 both functions and the last decisions of each side). The checker never repairs or guesses.
@@ -4445,7 +4578,10 @@ audited by `proofs/validate_audit.lean` in `proofs/check.sh` and the suite): eve
 fits its width, `binRng` holds the result for every operator, the refinement of an interval
 by a comparison with a constant, `x op x`, comparisons as order facts and the transitivity
 and symmetry rules, and the rewrites of the term builder (commutation, re-association of
-constants, `x + 0`, `zext(c) * y`). The walker is proven on a fragment, in
+constants, `x + 0`, `zext(c) * y`). The rule for the cells a loop keeps has its lemmas in
+`Clever/Flow/ValidateMemSem.lean`: `loop_keeps_cell` (a value held on entry and kept by every
+iteration that starts with it is held at every head) and `regCacheOK_head_cell` (a region with
+that cell recorded still describes the bytes). The walker is proven on a fragment, in
 `Clever/Flow/ValidateSound.lean` against `FlowSem` (`Clever/Flow/ValidateSem.lean`, a total
 semantics of Flow written from `Interp`, whose machine is a `partial def`; 231 theorems of
 both files in the same audit, standard axioms only): `checkFunc_sound` says that when the
@@ -4718,8 +4854,8 @@ Owner: `script`.
   `--root`, the network oracle, the arguments), prints what it writes, then its value unless
   it is `Unit`; `--native` builds the `main(io: Io)` executable (`clever c --exe`) and runs it
   with `CLEVER_ROOT`/`CLEVER_NET` (its `main` must return `Unit`; as built, `main(io: Io)`
-  may also return a `U8`: the interpreted run exits with that status, and the `--native` run
-  exits 0 when it is 0 and 3, the trap status, otherwise); `clever promote` writes
+  may also return a `U8`: the run exits with that status, interpreted or `--native`, and with 3
+  after a trap); `clever promote` writes
   `fun main(io: Io)` (stream `lang-effects`, 2026-11-12; `tests/script/io.clvs`). Relaxed
   ownership is share insertion during Elab: a by-value read of a heap variable becomes
   `x.share()` when the variable's name occurs again later in the script or the read is in
@@ -5307,7 +5443,8 @@ sources, the `[build]` limits and budget of the manifest (parsed, not applied).
   clause, `tested` otherwise, and its statement), for what the package uses. The lock is a
   pure function of the sources and does not run the prover, so it never records `proven`: a
   proof clause is a claim until `clever prove` checks it, and `clever update --review`
-  re-proves a new version's laws (refusing `--accept` when one fails). (As built at v0.2.3:
+  re-proves a new version's laws (refusing `--accept` when one fails). The lemmas a
+  dependency's proof script names are looked up in the files of the build. (As built at v0.2.3:
   float operations are recorded as the `intrinsic prim.float` family and `unsafe` blocks have
   their own entries; comptime and macros are not in the lock yet.) `clever build` prints one line
   per difference (`dep: new extern ext_foo_version_1`, `dep: law dep::scale_zero changed from
@@ -10342,7 +10479,10 @@ memory.
   For stdin, `lineReader()` creates a 64 KiB `LineReader`. Its `next(inp, line)` replaces
   the destination, keeping LF and accepting an unterminated final line. `stdoutWriter()`
   creates a 64 KiB `BufWriter`. Flush before waiting for a reply and at the end.
-  Errors are the stream's answers (`fsFail`, `netAgain`), never traps. Also
+  Errors are the stream's answers (`fsFail`, `netAgain`), never traps. Standard streams answer
+  `fsFail` too (unreleased; before, a failed read of `In` was its end and a write to `Out`
+  always succeeded): `In` when `In.error` is not 0, `Out` when `Out.error` is not, which it
+  asks after every write. `LineReader.next` answers false on an error. Also
   `Args.envString`, `dateTimeOfNanos(ns)` and `Clock.wallDateTime()` (the wall clock as
   §17.6's `DateTime`). Loops are bounded (by the input, or a budget of 2^64 - 1 steps), so
   everything is in the logic fragment.

@@ -1,0 +1,11 @@
+[package]
+name = "netbench-tokio"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "signal", "macros"] }
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

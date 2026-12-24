@@ -1448,7 +1448,8 @@ where
 
 /-- What a value the host hands over needs before the code may rely on its narrow type. -/
 inductive HostFix where
-  /-- A `Bool` (`bv 1` widened to `bv 32`): trap `boundary` unless it is 0 or 1. -/
+  /-- A `Bool` (`bv 1` widened to `bv 32`). A parameter becomes `x != 0`, an extern result
+  traps `boundary` unless it is 0 or 1 (`checkExportBools`). -/
   | bool
   /-- A `bv 8` or `bv 16` widened to `bv 32`: keep the low bits (`and` with this mask). A host
   may pass `-1` for an `I8`; the widened form is zero-extended. -/
@@ -1566,14 +1567,16 @@ entry, and the results of `extern` imports after each call, whatever their numbe
 relies on the value being below `2^1/2^8/2^16` (a `U8` index into 256 elements has no bounds
 check), but a wasm or JS host passes any 32 bits.
 
-* a `Bool` other than `0` or `1` traps `boundary`. With `skipSecret` (wasm targets) the
-  parameters in `f.secretParams` are skipped, so that constant-time `Secret<Bool>` exports keep
-  zero secret-dependent branches (SPEC-v1 §9), while public `Bool` parameters of functions
-  that also take another `Secret` parameter are still checked (issue #78);
+* a scalar `Bool` parameter is `true` for every nonzero value, as C converts an integer
+  argument to `bool`: one compare, no trap and no branch. So an export is as total here as on
+  the C target (`@noabort(strict)`, SPEC-v3 §4.3), and a `Secret<Bool>` is made valid too
+  without a branch on it (SPEC-v1 §9);
+* a `Bool` result of an `extern` other than `0` or `1` traps `boundary`, as it does on the C
+  target (`Lower.boolResultBytes`);
 * a `bv 8` or `bv 16` keeps its low bits: one `and`, no branch, so secret values get it too.
 
 `orig` is the module before legalization, `leg` after it (`leg.target`). -/
-def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Except String Module := do
+def checkExportBools (orig leg : Module) : Except String Module := do
   let tgt := leg.target.getD .wasm
   let mut byName : Std.HashMap String (List (LocalId × String × HostFix)) := {}
   for f in orig.funcs do
@@ -1582,7 +1585,6 @@ def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Except S
       let ps := f.params.filterMap fun id => do
         let l ← tys.get? id
         let h ← HostFix.of l.ty
-        if h matches .bool then guard !(skipSecret && f.secretParams.contains id)
         pure (id, l.name, h)
       if !ps.isEmpty then byName := byName.insert f.name ps
   let mut fixes : Std.HashMap String (Array (Nat × HostFix)) := {}
@@ -1599,21 +1601,17 @@ def checkExportBools (orig leg : Module) (skipSecret : Bool := false) : Except S
   for f in leg.funcs do
     let mut st : HostSt := { next := f.nextLocalId, sites }
     let mut entry : Array Inst := #[]
-    -- a masked parameter keeps its name in the body as a temp; the host's value arrives in a
+    -- a normalized parameter keeps its name in the body as a temp; the host's value arrives in a
     -- new parameter
     let mut raws : Std.HashMap LocalId LocalId := {}
     for (p, name, h) in byName[f.name]?.getD [] do
       unless f.params.contains p do continue
-      match h with
-      | .bool =>
-        let (c, st') := st.checkBool p "bad_bool" s!"parameter {name} from the host"
-        st := st'
-        entry := entry ++ c.toArray
-      | .mask m =>
-        let (raw, st') := st.temp name
-        st := st'
-        raws := raws.insert p raw
-        entry := entry.push (.bin p .and .w32 (.local raw) (.imm .w32 m))
+      let (raw, st') := st.temp name
+      st := st'
+      raws := raws.insert p raw
+      entry := entry.push (match h with
+        | .bool => .bin p .ne .w32 (.local raw) (.imm .w32 0)
+        | .mask m => .bin p .and .w32 (.local raw) (.imm .w32 m))
     let boolChecked := collectBoolChecked f.body
     let (body, st') := if fixes.isEmpty then (f.body, st) else (rwExtResults fixes boolChecked f.body).run st
     sites := st'.sites
@@ -1634,7 +1632,7 @@ helper clang compiles to straight-line `i64` code. The result is valid wasm Flow
 backend expands a kept `mulhiU 64` the same way Legalize does). -/
 def legalizeWasmC (m : Module) : Except String Module := do
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec := true } m
-  let m' ← checkExportBools m m' (skipSecret := true)
+  let m' ← checkExportBools m m'
   validate (some .wasm) m' (allowVec := true)
   pure m'
 
@@ -1650,7 +1648,7 @@ def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true)
   let m := Unswitch.unswitchModule m
   let m ← if keepVec then pure m else Scalarize.run m
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
-  let m' ← checkExportBools m m' (skipSecret := true)
+  let m' ← checkExportBools m m'
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1663,7 +1661,7 @@ def legalizeWasmDirectSelective (m : Module) (keepFns : Std.HashSet String)
   let m ← if anyKept then Scalarize.runSelective m keepFns.contains else Scalarize.run m
   let keepVec := anyKept || !m.funcs.any (fun f => f.locals.any (·.ty matches .vec ..))
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
-  let m' ← checkExportBools m m' (skipSecret := true)
+  let m' ← checkExportBools m m'
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1703,7 +1701,7 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     -- `switch` (`WasmIsel`): each becomes its `ite` chain before the `bv 1` tests widen
     let m0 ← Scalarize.run (Unswitch.unswitchModule m)
     let m' ← legalizeWith { wasmCfg with shortMulhi } m0
-    let m' ← checkExportBools m0 m' (skipSecret := true)
+    let m' ← checkExportBools m0 m'
     validate (some .wasm) m'
     pure m'
   | .w32 => do
@@ -1718,7 +1716,7 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     -- `mulhiU 32` stays one instruction: the JS printer computes it exactly with two
     -- float products (`Backend.Js.binExpr`), the interpreter natively
     let m' ← legalizeWith { w32Cfg with shortMulhi, keepMulhi := true, keepFloat := true } m1
-    let m' ← checkExportBools m0 m' (skipSecret := false)
+    let m' ← checkExportBools m0 m'
     validate (some .w32) m'
     pure m'
 

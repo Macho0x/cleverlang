@@ -1,0 +1,5 @@
+# errors: 4
+`Buf<K>.zeros(n)`: enum `K` has no variant with discriminant 0
+`Buf<R>.zeros(n)`: enum `K` has no variant with discriminant 0
+`Buf<P>.zeros(n)`: enum `K` has no variant with discriminant 0
+`Buf<Result<K, U8>>.zeros(n)`: enum `K` has no variant with discriminant 0

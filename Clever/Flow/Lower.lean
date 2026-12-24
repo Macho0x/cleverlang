@@ -192,6 +192,8 @@ structure Ctx where
   stableLens : List (String × Operand) := []
   /-- The data segment of each `Bytes` literal, by contents (SPEC-v3 §2.3: immortal). -/
   lits : List (List Nat × String) := []
+  /-- `lits` by contents: a body looks up one for each literal it uses. -/
+  litNames : Std.HashMap (List Nat) String := {}
   /-- The heap enums and cell types of the module, numbered (`Flow/HeapEnum.lean`). -/
   heapTb : HeapEnum.Tables := { env := [], heap := [], cells := [] }
   /-- `-g` (SPEC-v3 §6.6): wrap each statement's code in a block labelled `line$N$k` (`N`
@@ -500,7 +502,14 @@ def atSite {α : Type} (pos : Pos) (text : String) (k : M α) : M α := do
   modify fun s => { s with here := saved }
   pure r
 
-def sizeOf (t : Ty) : M Nat := do pure (Core.Ty.sizeOf (← read).env t)
+/-- The size of a `t` in memory. A type without a layout is an error here and never a size
+of 0, which would lay the value over its neighbours (issue #94). -/
+def sizeOf (t : Ty) : M Nat := do
+  let env := (← read).env
+  let inner := match t with | .buf e => e | t => t
+  if let some u := Core.Ty.noLayout? env inner then
+    fail s!"internal error: no memory layout for type {u}{if u == t then "" else s!" (in {t})"}"
+  pure (Core.Ty.sizeOf env t)
 def alignOf (t : Ty) : M Nat := do pure (max 1 (Core.Ty.alignOf (← read).env t))
 
 /-- Fresh zero-filled stack memory for a value of type `t` (hoisted to the prologue). -/
@@ -1342,12 +1351,13 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
 /-- Summarize `n` after its callees (a callee still being summarized, i.e. a recursive call,
 counts as `top`). -/
 partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
-    (st : Std.HashMap String CowSum × List String) : Std.HashMap String CowSum × List String :=
+    (st : Std.HashMap String CowSum × Std.HashSet String) :
+    Std.HashMap String CowSum × Std.HashSet String :=
   if st.1.contains n || st.2.contains n then st else
   match funcs[n]? with
   | none => st
   | some f =>
-    let st := (st.1, n :: st.2)
+    let st := (st.1, st.2.insert n)
     let cs := match f.body with
       | some b => b.callees
       | none => []
@@ -1360,7 +1370,7 @@ partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
 
 /-- The summaries of every function. -/
 def cowSummaries (funcs : Std.HashMap String Core.Func) : Std.HashMap String CowSum :=
-  (funcs.fold (fun st n _ => cowVisit funcs n st) ({}, [])).1
+  (funcs.fold (fun st n _ => cowVisit funcs n st) ({}, {})).1
 
 mutual
 /-- Can evaluating `e` write a local slot? (`false` is conservative: calls and blocks.)
@@ -2486,7 +2496,7 @@ partial def bufOp (ty : Ty) (op : Core.SliceOp) (places : List Core.Place) (args
   match op, places, args with
   | .bufNew, [], [] => some <$> emptyBlock
   | .bufLit bytes, [], [] =>
-    match (← read).lits.lookup bytes with
+    match (← read).litNames[bytes]? with
     | some seg => some <$> dataPtr seg
     | none => fail "a Bytes literal without a data segment"
   | .bufWithCap, [], [n] =>
@@ -2779,11 +2789,19 @@ partial def binary (op : Core.BinOp) (l r : Core.Expr) : M (Option Operand) := d
     let res ← binScheme op w lv rv
     pure (some res)
 
+/-- Is `e` (part of) a constant at a fixed offset? Its memory is a data segment that nothing
+writes, and its address depends on no variable. -/
+partial def constPlace : Core.Expr → Bool
+  | .const .. => true
+  | .field _ r _ _ _ => constPlace r
+  | .index _ _ a (.lit ..) _ => constPlace a
+  | _ => false
+
 /-- Address of `arr[idx]` (with its bounds check). -/
 partial def elemAddr (arr idx : Core.Expr) (chk : Bool) : M Addr := do
   let some (et, len) := arr.ty.array? | fail s!"indexing a non-array of type {arr.ty}"
   -- the array is evaluated before the index; copy it if the index could modify it
-  let a ← if pureE idx then aggPtr arr else aggCopy arr
+  let a ← if pureE idx || constPlace arr then aggPtr arr else aggCopy arr
   let i ← need (← scalar idx)
   let iw ← wOfTy idx.ty
   if chk then boundsCheck i iw len
@@ -4084,6 +4102,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           -- SPEC-v3 §1.2: a value class's invariant holds of every value of it (each one is
           -- built by `C$new` or checked at the boundary): for a parameter that is not `&mut`,
           -- its field is loaded once and the class's `requires`, over that local, is ghost code
+          -- (an aggregate field is not loaded: the `requires` reads it in place)
           for q in f.params do
             let .record rn := q.ty | continue
             if q.mode == .refMut then continue
@@ -4091,15 +4110,19 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
             let [fp] := nf.params | continue
             if nf.requires.isEmpty then continue
             let some (.mem ptr) := (← get).vars[q.name]? | continue
-            let v ← loadTy fp.ty (addOffset { base := ptr } (← fieldOff rn 0))
-            let some v := v | continue
+            let fAddr := addOffset { base := ptr } (← fieldOff rn 0)
             let saved := (← get).vars
             let savedVc := (← get).vcFields
-            bindVar fp.name (.val (some v))
+            let mut vcs := savedVc
+            if fp.ty.isAggregate then bindVar fp.name (.mem (← materialize fAddr))
+            else
+              let some v ← loadTy fp.ty fAddr | continue
+              bindVar fp.name (.val (some v))
+              vcs := savedVc.insert q.name v
             for r in nf.requires do
               for c in conjuncts r.clause do
                 let _ ← assumeGhost "ghost$" c s!"ghost invariant {rn}: {r.text}"
-            modify fun s => { s with vars := saved, vcFields := savedVc.insert q.name v }
+            modify fun s => { s with vars := saved, vcFields := vcs }
           -- SPEC-v2 §1.3: every conjunct without a call or loop, lowered as the wrapper lowers it,
           -- as ghost code that the optimizer reads and then deletes (no code is emitted)
           for r in f.requires do
@@ -4306,10 +4329,14 @@ def heapTables (p : Core.Program) : HeapEnum.Tables :=
 
 /-- The contents of every `Bytes` literal, each once, in order of first occurrence. -/
 def bytesLiterals (p : Core.Program) : List (List Nat) :=
-  (p.funcs.flatMap fun f => f.codeExprs.flatMap fun e =>
+  let all : Array (List Nat) := p.funcs.foldl (fun all f => f.codeExprs.foldl (fun all e =>
     Core.foldExpr (fun acc x => match x with
-      | .sliceOp _ _ (.bufLit bs) _ _ _ => acc ++ [bs]
-      | _ => acc) [] e).eraseDups
+      | .sliceOp _ _ (.bufLit bs) _ _ _ => acc.push bs
+      | _ => acc) all e) all) #[]
+  -- the first occurrences, in order, through a hash set (`eraseDups` is quadratic)
+  (all.foldl (fun (seen, out) bs =>
+      if seen.contains bs then (seen, out) else (seen.insert bs, out.push bs))
+    ((∅ : Std.HashSet (List Nat)), (#[] : Array (List Nat)))).2.toList
 
 /-- The functions of `p` that handle secret data (`Module.secretFns`): a secret parameter,
 result or binding (the labels `Core.Secrecy` leaves), or a parameter, result or `val` of a
@@ -4360,30 +4387,28 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   let provenInvs := proven.filterMap fun (f, k, key) =>
     if key.startsWith "invariant " then some (f, k) else none
   let proven := proven.filter fun (_, _, key) => !key.startsWith "invariant "
+  -- the analyses of the whole program are independent of each other: side by side
+  let inlineT := Task.spawn fun _ => if unroll then ExpandCost.inlineCosts p else {}
+  let callT := Task.spawn fun _ => if unroll then ExpandCost.callCosts p else {}
+  let cowT := Task.spawn fun _ =>
+    if assumes then cowSummaries (p.funcs.foldl (fun m f => m.insert f.name f) {}) else {}
+  let litsT := Task.spawn fun _ => (bytesLiterals p).zipIdx.map fun (bs, k) => (bs, s!"clv$bytes{k}")
+  let heapT := Task.spawn fun _ => heapTables p
+  let secretT := Task.spawn fun _ => secretFuncs p
   let ctx : Ctx := {
     env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines
-    inlineCost := if unroll then ExpandCost.inlineCosts p else {}
-    callCost := if unroll then ExpandCost.callCosts p else {}
+    inlineCost := inlineT.get
+    callCost := callT.get
     loopHints := p.loopHints.foldl (fun m (q, u) =>
       m.insert q (if u then ExpandCost.Hint.unroll else .rolled)) {}
     funcs := p.funcs.foldl (fun m f => m.insert f.name f) {}
-    cowSums := if assumes then cowSummaries (p.funcs.foldl (fun m f => m.insert f.name f) {})
-      else {}
+    cowSums := cowT.get
     consts := p.consts.foldl (fun m c => m.insert c.name c) {}
-    lits := (bytesLiterals p).zipIdx.map fun (bs, k) => (bs, s!"clv$bytes{k}")
-    heapTb := heapTables p }
-  let mut fs : Array (Func × Notes) := #[]
-  let mut sites : Array Site := #[]
-  -- a function, then the thunks of its `par for` loops; their trap sites are renumbered
-  -- into the module's table
-  let add (fs : Array (Func × Notes)) (sites : Array Site)
-      (r : Func × Notes × List Func × Array Site) : Array (Func × Notes) × Array Site :=
-    let base := sites.size
-    let sh (g : Func) : Func := { g with body := mapSites (base + ·) g.body }
-    (fs.push (sh r.1, r.2.1) ++ (r.2.2.1.map fun t => (sh t, ({} : Notes))).toArray,
-     sites ++ r.2.2.2)
+    lits := litsT.get
+    litNames := litsT.get.foldl (fun m (bs, n) => m.insert bs n) {}
+    heapTb := heapT.get }
   -- each function is lowered on its own (`lowerFunc` numbers its sites locally), in
-  -- parallel tasks; the results are added in program order (`add` renumbers the sites), and
+  -- parallel tasks; the results are added in program order (which renumbers the sites), and
   -- the first error in that order is the error, as when lowered one after the other
   let lowerOne (f : Core.Func) :
       Except String (Option Import × List (Func × Notes × List Func × Array Site)) := do
@@ -4406,9 +4431,23 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
         return (none, [w, ← lowerFunc ctx f impl (.body b) false])
     | none => throw s!"Lower: function `{f.name}` has no body"
   let mut imps : Array Import := #[]
+  let mut parts : Array (Func × Notes × List Func × Array Site) := #[]
   for (im?, rs) in ← Par.parMapE lowerOne p.funcs.toArray (minChunk := 2) do
     if let some im := im? then imps := imps.push im
-    for r in rs do (fs, sites) := add fs sites r
+    for r in rs do parts := parts.push r
+  -- where each result's trap sites start in the module's table, so that all of them can be
+  -- renumbered at once: a function, then the thunks of its `par for` loops
+  let mut sites : Array Site := #[]
+  let mut bases : Array Nat := Array.mkEmpty parts.size
+  for r in parts do
+    bases := bases.push sites.size
+    sites := sites ++ r.2.2.2
+  let placed := Par.parMap (fun ((r, base) : (Func × Notes × List Func × Array Site) × Nat) =>
+    let sh (g : Func) : Func := { g with body := mapSites (base + ·) g.body }
+    (sh r.1, r.2.1) :: r.2.2.1.map fun t => (sh t, ({} : Notes))) (parts.zip bases)
+  let mut fs : Array (Func × Notes) := Array.mkEmpty parts.size
+  for l in placed do
+    for x in l do fs := fs.push x
   -- (each constant's bytes on its own, in parallel tasks)
   let datas := (Par.parMap (fun c => constSeg env c)
     (p.consts.filter (·.ty.isAggregate)).toArray (minChunk := 1)).toList
@@ -4430,7 +4469,8 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     fs := fs ++ (extra.map fun g => (g, ({} : Notes))).toArray
     sites := sites.push site
   -- the operations of `Atomic<T>` the program calls (SPEC-v3 §10.12)
-  let called := fs.toList.flatMap fun (g, _) => Atomic.calledNames g.body
+  let called := (Par.parMap (fun (x : Func × Notes) =>
+    (Atomic.calledNames x.1.body).filter (·.startsWith Atomic.prefix_)) fs).toList.flatten
   fs := fs ++ ((Atomic.funcsFor called).map fun g => (g, ({} : Notes))).toArray
   let limits : Clever.Flow.Limits :=
     match p.heapLimit with
@@ -4441,7 +4481,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     | some n => { limits with abstractStack := some n, stack := max limits.stack (8 * n + 1024 * 1024) }
     | none => limits
   let m : Module := { funcs := fs.map (·.1) |>.toList, imports := imps.toList, datas, sites, limits,
-                      secretFns := secretFuncs p }
+                      secretFns := secretT.get }
   -- SPEC-v3 §2.5: the abstract stack count through the functions that reach recursion
   let m ← match p.stackLimit with
     | some n =>

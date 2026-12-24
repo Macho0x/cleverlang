@@ -112,6 +112,35 @@ def ghostLinear (sites : List Nat) (acc : Bool) : Case :=
        .bin 2 .ugt .w64 (lv 0) (i64 100), grd 2 7 .overflow, .ret [lv 0]]
     g := fn [0] [b64] ls [.ret [lv 0]] }
 
+/-- The step that takes a branch the linear engine decided (`Linear.guardDecided`,
+`Linear.takeDecided`): `if (c) { 1 } else { 2 }`, marked as always `truth`. The output takes the
+arm `arm`; without `claim` the validator is not told of the engine's guard. -/
+def decidedIte (truth arm claim : Bool) (acc : Bool) : Case :=
+  let ls := [loc 0 b64, loc 1 b1, loc 2 b64 true]
+  let marked (t : Bool) := fn [0] [b64] ls
+    [.bin 1 .ult .w64 (lv 0) (i64 5),
+     .block (Linear.decidedMark t) [.ite (lv 1) [.mov 2 (i64 1)] [.mov 2 (i64 2)]], .ret [lv 2]]
+  let (d, sites) := Linear.guardDecided 40 (marked truth)
+  { name := s!"decided if ({truth}, arm {arm}, claimed {claim})", accept := acc
+    hints := { linSites := if claim then sites else [] }
+    f := Linear.dropDecided d
+    g := Linear.takeDecided false (Linear.guardDecided 40 (marked arm)).1 }
+
+/-- The same for a loop's exit test. -/
+def decidedExit (truth arm : Bool) (acc : Bool) : Case :=
+  let ls := [loc 0 b64, loc 1 b1, loc 2 b1, loc 3 b64 true]
+  let marked (t : Bool) := fn [0] [b64] ls
+    [.mov 3 (i64 0),
+     .block "end" [.loop "head" [
+       .bin 1 .uge .w64 (lv 3) (lv 0), .brIf (lv 1) "end",
+       .bin 2 .ugt .w64 (lv 3) (lv 0), .block (Linear.decidedMark t) [.brIf (lv 2) "end"],
+       .bin 3 .add .w64 (lv 3) (i64 1), .br "head"]],
+     .ret [lv 3]]
+  let (d, sites) := Linear.guardDecided 40 (marked truth)
+  { name := s!"decided exit ({truth}, arm {arm})", accept := acc, hints := { linSites := sites }
+    f := Linear.dropDecided d
+    g := Linear.takeDecided false (Linear.guardDecided 40 (marked arm)).1 }
+
 /-- Two guards the linear engine removed pin `x` to 5, so `x - 5` is 0 after them: the output,
 which has no guards, folds the same term with their facts (both sides learn them before the
 output runs on; the output once built its terms first, without them, and met the input's
@@ -317,6 +346,39 @@ def shadowLoop (reload : Bool) : Case :=
   { name := s!"field shadow around a loop (reloaded {reload})", accept := reload, f, g,
     hints := { cert := [(9, 1, 8, .w64)], kept := keptOf 0, shadows := [9], shadowHeads := [("head", 9)] } }
 
+/-- What else the loop of `keptCell` writes: nothing, the cell the output folded, a part of
+it, or that cell through a pointer that points beside it in the first iteration only (the
+scan of the body, `entryKeep`, takes it for a write beside the cell: `checkKeep` must see it). -/
+inductive KeptWrite where
+  | none | cell | half | moving
+  deriving Repr, BEq
+
+/-- `n = 5; i = 0; while (!(n > x)) { i += 1 }; i` with `n` and `i` in one record: the loop
+writes `i` only, so the optimizer reads `n` as 5 in every iteration, and the output's exit
+test has no load left. The first walk already needs `n`'s value from the entry (it had a
+symbol for the whole record there and met `load > x` against `5 > x`). -/
+def keptCell (other : KeptWrite) : Case :=
+  let ls := [loc 0 b64, loc 1 .ptr, loc 2 b64, loc 3 b1, loc 4 b64, loc 5 b64, loc 6 .ptr true, loc 7 b64,
+             loc 8 .ptr, loc 9 b64 true]
+  let body (test : List Inst) : List Inst :=
+    [.alloca 1 16 8, .store .w64 (at_ 1) (i64 5), .store .w64 (at_ 1 8) (i64 0),
+     .addr 8 (at_ 1 8), .mov 6 (lv 8),
+     .block "end" [.loop "head" (test ++
+       [.brIf (lv 3) "end",
+        .load 4 .w64 (at_ 1 8), .bin 5 .add .w64 (lv 4) (i64 1), .store .w64 (at_ 1 8) (lv 5)] ++
+       (match other with
+        | .none => []
+        | .cell => [.store .w64 (at_ 1) (i64 9)]
+        | .half => [.store .w32 (at_ 1 4) (i32 9)]
+        | .moving => [.store .w64 (at_ 6) (i64 9), .mov 6 (lv 1)]) ++
+       [.br "head"])],
+     .load 7 .w64 (at_ 1 8), .ret [lv 7]]
+  { name := s!"record field a loop does not write, folded (the loop writes: {repr other})"
+    accept := other == .none
+    f := fn [0] [b64] ls (body [.load 2 .w64 (at_ 1), .bin 3 .ugt .w64 (lv 2) (lv 0)])
+    g := fn [0] [b64] ls (body [.bin 3 .ugt .w64 (i64 5) (lv 0)])
+    hints := { cert := [(9, 1, 0, .w64)], shadows := [9], shadowHeads := [("head", 9)] } }
+
 /-- A shadow that is stale at a loop's head (the body hands the record to a call and reads
 the field only after the loop): the optimizer claims nothing at that head (`shadowHeads`),
 so the shadow is reloaded before its read. `reload = false` reads it stale; `claim` says
@@ -478,13 +540,18 @@ def inlinedUnusedLocalCollision : Case :=
 def cases : List Case := [
   shadowCall true 0 true, shadowCall false 0 false, shadowCall true 1 false,
   shadowAlias true, shadowAlias false, shadowLoop true, shadowLoop false,
+  keptCell .none, keptCell .cell, keptCell .half, keptCell .moving,
   shadowOtherCall 0 true, shadowOtherCall 1 false,
   shadowReadOnly 0 true, shadowReadOnly 1 false,
   shadowStaleLoop true false true, shadowStaleLoop false false false, shadowStaleLoop true true false,
   inlined (lv 0) 1 true, inlined (i64 0) 1 false, inlined (lv 0) 2 false,
   foldPrune, rangeGuard true 4 true, rangeGuard true 3 false, rangeGuard false 4 true,
   promoteLoop 8 true, promoteLoop 0 false, zeroFill false, zeroFill true,
-  ghostLinear [7] true, ghostLinear [] false, linearFacts 5 true, linearFacts 4 false, invariantSlot, ghostObserved false, ghostObserved true, loopTemp,
+  ghostLinear [7] true, ghostLinear [] false, linearFacts 5 true, linearFacts 4 false,
+  decidedIte true true true true, decidedIte false false true true, decidedIte true false true false,
+  decidedIte false true true false, decidedIte true true false false, decidedIte false false false false,
+  decidedExit false false true, decidedExit false true false,
+  invariantSlot, ghostObserved false, ghostObserved true, loopTemp,
   loopUnboundJoint, paramReassignedToAlloca, joinCellWidthOverwrite, storeW8LoadW1, oobRegionLoad,
   inlinedBaseCollision, inlinedUnusedLocalCollision,
   wrongConst, offByOne, storeOrder true false, storeOrder false true, cachedAcrossCall,
@@ -542,8 +609,112 @@ export fun pinned(a: U64): U64 {
   h
 }")]
 
+/-! ## The passes after the validator (`Flow.PostCheck`) -/
+
+/-- `s = 0; for i in 0 until n { s = s + i }; return s`, the slot `s` (1) carried by the loop. -/
+def carried : Func :=
+  fn [0] [b64] [loc 0 b64, loc 1 b64 true, loc 2 b64 true, loc 3 b1, loc 4 b64]
+    [.mov 1 (i64 0), .mov 2 (i64 0), .block "x" [.loop "l" (sumBody 1 2 3 4 "x" "l")], .ret [lv 1]]
+where
+  sumBody (s i t u : Nat) (x l : String) : List Inst :=
+    [.bin t .uge .w64 (lv i) (lv 0), .brIf (lv t) x, .bin u .add .w64 (lv s) (lv i), .mov s (lv u),
+     .bin i .add .w64 (lv i) (i64 1), .br l]
+
+/-- `carried` with its loop versioned on `n <= 8`; the fast copy names the sum `s`, set to
+`init` first if given. Issue #93 is `s = 11` with no `init`. -/
+def versioned (s : Nat) (init : Option Operand := none) (tail : List Inst := []) : Func :=
+  let body := carried.sumBody
+  { carried with
+    locals := carried.locals ++ [loc 10 b1, loc 11 b64 true, loc 13 b1, loc 14 b64]
+    body := [.mov 1 (i64 0), .mov 2 (i64 0), .bin 10 .ule .w64 (lv 0) (i64 8),
+      .ite (lv 10) ((init.map (Inst.mov s ·)).toList ++
+          [.block "fx" [.loop "fl" (body s 2 13 14 "fx" "fl")]] ++ tail)
+        [.block "x" [.loop "l" (body 1 2 3 4 "x" "l")]],
+      .ret [lv 1]] }
+
+def postCases : List (String × Func × Func × Bool) := [
+  ("the same function", carried, carried, true),
+  ("a versioned loop that shares its variables", carried, versioned 1, true),
+  ("a partial sum added back", carried, versioned 11 (some (i64 0)) [.mov 1 (lv 11)], true),
+  ("a renamed variable read before it is written (issue #93)", carried, versioned 11, false),
+  ("a renamed variable whose result is lost", carried, versioned 11 (some (i64 0)), false),
+  ("a temp read after the arm that writes it", carried,
+    { carried with body := [.mov 1 (i64 0), .bin 3 .eq .w64 (lv 0) (i64 1),
+        .ite (lv 3) [.bin 4 .add .w64 (lv 0) (i64 1)] [], .ret [lv 4]] }, false),
+  ("a new trap", carried, { carried with body := [.trap .overflow 9] }, false),
+  ("a new call", carried, { carried with body := .call .direct [] "g" [] :: carried.body }, false)]
+
+/-! ## Removals shown again (`Validate.Recheck`)
+
+What `verdict` calls re-derived must be true. The oracle is every value of an 8-bit `x`:
+`p = x * k` and `t = p + c` behind their overflow checks (each left out in turn), then a guard on
+`u = p + d` that the engine is said to have removed. -/
+
+inductive Removed where
+  /-- `u < p`: the overflow check of `u`. -/
+  | wraps
+  /-- `u < n`, as it is and as `(u >= n) == 0`, which is how a decided branch says it. -/
+  | below (n : Nat)
+  | undecided (n : Nat)
+  deriving Repr
+
+def recheckFunc (k c d : Nat) (mulOk addOk : Bool) (r : Removed) : Func × Func :=
+  let i8 (n : Nat) : Operand := .imm .w8 n
+  let b8 : VTy := .bv .w8
+  let ls := [loc 0 b8, loc 1 b8, loc 2 b1, loc 3 b8, loc 4 b8, loc 5 b1, loc 6 b8, loc 7 b1, loc 8 b1]
+  let pre : List Inst :=
+    [.bin 1 .mulhiU .w8 (i8 k) (lv 0), .bin 2 .ne .w8 (lv 1) (i8 0)] ++
+    (if mulOk then [grd 2 1 .overflow] else []) ++
+    [.bin 3 .mul .w8 (i8 k) (lv 0), .bin 4 .add .w8 (lv 3) (i8 c), .bin 5 .ult .w8 (lv 4) (lv 3)] ++
+    (if addOk then [grd 5 2 .overflow] else []) ++
+    [.bin 6 .add .w8 (lv 3) (i8 d)]
+  let cond : List Inst := match r with
+    | .wraps => [.bin 8 .ult .w8 (lv 6) (lv 3)]
+    | .below n => [.bin 8 .ult .w8 (lv 6) (i8 n)]
+    | .undecided n => [.bin 7 .uge .w8 (lv 6) (i8 n), .bin 8 .eq .w1 (lv 7) (.imm .w1 0)]
+  (fn [0] [b8] ls (pre ++ cond ++ [grd 8 9, .ret [lv 6]]), fn [0] [b8] ls (pre ++ cond ++ [.ret [lv 6]]))
+
+/-- Does the removed guard fire for some `x` that passes the others? -/
+def firesFor (k c d : Nat) (mulOk addOk : Bool) (r : Removed) : Bool :=
+  (List.range 256).any fun x =>
+    let p := x * k % 256
+    let u := (p + d) % 256
+    !(mulOk && x * k ≥ 256) && !(addOk && p + c ≥ 256) && match r with
+      | .wraps => decide (p + d ≥ 256)
+      | .below n | .undecided n => decide (u < n)
+
+def recheckTest : IO (Nat × Nat) := do
+  let mut total := 0
+  let mut shown := 0
+  for k in [1, 2, 3, 5, 7, 64, 85, 128, 255] do
+    for c in [0, 1, 2, 3, 10, 200, 255] do
+      for d in [0, 1, 2, 3, 4, 5, 11, 201, 255] do
+        for (mulOk, addOk) in [(true, true), (true, false), (false, true), (false, false)] do
+          for r in [Removed.wraps, .below 1, .below 2, .undecided 1, .undecided 2, .below 200, .undecided 200] do
+            let (f, g) := recheckFunc k c d mulOk addOk r
+            let v := Validate.verdict f f g { linSites := [9] }
+            let what := s!"removal shown again (k {k}, c {c}, d {d}, checks {mulOk} {addOk}, {repr r})"
+            check v.ok s!"{what}: rejected: {v.why}"
+            check (v.linRechecked.length + v.linAssumed.length == 1) s!"{what}: not reported"
+            total := total + 1
+            unless v.linRechecked.isEmpty do
+              shown := shown + 1
+              check (!firesFor k c d mulOk addOk r) s!"{what}: the guard can fire"
+  -- the ones of a signed window's bit index `5 i + j - 1` (lib/crypto, `window`)
+  for d in [2, 3, 4, 5] do
+    for r in [Removed.wraps, .below 1, .undecided 1] do
+      let (f, g) := recheckFunc 5 1 d true true r
+      check (!firesFor 5 1 d true true r) s!"window index, {repr r}: the oracle says it fires"
+      check (Validate.verdict f f g { linSites := [9] }).linAssumed.isEmpty s!"window index {d}, {repr r}: only assumed"
+  return (total, shown)
+
 def main : IO Unit := do
   for c in cases do runCase c
+  for (name, f, g, ok) in postCases do
+    match PostCheck.check f g with
+    | .ok _ => check ok s!"PostCheck: accepted {name}"
+    | .error e => check (!ok) s!"PostCheck: rejected {name}: {e}"
+  let (removals, shown) ← recheckTest
   -- the validator's and the optimizer's summaries of the same module, each its own code
   let (km, want) := keptModule
   let vk := Validate.keptParams km
@@ -583,4 +754,4 @@ def main : IO Unit := do
         check (b.linear.tv.all fun v => v.ok && v.inlining) s!"{what}: verdict missing ok or inlining"
         fns := fns + b.linear.tv.length
       | .error e => throw (IO.userError s!"FAIL: {what} ({t}): {e}")
-  IO.println s!"validator: {cases.length} rewrite cases ({(cases.filter (·.accept)).length} correct, {(cases.filter (!·.accept)).length} wrong), {fns} optimized functions validated strictly: ok"
+  IO.println s!"validator: {cases.length} rewrite cases ({(cases.filter (·.accept)).length} correct, {(cases.filter (!·.accept)).length} wrong), {fns} optimized functions validated strictly; {shown} of {removals} removals shown again, none that can fire: ok"

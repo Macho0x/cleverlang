@@ -1,0 +1,155 @@
+// Scenarios of tests/io/net_ring.sh: `net_ring NAME PORT`, the peer (or listener) at PORT.
+fun decimal(b: &Bytes): U64 {
+  var x = 0u64
+  for (i in 0u64 until b.len) { x = x *% 10u64 +% (b[i] -% 48u8).toU64() }
+  x
+}
+// A name's second letter tells the scenarios apart.
+fun second(b: &Bytes): U8 = if (b.len > 1u64) b[1u64] else 0u8
+fun num(out: &mut Out, name: &Bytes, x: U64) {
+  out.write(name)
+  var div = 10000000000000000000u64
+  var on = false
+  for (i in 0u64 until 20u64) {
+    val d = x / div % 10u64
+    if (d != 0u64 || on || div == 1u64) {
+      on = true
+      var c = Bytes.zeros(1u64)
+      c[0u64] = (d + 48u64).truncU8()
+      out.write(c)
+    }
+    div = if (div > 1u64) div / 10u64 else 1u64
+  }
+  out.println(b"")
+}
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val name = second(args.bytes(0u64))
+  if (name == 105u8) {
+    // fin: fill the socket until netAgain, shut the write half, keep polling: the peer must see the end
+    val c = net.connect(b"127.0.0.1", decimal(args.bytes(1u64)))
+    val p = net.poller()
+    net.watch(p, c, 3u64)
+    var evs = Bytes.zeros(256u64)
+    net.wait(p, evs, 0u64)
+    var big = Bytes.zeros(60000u64)
+    var sent = 0u64
+    for (i in 0u64 until 100000u64) {
+      val k = net.send(c, big)
+      if (k == netAgain || k == fsFail) { break }
+      sent = sent + k
+    }
+    val r = net.shutdown(c)
+    num(out, b"accepted ", sent)
+    num(out, b"shutdown ", r)
+    net.watch(p, c, 1u64)
+    for (i in 0u64 until 60u64) { net.wait(p, evs, 100u64) }
+    return 0u8
+  }
+  if (name == 114u8) {
+    // drop: fill the socket, close it, close the poller: what `send` took arrives, or the connection is reset
+    val c = net.connect(b"127.0.0.1", decimal(args.bytes(1u64)))
+    val p = net.poller()
+    net.watch(p, c, 3u64)
+    var evs = Bytes.zeros(256u64)
+    net.wait(p, evs, 0u64)
+    var big = Bytes.zeros(16000u64)
+    var sent = 0u64
+    for (i in 0u64 until 100000u64) {
+      val k = net.send(c, big)
+      if (k == netAgain || k == fsFail) { break }
+      sent = sent + k
+      net.wait(p, evs, 0u64)
+    }
+    net.close(c)
+    net.wait(p, evs, 0u64)
+    net.close(p)
+    num(out, b"accepted ", sent)
+    return 0u8
+  }
+  if (name == 99u8) {
+    // pclose: close a poller from another thread than the one that waits on it
+    val p = net.poller()
+    val two = net.pair()
+    val a = two >> 32u64
+    val b = two & 0xffffffffu64
+    net.watch(p, a, 1u64)
+    val (n1, n2) = net.split()
+    val res = Channel<U64>(4u64)
+    scope {
+      spawn {
+        var mine = n1
+        var evs = Bytes.zeros(1024u64)
+        var tmp = Bytes.zeros(64u64)
+        var last = 0u64
+        for (t in 0u64 until 30u64) {
+          last = mine.wait(p, evs, 100u64)
+          if (last == fsFail) { break }
+          if (last != 0u64) { mine.recv(a, tmp) }
+        }
+        res.send(last)
+      }
+      spawn {
+        var other = n2
+        var evs = Bytes.zeros(64u64)
+        other.recvTimeout(b, evs, 500u64)
+        other.close(p)
+      }
+    }
+    val r = res.receive()
+    out.println(if (r == fsFail) b"wait answered fsFail" else b"wait went on")
+    return 0u8
+  }
+  if (name == 100u8) {
+    // edge: a second writer turned away during a wait must get a writable edge
+    val p = net.poller()
+    val c = net.connect(b"127.0.0.1", decimal(args.bytes(1u64)))
+    net.watch(p, c, 7u64)
+    val two = net.pair()
+    val a = two >> 32u64
+    val b = two & 0xffffffffu64
+    var small = Bytes.zeros(100u64)
+    val (n1, n2) = net.split()
+    val res = Channel<U64>(4u64)
+    scope {
+      spawn {
+        var mine = n1
+        var evs = Bytes.zeros(1024u64)
+        mine.wait(p, evs, 0u64)
+        // the reply is queued; the wait below submits it and sleeps
+        mine.send(c, small)
+        var edges = 0u64
+        for (t in 0u64 until 30u64) {
+          val k = mine.wait(p, evs, 100u64)
+          for (i in 0u64 until k) { if (evs.loadLe64(16u64 * i + 8u64) & 2u64 != 0u64) { edges = edges + 1u64 } }
+        }
+        res.send(edges)
+      }
+      spawn {
+        var other = n2
+        var big = Bytes.zeros(20000u64)
+        var tmp = Bytes.zeros(8u64)
+        // 50 ms: the loop is asleep in its wait
+        other.recvTimeout(b, tmp, 50u64)
+        res.send(other.send(c, big))
+      }
+    }
+    val x = res.receive()
+    val y = res.receive()
+    out.println(if (x == netAgain) b"send: netAgain" else b"send: taken")
+    num(out, b"writable edges in the 3 s after it: ", y)
+    return 0u8
+  }
+  if (name == 110u8) {
+    // dns: a name with an IPv4 address that works and an IPv6 one that does not
+    for (i in 0u64 until 3u64) {
+      val c = net.connect(b"dual.test", decimal(args.bytes(1u64)))
+      out.println(if (c == 0u64) b"connect FAILED" else b"connect ok")
+    }
+    val u = net.udpBind(b"127.0.0.1", 0u64)
+    val k = net.udpSendTo(u, b"dual.test", 9u64, b"x")
+    out.println(if (k == fsFail) b"udp FAILED" else b"udp ok")
+    return 0u8
+  }
+  1u8
+}

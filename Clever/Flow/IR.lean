@@ -424,9 +424,8 @@ structure Func where
   both write), borrows of a `Locked<A>` (a member call writes through `&`) and the pointers of
   the runtime helpers. The C printer declares them neither `restrict` nor `const`. -/
   aliased : List LocalId := []
-  /-- Parameters that carry secret data (used by `Legalize.checkExportBools` so only
-  `Secret<Bool>` parameters skip boundary branches on Wasm, not public `Bool` parameters
-  of functions that also take another `Secret` parameter; issue #78). -/
+  /-- Parameters that carry secret data: a function that has any keeps clear of the passes
+  that would branch on data (`ByteLoop`, `SmallAgg`, `Optimize`). -/
   secretParams : List LocalId := []
   /-- Parameter storage as (pointer, element count, stride). A dynamic
   count may be zero. Even a typed slice can be unaligned at the ABI. -/
@@ -583,13 +582,18 @@ partial def mapSites (f : Nat → Nat) (xs : List Inst) : List Inst := xs.map fu
   | .switch s w as d => .switch s w (as.map fun (ks, b) => (ks, mapSites f b)) (mapSites f d)
   | i => i
 
+-- (`siteIds`, `writes` and `reads` fill one array: appending the lists of nested bodies is
+-- quadratic in the nesting)
+partial def siteIdsInto (acc : Array Nat) (xs : List Inst) : Array Nat :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .trap _ k => acc.push k
+    | .block _ b | .loop _ b => siteIdsInto acc b
+    | .ite _ t e => siteIdsInto (siteIdsInto acc t) e
+    | .switch _ _ as d => siteIdsInto (as.foldl (fun acc a => siteIdsInto acc a.2) acc) d
+    | _ => acc
+
 /-- The trap sites named in `xs`, in order. -/
-partial def siteIds (xs : List Inst) : List Nat := xs.flatMap fun i => match i with
-  | .trap _ k => [k]
-  | .block _ b | .loop _ b => siteIds b
-  | .ite _ t e => siteIds t ++ siteIds e
-  | .switch _ _ as d => as.flatMap (siteIds ·.2) ++ siteIds d
-  | _ => []
+def siteIds (xs : List Inst) : List Nat := (siteIdsInto #[] xs).toList
 
 /-- Is `l` the label of a ghost block (SPEC-v2 §1.3: code `Lower` emits only for the
 optimizer's fact engines)? -/
@@ -603,21 +607,24 @@ partial def stripGhost (xs : List Inst) : List Inst := xs.filterMap fun i => mat
   | .switch s w as d => some (.switch s w (as.map fun (ks, b) => (ks, stripGhost b)) (stripGhost d))
   | i => some i
 
+partial def writesInto (acc : Array LocalId) (xs : List Inst) : Array LocalId :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
+    | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. | .arenaEnter d => acc.push d
+    | .call _ ds .. | .prim ds .. => acc.appendList ds
+    | .block _ b | .loop _ b => writesInto acc b
+    | .ite _ t e => writesInto (writesInto acc t) e
+    | .switch _ _ as d => writesInto (as.foldl (fun acc a => writesInto acc a.2) acc) d
+    | _ => acc
+
 /-- The locals `xs` writes, at any depth, once per write. -/
-partial def writes (xs : List Inst) : List LocalId := xs.flatMap fun i => match i with
-  | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. | .arenaEnter d => [d]
-  | .call _ ds .. | .prim ds .. => ds
-  | .block _ b | .loop _ b => writes b
-  | .ite _ t e => writes t ++ writes e
-  | .switch _ _ as d => as.flatMap (writes ·.2) ++ writes d
-  | _ => []
+def writes (xs : List Inst) : List LocalId := (writesInto #[] xs).toList
 
 /-- The operands an address reads. -/
 def addrReads (a : Addr) : List Operand := a.base :: a.index.toList
 
-/-- The locals `xs` reads, at any depth, once per read. -/
-partial def reads (xs : List Inst) : List LocalId := xs.flatMap fun i =>
+partial def readsInto (acc : Array LocalId) (xs : List Inst) : Array LocalId :=
+  xs.foldl (init := acc) fun acc i =>
   let os := match i with
     | .bin _ _ _ a b => [a, b]
     | .not _ _ a | .zext _ _ _ a | .trunc _ _ _ a | .sext _ _ _ a | .mov _ a => [a]
@@ -634,20 +641,26 @@ partial def reads (xs : List Inst) : List LocalId := xs.flatMap fun i =>
     | .par _ c n => [c, n]
     | .ite c .. | .brIf c _ | .assume c _ | .switch c .. => [c]
     | _ => []
-  let here := os.filterMap fun | .local id => some id | _ => none
-  here ++ match i with
-    | .block _ b | .loop _ b => reads b
-    | .ite _ t e => reads t ++ reads e
-    | .switch _ _ as d => as.flatMap (reads ·.2) ++ reads d
-    | _ => []
+  let acc := os.foldl (fun acc o => match o with | .local id => acc.push id | _ => acc) acc
+  match i with
+    | .block _ b | .loop _ b => readsInto acc b
+    | .ite _ t e => readsInto (readsInto acc t) e
+    | .switch _ _ as d => readsInto (as.foldl (fun acc a => readsInto acc a.2) acc) d
+    | _ => acc
+
+/-- The locals `xs` reads, at any depth, once per read. -/
+def reads (xs : List Inst) : List LocalId := (readsInto #[] xs).toList
+
+partial def calleesOfInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call _ _ c _ => acc.push c
+    | .block _ b | .loop _ b => calleesOfInto acc b
+    | .ite _ t e => calleesOfInto (calleesOfInto acc t) e
+    | .switch _ _ as d => calleesOfInto (as.foldl (fun acc a => calleesOfInto acc a.2) acc) d
+    | _ => acc
 
 /-- The callees named in `xs`, in order. -/
-partial def callees (xs : List Inst) : List String := xs.flatMap fun i => match i with
-  | .call _ _ c _ => [c]
-  | .block _ b | .loop _ b => callees b
-  | .ite _ t e => callees t ++ callees e
-  | .switch _ _ as d => as.flatMap (callees ·.2) ++ callees d
-  | _ => []
+def callees (xs : List Inst) : List String := (calleesOfInto #[] xs).toList
 
 /-- A function of `m` that can call itself (directly or through others), if any: recursion
 (SPEC-v3 §3.7), which the frozen reference wasm emitter does not support. -/

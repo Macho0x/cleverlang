@@ -1,0 +1,23 @@
+// SPEC-v3 §2.12: `x?.m(arg)` reads the payload of `x` in place after `arg` has run, so `arg`
+// may not write `x`
+export fun get(n: U64): U64 {
+  var x: Buf<U64>? = Buf<U64>()
+  val r = x?.get(if (n < 9u64) { x = null
+    0u64 } else { 0u64 })
+  r ?: 1u64
+}
+export fun le(n: U64): U32 {
+  var x: Bytes? = Bytes.zeros(8u64)
+  val r = x?.getLe32({ x = null
+    n })
+  r ?: 1u32
+}
+fun range(x: &mut Bytes?, n: U64): U64 {
+  val r = x?.copyRange({ x = null
+    0u64 }, n) ?: Bytes()
+  r.len
+}
+export fun f(n: U64): U64 {
+  var x: Bytes? = Bytes.zeros(8u64)
+  range(x, n)
+}

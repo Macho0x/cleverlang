@@ -100,8 +100,9 @@ fi
 grep -q "no GPU kernels" <<<"$msg" \
   || { echo "clever wgsl: unexpected message: $msg"; exit 1; }
 
-# Issue #68: Bool bytes in exported record/array/&Bool parameters AND scalar Bool export
-# parameters must trap `boundary` when a host passes a value outside {0, 1} (JS, wasm, C).
+# Issue #68: Bool bytes in exported record/array/&Bool parameters must trap `boundary` when a
+# host passes a value outside {0, 1} (JS, wasm, C). A scalar Bool export parameter is `true`
+# for every nonzero value (SPEC-v3 §1.3), as in C.
 cat > "$out/bool_boundary.clvr" <<'CLVR'
 data R(val on: Bool, val n: U8)
 
@@ -139,12 +140,11 @@ const assert = (c, msg) => { if (!c) { console.error("FAIL:", msg); process.exit
   assert(exports.eg(0) === 9 && exports.eg(1) === 1, "js eg valid");
   assert(exports.not2(0) === 1 && exports.not2(1) === 0, "js not2 valid");
   for (const bad of [2, 255, -1]) {
+    assert(exports.eg(bad) === 1 && exports.not2(bad) === 0, `js: ${bad} is true`);
     for (const [name, fn] of [
       [`js f(${bad})`, () => { const i = mod.instantiate(); const a = i.exports.__heap_base.value; new Uint8Array(i.memory.buffer)[a] = bad & 0xff; i.exports.f(a + 16, a); }],
       [`js fRef(${bad})`, () => { const i = mod.instantiate(); const a = i.exports.__heap_base.value; new Uint8Array(i.memory.buffer)[a] = bad & 0xff; i.exports.fRef(a); }],
       [`js fArr(${bad})`, () => { const i = mod.instantiate(); const a = i.exports.__heap_base.value; const u = new Uint8Array(i.memory.buffer); u[a] = 0; u[a + 1] = bad & 0xff; i.exports.fArr(a); }],
-      [`js eg(${bad})`, () => mod.instantiate().exports.eg(bad)],
-      [`js not2(${bad})`, () => mod.instantiate().exports.not2(bad)],
     ]) {
       let trapped = false;
       try { fn(); } catch (e) { trapped = e instanceof mod.CleverTrap && e.reason === "invalid value at a boundary"; }
@@ -165,11 +165,10 @@ for (const [label, path] of [["wasm", wasmPath], ["wasm-direct", directPath]]) {
   assert(ex.eg(0) === 9 && ex.eg(1) === 1, `${label} eg valid`);
   assert(ex.not2(0) === 1 && ex.not2(1) === 0, `${label} not2 valid`);
   for (const bad of [2, 255, -1]) {
+    assert(ex.eg(bad) === 1 && ex.not2(bad) === 0, `${label}: ${bad} is true`);
     for (const [name, fn] of [
       [`${label} f(${bad})`, async () => { const e = await mk(); const p = e.__heap_base.value; new Uint8Array(e.memory.buffer)[p] = bad & 0xff; e.f(p + 16, p); }],
       [`${label} fRef(${bad})`, async () => { const e = await mk(); const p = e.__heap_base.value; new Uint8Array(e.memory.buffer)[p] = bad & 0xff; e.fRef(p); }],
-      [`${label} eg(${bad})`, async () => (await mk()).eg(bad)],
-      [`${label} not2(${bad})`, async () => (await mk()).not2(bad)],
     ]) {
       let trapped = false;
       try { await fn(); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }

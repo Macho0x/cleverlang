@@ -1,0 +1,136 @@
+// The stack an export needs is what `clever c --check-stack` says, however its `inline fun`s are
+// called (SPEC-v3 §2.5). tests/stack/frames.py runs each export on a thread with little more.
+
+inline fun kern(h: &Slice<U8>, c: U8, m: Bool): U64 {
+  var n = 0u64
+  var t: Array<U8, 65536> = [0u8; 65536]
+  for (i in 0u64 until h.len) {
+    t[i *% 9u64 & 65535u64] = t[(i *% 7u64) & 65535u64] +% h[i]
+    if (h[i] == c) { if (m) { n = n *% 3u64 +% i } else { n = n ^ i } }
+  }
+  n +% t[n & 65535u64].toU64()
+}
+
+// a small function that calls it with constants, forty times
+fun at(h: &Slice<U8>, i: U64): U64 = kern(h, 97u8, true) +% i
+export fun copies(h: &Slice<U8>): U64 {
+  var r = 0u64
+  r = r *% 3u64 +% at(h, 0u64)
+  r = r *% 3u64 +% at(h, 1u64)
+  r = r *% 3u64 +% at(h, 2u64)
+  r = r *% 3u64 +% at(h, 3u64)
+  r = r *% 3u64 +% at(h, 4u64)
+  r = r *% 3u64 +% at(h, 5u64)
+  r = r *% 3u64 +% at(h, 6u64)
+  r = r *% 3u64 +% at(h, 7u64)
+  r = r *% 3u64 +% at(h, 8u64)
+  r = r *% 3u64 +% at(h, 9u64)
+  r = r *% 3u64 +% at(h, 10u64)
+  r = r *% 3u64 +% at(h, 11u64)
+  r = r *% 3u64 +% at(h, 12u64)
+  r = r *% 3u64 +% at(h, 13u64)
+  r = r *% 3u64 +% at(h, 14u64)
+  r = r *% 3u64 +% at(h, 15u64)
+  r = r *% 3u64 +% at(h, 16u64)
+  r = r *% 3u64 +% at(h, 17u64)
+  r = r *% 3u64 +% at(h, 18u64)
+  r = r *% 3u64 +% at(h, 19u64)
+  r = r *% 3u64 +% at(h, 20u64)
+  r = r *% 3u64 +% at(h, 21u64)
+  r = r *% 3u64 +% at(h, 22u64)
+  r = r *% 3u64 +% at(h, 23u64)
+  r = r *% 3u64 +% at(h, 24u64)
+  r = r *% 3u64 +% at(h, 25u64)
+  r = r *% 3u64 +% at(h, 26u64)
+  r = r *% 3u64 +% at(h, 27u64)
+  r = r *% 3u64 +% at(h, 28u64)
+  r = r *% 3u64 +% at(h, 29u64)
+  r = r *% 3u64 +% at(h, 30u64)
+  r = r *% 3u64 +% at(h, 31u64)
+  r = r *% 3u64 +% at(h, 32u64)
+  r = r *% 3u64 +% at(h, 33u64)
+  r = r *% 3u64 +% at(h, 34u64)
+  r = r *% 3u64 +% at(h, 35u64)
+  r = r *% 3u64 +% at(h, 36u64)
+  r = r *% 3u64 +% at(h, 37u64)
+  r = r *% 3u64 +% at(h, 38u64)
+  r = r *% 3u64 +% at(h, 39u64)
+  r
+}
+
+// direct calls: one after another, in a loop, in the arms of an `if`
+export fun direct(h: &Slice<U8>): U64 {
+  var r = 0u64
+  r = r *% 3u64 +% kern(h, 90u8, false)
+  r = r *% 3u64 +% kern(h, 91u8, true)
+  r = r *% 3u64 +% kern(h, 92u8, false)
+  r = r *% 3u64 +% kern(h, 93u8, true)
+  r = r *% 3u64 +% kern(h, 94u8, false)
+  r = r *% 3u64 +% kern(h, 95u8, true)
+  r = r *% 3u64 +% kern(h, 96u8, false)
+  r = r *% 3u64 +% kern(h, 97u8, true)
+  r = r *% 3u64 +% kern(h, 98u8, false)
+  r = r *% 3u64 +% kern(h, 99u8, true)
+  r = r *% 3u64 +% kern(h, 100u8, false)
+  r = r *% 3u64 +% kern(h, 101u8, true)
+  r = r *% 3u64 +% kern(h, 102u8, false)
+  r = r *% 3u64 +% kern(h, 103u8, true)
+  r = r *% 3u64 +% kern(h, 104u8, false)
+  r = r *% 3u64 +% kern(h, 105u8, true)
+  r = r *% 3u64 +% kern(h, 106u8, false)
+  r = r *% 3u64 +% kern(h, 107u8, true)
+  r = r *% 3u64 +% kern(h, 108u8, false)
+  r = r *% 3u64 +% kern(h, 109u8, true)
+  for (i in 0u64 until 3u64) { r = r *% 5u64 +% kern(h, i.truncU8(), true) }
+  if (h.len > 5u64) { r = r +% kern(h, 1u8, true) } else { r = r ^ kern(h, 2u8, false) }
+  r
+}
+
+// the array of `kern` is in the frame of `held` while `other` runs
+fun other(h: &Slice<U8>, d: U64): U64 {
+  var t: Array<U8, 65536> = [1u8; 65536]
+  for (i in 0u64 until h.len) { t[(i +% d) & 65535u64] = h[i] }
+  t[d & 65535u64].toU64()
+}
+export fun held(h: &Slice<U8>): U64 = kern(h, 97u8, true) +% other(h, 3u64) +% other(h, 5u64)
+
+// arrays that are temporaries: a call's result lent to another call
+fun make(h: &Slice<U8>, d: U64): Array<U8, 65536> {
+  var t: Array<U8, 65536> = [0u8; 65536]
+  for (i in 0u64 until h.len) { t[(i +% d) & 65535u64] = h[i] }
+  t
+}
+fun sum(t: &Array<U8, 65536>): U64 {
+  var n = 0u64
+  for (i in 0u64 until 65536u64) { n = n *% 3u64 +% t[i].toU64() }
+  n
+}
+export fun lent(h: &Slice<U8>): U64 =
+  sum(make(h, 0u64)) +% sum(make(h, 1u64)) +% sum(make(h, 2u64)) +% sum(make(h, 3u64))
+
+// arrays whose address is kept, by the tasks of a `par for`
+inline fun shared(h: &Slice<U8>, d: U64): U64 {
+  var t: Array<U64, 8192> = [d; 8192]
+  par for (i, c in t.chunksExact(1024)) {
+    for (j in 0u64 until 1024u64) { c[j] = c[j] +% i *% j +% h.len }
+  }
+  var n = 0u64
+  for (i in 0u64 until 8192u64) { n = n *% 3u64 +% t[i] }
+  n
+}
+export fun tasks(h: &Slice<U8>): U64 {
+  var r = 0u64
+  r = r *% 3u64 +% shared(h, 0u64)
+  r = r *% 3u64 +% shared(h, 1u64)
+  r = r *% 3u64 +% shared(h, 2u64)
+  r = r *% 3u64 +% shared(h, 3u64)
+  r = r *% 3u64 +% shared(h, 4u64)
+  r = r *% 3u64 +% shared(h, 5u64)
+  r = r *% 3u64 +% shared(h, 6u64)
+  r = r *% 3u64 +% shared(h, 7u64)
+  r = r *% 3u64 +% shared(h, 8u64)
+  r = r *% 3u64 +% shared(h, 9u64)
+  r = r *% 3u64 +% shared(h, 10u64)
+  r = r *% 3u64 +% shared(h, 11u64)
+  r
+}

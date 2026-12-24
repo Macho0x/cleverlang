@@ -9,6 +9,9 @@
 #      of KIND/expect (an empty expect: the change touches nothing app uses, and the build
 #      must pass), until `clever lock --accept`; a changed toolchain and a missing lock
 #      also block the build;
+#      3b. a dependency whose proofs use its own laws as lemmas (`proof by exact L`, in a law
+#      and in an impl's law, and in a file of the program that is not the entry) is locked
+#      and built; a lemma that no file declares is still refused;
 #   4. update review (§8.6): `clever update dep --to dep2 --review` against
 #      lockws/review/dep.clvr prints lockws/review/expect.out (the laws re-proven by
 #      `clever prove`); `--accept` points the manifest at it and the build passes;
@@ -97,6 +100,67 @@ set +e; build; code=$?; set -e
 grep -q 'no .*clever.lock: review the surface' "$T/build.log" && [[ $code == 1 ]] \
   || { echo "FAIL lock/missing: a build without a lock passes"; fail=1; }
 echo "lock: $n surface changes, a toolchain change and a missing lock"
+
+# 3b. laws as lemmas in the lock's surface: the names in the proofs are those of the
+# dependency's files, not of the program (`dep::two_steps` here)
+W="$T/lemma"
+mkdir -p "$W/app" "$W/dep"
+printf '[package]\nname = "app"\n[deps]\ndep = { path = "../dep" }\n' > "$W/app/clever.toml"
+printf '[package]\nname = "dep"\n' > "$W/dep/clever.toml"
+cat > "$W/dep/dep.clvr" <<'EOF'
+package dep
+
+fun mix(h: U64): U64 = h ^ (h >> 33)
+fun unmix(h: U64): U64 = h ^ (h >> 33)
+law mix_inv(h: U64): unmix(mix(h)) == h
+  proof by bv
+law mix_inv_again(h: U64): unmix(mix(h)) == h
+  proof by exact mix_inv
+trait Undo {
+  fun there(this): This
+  fun back(this): This
+  law undo(a: This): back(there(a)) == a
+}
+impl Undo for U64 {
+  fun there(this): U64 = mix(this)
+  fun back(this): U64 = unmix(this)
+  law undo proof by exact mix_inv
+}
+EOF
+cat > "$W/app/more.clvr" <<'EOF'
+package app
+
+fun twice(h: U64): U64 = h +% h
+law twice_even(h: U64): (twice(h) & 1u64) == 0u64
+  proof by bv
+law twice_even_again(h: U64): (twice(h) & 1u64) == 0u64
+  proof by exact twice_even
+EOF
+cat > "$W/app/main.clvr" <<'EOF'
+package app
+
+import dep.{mix}
+
+fun main(io: Io): U8 {
+  val r = twice(mix(5u64))
+  io.out.println("${r}")
+  0u8
+}
+EOF
+"$C" prove "$W/dep/dep.clvr" > "$W/prove.log" 2>&1 || { echo "FAIL lemma: the dependency's laws are not proven"; cat "$W/prove.log"; fail=1; }
+"$C" lock --accept "$W/app" > "$W/lock.log" 2>&1 || { echo "FAIL lemma: no lock"; cat "$W/lock.log"; fail=1; }
+grep -qxF '  law dep::mix_inv_again claimed law mix_inv_again(h: U64): unmix(mix(h)) == h' "$W/app/clever.lock" \
+  || { echo "FAIL lemma: the law is not recorded claimed"; cat "$W/app/clever.lock"; fail=1; }
+for prof in --dev --release; do
+  "$C" build "$W/app" --target exe $prof -o "$W/out$prof" > "$W/build.log" 2>&1 && [[ $("$W/out$prof/app") == 10 ]] \
+    || { echo "FAIL lemma: build $prof"; cat "$W/build.log"; fail=1; }
+done
+sed -i.bak 's/exact mix_inv$/exact mix_gone/' "$W/dep/dep.clvr"
+if "$C" build "$W/app" --target exe -o "$W/out" > "$W/build.log" 2>&1 \
+   || ! grep -qF 'uses `mix_gone`, which is not a law of this program' "$W/build.log"; then
+  echo "FAIL lemma: a lemma that does not exist is not refused"; cat "$W/build.log"; fail=1
+fi
+echo "laws as lemmas: a dependency's, an impl's and another file's; an unknown one refused"
 
 # 4. update review
 Cabs=$(cd "$(dirname "$C")" && pwd)/$(basename "$C")
@@ -250,6 +314,30 @@ merr mlib/src/net/util.clvr 'fun scale' $'fun connect(p: U64): U64 = p\nfun scal
 mkdir -p "$T/me/mlib/src/Bad"; cp "$M/mlib/src/net/util.clvr" "$T/me/mlib/src/Bad/x.clvr"
 set +e; out=$("$C" check "$T/me/app/main.clvr" 2>&1); set -e
 [[ "$out" == *"is not a module name"* ]] || { echo "FAIL modules: src/Bad/x.clvr is accepted ($out)"; fail=1; }
+# `@unroll` in two files of one package: each file's hints apply to its own loops
+U="$T/unroll"; mkdir -p "$U/src"
+printf '[package]\nname = "unroll"\n' > "$U/clever.toml"
+body='(x: U64): U64 {\n  var s = x\n  @unroll for (r in 0u64 until 40u64) { s = (s *%% 3u64) ^ (s >> 7) ^ r }\n  s\n}\n'
+printf "package unroll\nexport fun one$body" > "$U/src/a.clvr"
+printf "package unroll\n\n\ninline fun two$body\nexport fun both(x: U64): U64 = one(two(x))\n" > "$U/src/b.clvr"
+printf "package unroll\nexport fun three${body/@unroll/@rolled}" > "$U/src/c.clvr"
+want=$(python3 -c '
+def f(s):
+    for r in range(40): s = (s * 3 % 2**64) ^ (s >> 7) ^ r
+    return s
+print(f(f(5)))')
+for tgt in "" "--target c" "--target wasm"; do
+  got=$({ "$C" run "$U/src/b.clvr" both 5 $tgt 2>&1 || true; } | tail -1)
+  [[ "$got" == "$want" ]] || { echo "FAIL @unroll in two files (${tgt:-interp}): $got, want $want"; fail=1; }
+done
+"$C" c "$U/src/b.clvr" -o "$U/b.c" > "$U/log" 2>&1 || { echo "FAIL @unroll in another file: no C"; cat "$U/log"; fail=1; }
+nloops() { cat "$@" | grep -c '; /\* loop ' || true; }
+[[ "$(nloops "$U/b.c")" == 0 ]] || { echo "FAIL @unroll in another file: the loop of a.clvr is not unrolled"; fail=1; }
+"$C" lock --accept "$U" > /dev/null 2>&1 || true
+"$C" build "$U" --target c -o "$U/out" > "$U/log" 2>&1 || { echo "FAIL @unroll in two files: no build"; cat "$U/log"; fail=1; }
+loops=$(nloops "$U"/out/*.c)
+[[ "$loops" == 1 ]] || { echo "FAIL @unroll in two files: $loops loops in the C, want the @rolled one"; fail=1; }
+mods=$((mods + 1))
 # re-exports, budgets and layouts (each on a fresh copy of the fixture)
 mfresh() { rm -rf "$T/mw"; mkdir -p "$T/mw"; cp -r "$M/mlib" "$M/app" "$T/mw/"; }
 msub() { python3 -c 'import sys; p,o,n=sys.argv[1:4]; s=open(p).read(); assert o in s, o; open(p,"w").write(s.replace(o,n,1))' "$@"; }

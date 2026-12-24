@@ -6423,6 +6423,10 @@ def IPb (cfg : Cfg) (tm0 tm1 : Std.HashMap LocalId VTy) (results : List VTy) (w 
     SideOk E tm0 st.store w a → SideOk E tm1 st.store w b →
     Ok (blockBoth n l body body' a b) cfg st res st' → IPres E tm0 tm1 w body body' a b st st' res
 
+/-- A loop that keeps no cell (this fragment has no buffers) checks none. -/
+theorem checkKeep_nil (a b : Side) (backs : Array (Side × Side)) (l : String) :
+    checkKeep [] a b backs l = pure () := rfl
+
 /-- The run-free invariant of `loopRound` at fuel `n` (scalar/structured-control fragment). -/
 def IPlr (cfg : Cfg) (tm0 tm1 : Std.HashMap LocalId VTy) (results : List VTy) (w : Nat) (n : Nat) : Prop :=
   ∀ (E : Env) {st st' : St} {l : String} {body body' : List Inst} {a b : Side}
@@ -6708,6 +6712,7 @@ theorem loopRound_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
       hwIn' hwOut' hjsym' h
     exact IPres.cont (g0_11.trans (Grown.same (st' := { st11 with exits := st3.exits }) g0_11.inv rfl rfl)) (ExitsOK.same hx13) (Frame.refl _ _) (Frame.refl _ _) (fun _ h => h) (fun _ h => h) hr'
   · change ((round + 1 < 4 || asym) && !(fixIn.isEmpty && fixOut.isEmpty && true && true && !false)) = false at hrec
+    rw [checkKeep_nil, pure_bind] at h
     ok_step h as u13 st13 h13
     obtain ⟨rfl, hbacks⟩ := for_backs_checkLoopRel_spec rfl hregsBoth h13
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
@@ -6861,6 +6866,7 @@ theorem loopBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results :
   have hnil0 : (dedup []).filter a.regs.contains = [] := rfl
   have hnil1 : (dedup []).filter b.regs.contains = [] := rfl
   rw [hnil0, hnil1] at h
+  simp only [List.isEmpty_nil, Bool.true_or, ↓reduceIte, pure_bind] at h
   refine ihr E hbx hby htx hty hinv hfr hlv ha hb ?_ ?_ ?_ h
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
@@ -8628,6 +8634,7 @@ theorem loopRound_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
     · obtain ⟨σ2', E', k', q', h2', hk', hag', hlv', aft'⟩ := hbr' l' σ1' hne h1'
       exact ⟨σ2', E', k', q', h2', hk', hag'.prefix g0_11.pre, hlv', aft'⟩
   · -- Final round: check back edges, then induct on `LoopRuns`!
+    rw [checkKeep_nil, pure_bind] at h
     ok_step h as u13 st13 h13
     obtain ⟨hst13, hbacks⟩ := for_backs_checkLoopRel_spec rfl hregsBoth h13; subst st13
     rw [ok_pure] at h; obtain ⟨hres_eq, hst_eq⟩ := h; subst res; subst st'
@@ -8710,6 +8717,7 @@ theorem loopBoth_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : L
   have hnil0 : (dedup []).filter a.regs.contains = [] := rfl
   have hnil1 : (dedup []).filter b.regs.contains = [] := rfl
   rw [hnil0, hnil1] at h
+  simp only [List.isEmpty_nil, Bool.true_or, ↓reduceIte, pure_bind] at h
   refine ihr E hbx hby htx hty hinv hfr hlv hab ?_ ?_ ?_ (fun h => by cases h) ?_ h r hrun
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)

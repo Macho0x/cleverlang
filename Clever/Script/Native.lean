@@ -63,7 +63,8 @@ def harness (t : Ty) (body : String) : String :=
   "  if (sgn && (v >> 127)) { v = ~v + 1; neg = 1; }\n" ++
   "  do { b[--i] = (char)('0' + (int)(v % 10)); v /= 10; } while (v);\n" ++
   "  if (neg) b[--i] = '-';\n  puts(b + i);\n}\n" ++
-  "int main(void) {\n" ++ call ++ body ++ "\n  return 0;\n}\n"
+  "int main(void) {\n" ++ call ++ body ++
+  "\n  return fflush(stdout) != 0 || ferror(stdout) ? 1 : 0;\n}\n"
 
 /-- The script's C text with the printing `main`, or an error. -/
 def cText (el : Script.Elaborated) : Except String String := do
@@ -95,6 +96,13 @@ def cacheDir : IO System.FilePath := do
   if let some d ← IO.getEnv "XDG_CACHE_HOME" then return System.FilePath.mk d / "clever" / "script"
   let home := (← IO.getEnv "HOME").getD "."
   return System.FilePath.mk home / ".cache" / "clever" / "script"
+
+/-- The status of `clever script --native` for that of its executable: 3 for a trap, as when
+the script is interpreted (it ended by a signal of a failed check, or with 125, out of memory),
+and else the program's own. So 1 stays 1, the status of an I/O error (SPEC-v3 §4.4). -/
+def exitStatus (code : UInt32) : UInt32 :=
+  -- 128 + SIGILL, SIGTRAP, SIGABRT, SIGBUS (macOS 10, Linux 7), SIGFPE, SIGSEGV
+  if [125, 132, 133, 134, 135, 136, 138, 139].contains code.toNat then 3 else code
 
 /-- `clever script --native F.clvs`: build (or reuse) the binary and run it. A script over
 `io` is a native executable of `main(io: Io)` (`clever c --exe`): it runs with this
@@ -140,12 +148,14 @@ def cmdRun (file : String) (root net : Option String := none) (progArgs : List S
       let env := #[("CLEVER_ROOT", root), ("CLEVER_NET", net)]
       let child ← IO.Process.spawn { cmd := exe.toString, args := progArgs.toArray, env }
       let code ← child.wait
-      return (if code == 0 then 0 else 3)
+      return exitStatus code
     let out ← IO.Process.output { cmd := exe.toString, args := #[] }
     if out.exitCode == 0 then
       IO.print out.stdout
       return 0
-    IO.println "trap"
-    return 3
+    let status := exitStatus out.exitCode
+    if status == 3 then IO.println "trap"
+    else IO.eprintln "error: cannot write standard output"
+    return status
 
 end Clever.Script.Native

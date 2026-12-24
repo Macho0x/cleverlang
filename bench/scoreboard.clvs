@@ -1,0 +1,1843 @@
+// The scoreboard: the CleverScript port of bench/scoreboard.py, which describes the rows, the
+// implementations, the protocol and where to run it.
+//
+//   clever script --native bench/scoreboard.clvs -- [--rows PATTERNS] [--rounds 15]
+//       [--target-ms 40] [--competitors] [--checkout LABEL=DIR]... [--clever-args LABEL=ARGS]...
+//       [--json F] [--md F] [--guard] [--gen-only] [--no-gen] [--lock DIR|none] [--cc CC]
+//       [--openssl DIR] [--list] [--check]
+//
+// It runs in the root of the repository (or with CLEVER_ROOT set to it) and shares
+// out/scoreboard/ (generated C, manifest.json, libraries) with scoreboard.py. Exit status: 0, 1
+// when a row is wrong or a command failed, 2 for wrong usage, 3 for a regression with --guard.
+//
+// A script cannot import `std`, so the few pieces of JSON, number and pattern text it needs are
+// here. The Ed25519 vectors (bench/crypto/x25519/bench.py) still come from Python.
+
+const lf: U8 = 10
+// between the parts of a manifest key
+const us: U8 = 31
+
+// ---- text ---------------------------------------------------------------------------------
+
+fun isSpace(c: U8): Bool = c == 32 || (c >= 9 && c <= 13)
+fun isDigit(c: U8): Bool = c >= 48 && c <= 57
+fun isWord(c: U8): Bool = isDigit(c) || (c | 32 >= 97 && c | 32 <= 122) || c == 95
+fun copyOf(b: &Bytes): Bytes = b.toBuf()
+fun textOf(b: &Bytes): String = String(b.toBuf())
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+fun add(list: &mut Buf<Bytes>, s: &String) { list.push(copyOf(s.utf8)) }
+
+fun startsAt(b: &Bytes, i: U64, pat: &Bytes): Bool {
+  if (i > b.len || b.len - i < pat.len) { return false }
+  for (k in 0 until pat.len) { if (b[i + k] != pat[k]) { return false } }
+  true
+}
+
+fun endsWith(b: &Bytes, pat: &Bytes): Bool = b.len >= pat.len && startsAt(b, b.len - pat.len, pat)
+
+// The first position of `pat` in b[from..], or `b.len`.
+fun find(b: &Bytes, pat: &Bytes, from: U64): U64 {
+  for (i in from until b.len) { if (b[i] == pat[0] && startsAt(b, i, pat)) { return i } }
+  b.len
+}
+
+fun piece(b: &Bytes, from: U64, to: U64): Bytes {
+  if (from >= to) { return Bytes() }
+  b.sub(from, to - from).toBuf()
+}
+
+fun trimmed(b: &Bytes): Bytes {
+  var i = 0
+  var j = b.len
+  while (i < j && isSpace(b[i])) decreases (j - i) { i = i + 1 }
+  while (i < j && isSpace(b[j - 1])) decreases (j - i) { j = j - 1 }
+  piece(b, i, j)
+}
+
+fun split(b: &Bytes, sep: U8): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var from = 0
+  for (i in 0 until b.len) {
+    if (b[i] == sep) {
+      out.push(piece(b, from, i))
+      from = i + 1
+    }
+  }
+  out.push(piece(b, from, b.len))
+  out
+}
+
+fun words(b: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var word = Bytes()
+  for (c in b) {
+    if (!isSpace(c)) { word.push(c) }
+    else if (word.len > 0) {
+      out.push(word)
+      word = Bytes()
+    }
+  }
+  if (word.len > 0) { out.push(word) }
+  out
+}
+
+// The words of a command line, with '..', ".." and \ as in a shell (shlex.split)
+fun shellWords(b: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var word = Bytes()
+  var some = false
+  var mark = 0u8
+  var escaped = false
+  for (c in b) {
+    if (escaped) {
+      if (mark == 34 && c != 34 && c != 92) { word.push(92) }
+      word.push(c)
+      escaped = false
+    } else if (c == 92 && mark != 39) {
+      escaped = true
+      some = true
+    } else if (mark != 0) { if (c == mark) { mark = 0 } else { word.push(c) } }
+    else if (c == 34 || c == 39) {
+      mark = c
+      some = true
+    } else if (!isSpace(c)) {
+      word.push(c)
+      some = true
+    } else if (some) {
+      out.push(word)
+      word = Bytes()
+      some = false
+    }
+  }
+  if (some) { out.push(word) }
+  out
+}
+
+fun joined(parts: &Buf<Bytes>, gap: &Bytes): Bytes {
+  var out = Bytes()
+  for (i in 0 until parts.len) {
+    if (i > 0) { out.append(gap) }
+    out.append(parts[i])
+  }
+  out
+}
+
+fun firstLine(b: &Bytes): Bytes = piece(b, 0, find(b, b"\n", 0))
+
+fun padLeft(b: &Bytes, width: U64): String {
+  var out = Bytes()
+  if (b.len < width) { for (i in 0 until width - b.len) { out.push(32) } }
+  out.append(b)
+  String(out)
+}
+
+fun padRight(b: &Bytes, width: U64): String {
+  var out = b.toBuf()
+  if (b.len < width) { for (i in 0 until width - b.len) { out.push(32) } }
+  String(out)
+}
+
+// letters, digits, `-`, `_` and `.` in lower case; `_` for any other byte
+fun slug(s: &Bytes): String {
+  var out = Bytes()
+  for (c in s) {
+    if (c >= 65 && c <= 90) { out.push(c + 32) }
+    else if (isWord(c) || c == 45 || c == 46) { out.push(c) }
+    else { out.push(95) }
+  }
+  String(out)
+}
+
+fun baseName(p: &Bytes): Bytes {
+  var from = 0
+  for (i in 0 until p.len) { if (p[i] == 47) { from = i + 1 } }
+  piece(p, from, p.len)
+}
+
+// The end of the pattern element at `j`: a `[..]` with its bracket, else one byte
+fun elementEnd(pat: &Bytes, j: U64): U64 {
+  if (pat[j] != 91) { return j + 1 }
+  var k = j + 1
+  if (k < pat.len && pat[k] == 33) { k = k + 1 }
+  if (k < pat.len && pat[k] == 93) { k = k + 1 }
+  for (i in k until pat.len) { if (pat[i] == 93) { return i + 1 } }
+  j + 1
+}
+
+fun elementTakes(pat: &Bytes, j: U64, end: U64, c: U8): Bool {
+  if (end == j + 1) { return pat[j] == 63 || pat[j] == c }
+  val inverted = pat[j + 1] == 33
+  var k = if (inverted) j + 2 else j + 1
+  var hit = false
+  while (k < end - 1) decreases (end - k) {
+    if (k + 2 < end - 1 && pat[k + 1] == 45) {
+      if (pat[k] <= c && c <= pat[k + 2]) { hit = true }
+      k = k + 3
+    } else {
+      if (pat[k] == c) { hit = true }
+      k = k + 1
+    }
+  }
+  hit != inverted
+}
+
+// Python's fnmatch: `*`, `?` and `[..]`, over the whole of `s`
+fun glob(pat: &Bytes, s: &Bytes): Bool {
+  var at = Buf<Bool>.zeros(pat.len + 1)
+  at[0] = true
+  for (j in 0 until pat.len) { if (at[j] && pat[j] == 42) { at[j + 1] = true } }
+  for (c in s) {
+    var to = Buf<Bool>.zeros(pat.len + 1)
+    for (j in 0 until pat.len) {
+      if (at[j] && pat[j] == 42) { to[j] = true }
+      else if (at[j]) {
+        val end = elementEnd(pat, j)
+        if (elementTakes(pat, j, end, c)) { to[end] = true }
+      }
+      if (to[j] && pat[j] == 42) { to[j + 1] = true }
+    }
+    at = to
+  }
+  at[pat.len]
+}
+
+// ---- numbers --------------------------------------------------------------------------------
+
+fun parseCount(b: &Bytes): U64? {
+  if (b.len == 0 || b.len > 18) { return null }
+  var v = 0
+  for (c in b) {
+    if (!isDigit(c)) { return null }
+    v = v * 10 + (c - 48).toU64()
+  }
+  Some(v)
+}
+
+// A number `123.45` without a sign or an exponent, rounded correctly up to 15 digits
+fun parseDecimal(b: &Bytes): F64? {
+  var digits = Bytes()
+  var point = b.len
+  for (i in 0 until b.len) {
+    if (b[i] == 46 && point == b.len) { point = i } else { digits.push(b[i]) }
+  }
+  val v = parseCount(digits)
+  if (v == null) { return null }
+  var scale = 1.0f64
+  if (point < b.len) { for (i in point + 1 until b.len) { scale = scale * 10.0 } }
+  Some(v.toF64() / scale)
+}
+
+fun power10(n: U64): U128 {
+  var p = 1u128
+  for (i in 0 until n) { p = p * 10 }
+  p
+}
+
+// `x` >= 0 is `mantissa(x)` / 2^`shift(x)`
+fun mantissa(x: F64): U64 {
+  val m = x.toBits() & 0xfffffffffffff
+  if ((x.toBits() >> 52) & 2047 == 0) m else m | 0x10000000000000
+}
+fun shift(x: F64): I64 {
+  val e = (x.toBits() >> 52) & 2047
+  1075i64 - (if (e == 0) 1u64 else e).truncI64()
+}
+
+// x * 10^digits as the nearest integer (halves to even), for 0 <= x < 2^63, digits <= 22
+fun scaled(x: F64, digits: U64): U128 {
+  val m = mantissa(x).toU128() * power10(digits)
+  val s = shift(x)
+  if (s <= 0) { return m << (0i64 - s).truncU32() }
+  if (s > 127) { return 0 }
+  val k = s.truncU32()
+  val q = m >> k
+  val rest = m - (q << k)
+  val half = 1u128 << (k - 1)
+  if (rest > half || (rest == half && q & 1 == 1)) q + 1 else q
+}
+
+fun decimal(v: U128, digits: U64, commas: Bool): String {
+  val whole = v / power10(digits)
+  val wholeText = "$whole"
+  val text = copyOf(wholeText.utf8)
+  var out = Bytes()
+  for (i in 0 until text.len) {
+    if (commas && i > 0 && (text.len - i) % 3 == 0) { out.push(44) }
+    out.push(text[i])
+  }
+  if (digits > 0) {
+    out.push(46)
+    val rest = "${v % power10(digits)}"
+    for (i in 0 until digits - rest.utf8.len) { out.push(48) }
+    out.append(rest.utf8)
+  }
+  String(out)
+}
+
+// `x` with `digits` digits after the point, as Python's `.Nf`
+fun fixed(x: F64, digits: U64): String = decimal(scaled(x, digits), digits, false)
+fun fixedBytes(x: F64, digits: U64): Bytes = copyOf(fixed(x, digits).utf8)
+fun commas(v: U64): String = decimal(v.toU128(), 0, true)
+
+// The shortest decimal that reads back as `x` (Python's repr, without its exponents)
+fun shortest(x: F64): String {
+  val s = shift(x)
+  for (d in 1 until 23) {
+    val n = scaled(x, d)
+    if (s <= 0) { return decimal(n, d, false) }
+    if (s > 60) {
+      // below 2^-8: the bits of n * 2^s could overflow; 22 digits are enough
+      if (d == 22) { return decimal(n, d, false) }
+    } else if (n >> (127 - s.truncU32()) == 0) {
+      val back = n << s.truncU32()
+      val exact = mantissa(x).toU128() * power10(d)
+      val off = if (back > exact) back - exact else exact - back
+      if (off * 2 < power10(d)) { return decimal(n, d, false) }
+    }
+  }
+  decimal(scaled(x, 22), 22, false)
+}
+
+fun sorted(xs: &Buf<F64>): Buf<F64> {
+  var out = Buf<F64>()
+  for (n in 0 until xs.len) {
+    val x = xs[n]
+    out.push(x)
+    var i = n
+    while (i > 0 && out[i - 1] > x) decreases (i) {
+      out[i] = out[i - 1]
+      i = i - 1
+    }
+    out[i] = x
+  }
+  out
+}
+
+fun median(xs: &Buf<F64>): F64 {
+  val s = sorted(xs)
+  if (s.len % 2 == 1) s[s.len / 2] else (s[s.len / 2 - 1] + s[s.len / 2]) / 2.0
+}
+
+// ---- JSON -----------------------------------------------------------------------------------
+
+// `s` as a JSON string; bytes from 128 on stay as they are (UTF-8)
+fun quoted(s: &Bytes): String {
+  var out = Bytes()
+  out.push(34)
+  for (c in s) {
+    if (c == 34 || c == 92) {
+      out.push(92)
+      out.push(c)
+    } else if (c == lf) { out.append(b"\\n") }
+    else if (c == 9) { out.append(b"\\t") }
+    else if (c < 32) {
+      out.append(if (c < 16) b"\\u000" else b"\\u001")
+      out.push(if (c & 15 < 10)(c & 15) + 48 else (c & 15) + 87)
+    } else { out.push(c) }
+  }
+  out.push(34)
+  String(out)
+}
+
+// Compact JSON laid out as Python's `json.dump(.., indent=1)`
+fun indented(b: &Bytes): Bytes {
+  var out = Bytes()
+  var depth = 0
+  var inString = false
+  var escaped = false
+  for (i in 0 until b.len) {
+    val c = b[i]
+    val opens = !inString && (c == 123 || c == 91)
+    val closes = !inString && (c == 125 || c == 93)
+    val empty = closes && i > 0 && (b[i - 1] == 123 || b[i - 1] == 91)
+    if (closes) {
+      depth = if (depth > 0) depth - 1 else 0u64
+      if (!empty) {
+        out.push(lf)
+        for (k in 0 until depth) { out.push(32) }
+      }
+    }
+    out.push(c)
+    if (inString) {
+      if (escaped) { escaped = false }
+      else if (c == 92) { escaped = true }
+      else if (c == 34) { inString = false }
+    } else if (c == 34) { inString = true }
+    else if (c == 58) { out.push(32) }
+    else if (opens || c == 44) {
+      if (opens) { depth = depth + 1 }
+      if (c == 44 || !(i + 1 < b.len && (b[i + 1] == 125 || b[i + 1] == 93))) {
+        out.push(lf)
+        for (k in 0 until depth) { out.push(32) }
+      }
+    }
+  }
+  out
+}
+
+fun hexValue(c: U8): U32 {
+  if (isDigit(c)) { return (c - 48).toU32() }
+  val low = c | 32
+  if (low >= 97 && low <= 102)(low - 87).toU32() else 16u32
+}
+
+fun pushUtf8(out: &mut Buf<U8>, c: U32) {
+  if (c < 128) { out.push(c.truncU8()) }
+  else if (c < 2048) {
+    out.push((192 | (c >> 6)).truncU8())
+    out.push((128 | (c & 63)).truncU8())
+  } else {
+    out.push((224 | (c >> 12)).truncU8())
+    out.push((128 | ((c >> 6) & 63)).truncU8())
+    out.push((128 | (c & 63)).truncU8())
+  }
+}
+
+// The string whose opening quote is before `from`, appended to `text`: the position after its
+// closing quote, or 0 when it is not a string.
+fun readString(b: &Bytes, from: U64, text: &mut Buf<U8>): U64 {
+  var i = from
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (c == 34) { return i + 1 }
+    if (c != 92) {
+      text.push(c)
+      i = i + 1
+    } else {
+      if (i + 1 >= b.len) { return 0 }
+      val e = b[i + 1]
+      i = i + 2
+      if (e == 117) {
+        if (i + 4 > b.len) { return 0 }
+        var u = 0u32
+        for (k in i until i + 4) {
+          if (hexValue(b[k]) > 15) { return 0 }
+          u = u * 16 + hexValue(b[k])
+        }
+        pushUtf8(text, u)
+        i = i + 4
+      } else if (e == 110) { text.push(10) }
+      else if (e == 116) { text.push(9) }
+      else if (e == 114) { text.push(13) }
+      else if (e == 98) { text.push(8) }
+      else if (e == 102) { text.push(12) }
+      else { text.push(e) }
+    }
+  }
+  0
+}
+
+// The scalars of a JSON text, each under the keys that lead to it, a `us` byte after each key
+// (the elements of an array have an empty key). A string has its text with `"` before it;
+// `null`, a number, .. are as written. Null when the text is not JSON objects and scalars.
+fun scalars(b: &Bytes): Map<Bytes, Bytes>? {
+  var out = Map<Bytes, Bytes>()
+  var path = Bytes()
+  // the length of `path` in each open object
+  var open = Buf<U64>()
+  var i = 0
+  while (i < b.len) decreases (b.len - i) {
+    val c = b[i]
+    if (isSpace(c) || c == 44 || c == 58) { i = i + 1 }
+    else if (c == 123 || c == 91) {
+      open.push(path.len)
+      if (c == 91) { path.push(us) }
+      i = i + 1
+    } else if (c == 125 || c == 93) {
+      if (open.len == 0) { return null }
+      path.truncate(open[open.len - 1])
+      open.truncate(open.len - 1)
+      // the key of the closed value
+      path.truncate(if (open.len > 0) open[open.len - 1] else 0u64)
+      i = i + 1
+    } else if (c == 34) {
+      var text = Bytes()
+      val end = readString(b, i + 1, text)
+      if (end == 0) { return null }
+      i = end
+      while (i < b.len && isSpace(b[i])) decreases (b.len - i) { i = i + 1 }
+      if (i < b.len && b[i] == 58) {
+        path.append(text)
+        path.push(us)
+      } else {
+        var v = Bytes()
+        v.push(34)
+        v.append(text)
+        out.set(path.share(), v)
+        path.truncate(if (open.len > 0) open[open.len - 1] else 0u64)
+      }
+    } else {
+      var v = Bytes()
+      while (i < b.len && b[i] != 44 && b[i] != 125 && b[i] != 93 && !isSpace(b[i])) decreases (b.len - i) {
+        v.push(b[i])
+        i = i + 1
+      }
+      out.set(path.share(), v)
+      path.truncate(if (open.len > 0) open[open.len - 1] else 0u64)
+    }
+  }
+  if (open.len == 0) Some(out) else null
+}
+
+// ---- rows -----------------------------------------------------------------------------------
+
+// A competitor: its label, the key of its build, its symbol or implementation argument
+data Comp(val label: String, val lib: String, val sym: String)
+
+// `argv` are the driver's arguments before the iteration count, `iters` the probe's count,
+// `perIter` the operations the reported ns cover per iteration, `size` the message bytes (0:
+// none), `carg` the Clever implementation's `@impl`, `needs` a function a tree's C must define.
+data Row(
+  val key: String,
+  val group: String,
+  val title: String,
+  val src: String,
+  val kind: String,
+  val sym: String,
+  val argv: String,
+  val iters: U64,
+  val comps: Buf<Comp>,
+  val perIter: U64,
+  val size: U64,
+  val unit: String,
+  val carg: String,
+  val needs: String
+)
+
+// `label|lib|symbol;..`
+fun comps(text: &Bytes): Buf<Comp> {
+  var out = Buf<Comp>()
+  if (text.len == 0) { return out }
+  val all = split(text, 59)
+  for (i in 0 until all.len) {
+    val f = split(all[i], 124)
+    out.push(Comp(textOf(f[0]), textOf(f[1]), textOf(f[2])))
+  }
+  out
+}
+
+fun sizeOf(k: U64): U64 = if (k == 0) 64 else if (k == 1) 1024 else 1048576
+fun sizeName(k: U64): String = if (k == 0) "64 B" else if (k == 1) "1 KiB" else "1 MiB"
+fun sizeKey(k: U64): String = if (k == 0) "64b" else if (k == 1) "1kib" else "1mib"
+fun hashIters(size: U64): U64 = if (2000000 / (size + 64) > 4) 2000000 / (size + 64) else 4
+
+fun hashRows(
+  rows: &mut Buf<Row>,
+  key: String,
+  name: String,
+  src: String,
+  sym: String,
+  digest: String,
+  rivals: &Bytes
+) {
+  for (k in 0 until 3) {
+    val size = sizeOf(k)
+    rows.push(Row(
+      "$key-${sizeKey(k)}", key.share(), "$name, ${sizeName(k)}", src.share(), "hash $digest", sym.share(), "$size",
+      hashIters(size), comps(rivals), 1, size, "ns", "clever", ""
+    ))
+  }
+}
+
+fun fieldRow(rows: &mut Buf<Row>, field: String, name: String, op: String, title: String) {
+  rows.push(Row(
+    "$field-$op", "pasta", "Pasta $name $title", "lib/crypto/src/zk/pasta.clvr", "pasta", "",
+    "field @impl $field $op", 200000, comps(b"Zakura|zakura|zakura"), 1, 0, "ns", "clever", ""
+  ))
+}
+
+fun msmRow(rows: &mut Buf<Row>, n: U64, c: U64, isFixed: Bool) {
+  val argv = "msm @impl @data$n $n $c"
+  val src = "lib/crypto/src/zk/vesta.clvr"
+  if (isFixed) {
+    // Zakura's prepared path is timed below 16,384 terms only
+    val rivals = if (n < 16384) comps(b"Zakura prepared|zakura|prepared") else Buf<Comp>()
+    rows.push(Row(
+      "msm-fixed-$n", "msm-fixed", "Vesta fixed-base MSM, ${commas(n)} terms, one thread (c = $c)", src, "pasta", "",
+      argv, 2, rivals, 1, 0, "us", "fixed", "vesta_msm_fixed"
+    ))
+  } else {
+    rows.push(Row(
+      "msm-$n", "msm", "Vesta MSM, ${commas(n)} terms, one thread (c = $c)", src, "pasta", "",
+      argv, 2, comps(b"Zakura|zakura|zakura"), 1, 0, "us", "clever", ""
+    ))
+  }
+}
+
+fun mlkemRow(rows: &mut Buf<Row>, op: String) {
+  rows.push(Row(
+    "mlkem768-$op", "mlkem768", "ML-KEM-768 $op", "lib/crypto/src/pq/mlkem768.clvr", "mlkem", "", op.share(), 200,
+    comps(b"libcrux neon|libcrux|rs_"), 1, 0, "ns", "clever", ""
+  ))
+}
+
+fun vecRow(rows: &mut Buf<Row>, key: String, sym: String, title: String) {
+  rows.push(Row(
+    "vec-$key", "vec", "$title, 10^5", "bench/vec/vec.clvr", "vec", sym, "100000", 3, Buf<Comp>(), 1, 0, "ns",
+    "clever", ""
+  ))
+}
+
+fun allRows(): Buf<Row> {
+  var r = Buf<Row>()
+  hashRows(r, "sha256", "SHA-256", "lib/crypto/src/hash/sha256.clvr", "sha256", "32",
+    b"Rust sha2 hw|rust-sha2|rust_sha256;OpenSSL|openssl|ossl_sha256")
+  hashRows(r, "sha512", "SHA-512", "lib/crypto/src/hash/sha512.clvr", "sha512", "64",
+    b"Rust sha2 hw|rust-sha2|rust_sha512;OpenSSL|openssl|ossl_sha512")
+  hashRows(r, "blake2b", "BLAKE2b-512", "lib/crypto/src/hash/blake2b.clvr", "blake2b512", "64",
+    b"blake2b_simd|rust-hash|rs_blake2b512")
+  hashRows(r, "sha3-256", "SHA3-256", "lib/crypto/src/hash/keccak.clvr", "sha3_256", "32",
+    b"Rust sha3|rust-hash|rs_sha3_256")
+  r.push(Row("x25519", "x25519", "X25519 (RFC 7748 iteration)", "lib/crypto/src/ec/x25519.clvr", "x25519", "x25519",
+    "", 200, comps(b"dalek|dalek|base_x25519;AWS-LC _alt|awslc|awslcalt_x25519"), 1, 0, "ns", "clever", ""))
+  r.push(Row("ed25519", "ed25519", "Ed25519 verify (32 keys, 32-156 B messages)", "lib/crypto/src/ec/ed25519.clvr",
+    "ed25519", "ed25519_verify", "", 200,
+    comps(b"dalek|dalek|base_ed25519_verify;AWS-LC _alt|awslc|awslcalt_ed25519_verify"), 1, 0, "ns", "clever", ""))
+  for (k in 0 until 3) {
+    val size = sizeOf(k)
+    r.push(Row("chacha20poly1305-${sizeKey(k)}", "chacha20poly1305", "ChaCha20-Poly1305 seal, ${sizeName(k)}",
+      "lib/crypto/src/aead/chacha20poly1305.clvr", "aead", "chacha20poly1305_seal", "$size", hashIters(size),
+      Buf<Comp>(), 1, size, "ns", "clever", ""))
+  }
+  mlkemRow(r, "keygen")
+  mlkemRow(r, "encaps")
+  mlkemRow(r, "decaps")
+  r.push(Row("poseidon2", "poseidon2", "Poseidon2 permutation (Goldilocks, width 12), canonical",
+    "examples/poseidon2.clvr", "perm", "perm_chain_xor", "1000", 4, comps(b"Plonky3|poseidon|perm_chain_xor"), 1000, 0,
+    "ns", "clever", ""))
+  r.push(Row("poseidon2-lazy", "poseidon2", "Poseidon2 permutation, lazy reduction", "examples/poseidon2_lazy.clvr",
+    "perm", "perm_chain_xor_fast", "1000", 4, comps(b"Plonky3|poseidon|perm_chain_xor"), 1000, 0, "ns", "clever", ""))
+  fieldRow(r, "fp", "FP", "mul", "multiply latency")
+  fieldRow(r, "fp", "FP", "sq", "square latency")
+  fieldRow(r, "fp", "FP", "tput", "multiply throughput (4 chains)")
+  fieldRow(r, "fq", "FQ", "mul", "multiply latency")
+  fieldRow(r, "fq", "FQ", "sq", "square latency")
+  fieldRow(r, "fq", "FQ", "tput", "multiply throughput (4 chains)")
+  msmRow(r, 256, 8, false)
+  msmRow(r, 2048, 10, false)
+  msmRow(r, 16384, 13, false)
+  r.push(Row("k256-ecdh", "curves", "secp256k1 ECDH (decode Q, constant-time [d] Q)", "lib/crypto/src/ec/ecdsa.clvr",
+    "curve", "k256_ecdh", "k256", 20,
+    comps(b"RustCrypto k256|rust-curves|rs_k256_ecdh;AWS-LC|rust-curves|awslc_k256_ecdh"), 1, 0, "us", "clever", ""))
+  r.push(Row("p256-ecdh", "curves", "P-256 ECDH (decode Q, constant-time [d] Q)", "lib/crypto/src/ec/ecdsa.clvr",
+    "curve", "p256_ecdh", "p256", 20,
+    comps(b"RustCrypto p256|rust-curves|rs_p256_ecdh;AWS-LC|rust-curves|awslc_p256_ecdh"), 1, 0, "us", "clever", ""))
+  r.push(Row("bls12381-pairing", "curves", "BLS12-381 pairing e(G1, G2) from encodings",
+    "lib/crypto/src/zk/bls12381.clvr", "curve-pair", "bls_pair", "pair", 2, comps(b"blst asm|rust-curves|blst_pair"), 1,
+    0, "us", "clever", ""))
+  msmRow(r, 256, 10, true)
+  msmRow(r, 2048, 13, true)
+  msmRow(r, 16384, 16, true)
+  vecRow(r, "sort-u64", "u64Sort", "Buf<U64>.sort() (stable), random")
+  vecRow(r, "sort-unstable-u64", "u64SortU", "Buf<U64>.sortUnstable(), random")
+  vecRow(r, "sort-records", "recSort", "sortBy key of a 24-byte record (stable)")
+  vecRow(r, "sort-unstable-records", "recSortU", "sortUnstableBy key of a 24-byte record")
+  vecRow(r, "sort-dups-u64", "dupSort", "Buf<U64>.sort(), n/16 distinct keys")
+  vecRow(r, "sort-strings", "strSort", "Buf<String>.sort()")
+  vecRow(r, "binary-search", "binSearch", "binarySearch + upperBound, n queries")
+  vecRow(
+    r,
+    "deque",
+    "deque",
+    "Deque: 2 pushBack + popFront per step, a pushFront + popBack every 8th"
+  )
+  vecRow(r, "min-heap", "heap", "MinHeap: n push, n pop")
+  r
+}
+
+fun selected(rows: &Buf<Row>, patterns: &Bytes): Buf<Row> {
+  var out = Buf<Row>()
+  val pats = split(patterns, 44)
+  for (i in 0 until rows.len) {
+    var hit = patterns.len == 0
+    for (j in 0 until pats.len) {
+      val p = trimmed(pats[j])
+      if (p.len > 0 && (glob(p, rows[i].key.utf8) || glob(p, rows[i].group.utf8))) { hit = true }
+    }
+    if (hit) { out.push(rows[i].share()) }
+  }
+  out
+}
+
+// ---- --list and --check ---------------------------------------------------------------------
+
+fun listRows(out: &mut Out, rows: &Buf<Row>) {
+  for (i in 0 until rows.len) {
+    val r = rows[i].share()
+    var names = Buf<Bytes>()
+    for (j in 0 until r.comps.len) { add(names, r.comps[j].label) }
+    val rivals = String(joined(names, b", "))
+    out.println("${padRight(r.key.utf8, 18)} ${padRight(r.group.utf8, 10)} ${r.title}  [$rivals]")
+  }
+}
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
+  val size = fs.size(path)
+  if (size == fsFail) { return null }
+  val h = fs.open(path, 0)
+  if (h == 0) { return null }
+  var text = Bytes.zeros(size)
+  val n = fs.read(h, text)
+  fs.close(h)
+  if (n == size) Some(text) else null
+}
+
+// Does a line of `text` start with `export fun NAME` or `private export fun NAME`?
+fun exports(text: &Bytes, name: &Bytes): Bool {
+  var i = 0
+  while (i < text.len) decreases (text.len - i) {
+    val head = if (startsAt(text, i, b"private ")) i + 8 else i
+    if (startsAt(text, head, b"export fun ") && startsAt(text, head + 11, name)) {
+      val end = head + 11 + name.len
+      if (end == text.len || !isWord(text[end])) { return true }
+    }
+    while (i < text.len && text[i] != lf) decreases (text.len - i) { i = i + 1 }
+    i = i + 1
+  }
+  false
+}
+
+// The functions of a row's source that its driver calls
+fun called(r: &Row): Buf<Bytes> {
+  var fns = Buf<Bytes>()
+  if (r.sym.utf8.len > 0) { add(fns, r.sym) }
+  else if (r.kind == "mlkem") { fns = words(b"mlkem768Keygen mlkem768Encaps mlkem768Decaps") }
+  else if (startsAt(r.group.utf8, 0, b"msm")) {
+    if (r.needs.utf8.len > 0) { add(fns, r.needs) } else { fns.push(b"vesta_msm") }
+  } else {
+    val field = String(piece(r.key.utf8, 0, 2))
+    add(fns, "${field}_mul_chain")
+    add(fns, "${field}_sq_chain")
+    add(fns, "${field}_mul_tput")
+  }
+  fns
+}
+
+// Every row's source is in this checkout and exports the functions its driver calls.
+fun checkRows(out: &mut Out, fs: &mut Fs, rows: &Buf<Row>): U8 {
+  var texts = Map<Bytes, Bytes>()
+  var good = 0
+  for (i in 0 until rows.len) {
+    val r = rows[i].share()
+    val src = copyOf(r.src.utf8)
+    if (texts.get(src) == null) {
+      val text = readFile(fs, src)
+      if (text != null) { texts.set(src.share(), text) }
+    }
+    val text = texts.get(src)
+    var ok = true
+    if (text == null) {
+      out.println("${r.key}: no ${r.src}")
+      ok = false
+    } else {
+      val fns = called(r)
+      for (k in 0 until fns.len) {
+        if (!exports(text, fns[k])) {
+          out.println("${r.key}: ${r.src} does not export ${textOf(fns[k])}")
+          ok = false
+        }
+      }
+    }
+    if (ok) { good = good + 1 }
+  }
+  out.println("scoreboard rows: $good/${rows.len} ok")
+  if (good == rows.len) 0 else 1
+}
+
+// ---- commands -------------------------------------------------------------------------------
+
+data Setup(
+  val root: String,
+  val cc: String,
+  val openssl: String,
+  val darwin: Bool,
+  val cflags: Buf<Bytes>,
+  val libs: Buf<Bytes>
+)
+
+fun Setup.file(&this, path: &String): String = "${this.root}/$path"
+fun Setup.outFile(&this, path: &String): String = "${this.root}/out/scoreboard/$path"
+
+fun exec(proc: &mut Proc, cmd: &Buf<Bytes>, cwd: &Bytes): ProcOutput? {
+  var args = Buf<Bytes>()
+  for (i in 1 until cmd.len) { args.push(copyOf(cmd[i])) }
+  proc.runIn(cmd[0], args, cwd, procForever)
+}
+
+fun tail(b: &Bytes, n: U64): String = String(piece(b, if (b.len > n) b.len - n else 0u64, b.len))
+
+// The standard output of `cmd`; an error when it fails.
+fun sh(proc: &mut Proc, cmd: &Buf<Bytes>, cwd: &Bytes): Result<Bytes, String> {
+  val line = String(joined(cmd, b" "))
+  val r = exec(proc, cmd, cwd)
+  if (r == null) { return Err("cannot start $line") }
+  if (r.status != 0) { return Err("command failed: $line\n${tail(r.out, 2000)}\n${tail(r.err, 4000)}") }
+  Ok(r.out.share())
+}
+
+// What the shell script prints, without the white space around it; empty when it cannot start
+fun shell(proc: &mut Proc, script: &Bytes, a: &String, b: &String): Bytes {
+  var cmd = words(b"sh -c")
+  cmd.push(copyOf(script))
+  cmd.push(b"scoreboard")
+  add(cmd, a)
+  add(cmd, b)
+  val r = exec(proc, cmd, b"")
+  if (r == null) { return Bytes() }
+  trimmed(r.out)
+}
+
+fun exists(proc: &mut Proc, path: &String): Bool =
+  shell(proc, b"[ -e \"$1\" ] && echo y", path, "") == b"y"
+
+fun extend(
+  cmd: &mut Buf<Bytes>,
+  more: &Buf<Bytes>
+) { for (i in 0 until more.len) { cmd.push(copyOf(more[i])) } }
+
+fun writeFile(fs: &mut Fs, path: &Bytes, text: &Bytes): Bool {
+  val h = fs.open(path, 1)
+  if (h == 0) { return false }
+  val n = fs.write(h, text)
+  fs.close(h) == 0 && n == text.len
+}
+
+// Writes `text` to a path that may lie outside the repository: beside the build, then copied.
+fun writeAnywhere(
+  proc: &mut Proc,
+  fs: &mut Fs,
+  setup: &Setup,
+  path: &String,
+  text: &Bytes
+): Result<Bytes, String> {
+  if (!writeFile(
+    fs,
+    b"out/scoreboard/report.tmp",
+    text
+  )) { return Err("cannot write out/scoreboard/report.tmp") }
+  var cmd = words(b"cp --")
+  add(cmd, setup.outFile("report.tmp"))
+  add(cmd, path)
+  sh(proc, cmd, b"")
+}
+
+// ---- trees and their C (clever c) -------------------------------------------------------------
+
+data Tree(val label: String, val dir: String)
+
+// `LABEL=REST` as its two parts; null without a `=` or a REST
+fun labelled(spec: &Bytes): Tree? {
+  val eq = find(spec, b"=", 0)
+  if (eq + 1 >= spec.len) { return null }
+  Some(Tree(String(piece(spec, 0, eq)), String(piece(spec, eq + 1, spec.len))))
+}
+
+fun treesOf(proc: &mut Proc, setup: &Setup, checkouts: &Buf<Bytes>): Result<Buf<Tree>, String> {
+  var trees = Buf<Tree>()
+  trees.push(Tree("now", setup.root.share()))
+  for (i in 0 until checkouts.len) {
+    val spec = labelled(checkouts[i])
+    if (spec == null) { return Err("--checkout ${textOf(checkouts[i])}: want a new LABEL=DIR") }
+    for (j in 0 until trees.len) {
+      if (same(trees[j].label.utf8, spec.label.utf8)) {
+        return Err("--checkout ${textOf(checkouts[i])}: want a new LABEL=DIR")
+      }
+    }
+    val dir = shell(proc, b"cd \"$1\" 2>/dev/null && pwd || printf %s \"$1\"", spec.dir, "")
+    trees.push(Tree(spec.label.share(), String(dir)))
+  }
+  Ok(trees)
+}
+
+// The manifest is the text of out/scoreboard/gen/manifest.json by `scalars`:
+// trees, LABEL, dir | commit | srcs, SRC.
+fun manifestKey(label: &String, what: &Bytes, src: &Bytes): Bytes {
+  var k = Bytes()
+  k.append(b"trees")
+  k.push(us)
+  k.append(label.utf8)
+  k.push(us)
+  k.append(what)
+  k.push(us)
+  if (src.len > 0) {
+    k.append(src)
+    k.push(us)
+  }
+  k
+}
+
+fun manifestText(man: &Map<Bytes, Bytes>, label: &String, what: &Bytes, src: &Bytes): Bytes? {
+  val v = man.get(manifestKey(label, what, src))
+  if (v == null) { return null }
+  if (v.len == 0 || v[0] != 34) { return null }
+  Some(piece(v, 1, v.len))
+}
+
+fun quotedText(s: &Bytes): Bytes {
+  var v = Bytes()
+  v.push(34)
+  v.append(s)
+  v
+}
+
+fun sourcesOf(rows: &Buf<Row>): Buf<Bytes> {
+  var seen = Map<Bytes, Bool>()
+  for (i in 0 until rows.len) { seen.set(copyOf(rows[i].src.utf8), true) }
+  var out = Buf<Bytes>()
+  for ((src, one) in seen) { out.push(copyOf(src)) }
+  out
+}
+
+fun slashless(b: &Bytes): Bytes {
+  var out = Bytes()
+  for (c in b) { out.push(if (c == 47) 95 else c) }
+  out
+}
+
+fun generate(
+  proc: &mut Proc,
+  fs: &mut Fs,
+  out: &mut Out,
+  setup: &Setup,
+  rows: &Buf<Row>,
+  trees: &Buf<Tree>,
+  cleverArgs: &Buf<Bytes>
+): Result<Map<Bytes, Bytes>, String> {
+  var man = Map<Bytes, Bytes>()
+  var json = Bytes()
+  json.append(b"{\"trees\":{")
+  var extra = Map<Bytes, Bytes>()
+  for (i in 0 until cleverArgs.len) {
+    val spec = textOf(cleverArgs[i])
+    val eq = find(cleverArgs[i], b"=", 0)
+    val label = piece(cleverArgs[i], 0, eq)
+    var known = false
+    for (j in 0 until trees.len) { if (same(trees[j].label.utf8, label)) { known = true } }
+    if (!known) { return Err("--clever-args $spec: no tree ${textOf(label)}") }
+    extra.set(label, piece(cleverArgs[i], eq + 1, spec.utf8.len))
+  }
+  val srcs = sourcesOf(rows)
+  for (t in 0 until trees.len) {
+    val label = trees[t].label.share()
+    val dir = trees[t].dir.share()
+    val clever = "$dir/.lake/build/bin/clever"
+    if (!exists(
+      proc,
+      clever
+    )) { return Err("$label: no compiler at $clever (lake build clever there first)") }
+    val more = shellWords(extra.get(copyOf(label.utf8)) ?: Bytes())
+    var commit = shell(proc, b"git -C \"$1\" rev-parse --short HEAD 2>/dev/null", dir, "")
+    val dirty =
+      shell(proc, b"git -C \"$1\" status --porcelain --untracked-files=no 2>/dev/null", dir, "")
+    if (dirty.len > 0) { commit.append(b"+dirty") }
+    for (i in 0 until more.len) {
+      commit.push(32)
+      commit.append(more[i])
+    }
+    val gen = setup.outFile("gen/${slug(label.utf8)}")
+    shell(proc, b"mkdir -p \"$1\"", gen, "")
+    man.set(manifestKey(label, b"dir", b""), quotedText(dir.utf8))
+    man.set(manifestKey(label, b"commit", b""), quotedText(commit))
+    if (t > 0) { json.push(44) }
+    val head =
+      "${quoted(label.utf8)}:{\"dir\":${quoted(dir.utf8)},\"commit\":${quoted(commit)},\"srcs\":{"
+    json.append(head.utf8)
+    for (i in 0 until srcs.len) {
+      val src = textOf(srcs[i])
+      var path = "$dir/$src"
+      // a checkout from before lib/crypto/src/ (0.2.0 and older)
+      if (!exists(proc, path)) { path = "$dir/lib/crypto/${String(baseName(srcs[i]))}" }
+      var made = false
+      val cfile = "$gen/${slug(slashless(srcs[i]))}.c"
+      if (exists(proc, path)) {
+        var cmd = Buf<Bytes>()
+        add(cmd, clever)
+        cmd.push(b"c")
+        add(cmd, path)
+        cmd.push(b"-o")
+        add(cmd, cfile)
+        extend(cmd, more)
+        val r = exec(proc, cmd, b"")
+        if (r == null) { return Err("cannot start $clever") }
+        made = r.status == 0
+        if (!made) {
+          val why = trimmed(r.err)
+          out.println("  $label: clever c $src failed, its rows are skipped:")
+          out.println(piece(why, 0, if (why.len > 600) 600 else why.len))
+        }
+      }
+      man.set(
+        manifestKey(label, b"srcs", srcs[i]),
+        if (made) quotedText(cfile.utf8) else copyOf(b"null")
+      )
+      if (i > 0) { json.push(44) }
+      val value = if (made) quoted(cfile.utf8) else "null"
+      val entry = "${quoted(srcs[i])}:$value"
+      json.append(entry.utf8)
+    }
+    json.append(b"}}")
+    out.println("generated C for $label ($dir at ${textOf(commit)})")
+    out.error()
+  }
+  json.append(b"}}")
+  if (!writeFile(fs, b"out/scoreboard/gen/manifest.json", indented(json))) {
+    return Err("cannot write out/scoreboard/gen/manifest.json")
+  }
+  Ok(man)
+}
+
+// ---- builds ---------------------------------------------------------------------------------
+
+// Builds a crate; its static library
+fun cargo(
+  proc: &mut Proc,
+  setup: &Setup,
+  crate: &String,
+  tag: &String,
+  native: Bool
+): Result<Bytes, String> {
+  val target = setup.outFile("rust-$tag")
+  var cmd = words(b"env")
+  val flags = if (native) "RUSTFLAGS=-C target-cpu=native" else "RUSTFLAGS="
+  add(cmd, flags)
+  add(cmd, "CARGO_TARGET_DIR=$target")
+  extend(cmd, words(b"cargo build --release --quiet --locked -j 4"))
+  sh(proc, cmd, setup.file(crate).utf8)?
+  val lib = firstLine(shell(proc, b"ls \"$1\"/release/*.a", target, ""))
+  if (lib.len == 0) { return Err("no library in $target/release") }
+  Ok(lib)
+}
+
+fun openssl(proc: &mut Proc, setup: &Setup): Result<Bytes, String> {
+  var lib = "${setup.openssl}/lib/libcrypto.a"
+  if (!exists(proc, lib) && !setup.darwin) {
+    val found = shell(
+      proc,
+      b"for p in /usr/lib /usr/lib/aarch64-linux-gnu /usr/lib64; do [ -e $p/libcrypto.so.3 ] && echo $p/libcrypto.so.3 && break; done",
+      "",
+      ""
+    )
+    if (found.len > 0) { lib = String(found) }
+  }
+  if (!exists(proc, lib)) { return Err("no libcrypto ($lib)") }
+  val shim = setup.outFile("openssl_shim.o")
+  var cmd = Buf<Bytes>()
+  add(cmd, setup.cc)
+  extend(cmd, words(b"-O2 -I"))
+  add(cmd, "${setup.openssl}/include")
+  cmd.push(b"-c")
+  add(cmd, setup.file("bench/crypto/sha2/openssl_shim.c"))
+  cmd.push(b"-o")
+  add(cmd, shim)
+  sh(proc, cmd, b"")?
+  val both = "$shim\n$lib"
+  Ok(copyOf(both.utf8))
+}
+
+// The link inputs of a competitor build, one a line
+fun buildLib(proc: &mut Proc, setup: &Setup, key: &Bytes): Result<Bytes, String> {
+  if (key == b"rust-sha2") { return cargo(
+    proc,
+    setup,
+    "bench/crypto/sha2/rust",
+    "sha2-hw-native",
+    true
+  ) }
+  if (key == b"openssl") { return openssl(proc, setup) }
+  if (key == b"rust-hash") { return cargo(proc, setup, "bench/scoreboard/rust-hash", "hash", true) }
+  if (key == b"dalek") { return cargo(
+    proc,
+    setup,
+    "bench/crypto/x25519/rust",
+    "dalek-native",
+    true
+  ) }
+  if (key == b"awslc") { return cargo(
+    proc,
+    setup,
+    "bench/crypto/x25519/rust-awslc",
+    "awslc",
+    false
+  ) }
+  if (key == b"libcrux") { return cargo(proc, setup, "bench/scoreboard/rust-mlkem", "mlkem", true) }
+  if (key == b"poseidon") { return cargo(proc, setup, "bench/poseidon2/rust", "poseidon", true) }
+  if (key == b"zakura") { return cargo(proc, setup, "bench/crypto/pasta/rust", "zakura", false) }
+  cargo(proc, setup, "bench/scoreboard/rust-curves", "curves", true)
+}
+
+// A build that fails is reported and left out.
+fun addLib(
+  proc: &mut Proc,
+  out: &mut Out,
+  setup: &Setup,
+  key: &Bytes,
+  libs: &mut Map<Bytes, Bytes>
+) {
+  val r = buildLib(proc, setup, key)
+  when (r) {
+    is Ok -> { libs.set(copyOf(key), r.value.share()) }
+    is Err -> {
+      out.println("competitor ${textOf(key)}: build failed, left out: ${String(firstLine(r.error.utf8))}")
+      out.error()
+    }
+  }
+}
+
+// Does the generated C define `name`: a line `TYPE.. name(..` without a `;` after it?
+fun defines(text: &Bytes, name: &Bytes): Bool {
+  val lines = split(text, lf)
+  for (n in 0 until lines.len) {
+    val line = lines[n].share()
+    val at = find(line, name, 1)
+    val open = at + name.len
+    if (open < line.len && line[open] == 40 && !isWord(line[at - 1]) && isWord(line[0]) && !isDigit(line[0])) {
+      var ok = true
+      for (i in 0 until at) { if (!isWord(line[i]) && !isSpace(line[i]) && line[i] != 42) { ok = false } }
+      for (i in open until line.len) { if (line[i] == 59) { ok = false } }
+      if (ok) { return true }
+    }
+  }
+  false
+}
+
+// An implementation of a row: a tree's or a competitor's, its program and `@impl` argument
+data Impl(val label: String, val isClever: Bool, val exe: String, val arg: String)
+data Plan(val impls: Buf<Buf<Impl>>, val zakura: String)
+
+// The driver of a row's kind, linked with one implementation; the program's path
+fun driver(
+  proc: &mut Proc,
+  setup: &Setup,
+  linked: &mut Map<Bytes, Bool>,
+  kind: &String,
+  sym: &String,
+  inputs: &Buf<Bytes>,
+  tag: &String,
+  treeDir: &String,
+  zakura: &Bytes
+): Result<String, String> {
+  val k = words(kind.utf8)
+  val sb = setup.file("bench/scoreboard")
+  val x255 = setup.file("bench/crypto/x25519")
+  val build = setup.outFile("build")
+  var name = "$kind-$tag"
+  var cmd = Buf<Bytes>()
+  add(cmd, setup.cc)
+  extend(cmd, words(b"-O2 -w"))
+  if (k[0] == b"hash") {
+    name = "hash-$tag"
+    add(cmd, "-DHASH=$sym")
+    add(cmd, "-DDLEN=${textOf(k[1])}")
+    add(cmd, setup.file("bench/crypto/sha2/driver.c"))
+  } else if (kind == "x25519") {
+    add(cmd, "-DFN=$sym")
+    add(cmd, "$x255/driver.c")
+  } else if (kind == "ed25519") {
+    add(cmd, "-I$build")
+    add(cmd, "-DFN=$sym")
+    add(cmd, "$x255/driver_ed25519.c")
+  } else if (kind == "mlkem") {
+    add(cmd, "-DPFX=$sym")
+    add(cmd, "$sb/mlkem.c")
+  } else if (kind == "pasta") {
+    name = "one-$tag"
+    cmd.push(b"-DCLEVER_RT_FORCE_PTHREAD")
+    add(cmd, setup.file("bench/crypto/pasta/one.c"))
+  } else {
+    if (kind == "curve-pair") { cmd.push(b"-DPAIR") }
+    add(cmd, "-DFN=$sym")
+    val file = if (kind == "vec") "vecops" else if (kind == "curve-pair") "curve" else kind.share()
+    add(cmd, "$sb/$file.c")
+  }
+  extend(cmd, inputs)
+  if (kind == "pasta") {
+    add(cmd, "$build/one_weak.o")
+    add(cmd, "$treeDir/runtime/clever_rt.c")
+    extend(cmd, split(zakura, lf))
+    cmd.push(b"-lpthread")
+  }
+  extend(cmd, setup.libs)
+  val exe = "$build/$name"
+  if (linked.get(copyOf(exe.utf8)) == null) {
+    cmd.push(b"-o")
+    add(cmd, exe)
+    sh(proc, cmd, b"")?
+    linked.set(copyOf(exe.utf8), true)
+  }
+  Ok(exe)
+}
+
+fun build(
+  proc: &mut Proc,
+  fs: &mut Fs,
+  out: &mut Out,
+  setup: &Setup,
+  rows: &Buf<Row>,
+  trees: &Buf<Tree>,
+  man: &Map<Bytes, Bytes>,
+  competitors: Bool
+): Result<Plan, String> {
+  val dir = setup.outFile("build")
+  shell(proc, b"mkdir -p \"$1\"", dir, "")
+  var needed = Map<Bytes, Bool>()
+  var hasEd = false
+  var hasPasta = false
+  for (i in 0 until rows.len) {
+    val r = rows[i].share()
+    if (r.kind == "ed25519") { hasEd = true }
+    if (r.kind == "pasta") { hasPasta = true }
+    if (competitors) { for (j in 0 until r.comps.len) { needed.set(
+      copyOf(r.comps[j].lib.utf8),
+      true
+    ) } }
+  }
+  var libs = Map<Bytes, Bytes>()
+  for ((key, one) in needed) { addLib(proc, out, setup, key, libs) }
+  if (hasEd && !exists(proc, "$dir/ed25519_vectors.h")) {
+    var cmd = words(b"python3 -c")
+    cmd.push(b"import importlib.util as u, sys\ns = u.spec_from_file_location('x25519_bench', sys.argv[1])\nm = u.module_from_spec(s)\ns.loader.exec_module(m)\nm.write_ed25519_vectors(sys.argv[2])")
+    add(cmd, setup.file("bench/crypto/x25519/bench.py"))
+    add(cmd, "$dir/ed25519_vectors.h")
+    sh(proc, cmd, b"")?
+  }
+  if (hasPasta) {
+    var cmd = Buf<Bytes>()
+    add(cmd, setup.cc)
+    extend(cmd, words(b"-O2 -c"))
+    add(cmd, setup.file("bench/scoreboard/one_weak.c"))
+    cmd.push(b"-o")
+    add(cmd, "$dir/one_weak.o")
+    sh(proc, cmd, b"")?
+    if (libs.get(b"zakura") == null) { addLib(proc, out, setup, b"zakura", libs) }
+    if (libs.get(b"zakura") == null) {
+      return Err("the Pasta rows need the Zakura library (input points, one.c): build failed")
+    }
+  }
+  val zakuraLib = libs.get(b"zakura") ?: Bytes()
+
+  var objs = Map<Bytes, Bytes>()
+  var linked = Map<Bytes, Bool>()
+  var plan = Buf<Buf<Impl>>()
+  var zakuraOne = ""
+  for (i in 0 until rows.len) {
+    val r = rows[i].share()
+    var impls = Buf<Impl>()
+    for (t in 0 until trees.len) {
+      val label = trees[t].label.share()
+      val treeDir = String(manifestText(man, label, b"dir", b"") ?: Bytes())
+      val cfile = manifestText(man, label, b"srcs", r.src.utf8) ?: Bytes()
+      var usable = cfile.len > 0
+      if (usable && r.needs.utf8.len > 0) {
+        var cat = words(b"cat")
+        cat.push(cfile.share())
+        usable = defines(sh(proc, cat, b"")?, r.needs.utf8)
+      }
+      if (usable) {
+        if (objs.get(cfile) == null) {
+          val stem = baseName(cfile)
+          val obj = "$dir/${slug(label.utf8)}-${String(piece(stem, 0, stem.len - 2))}.o"
+          var cmd = Buf<Bytes>()
+          add(cmd, setup.cc)
+          cmd.push(b"-std=c11")
+          extend(cmd, setup.cflags)
+          extend(cmd, words(b"-w -I"))
+          add(cmd, "$treeDir/runtime")
+          cmd.push(b"-c")
+          cmd.push(cfile.share())
+          cmd.push(b"-o")
+          add(cmd, obj)
+          sh(proc, cmd, b"")?
+          objs.set(cfile.share(), copyOf(obj.utf8))
+        }
+        var inputs = Buf<Bytes>()
+        inputs.push(objs.get(cfile) ?: Bytes())
+        val rowTag = if (r.kind == "pasta") r.group.share() else r.key.share()
+        val tag = "${slug(label.utf8)}-$rowTag"
+        val exe = driver(proc, setup, linked, r.kind, r.sym, inputs, tag, treeDir, zakuraLib)?
+        if (r.kind == "pasta" && zakuraOne.utf8.len == 0) { zakuraOne = exe.share() }
+        impls.push(Impl(label.share(), true, exe, r.carg.share()))
+      }
+    }
+    if (competitors) {
+      for (j in 0 until r.comps.len) {
+        val c = r.comps[j].share()
+        val lib = libs.get(copyOf(c.lib.utf8))
+        if (lib != null) {
+          if (r.kind == "pasta") { impls.push(Impl(
+            c.label.share(),
+            false,
+            zakuraOne.share(),
+            c.sym.share()
+          )) }
+          else {
+            val tag = "${slug(c.label.utf8)}-${r.key}"
+            val exe = driver(
+              proc,
+              setup,
+              linked,
+              r.kind,
+              c.sym,
+              split(lib, lf),
+              tag,
+              setup.root,
+              zakuraLib
+            )?
+            impls.push(Impl(c.label.share(), false, exe, c.sym.share()))
+          }
+        }
+      }
+    }
+    var usable = false
+    if (impls.len > 0) { usable = same(impls[0].label.utf8, b"now") }
+    if (!usable) {
+      out.println("row ${r.key}: `now` has no build, skipped")
+      impls = Buf<Impl>()
+    }
+    plan.push(impls)
+  }
+  Ok(Plan(plan, zakuraOne))
+}
+
+// ---- timing ---------------------------------------------------------------------------------
+
+// The three load averages
+fun loads(proc: &mut Proc, setup: &Setup): Buf<F64> {
+  val text =
+    shell(proc, if (setup.darwin) b"sysctl -n vm.loadavg" else b"cat /proc/loadavg", "", "")
+  val parts = words(text)
+  var out = Buf<F64>()
+  for (i in 0 until parts.len) {
+    val x = parseDecimal(parts[i])
+    if (x != null && out.len < 3) { out.push(x) }
+  }
+  while (out.len < 3) decreases (3 - out.len) { out.push(0.0) }
+  out
+}
+
+fun machine(proc: &mut Proc, setup: &Setup): String {
+  if (setup.darwin) {
+    val brand = shell(proc, b"sysctl -n machdep.cpu.brand_string", "", "")
+    val version = String(shell(proc, b"sw_vers -productVersion", "", ""))
+    if (brand.len > 0) { return "${String(brand)} (macOS $version)" }
+  }
+  String(shell(
+    proc,
+    b"case $(uname -r) in *orbstack*) echo \"OrbStack Linux VM ($(uname -m))\";; *) uname -sm;; esac",
+    "",
+    ""
+  ))
+}
+
+// The lock directory, or an empty path for none
+fun lockDir(proc: &mut Proc, setup: &Setup, args: &Args, asked: &Bytes): String {
+  if (asked.len > 0) { return if (asked == b"none") "" else textOf(asked) }
+  if (!setup.darwin) { return "" }
+  val env = args.env(b"CLEVER_BENCH_LOCK") ?: Bytes()
+  if (env.len > 0) { return String(env) }
+  val root = setup.root.share()
+  val parent = String(piece(root.utf8, 0, root.utf8.len - baseName(root.utf8).len - 1))
+  if (endsWith(parent.utf8, b"-wt")) { return "$parent/.hostbench.lock" }
+  if (exists(proc, "$root-wt/.")) "$root-wt/.hostbench.lock" else ""
+}
+
+fun acquire(proc: &mut Proc, out: &mut Out, path: &String, key: &String): Result<U64, String> {
+  var script = Bytes()
+  script.append(b"if mkdir \"$1\" 2>/dev/null; then echo \"$2 $(date) pid $PPID\" > \"$1/key\"; echo got; exit; fi\n")
+  script.append(b"[ -d \"$(dirname \"$1\")\" ] || { echo none; exit; }\n")
+  script.append(b"k=$1/key; [ -e \"$k\" ] || k=$1; [ -e \"$k\" ] || { sleep 1; echo again; exit; }\n")
+  script.append(b"if [ -n \"$(find \"$k\" -prune -mmin +45)\" ]; then rm -rf \"$1\"; echo stale; exit; fi\n")
+  script.append(b"echo \"held by $(cat \"$1/key\" 2>/dev/null || echo '?')\"")
+  for (n in 0 until fsFail) {
+    val r = shell(proc, script, path, key)
+    if (r == b"got") { return Ok(n) }
+    if (r == b"none" || r.len == 0) { return Err("cannot make the bench lock $path") }
+    if (r == b"stale") { out.println("removing stale lock $path (more than 45 min old)") }
+    else if (r != b"again") {
+      out.println("waiting for the bench lock $path (${String(r)})")
+      out.error()
+      shell(proc, b"sleep 30", "", "")
+    }
+    out.error()
+  }
+  Err("no bench lock")
+}
+
+data Timed(val sum: String, val ns: F64)
+
+// One process, one thread everywhere (Zakura's rayon pool, runtime/clever_rt.c)
+fun runImpl(proc: &mut Proc, cmd: &Buf<Bytes>): Result<Timed, String> {
+  var all = words(b"env RAYON_NUM_THREADS=1 CLEVER_THREADS=1")
+  extend(all, cmd)
+  val parts = words(sh(proc, all, b"")?)
+  if (parts.len >= 2) {
+    val ns = parseDecimal(parts[1])
+    if (ns != null) { return Ok(Timed(textOf(parts[0]), ns)) }
+  }
+  val line = String(joined(cmd, b" "))
+  Err("no checksum and time from $line")
+}
+
+data Score(
+  val label: String,
+  val isClever: Bool,
+  val median: F64,
+  val fastest: F64,
+  val samples: Buf<F64>,
+  val ratio: F64,
+  val won: U64,
+  val rounds: U64,
+  val verdict: String
+)
+data Entry(
+  val row: Row,
+  val iters: U64,
+  val sum: String,
+  val load: Buf<F64>,
+  val scores: Buf<Score>
+)
+data Report(
+  val machine: String,
+  val cc: String,
+  val rounds: U64,
+  val target: F64,
+  val competitors: Bool,
+  val start: Buf<F64>,
+  val end: Buf<F64>,
+  val minutes: F64,
+  val entries: Buf<Entry>
+)
+
+fun smallest(xs: &Buf<F64>): F64 {
+  val s = sorted(xs)
+  s[0]
+}
+
+fun score(impl: &Impl, base: &Buf<F64>, ts: &Buf<F64>, scale: F64): Score {
+  var samples = Buf<F64>()
+  var ratios = Buf<F64>()
+  var won = 0
+  for (i in 0 until ts.len) {
+    samples.push(ts[i] * scale)
+    val x = base[i] / ts[i]
+    ratios.push(x)
+    if (x < 1.0) { won = won + 1 }
+  }
+  val n = ts.len
+  val pm = median(ratios)
+  val faster = pm < 0.95 && won * 3 >= n * 2
+  val verdict =
+    if (impl.label == "now") ""
+  else if (impl.isClever) {
+    if (pm > 1.05 && (n - won) * 3 >= n * 2) "REGRESSION" else if (faster) "faster" else "same"
+  } else if (faster) "win" else if (pm > 1.05) "loss" else "tie"
+  Score(
+    impl.label.share(), impl.isClever, median(ts) * scale, smallest(ts) *
+      scale, samples, pm, won, n, verdict
+  )
+}
+
+fun measure(
+  proc: &mut Proc,
+  out: &mut Out,
+  clock: &mut Clock,
+  setup: &Setup,
+  rows: &Buf<Row>,
+  plan: &Plan,
+  rounds: U64,
+  target: F64,
+  competitors: Bool
+): Result<Report, String> {
+  var version = Buf<Bytes>()
+  add(version, setup.cc)
+  version.push(b"--version")
+  val cc = String(firstLine(sh(proc, version, b"")?))
+  val name = machine(proc, setup)
+  val start = loads(proc, setup)
+  val t0 = clock.now()
+  var entries = Buf<Entry>()
+  for (i in 0 until rows.len) {
+    val r = rows[i].share()
+    val impls = plan.impls[i].share()
+    if (impls.len > 0) {
+      // the command of each implementation, without the iteration count
+      var cmds = Buf<Buf<Bytes>>()
+      for (j in 0 until impls.len) {
+        var cmd = Buf<Bytes>()
+        add(cmd, impls[j].exe)
+        val argv = words(r.argv.utf8)
+        for (k in 0 until argv.len) {
+          if (argv[k] == b"@impl") { add(cmd, impls[j].arg) }
+          else if (startsAt(argv[k], 0, b"@data")) {
+            val n = String(piece(argv[k], 5, argv[k].len))
+            val points = setup.outFile("msm-$n.bin")
+            if (!exists(proc, points)) {
+              var gen = Buf<Bytes>()
+              add(gen, plan.zakura)
+              gen.push(b"gen")
+              add(gen, points)
+              add(gen, n)
+              sh(proc, gen, b"")?
+            }
+            add(cmd, points)
+          } else { cmd.push(copyOf(argv[k])) }
+        }
+        cmds.push(cmd)
+      }
+      // calibrate on `now`
+      var probe = cmds[0].share()
+      add(probe, "${r.iters}")
+      val ns = (runImpl(proc, probe)?).ns
+      val fit = target * 1000000.0 / (ns * r.perIter.toF64())
+      var iters = if (fit > 1.0) fit.truncU64() else 1u64
+      if (startsAt(r.group.utf8, 0, b"msm")) { if (iters < 2) { iters = 2 } }
+      else if (r.group == "pasta") { iters = if (iters < 32) 32u64 else iters / 32 * 32 }
+      val load = loads(proc, setup)
+      var times = Buf<Buf<F64>>()
+      var sums = Buf<String>()
+      for (j in 0 until impls.len) {
+        times.push(Buf<F64>())
+        sums.push("")
+        cmds[j].push(copyOf("$iters".utf8))
+      }
+      for (round in 0 until rounds + 1) {
+        for (n in 0 until impls.len) {
+          val j = if (round % 2 == 0) n else impls.len - 1 - n
+          val got = runImpl(proc, cmds[j])?
+          if (round == 0) { sums[j] = got.sum.share() }
+          else {
+            if (!same(sums[j].utf8, got.sum.utf8)) {
+              return Err("${r.key}: ${impls[j].label} is not deterministic (${got.sum} vs ${sums[j]})")
+            }
+            times[j].push(got.ns)
+          }
+        }
+      }
+      for (j in 0 until impls.len) {
+        if (!same(sums[j].utf8, sums[0].utf8)) {
+          return Err("${r.key}: implementations disagree: now ${sums[0]}, ${impls[j].label} ${sums[j]}")
+        }
+      }
+      val scale = if (r.unit == "us") 0.001 else 1.0
+      val sum = sums[0].share()
+      val short = String(piece(sum.utf8, 0, if (sum.utf8.len > 16) 16 else sum.utf8.len))
+      out.println("\n${r.title}: $iters iterations per process, load ${fixed(load[0], 1)}, checksum $short")
+      val unit = "median ${r.unit}"
+      out.println("  implementation     ${padLeft(unit.utf8, 12)}    fastest  now / it  now won  verdict")
+      var scores = Buf<Score>()
+      for (j in 0 until impls.len) {
+        val s = score(impls[j], times[0], times[j], scale)
+        out.write("  ${padRight(s.label.utf8, 18)} ${padLeft(fixedBytes(s.median, 2), 12)} ${padLeft(fixedBytes(s.fastest, 2), 10)}".utf8)
+        if (s.label != "now") {
+          val won = padLeft("${s.won}".utf8, 4)
+          val of = padRight("${s.rounds}".utf8, 3)
+          out.write(" ${padLeft(fixedBytes(s.ratio, 3), 8)}x $won/$of  ${s.verdict}".utf8)
+        }
+        out.println(b"")
+        out.error()
+        scores.push(s)
+      }
+      entries.push(Entry(r.share(), iters, sum, load, scores))
+    }
+  }
+  val minutes = (clock.now() - t0).toF64() / 60000000000.0
+  Ok(Report(name, cc, rounds, target, competitors, start, loads(proc, setup), minutes, entries))
+}
+
+// ---- reports --------------------------------------------------------------------------------
+
+fun numbers(xs: &Buf<F64>): String {
+  var out = Buf<Bytes>()
+  for (i in 0 until xs.len) { add(out, shortest(xs[i])) }
+  val all = String(joined(out, b","))
+  "[$all]"
+}
+
+fun reportJson(rep: &Report, setup: &Setup, trees: &Buf<Tree>, man: &Map<Bytes, Bytes>): Bytes {
+  var flags = Buf<Bytes>()
+  for (i in 0 until setup.cflags.len) { add(flags, quoted(setup.cflags[i])) }
+  var labels = Buf<Bytes>()
+  for (t in 0 until trees.len) {
+    val label = trees[t].label.share()
+    val commit = manifestText(man, label, b"commit", b"") ?: Bytes()
+    val dir = manifestText(man, label, b"dir", b"") ?: Bytes()
+    add(labels, "${quoted(label.utf8)}:{\"commit\":${quoted(commit)},\"dir\":${quoted(dir)}}")
+  }
+  var rows = Buf<Bytes>()
+  for (i in 0 until rep.entries.len) {
+    val e = rep.entries[i].share()
+    var impls = Buf<Bytes>()
+    for (j in 0 until e.scores.len) {
+      val s = e.scores[j].share()
+      val kind = if (s.isClever) "clever" else "comp"
+      val more = if (s.label == "now") ""
+      else ",\"ratio\":${shortest(s.ratio)},\"won\":${s.won},\"rounds\":${s.rounds},\"verdict\":\"${s.verdict}\""
+      add(
+        impls,
+        "{\"impl\":${quoted(s.label.utf8)},\"kind\":\"$kind\",\"median\":${shortest(s.median)},\"fastest\":${shortest(s.fastest)},\"samples\":${numbers(s.samples)}$more}"
+      )
+    }
+    val size = if (e.row.size == 0) "null" else "${e.row.size}"
+    val all = String(joined(impls, b","))
+    add(
+      rows,
+      "{\"key\":\"${e.row.key}\",\"group\":\"${e.row.group}\",\"title\":${quoted(e.row.title.utf8)},\"unit\":\"${e.row.unit}\",\"iters\":${e.iters},\"checksum\":${quoted(e.sum.utf8)},\"load\":${numbers(e.load)},\"size\":$size,\"impls\":[$all]}"
+    )
+  }
+  val flagText = String(joined(flags, b","))
+  val treeText = String(joined(labels, b","))
+  val rowText = String(joined(rows, b","))
+  val json =
+    "{\"machine\":${quoted(rep.machine.utf8)},\"cc\":${quoted(rep.cc.utf8)},\"cflags\":[$flagText],\"rounds\":${rep.rounds},\"target_ms\":${shortest(rep.target)},\"trees\":{$treeText},\"competitors\":${rep.competitors},\"load_start\":${numbers(rep.start)},\"rows\":[$rowText],\"load_end\":${numbers(rep.end)},\"minutes\":${shortest(rep.minutes)}}"
+  indented(json.utf8)
+}
+
+fun cell(v: F64): String = if (v >= 100.0) decimal(scaled(v, 0), 0, true) else fixed(v, 2)
+
+fun markdown(rep: &Report, setup: &Setup, trees: &Buf<Tree>, man: &Map<Bytes, Bytes>): Bytes {
+  var out = Bytes()
+  val flags = String(joined(setup.cflags, b" "))
+  val head =
+    "Machine: ${rep.machine}; ${rep.cc}, Clever C flags `$flags`; ${rep.rounds} alternating rounds after a warm-up, about ${fixed(rep.target, 0)} ms per process; load average ${fixed(rep.start[0], 1)} at the start, ${fixed(rep.end[0], 1)} at the end (${fixed(rep.minutes, 0)} minutes).\n\nTrees: "
+  out.append(head.utf8)
+  var columns = "| Row | now |"
+  var rule = "|---|---:|"
+  for (t in 0 until trees.len) {
+    val label = trees[t].label.share()
+    val commit = String(manifestText(man, label, b"commit", b"") ?: Bytes())
+    val gap = if (t > 0) "; " else ""
+    val text = "$gap`$label` = $commit"
+    out.append(text.utf8)
+    if (t > 0) {
+      columns = "$columns $label |"
+      rule = "$rule---:|"
+    }
+  }
+  val intro =
+    ".\n\nRatios are the median over rounds of now's time divided by the implementation's (below 1: now is faster), with the rounds now won.\n\n$columns\n$rule\n"
+  out.append(intro.utf8)
+  var hasComps = false
+  for (i in 0 until rep.entries.len) {
+    val e = rep.entries[i].share()
+    var line = "| ${e.row.title} (${e.row.unit}) | ${cell(e.scores[0].median)} |"
+    for (t in 1 until trees.len) {
+      var text = "n/a"
+      for (j in 0 until e.scores.len) {
+        val s = e.scores[j].share()
+        if (s.isClever && same(s.label.utf8, trees[t].label.utf8)) {
+          val verdict = if (s.verdict == "same") "" else ", **${s.verdict}**"
+          text = "${cell(s.median)} (${fixed(s.ratio, 3)}x, ${s.won}/${s.rounds}$verdict)"
+        }
+      }
+      line = "$line $text |"
+    }
+    for (j in 0 until e.scores.len) { if (!e.scores[j].isClever) { hasComps = true } }
+    out.append(line.utf8)
+    out.push(lf)
+  }
+  if (hasComps) {
+    out.append(b"\nAgainst the state of the art (same session):\n\n| Row | now | best competitor | now / it | rounds | verdict | others |\n|---|---:|---|---:|---:|---|---|\n")
+    for (i in 0 until rep.entries.len) {
+      val e = rep.entries[i].share()
+      var best = 0
+      for (j in 1 until e.scores.len) {
+        if (!e.scores[j].isClever && (best == 0 || e.scores[j].median < e.scores[best].median)) { best = j }
+      }
+      if (best > 0) {
+        var others = Buf<Bytes>()
+        for (j in 1 until e.scores.len) {
+          if (!e.scores[j].isClever && j != best) {
+            add(
+              others,
+              "${e.scores[j].label} ${cell(e.scores[j].median)} (${fixed(e.scores[j].ratio, 3)}x)"
+            )
+          }
+        }
+        val b = e.scores[best].share()
+        val rest = String(joined(others, b", "))
+        val line =
+          "| ${e.row.title} (${e.row.unit}) | ${cell(e.scores[0].median)} | ${b.label} ${cell(b.median)} | ${fixed(b.ratio, 3)}x | ${b.won}/${b.rounds} | ${b.verdict} | $rest |\n"
+        out.append(line.utf8)
+      }
+    }
+  }
+  out
+}
+
+// ---- the command line -----------------------------------------------------------------------
+
+const valueOptions: Bytes =
+  b"--rows --rounds --target-ms --checkout --clever-args --json --md --lock --cc --openssl"
+const flagOptions: Bytes = b"--competitors --guard --gen-only --no-gen --list --check --help"
+
+fun has(list: &Bytes, name: &Bytes): Bool {
+  val all = words(list)
+  for (i in 0 until all.len) { if (same(all[i], name)) { return true } }
+  false
+}
+
+// The options by name; those given more than once have a line each. A flag is `1`.
+fun parseOptions(args: &Args): Result<Map<Bytes, Bytes>, String> {
+  var o = Map<Bytes, Bytes>()
+  var i = 0
+  while (i < args.len()) decreases (args.len() - i) {
+    val a = args.bytes(i)
+    val eq = find(a, b"=", 0)
+    val name = if (a == b"-h") copyOf(b"--help") else piece(a, 0, eq)
+    i = i + 1
+    if (has(flagOptions, name) && eq == a.len) { o.set(name, b"1") }
+    else if (has(valueOptions, name)) {
+      var value = piece(a, eq + 1, a.len)
+      if (eq == a.len) {
+        if (i >= args.len()) { return Err("argument ${textOf(name)}: expected one argument") }
+        value = args.bytes(i)
+        i = i + 1
+      }
+      if (name == b"--checkout" || name == b"--clever-args") {
+        var all = o.get(name) ?: Bytes()
+        if (all.len > 0) { all.push(lf) }
+        all.append(value)
+        o.set(name, all)
+      } else { o.set(name, value) }
+    } else { return Err("unrecognized arguments: ${textOf(a)}") }
+  }
+  Ok(o)
+}
+
+fun given(o: &Map<Bytes, Bytes>, name: &Bytes): Bytes = o.get(copyOf(name)) ?: Bytes()
+fun flag(o: &Map<Bytes, Bytes>, name: &Bytes): Bool = o.get(copyOf(name)) != null
+fun listed(o: &Map<Bytes, Bytes>, name: &Bytes): Buf<Bytes> {
+  val all = given(o, name)
+  if (all.len == 0) Buf<Bytes>() else split(all, lf)
+}
+
+fun setupOf(proc: &mut Proc, args: &Args, o: &Map<Bytes, Bytes>): Setup {
+  val root = String(shell(proc, b"cd \"${CLEVER_ROOT:-.}\" && pwd", "", ""))
+  val system = shell(proc, b"uname -sm", "", "")
+  val darwin = startsAt(system, 0, b"Darwin")
+  // Linux aarch64 (not for timing): -mcpu=native may lack the SHA2/SHA3 extensions there
+  val flags = if (darwin) b"-O3 -mcpu=native"
+  else if (endsWith(system, b"aarch64")) b"-O3 -march=armv8.2-a+sha2+sha3" else b"-O3 -march=native"
+  val libs = if (darwin) b"" else b"-lpthread -ldl -lm"
+  val cc = o.get(b"--cc") ?: args.env(b"CC") ?: b"clang"
+  val ssl = o.get(b"--openssl") ?: b"/opt/homebrew/opt/openssl@3"
+  Setup(root, String(cc), String(ssl), darwin, words(flags), words(libs))
+}
+
+// Everything but --list and --check: the exit status
+fun session(
+  proc: &mut Proc,
+  fs: &mut Fs,
+  out: &mut Out,
+  clock: &mut Clock,
+  args: &Args,
+  o: &Map<Bytes, Bytes>,
+  rows: &Buf<Row>,
+  rounds: U64,
+  target: F64
+): Result<U8, String> {
+  val setup = setupOf(proc, args, o)
+  shell(proc, b"mkdir -p \"$1\"", setup.outFile("gen"), "")
+  val trees = treesOf(proc, setup, listed(o, b"--checkout"))?
+  var man = Map<Bytes, Bytes>()
+  if (flag(o, b"--no-gen")) {
+    val text = readFile(fs, b"out/scoreboard/gen/manifest.json")
+    if (text == null) { return Err("--no-gen: no out/scoreboard/gen/manifest.json: run --gen-only first") }
+    val all = scalars(text)
+    if (all == null) { return Err("--no-gen: out/scoreboard/gen/manifest.json is not a manifest") }
+    man = all
+    var missing = Buf<Bytes>()
+    for (t in 0 until trees.len) {
+      if (manifestText(
+        man,
+        trees[t].label,
+        b"dir",
+        b""
+      ) == null) { add(missing, "'${trees[t].label}'") }
+    }
+    if (missing.len > 0) {
+      val names = String(joined(missing, b", "))
+      return Err("--no-gen: no generated C for [$names]: run --gen-only with the same --checkout first")
+    }
+  } else { man = generate(proc, fs, out, setup, rows, trees, listed(o, b"--clever-args"))? }
+  if (flag(o, b"--gen-only")) { return Ok(0) }
+  val competitors = flag(o, b"--competitors")
+  val plan = build(proc, fs, out, setup, rows, trees, man, competitors)?
+  val lock = lockDir(proc, setup, args, given(o, b"--lock"))
+  if (lock.utf8.len > 0) { acquire(
+    proc,
+    out,
+    lock,
+    "scoreboard:${String(baseName(setup.root.utf8))}"
+  )? }
+  val measured = measure(proc, out, clock, setup, rows, plan, rounds, target, competitors)
+  if (lock.utf8.len > 0) { shell(proc, b"rm -rf \"$1\"", lock, "") }
+  val rep = measured?
+  out.println("\nload average at end: ${fixed(rep.end[0], 1)} ${fixed(rep.end[1], 1)} ${fixed(rep.end[2], 1)}; ${fixed(rep.minutes, 1)} minutes")
+  val json = String(given(o, b"--json"))
+  if (json.utf8.len > 0) { writeAnywhere(
+    proc,
+    fs,
+    setup,
+    json,
+    reportJson(rep, setup, trees, man)
+  )? }
+  val md = String(given(o, b"--md"))
+  if (md.utf8.len > 0) { writeAnywhere(proc, fs, setup, md, markdown(rep, setup, trees, man))? }
+  var worse = false
+  for (i in 0 until rep.entries.len) {
+    val e = rep.entries[i].share()
+    for (j in 0 until e.scores.len) {
+      if (e.scores[j].verdict == "REGRESSION") {
+        out.println("REGRESSION ${e.row.key}: now is ${fixed(e.scores[j].ratio, 3)}x the time of ${e.scores[j].label}")
+        worse = true
+      }
+    }
+  }
+  Ok(if (worse && flag(o, b"--guard")) 3u8 else 0u8)
+}
+
+fun usageError(err: &mut Out, message: &String): U8 {
+  err.println("usage: scoreboard [${textOf(valueOptions)} VALUE] [${textOf(flagOptions)}]")
+  err.println("scoreboard: error: $message")
+  2
+}
+
+fun main(io: Io, proc: Proc): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val parsed = parseOptions(args)
+  val o = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> { return usageError(err, parsed.error) }
+  }
+  if (flag(o, b"--help")) {
+    out.println("options with a value: ${textOf(valueOptions)}")
+    out.println("flags: ${textOf(flagOptions)}")
+    return 0
+  }
+  val patterns = given(o, b"--rows")
+  val rows = selected(allRows(), patterns)
+  if (rows.len == 0) {
+    err.println("--rows ${textOf(patterns)}: no row matches (see --list)")
+    return 1
+  }
+  val rounds = parseCount(o.get(b"--rounds") ?: b"15")
+  if (rounds == null) { return usageError(err, "argument --rounds: invalid int value") }
+  val target = parseDecimal(o.get(b"--target-ms") ?: b"40")
+  if (target == null) { return usageError(err, "argument --target-ms: invalid float value") }
+  if (flag(o, b"--list")) {
+    listRows(out, rows)
+    return 0
+  }
+  if (flag(o, b"--check")) { return checkRows(out, fs, rows) }
+  if (rounds < 5) { return usageError(err, "at least 5 rounds") }
+  var p = proc
+  val r = session(p, fs, out, clock, args, o, rows, rounds, target)
+  when (r) {
+    is Ok -> r.value
+    is Err -> {
+      out.error()
+      err.println(r.error)
+      1
+    }
+  }
+}

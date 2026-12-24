@@ -18,6 +18,7 @@ import Clever.Core.Moves
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
 import Clever.Core.StackCost
+import Clever.Flow.StackSlots
 import Clever.Flow.Lower
 import Clever.Flow.Legalize
 import Clever.Flow.Optimize
@@ -472,14 +473,15 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
     | .data dd => dd.derives.any (·.2 == "Codec<Json>")
     | .enum ed => ed.derives.any (·.2 == "Codec<Json>")
     | _ => false
-  unless derives || (identsOf toks).contains "Json" do return (prog, toks)
+  unless derives || toks.any (fun t => match t.tok with | .ident "Json" => true | _ => false) do
+    return (prog, toks)
   if prog.decls.any (·.name == "Json") then return (prog, toks)
   let pt ← Syntax.Lexer.tokenize jsonPrelude
   let pre ← (Syntax.Parser.parseTokens pt).mapError (s!"Clever/Prelude/json.clvr:" ++ ·)
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 31). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 32). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -558,9 +560,11 @@ def finishParse (prog : Syntax.Program) (src : String)
 
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`
 needs it; resolving lexes and parses every file again). -/
-def parseResolved (src : String) (keepTests := false) : Except String (Syntax.Program × Option Pkg.Resolved) := do
+def parseResolved (src : String) (keepTests := false)
+    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) :
+    Except String (Syntax.Program × Option Pkg.Resolved) := do
   if Pkg.isCombined src then
-    let r ← Pkg.resolve src
+    let r ← Pkg.resolve src { parsed }
     pure (← finishParse r.prog src r.toks keepTests, some r)
   else
     let toks ← Syntax.Lexer.tokenize src
@@ -589,7 +593,8 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let host ← if optimize then Flow.Optimize.optimize r.host else pure r.host
     -- scheduled like the C path (SPEC-v2 §6), so that a program without a kernel is `clever c`
     let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
-    Flow.Legalize.legalize .c host optimize
+    let host ← Flow.Legalize.legalize .c host optimize
+    pure (if optimize then Flow.StackSlots.run host else host)
   let ks ← r.kernels.mapM fun k => do
     let km ← if optimize then Flow.Optimize.optimize k.module else pure k.module
     let km := if optimize then Flow.CopySplit.run km true else km
@@ -772,13 +777,15 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (hostCaps : Bool := false) (seqPar : Bool := false)
     (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
     (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host)
-    (kernelsLater : Bool := false) :
-    m (Core.Program × Array Core.Index.Entry) := do
+    (kernelsLater : Bool := false)
+    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
+    m (Core.Program × Array Core.Index.Entry × Option Core.Elab.Snapshot) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
   let (ast, shaders) ← stage "shader" fun _ => Gpu.elaborate ast
-  let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script platform
+  let (core, ix, newSnap) ← stage "elab" fun _ =>
+    Core.Elab.elabProgramFrom ast index script platform snap keepSnap
   stage "kernel" fun _ => do
     SystemIO.checkBoundary core
     Core.Kernel.check core
@@ -831,15 +838,17 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let constantParams := ast.decls.flatMap fun
     | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
     | _ => []
-  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix)
+  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix,
+    newSnap)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal)
     (platform : Core.Platform := Core.Platform.host) :
     Except String (Core.Program × Array Core.Index.Entry) :=
-  checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
-    (gpu := gpu) (platform := platform)
+  (fun (core, ix, _) => (core, ix)) <$>
+    checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
+      (gpu := gpu) (platform := platform)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core. -/
 def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
@@ -900,6 +909,18 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
     let (ast, r?) ← parseResolved src
     sealPackages src (← checkAst ast hostCaps gpu platform) r?).mapError (Pkg.relocate src)
 
+/-- `frontend` without `sealPackages`: what `clever check` needs. Sealing only marks which
+bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
+package build it costs as much as a twentieth of the whole check. -/
+def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
+    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
+    Except String (Core.Program × Option Core.Elab.Snapshot) :=
+  (do
+    let ast := (← parseResolved src (parsed := parsed)).1
+    let (core, _, newSnap) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      (snap := snap) (keepSnap := keepSnap)
+    pure (core, newSnap)).mapError (Pkg.relocate src)
+
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so
 they are built once and checked there. A program with an error goes the long way, for the
@@ -909,7 +930,7 @@ def metalFront (src : String) (optimize : Bool) (proven : List (String × Nat ×
   if optimize && proven.isEmpty then
     let once : Except String _ := do
       let (ast, r?) ← parseResolved src
-      let (core, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      let (core, _, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
         (kernelsLater := true)
       let core ← sealPackages src core r?
       let (host, ks) ← buildMetal core
@@ -1017,6 +1038,7 @@ def finishStage (lw : Lowered) (m : Flow.Module) (optimize : Bool := true)
     | some l => l m
     | none => Flow.Legalize.legalize t m optimize
   let m ← if enabled && lw.wasmLike then Flow.Optimize.cleanup m else pure m
+  let m := if enabled then Flow.StackSlots.run m else m
   -- `@musttail` self calls are loops on every compiled target (SPEC-v3 §6.13)
   let m := if t == .interp then m else Flow.TailCall.loops m
   pure (m, sched)
@@ -1124,6 +1146,11 @@ def compileCWarn (file src : String) (optimize : Bool := true)
   pure (← Backend.C.emitCWith .native b.module count host,
     frontWarnings file src core ++ b.warnings file)
 
+/-- `opts` for the lowered module `m` on a wasm route: no vectors in a program without `Vec`,
+whose module stays wasm MVP (SPEC-v1 §7.4). -/
+def wasmOpts (m : Flow.Module) (opts : Flow.Optimize.Options) : Flow.Optimize.Options :=
+  { opts with simd := opts.simd && Backend.WasmDirect.hasVec m }
+
 /-- Core → Flow for the LLVM wasm route (`clever wasm`, the default): lowered like the C path
 (small literal loops expanded, since clang schedules straight-line code well), optimized,
 legalized for `.wasm` keeping `mulhiU 64` (`Legalize.legalizeWasmC`: no 128-bit values,
@@ -1134,9 +1161,10 @@ def toFlowWasmC (core : Core.Program) (optimize : Bool := true)
   let core := { core with concSeed := opts.seed }
   let (m, _) ← Flow.Lower.lowerProgramWith core (optimize && opts.on "expand") false optimize
     (if optimize then proven else [])
-  let m ← if optimize then Flow.Optimize.optimize m false opts else pure m
+  let m ← if optimize then Flow.Optimize.optimize m false (wasmOpts m opts) else pure m
   let m ← Flow.Legalize.legalizeWasmC m
   let m ← if optimize then Flow.Optimize.cleanup m else pure m
+  let m := if optimize then Flow.StackSlots.run m else m
   pure (Flow.TailCall.loops m)
 
 /-- Freestanding wasm32 C for the LLVM wasm route (`Backend.C.emitCWith .wasm32`). -/
@@ -1162,7 +1190,8 @@ def toFlowWasmDirect (core : Core.Program) (optimize : Bool := true)
   let legal (m : Flow.Module) : Except String Flow.Module :=
     if !Backend.WasmDirect.hasVec m then
       Flow.Legalize.legalizeWasmDirect m true optimize
-    else
+    else do
+      let m ← Backend.WasmDirect.splitWide (Flow.Unswitch.unswitchModule m) simd
       Flow.Legalize.legalizeWasmDirectSelective m (Backend.WasmDirect.keepVecFns m simd) optimize
   -- what Legalize rejects for the reference route, the direct emitter does not compile
   let direct (e : String) : String :=
@@ -1189,13 +1218,14 @@ def toFlowWasmDirect (core : Core.Program) (optimize : Bool := true)
     let opts := { opts with inlineKeep := intrinsics }
     let m ← if optimize then
         if flow == "hybrid" then do pure (← Flow.Optimize.optimizeFull m true opts).1
-        else Flow.Optimize.optimize m false opts
+        else Flow.Optimize.optimize m false (wasmOpts m opts)
       else pure m
     -- small copies of stack buffers as field moves, then `promote` again (`Flow.CopySplit`,
     -- what LLVM's SROA does on the other route)
     let m := if optimize then Flow.CopySplit.run m else m
     let m ← (legal m).mapError direct
     let m ← if optimize then Flow.Optimize.cleanup m else pure m
+    let m := if optimize then Flow.StackSlots.run m else m
     pure (Flow.TailRec.tailRec m)
   else
     let b ← (buildFlow core .wasm optimize proven opts (some legal)).mapError direct
@@ -1322,6 +1352,7 @@ def buildCuda (core : Core.Program) (optimize : Bool := true)
   let host ← if optimize then Flow.Optimize.optimize r.host false opts else pure r.host
   let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
   let host ← Flow.Legalize.legalize .c host optimize
+  let host := if optimize then Flow.StackSlots.run host else host
   let host := Flow.GpuFence.insert host (r.kernels.map (·.name))
   let ks ← r.kernels.mapM fun k => do
     let k ← Flow.GpuWarp.rewrite k
@@ -1894,6 +1925,28 @@ def runMain (src : String) (w : Flow.Interp.World) (engine : Flow.InterpFast.Eng
     Except String Flow.Interp.RunResult := do
   runMainCore (← frontend src) w engine
 
+/-- This process's umask. -/
+@[extern "clever_driver_umask"]
+private opaque umask : BaseIO UInt32
+
+/-- The permission bits of an entry, a link not followed; above 0o7777: unknown. -/
+@[extern "clever_driver_mode"]
+private opaque modeOf (path : @& String) : BaseIO UInt32
+
+/-- `chmod`: 0, or the error number. -/
+@[extern "clever_driver_chmod"]
+private opaque chmod (path : @& String) (mode : UInt32) : BaseIO UInt32
+
+/-- A new file with these permission bits from its first moment (whatever the umask), holding
+`b`: 0, or the error number. -/
+@[extern "clever_driver_put"]
+private opaque putNew (path : @& String) (b : @& ByteArray) (mode : UInt32) : BaseIO UInt32
+
+private def withBits (path : System.FilePath) (rel : String) (tree : Flow.Interp.World) :
+    IO Flow.Interp.World := do
+  let mode ← modeOf path.toString
+  return if mode ≤ 0o7777 then { tree with modes := tree.modes.push (rel, mode.toNat) } else tree
+
 /-- Snapshot the interpreter root without traversing links or reading devices.
 Entries with denied contents still appear in their parent's directory scan. -/
 private partial def loadTree (root : System.FilePath) (rel : String := "")
@@ -1905,6 +1958,7 @@ private partial def loadTree (root : System.FilePath) (rel : String := "")
     let m ← e.path.symlinkMetadata
     let mt := m.modified.sec.toNat * 1000000000 + m.modified.nsec.toNat
     tree := { tree with mtimes := tree.mtimes.push (r, mt), links := tree.links.push (r, m.numLinks.toNat) }
+    tree ← withBits e.path r tree
     let kind := match m.type with
       | .file => 1 | .dir => 2 | .symlink => 3 | .other => 4
     try
@@ -1944,29 +1998,75 @@ def parseNetOracle (txt : String) : Array ByteArray := Id.run do
   out
 
 /-- Write the run's file system back below `root`: new directories, changed and new files,
-removed files and directories. -/
+removed files and directories, permission bits. A file that the run made with permissions of
+its own never has others here either. -/
 def syncTree (root : System.FilePath) (files0 : Array (String × ByteArray)) (dirs0 : Array String)
-    (ws : Flow.Interp.WState) : IO Unit := do
+    (modes0 : Array (String × Nat)) (ws : Flow.Interp.WState) : IO Unit := do
   if !ws.fsInit then return
+  let bits (modes : Array (String × Nat)) (p : String) := (modes.find? (·.1 == p)).map (·.2)
+  let must (p : String) (why : UInt32) : IO Unit := do
+    if why != 0 then throw (IO.userError s!"{root / p}: error number {why}")
   for d in ws.dirs.qsort (·.length < ·.length) do
     if !dirs0.contains d then IO.FS.createDirAll (root / d)
   for (p, c) in ws.files do
-    if (files0.find? (·.1 == p)).map (·.2.toList) != some c.toList then IO.FS.writeBinFile (root / p) c
+    let old := files0.find? (·.1 == p)
+    if old.map (·.2.toList) == some c.toList then continue
+    match bits ws.modes p with
+    | none => IO.FS.writeBinFile (root / p) c
+    | some m =>
+      if old.isSome && bits modes0 p == some m && m &&& 0o200 != 0 then IO.FS.writeBinFile (root / p) c
+      else
+        -- another file than before: replaced by a rename, made anew, or with other permissions
+        if old.isSome then IO.FS.removeFile (root / p)
+        must p (← putNew (root / p).toString c m.toUInt32)
   for (p, _) in files0 do
     if !ws.files.any (·.1 == p) then IO.FS.removeFile (root / p)
   for d in dirs0.qsort (·.length > ·.length) do
     if !ws.dirs.contains d then IO.FS.removeDir (root / d)
+  -- last, and the deepest first: a folder may lose the bits that let us into it
+  for (p, m) in ws.modes.qsort (·.1.length > ·.1.length) do
+    if bits modes0 p != some m then must p (← chmod (root / p).toString m.toUInt32)
 
-/-- Everything on standard input. -/
-partial def readStdinAll : IO ByteArray := do
-  let h ← IO.getStdin
-  let rec go (acc : ByteArray) : IO ByteArray := do
-    let b ← h.read 65536
-    if b.isEmpty then pure acc else go (acc ++ b)
-  go .empty
-
+/-- One read of standard input; empty at the end and on an error (`lastError`). -/
 @[extern "clever_driver_read"]
 private opaque readChunk (capacity : UInt32) : BaseIO ByteArray
+
+/-- How many bytes of `b` from `start` on descriptor `fd` took: all, or `lastError` says why. -/
+@[extern "clever_driver_write"]
+private opaque writeBytes (fd : UInt32) (b : @& ByteArray) (start : UInt64) : BaseIO UInt64
+
+/-- The error number of the last `readChunk` or `writeBytes`, 0 when it did not fail. -/
+@[extern "clever_driver_error"]
+private opaque lastError : BaseIO UInt32
+
+/-- Everything on standard input, and why it ended there. -/
+partial def readStdinAll : BaseIO (ByteArray × Nat) := do
+  let rec go (acc : ByteArray) : BaseIO (ByteArray × Nat) := do
+    let b ← readChunk 65536
+    if b.isEmpty then return (acc, (← lastError).toNat) else go (acc ++ b)
+  go .empty
+
+/-- Write `b[sent ..]` to `fd`. The first byte that did not go and the error number, unless
+`known` already says so. -/
+private def publish (fd : UInt32) (b : ByteArray) (sent : Nat) (known : Option (Nat × Nat)) :
+    BaseIO (Option (Nat × Nat)) := do
+  if sent ≥ b.size then return known
+  let n ← writeBytes fd b sent.toUInt64
+  if known.isSome || sent + n.toNat ≥ b.size then return known
+  return some (sent + n.toNat, (← lastError).toNat)
+
+/-- The normal end of a run (SPEC-v3 §4.4, "I/O errors"), as `sysio_finish` of
+lib/std/src/sys/console.clvr: report the errors and choose the exit status. -/
+private def finishRun (status : UInt32) (input output : Nat) : BaseIO UInt32 := do
+  let say (what : String) (why : Nat) : BaseIO Unit := do
+    let reason := match why with
+      | 5 => "input/output error" | 9 => "bad file descriptor" | 21 => "is a directory"
+      | 27 => "file too large" | 28 => "no space left on device" | n => s!"error number {n}"
+    discard <| writeBytes 2 s!"error: cannot {what}: {reason}\n".toUTF8 0
+  if input != 0 then say "read standard input" input
+  if output != 0 && output != 32 then say "write standard output" output
+  return if status != 0 then status else if input != 0 then 1
+    else if output == 32 then 141 else if output != 0 then 1 else 0
 
 /-- Run `main(io: Io)` of `core` in the interpreter with this process's standard input, the
 tree below `root` (written back after the run; without it the file system starts empty and
@@ -1983,9 +2083,9 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
     | .error e => return .error e
     | .ok m => pure m
   let live := m.imports.any (·.name == "clever_io_read_some")
-  let input ← if live then pure ByteArray.empty else readStdinAll
+  let (input, inputError) ← if live then pure (ByteArray.empty, 0) else readStdinAll
   let tree ← match root with
-    | some r => loadTree r
+    | some r => loadTree r (tree := ← withBits r "" { umask := (← umask).toNat })
     | none => pure {}
   let cpus ← try pure (← Std.Internal.UV.System.cpuInfo).size catch _ => pure 1
   let env := env.toArray.map fun (k, v) => (k, v.toUTF8)
@@ -1995,7 +2095,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
   let args := progArgs.toArray.map (·.toUTF8)
   -- The interpreter remains pure. Replay the same world up to each new
   -- input boundary, publishing only new output and committing files once.
-  let mut w : Flow.Interp.World := { tree with input, inputOpen := live, clock, seed, args, cpus, peers, env }
+  let mut w : Flow.Interp.World := { tree with input, inputOpen := live, inputError, clock, seed, args, cpus, peers, env }
   let mut sent := 0
   let mut sentErr := 0
   repeat
@@ -2003,26 +2103,41 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
         { fuel := Flow.Interp.runFuel, world := some w } core m "clever_main" params with
       | .error e => return .error e
       | .ok r => pure r
-    let out ← IO.getStdout
-    out.write (r.out.extract sent r.out.size)
-    out.flush
-    let err ← IO.getStderr
-    err.write (r.err.extract sentErr r.err.size)
-    err.flush
+    -- `Out.error` answered that nothing had failed. When a write before such a question did
+    -- fail, what the run did after it is void: replay, now with the answer.
+    let outFault ← publish 1 r.out sent w.outFault
+    if w.outFault.isNone then
+      if let some (at_, _) := outFault then
+        w := { w with outFault }
+        if let some size := r.world.outAsked.find? (· > at_) then
+          sent := size
+          continue
+    sent := r.out.size
+    let errFault ← publish 2 r.err sentErr w.errFault
+    if w.errFault.isNone then
+      if let some (at_, _) := errFault then
+        w := { w with errFault }
+        if let some size := r.world.errAsked.find? (· > at_) then
+          sentErr := size
+          continue
+    sentErr := r.err.size
     if r.world.inputRequest > 0 then
-      sent := r.out.size
-      sentErr := r.err.size
       let b ← readChunk (min 65536 r.world.inputRequest).toUInt32
+      let inputError := (← lastError).toNat
       let input := w.input ++ b
-      w := { w with input, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
+      w := { w with input, inputError, inputOpen := !b.isEmpty, inputEnds := w.inputEnds.push input.size }
       continue
-    if let some d := root then syncTree d tree.files tree.dirs r.world
+    let finish (status : UInt32) (output := w.outFault) :=
+      finishRun status r.world.inFault ((output.map (·.2)).getD 0)
+    if let some d := root then syncTree d tree.files tree.dirs tree.modes r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status
-    | .ok (.uint .w8 c) => return .ok c.toUInt32
+    | .ok (.uint .w8 c) => return .ok (← finish c.toUInt32)
     | .ok v =>
-      if v != Core.Value.unit then IO.println (Core.Value.render v)
-      return .ok 0
+      -- the result is output like the program's own
+      let output ← if v == Core.Value.unit then pure w.outFault
+        else publish 1 (Core.Value.render v ++ "\n").toUTF8 0 w.outFault
+      return .ok (← finish 0 output)
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
 /-- The private implementation is typechecked apart from all user declarations.
@@ -2047,12 +2162,19 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 28). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c and clever_uring.c (include_str revision 43). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
   let host := host.replace "#include \"clever_sys.c\"" sys
+  let host := host.replace "#include \"clever_uring.c\"" (include_str "../runtime/clever_uring.c")
   return host.replace "#include \"clever_sys.inc\"" (← systemC platform)
+
+/-- Tells clever_uring.c that tasks of the program `c` park on descriptors: a wait key of
+`Flow.Executor` is in it. (A program's own literal of that value only costs it the ring.) -/
+def fdTasksDefine (c : String) : String :=
+  let has (k : Nat) := c.contains s!"UINT64_C(0x{String.ofList (Nat.toDigits 16 k)})"
+  if has Flow.Executor.keyIoRead || has Flow.Executor.keyIoWrite then "#define CLV_FD_TASKS 1\n" else ""
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
 def exeMainCheck (core : Core.Program) (sandbox := false) : Except String Unit := do
@@ -2089,35 +2211,77 @@ def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps :
     "int main(int argc, char **argv) {"] ++ (if sandbox.isSome then ["  (void)ioCpuCount();", "  clv_install_sandbox();"] else []) ++
     ["  clv_install_trap_report();"] ++
     ["  clv_io_argc = argc - 1;", "  clv_io_argv = argv + 1;"] ++ decls ++
-    (if status then [s!"  int clv_status = (int)clever_main({", ".intercalate names});", "  fflush(stdout);", "  return clv_status;", "}", ""]
-     else [s!"  clever_main({", ".intercalate names});", "  fflush(stdout);", "  return 0;", "}", ""]))
+    (if status then [s!"  int clv_status = (int)clever_main({", ".intercalate names});", "  return clv_io_finish(clv_status);", "}", ""]
+     else [s!"  clever_main({", ".intercalate names});", "  return clv_io_finish(0);", "}", ""]))
 
 /-- Linux libc must see the feature macro before the program or shared header
 includes stdlib.h, otherwise strict C11 hides realpath from the sandbox. -/
 def ioPreamble (platform : Core.Platform) : String :=
   if platform.os == "linux" then "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n" else ""
 
-/-- Both native backends share the checked platform module and foreign-call boundary. -/
-def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+/-- Adds the foreign calls of `xs` to `acc`, and whether it has a `par`. -/
+private partial def externsAndPar (acc : Array String × Bool) (xs : List Flow.Inst) :
+    Array String × Bool :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call .extern _ name _ => (acc.1.push name, acc.2)
+    | .par .. => (acc.1, true)
+    | .block _ b | .loop _ b => externsAndPar acc b
+    | .ite _ t e => externsAndPar (externsAndPar acc t) e
+    | .switch _ _ arms d => externsAndPar (arms.foldl (fun acc a => externsAndPar acc a.2) acc) d
+    | _ => acc
+
+/-- Whether tasks of the module park on descriptors: it makes a wait key of that kind (Flow.Coro). -/
+def fdTasks (m : Flow.Module) : Bool :=
+  let ioKey : Flow.Operand → Bool
+    | .imm _ k => k == Flow.Executor.keyIoRead || k == Flow.Executor.keyIoWrite
+    | _ => false
+  m.funcs.any fun f => (Backend.C.flatInsts f.body).any fun
+    | .bin _ .or _ a b => ioKey a || ioKey b
+    | _ => false
+
+/-- What `linuxModules` reads of the program, which with the platform determines the runtime
+and its Flow module. -/
+structure LinuxInputs where
+  darwin : Bool
+  /-- Only specialize the allocator and TLS when both Core and the complete
+  lowered module exclude workers. -/
+  sharedHeap : Bool
+  guarded : Bool
+  /-- Foreign calls of the lowered program. -/
+  imports : Std.HashSet String
+  /-- Whether `Net.poller` may be an io_uring: a Linux program that has a poller and no task
+  that parks on a descriptor. -/
+  ringPoller : Bool
+
+def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
+    (directLLVM := false) (reached : Option Flow.Module := none) : Except String LinuxInputs := do
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
     throw "cleverlibc requires Linux arm64/x86_64 or Darwin arm64"
-  let arm := platform.arch == "aarch64"
-  -- Only specialize the allocator and TLS when both Core and the complete
-  -- lowered module exclude workers. Indirect callbacks need not be reachable
+  -- one walk of every body, the unreached ones for their `par`
+  let scans := Par.parMap (fun f => (f.name, externsAndPar (#[], false) f.body)) m.funcs.toArray
+    (minChunk := 64)
+  -- Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
-  let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
-    f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
-  let app := Backend.C.dropUnreachable m
+  let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) ||
+    scans.any fun (name, _, par) => name == Flow.Executor.runFn || par
+  let app := reached.getD (Backend.C.dropUnreachable m)
+  let live : Std.HashSet String := app.funcs.foldl (fun h f => h.insert f.name) {}
   -- Use actual foreign calls after lowering, not declarations from the prelude.
-  let mut imports : Std.HashSet String := {}
-  for f in app.funcs do
-    for i in Backend.C.flatInsts f.body do
-      if let .call .extern _ name _ := i then imports := imports.insert name
+  let imports : Std.HashSet String := scans.foldl (init := {}) fun h (name, externs, _) =>
+    if live.contains name then externs.foldl (·.insert ·) h else h
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
+  let ringPoller := !darwin && imports.contains "clever_net_poller" && !fdTasks app
+  return { darwin, sharedHeap, guarded, imports, ringPoller }
+
+/-- Both native backends share the checked platform module and foreign-call boundary. -/
+def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  let { darwin, sharedHeap, guarded, imports, ringPoller } ← linuxInputs core m platform directLLVM
+  let arm := platform.arch == "aarch64"
   let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
+    (ringPoller := ringPoller)
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
@@ -2214,7 +2378,7 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   let c ← Backend.C.emitCWith .native m false host
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
   pure (ioPreamble platform ++ c ++ "
-/* runtime/clever_io.c */
+" ++ fdTasksDefine c ++ "/* runtime/clever_io.c */
 " ++ (← ioRuntimeC platform) ++ "
 ".intercalate entry)
 
@@ -2255,7 +2419,7 @@ def compileCudaExe (src : String) (optimize : Bool := true) (opts : Flow.Optimiz
   let c ← Backend.C.emitC host
   let stubs := if ks.isEmpty then "" else Backend.Cuda.emitStubs ks ++ "\n"
   let entry ← exeEntryLines core
-  pure (ioPreamble platform ++ c ++ stubs ++ "\n/* runtime/clever_io.c */\n" ++
+  pure (ioPreamble platform ++ c ++ stubs ++ "\n" ++ fdTasksDefine c ++ "/* runtime/clever_io.c */\n" ++
     (← ioRuntimeC platform) ++ "\n".intercalate entry)
 
 end Clever.Driver

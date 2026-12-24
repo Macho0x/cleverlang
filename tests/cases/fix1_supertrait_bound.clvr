@@ -3,7 +3,7 @@ data Box<T>(val v: T)
 data P<X, Y>(val x: X, val y: Y)
 data N(val n: U64)
 trait A { fun a(&this): U64 }
-trait B : A { fun b(&this): U64 }
+trait B: A { fun b(&this): U64 }
 impl A for N { fun a(&this): U64 = this.n }
 impl B for N { fun b(&this): U64 = this.n * 2u64 }
 impl<U: A> A for Box<U> { fun a(&this): U64 = this.v.a() + 1u64 }

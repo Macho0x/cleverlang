@@ -126,7 +126,7 @@ clever check F.clvr [--effects]                       # Parse, elaborate, owners
 clever run F.clvr fn args... [--target c|wasm|js] [--interp=fast|spec|check] [--stats]
 clever run F.clvr main [--clock T] [--seed S] [--root DIR] [--net FILE] [--env K=V] [-- ARGS...]
 clever c F.clvr [-o out.c] [--use-proofs M [--verify]] [--require-noabort] [--trust-report R] [-g]
-clever c F.clvr --exe -o prog [--dev|--release] [--cgu N] [--keep-ll] [--sandbox] [--platform P]  # Executable, by direct LLVM + cleverlibc
+clever c F.clvr --exe -o prog [--dev|--release] [--cgu N] [--cpu x86-64-v3] [--keep-ll] [--sandbox] [--platform P]  # Executable, by direct LLVM + cleverlibc
 clever c F.clvr --exe --via-c -o prog [--keep-c] [--link host.c] [--asan] [-g]                    # Executable, through C
 clever c F.clvr --llvm [-o out.ll]                    # LLVM IR
 clever wasm F.clvr -o out.wasm [--direct] [--use-proofs M [--verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]

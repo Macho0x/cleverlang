@@ -1,0 +1,10 @@
+// SPEC-v3 §2.3: the address of `b[0]` is taken before the value runs, so the value may not
+// take a second reference to `b` through a callee
+fun sh(b: &Buf<U8>): Bytes = b.share()
+export fun f(): U64 {
+  var b = Bytes()
+  b.push(1u8)
+  var c = Bytes()
+  b[0] = { c = sh(b); 9u8 }
+  c[0].toU64() * 100u64 + b[0].toU64()
+}

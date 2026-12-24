@@ -3,9 +3,38 @@ trait Plus { fun plus(&this, n: U64): U64 }
 impl Plus for U64 { fun plus(&this, n: U64): U64 = this + n }
 fun add(a: U64, b: U64): U64 = a + b
 fun some(a: U64): U64 = a + 1u64
-export fun chain(x: U64): U64 = x.plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64)
-export fun mixed(x: U64): U64 = add(add(add(add(add(add(add(add(add(add(add(add(x.plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64)
+export fun chain(x: U64): U64 =
+  x.plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64).plus(1u64)
+export fun mixed(x: U64): U64 = add(
+  add(
+    add(
+      add(
+        add(
+          add(
+            add(
+              add(
+                add(
+                  add(add(add(x.plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64), 1u64).plus(1u64),
+                  1u64
+                ).plus(1u64),
+                1u64
+              ).plus(1u64),
+              1u64
+            ).plus(1u64),
+            1u64
+          ).plus(1u64),
+          1u64
+        ).plus(1u64),
+        1u64
+      ).plus(1u64),
+      1u64
+    ).plus(1u64),
+    1u64
+  ).plus(1u64),
+  1u64
+)
 export fun opt(x: U64): U64 {
-  val r: U64? = some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(x))))))))))))))))))))))))
+  val r: U64? =
+    some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(some(x))))))))))))))))))))))))
   r ?: 0u64
 }

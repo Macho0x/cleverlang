@@ -43,15 +43,15 @@ private structure UniqueSite where
   deriving Inhabited
 
 /-- Collect all `alloca` local IDs defined anywhere in `xs`. -/
-private partial def collectAllocas (xs : List Inst) : Std.HashSet LocalId :=
+private partial def collectAllocas (xs : List Inst) (s : Std.HashSet LocalId := {}) :
+    Std.HashSet LocalId :=
+  -- one set, filled in place: a union per nested body copies the sets again and again
   xs.foldl (fun s i => match i with
     | .alloca d .. => s.insert d
-    | .block _ b | .loop _ b => s.union (collectAllocas b)
-    | .ite _ t e => (s.union (collectAllocas t)).union (collectAllocas e)
-    | .switch _ _ as d =>
-      let s := as.foldl (fun acc (_, b) => acc.union (collectAllocas b)) s
-      s.union (collectAllocas d)
-    | _ => s) {}
+    | .block _ b | .loop _ b => collectAllocas b s
+    | .ite _ t e => collectAllocas e (collectAllocas t s)
+    | .switch _ _ as d => collectAllocas d (as.foldl (fun s (_, b) => collectAllocas b s) s)
+    | _ => s) s
 
 /-- Collect all local IDs written anywhere in `xs`, with counts. -/
 private def writeCounts (xs : List Inst) : Std.HashMap LocalId Nat :=
@@ -339,7 +339,9 @@ private def cloneInsts (iv : LocalId) (keepLocals : Std.HashSet LocalId)
   for w in ws do
     if w != iv && !keepLocals.contains w then
       let some l := s0.locals.find? (·.id == w) | continue
-      let nid ← freshLocal l.ty l.name l.mutable
+      -- a slot keeps its name: its value enters the loop, goes around it and leaves it
+      if l.mutable then continue
+      let nid ← freshLocal l.ty l.name false
       idMap := idMap.insert w nid
       if let some hi := lbMap.get? w then
         modify fun st => { st with loadBounds := st.loadBounds.push (nid, hi) }
@@ -454,6 +456,9 @@ private def hoistLoop? (f : Func) (allocas : Std.HashSet LocalId) (outsideReads 
           if a.index.isNone && a.scale == 0 &&
              (f.params.contains p || allocas.contains p) &&
              !innerWrites.contains p && p != iv &&
+             -- (an address of unsafe code is in `aliased`: it need not be valid before the
+             -- checks the body makes first)
+             !f.aliased.contains p &&
              !isWrittenFixed p a.offset 8 then
             if (← localTy? d) == some .ptr then
               pre := pre.push inst
@@ -462,7 +467,9 @@ private def hoistLoop? (f : Func) (allocas : Std.HashSet LocalId) (outsideReads 
         -- Invariant length load from a hoisted handle (`offset == 8`)
         if let some h := addrBaseId? a then
           let h' := resolveH h
+          -- only `Lower.lenOf` gives a word at `offLen` this bound: the block is a `Buf`'s
           if a.index.isNone && a.scale == 0 && a.offset == Heap.offLen &&
+             (dsts.contains h' || (← get).loadBounds.contains (d, Heap.maxCap)) &&
              hoistedHandles.contains h' then
             pre := pre.push (.load d .w64 { a with base := .local h' })
             hoistedLens := hoistedLens.insert d
@@ -537,9 +544,11 @@ private partial def walkBody (f : Func) (allocas : Std.HashSet LocalId)
   let mut acc := afterReads
   for revIdx in [:arr.size] do
     let k := arr.size - 1 - revIdx
-    suffixReads := suffixReads.set! (k + 1) acc
+    -- only an instruction with nested bodies looks at what is read after it; a snapshot at
+    -- every instruction would copy the whole set at every insert
+    if arr[k]! matches .block .. | .loop .. | .ite .. | .switch .. then
+      suffixReads := suffixReads.set! (k + 1) acc
     for r in reads [arr[k]!] do acc := acc.insert r
-  suffixReads := suffixReads.set! 0 acc
   let mut out : Array Inst := #[]
   for k in [:arr.size] do
     let after := suffixReads[k + 1]!

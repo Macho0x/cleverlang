@@ -1,0 +1,63 @@
+// `@cold` functions with every kind of result. On x86-64 the direct LLVM route gave them a
+// calling convention that restores the registers a second word, a `U128`, a float or a vector
+// comes back in, so the caller read something else.
+
+@cold
+fun pair(x: U64, k: U64): (U64, U64) = (x +% k, x ^ k)
+
+@cold
+fun wide(x: U128, k: U128): U128 = x *% k +% 1u128
+
+@cold
+fun real(x: F64, k: F64): F64 = x * k + 0.5
+
+@cold
+fun lanes(x: Vec<U64, 2>, k: Vec<U64, 2>): Vec<U64, 2> = (x +% k) ^ k
+
+@cold
+fun one(x: U64, k: U64): U64 = x *% k
+
+@cold
+fun three(x: U64, k: U64): (U64, U64, U64) = (k, x, x ^ k)
+
+export fun coldPair(x: U64, k: U64): U64 {
+  val (a, b) = pair(x, k)
+  a *% 3u64 +% b
+}
+export fun coldWide(x: U64, k: U64): U64 {
+  val w = wide((x.toU128() << 64) | k.toU128(), 0x10000000000000003u128)
+  (w >> 64).truncU64() ^ w.truncU64()
+}
+export fun coldReal(x: U32, k: U32): U64 = real(x.toF64(), k.toF64()).toBits()
+export fun coldLanes(x: U64, k: U64): U64 {
+  val v = lanes(Vec<U64, 2>(x, k), Vec<U64, 2>(k, 7u64))
+  var b = Bytes.zeros(16)
+  v.storeLe(b, 0)
+  b.loadLe64(0) *% 3u64 +% b.loadLe64(8)
+}
+export fun coldOne(x: U64, k: U64): U64 = one(x, k)
+export fun coldThree(x: U64, k: U64): U64 {
+  val (a, b, c) = three(x, k)
+  a *% 5u64 +% b *% 3u64 +% c
+}
+
+// each result is used after a second call, with values the optimizer does not know
+fun main(): U64 {
+  var bad = 0u64
+  var buf = Bytes.zeros(16)
+  for (i in 1u64 until 50u64) {
+    val x = i *% 0x9E3779B97F4A7C15u64
+    val (a, b) = pair(x, i)
+    val (c, d) = pair(b, i)
+    if (d != x || a != x +% i || c != (x ^ i) +% i) { bad = bad + 1u64 }
+    if (wide(x.toU128(), 1u128) != x.toU128() + 1u128) { bad = bad + 1u64 }
+    if (real(i.truncU32().toF64(), 2.0) != (2u64 * i).truncU32().toF64() + 0.5) { bad = bad + 1u64 }
+    val v = lanes(Vec<U64, 2>(x, i), Vec<U64, 2>(i, x))
+    v.storeLe(buf, 0)
+    if (buf.loadLe64(0) != (x +% i) ^ i || buf.loadLe64(8) != (i +% x) ^ x) { bad = bad + 1u64 }
+    val (p, q, r) = three(x, i)
+    if (p != i || q != x || r != x ^ i) { bad = bad + 1u64 }
+    if (one(x, 3u64) != x +% x +% x) { bad = bad + 1u64 }
+  }
+  bad
+}

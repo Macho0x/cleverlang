@@ -1,0 +1,247 @@
+// Child processes (`Proc` of Clever/Prelude/io.clvr), as runtime/clever_io.c has them.
+// The record of a child, 128 bytes that Proc.runIn owns: pid 0, the read ends of standard
+// output 8 and standard error 16 (sysFail once closed), the deadline 24 (sysFail: none);
+// from 32 scratch: three pipes 32, 40, 48, a status or error word 56, two pollfds 64.
+const procOut: U64 = 32
+const procErr: U64 = 40
+const procReport: U64 = 48
+const procWord: U64 = 56
+const procPoll: U64 = 64
+
+unsafe fun procFail(r: U64): U64 = if (failed(r)) 0u64 -% r else 0u64
+
+unsafe fun closePipe(p: RawPtr) {
+  for (k in 0u64 until 2u64) {
+    val fd = get32(p, k *% 4)
+    if (fd != 0xffffffff) { closeFd(fd) }
+  }
+}
+// A close-on-exec pipe, never on descriptors 0 to 2, which the child replaces.
+unsafe fun openPipe(p: RawPtr): U64 {
+  val r = procPipe(p)
+  if (r != 0) { putWord(p, 0, sysFail); return procFail(r) }
+  for (k in 0u64 until 2u64) {
+    val fd = get32(p, k *% 4)
+    if (fd < 3) {
+      // F_DUPFD_CLOEXEC
+      val high = k3(nr(25, 72), fd, 1030, 3)
+      if (failed(high)) { return procFail(high) }
+      closeFd(fd)
+      put32(p, k *% 4, high)
+    }
+  }
+  0
+}
+
+// The child has a copy of this memory, but only this thread: system calls only, no lock, and
+// no flush of the output that the parent will write itself. Returns the error of what failed.
+unsafe fun procChild(rec: RawPtr, path: RawPtr, argv: RawPtr, cwd: RawPtr): U64 {
+  procReset(offset(rec, procPoll))
+  if (byteAt(cwd, 0) != 0) {
+    val r = procChdir(cwd)
+    if (r != 0) { return procFail(r) }
+  }
+  val name = offset(rec, procPoll)
+  // "/dev/null"
+  putWord(name, 0, 0x6c756e2f7665642f)
+  putWord(name, 8, 108)
+  val fd = openAt(0xffffffffffffff9cu64, name, 0)
+  if (failed(fd)) { return procFail(fd) }
+  if (fd != 0) {
+    val r = procDup(fd, 0)
+    if (failed(r)) { return procFail(r) }
+  }
+  val a = procDup(get32(rec, procOut +% 4), 1)
+  if (failed(a)) { return procFail(a) }
+  val b = procDup(get32(rec, procErr +% 4), 2)
+  if (failed(b)) { return procFail(b) }
+  if (fd > 2) { closeFd(fd) }
+  procFail(procExec(path, argv, getPtr(sysabi_process(), 16)))
+}
+
+unsafe partial fun procReap(pid: U64, rec: RawPtr): Bool {
+  while (true) {
+    val r = procWait(pid, offset(rec, procWord), 0)
+    if (r != interrupted) { return r == pid }
+  }
+  false
+}
+
+unsafe partial fun clever_io_proc_start(
+  proc: RawPtr,
+  args: RawPtr,
+  n: U64,
+  count: U64,
+  path: RawPtr,
+  pn: U64,
+  cwd: RawPtr,
+  cn: U64,
+  ms: U64,
+  rec: RawPtr,
+  rn: U64
+): U64 {
+  advance(proc, 8, 1)
+  sysio_flush()
+  val size = (count +% 1) *% 8
+  val table = mapTry(size)
+  if (failed(table)) { return 12 }
+  val argv = ptr(table)
+  var at = 0u64
+  for (i in 0u64 until count) {
+    putWord(argv, i *% 8, addr(args) +% at)
+    at = at +% sysio_strlen(offset(args, at)) +% 1
+  }
+  putWord(rec, procOut, sysFail)
+  putWord(rec, procErr, sysFail)
+  putWord(rec, procReport, sysFail)
+  // Without pipe2 a pipe is inheritable for a moment: no other child may start then.
+  val lock = offset(sysabi_process(), 104)
+  sysio_lock(lock)
+  var why = openPipe(offset(rec, procOut))
+  if (why == 0) { why = openPipe(offset(rec, procErr)) }
+  if (why == 0) { why = openPipe(offset(rec, procReport)) }
+  var pid = 0u64
+  if (why == 0) {
+    pid = procFork()
+    if (pid == 0) {
+      putWord(rec, procWord, procChild(rec, path, argv, cwd))
+      k3(nr(64, 1), get32(rec, procReport +% 4), addr(rec) +% procWord, 8)
+      k3(nr(94, 231), 127, 0, 0)
+    }
+    if (failed(pid)) { why = procFail(pid) }
+  }
+  sysio_unlock(lock)
+  unmap(argv, size)
+  if (why == 0) {
+    // exec closes the child's end; before that, only a failure writes to it
+    closeFd(get32(rec, procReport +% 4))
+    put32(rec, procReport +% 4, 0xffffffff)
+    var r = interrupted
+    while (r == interrupted) {
+      r = k3(nr(63, 0), get32(rec, procReport), addr(rec) +% procWord, 8)
+    }
+    if (r == 8) {
+      why = wordAt(rec, procWord)
+      procReap(pid, rec)
+      if (why == 0) { why = 5 }
+    }
+  }
+  closePipe(offset(rec, procReport))
+  if (why != 0) {
+    closePipe(offset(rec, procOut))
+    closePipe(offset(rec, procErr))
+    return why
+  }
+  closeFd(get32(rec, procOut +% 4))
+  closeFd(get32(rec, procErr +% 4))
+  putWord(rec, 0, pid)
+  putWord(rec, 8, get32(rec, procOut))
+  putWord(rec, 16, get32(rec, procErr))
+  val now = sysabi_clock(false)
+  putWord(
+    rec,
+    24,
+    if (ms > (0xfffffffffffffffeu64 -% now) / 1000000) sysFail else now +% ms *% 1000000
+  )
+  0
+}
+
+// Milliseconds until the deadline, rounded up and at most `most`; 0 once it has passed.
+unsafe fun procLeft(rec: RawPtr, most: U64): U64 {
+  val deadline = wordAt(rec, 24)
+  if (deadline == sysFail) { return most }
+  val now = sysabi_clock(false)
+  if (now >= deadline) 0u64 else smaller((deadline -% now -% 1) / 1000000 +% 1, most)
+}
+
+unsafe partial fun procNext(rec: RawPtr, buf: RawPtr, n: U64): U64 {
+  val fds = offset(rec, procPoll)
+  while (wordAt(rec, 8) != sysFail || wordAt(rec, 16) != sysFail) {
+    val left = procLeft(rec, 1000000)
+    if (left == 0) { return sysFail }
+    // A closed one is descriptor -1, which poll skips.
+    for (k in 0u64 until 2u64) {
+      putWord(fds, k *% 8, (wordAt(rec, 8u64 +% k *% 8) & 0xffffffff) | 0x100000000)
+    }
+    val ready = pollFds(fds, 2, left)
+    if (ready != 0 && !failed(ready)) {
+      for (k in 0u64 until 2u64) {
+        val fd = wordAt(rec, 8u64 +% k *% 8)
+        if (fd != sysFail && get16(fds, k *% 8 +% 6) != 0) {
+          val r = k3(nr(63, 0), fd, addr(buf), smaller(n, ioChunk))
+          if (r != 0 && !failed(r)) { return ((k +% 1) << 32) | r }
+          if (r != interrupted) {
+            closeFd(fd)
+            putWord(rec, 8u64 +% k *% 8, sysFail)
+          }
+        }
+      }
+    }
+  }
+  0
+}
+
+unsafe partial fun clever_io_proc_next(
+  proc: RawPtr,
+  rec: RawPtr,
+  rn: U64,
+  buf: RawPtr,
+  n: U64
+): U64 {
+  advance(proc, 8, 1)
+  val tasks = inTask()
+  if (tasks) { beginBlocking() }
+  val r = procNext(rec, buf, n)
+  if (tasks) { endBlocking() }
+  r
+}
+
+// 0 while the child runs until its deadline, 1 once it is reaped, sysFail when it is unknown.
+unsafe partial fun procAwait(rec: RawPtr): U64 {
+  val pid = wordAt(rec, 0)
+  var step = 1u64
+  while (true) {
+    // WNOHANG
+    val r = procWait(pid, offset(rec, procWord), 1)
+    if (r == pid) { return 1 }
+    if (failed(r) && r != interrupted) { return sysFail }
+    val left = procLeft(rec, step)
+    if (left == 0) { return 0 }
+    pollFds(offset(rec, procPoll), 0, left)
+    if (step < 16) { step = step *% 2 }
+  }
+  0
+}
+
+unsafe partial fun procFinish(rec: RawPtr, late: Bool): U64 {
+  for (k in 1u64 until 3u64) {
+    if (wordAt(rec, k *% 8) != sysFail) { closeFd(wordAt(rec, k *% 8)) }
+  }
+  val pid = wordAt(rec, 0)
+  var killed = late
+  var reaped = false
+  // A child that closed its output may still run.
+  if (!late && wordAt(rec, 24) != sysFail) {
+    val r = procAwait(rec)
+    if (r == sysFail) { return sysFail }
+    reaped = r == 1
+    killed = !reaped
+  }
+  if (!reaped) {
+    // Not reaped yet, so its process group's number is still its own.
+    if (killed) { procKill(pid) }
+    if (!procReap(pid, rec)) { return sysFail }
+  }
+  val st = get32(rec, procWord)
+  val signal = st & 127
+  (if (signal != 0) 128u64 +% signal else (st >> 8) & 255) | (if (killed) 256u64 else 0u64)
+}
+
+unsafe partial fun clever_io_proc_finish(proc: RawPtr, rec: RawPtr, rn: U64, late: U64): U64 {
+  advance(proc, 8, 1)
+  val tasks = inTask()
+  if (tasks) { beginBlocking() }
+  val r = procFinish(rec, late != 0)
+  if (tasks) { endBlocking() }
+  r
+}

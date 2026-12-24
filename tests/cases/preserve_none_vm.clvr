@@ -5,13 +5,31 @@
 
 // halt: a leaf, outside the cycle; the handlers call it in tail position
 @preserve_none
-fun op0(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 {
+fun op0(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 {
   return t0 ^ t1 ^ t2 ^ t3 ^ sp ^ pc ^ code[pc % 256u64].toU64()
 }
 
 @musttail
 @preserve_none
-fun op1(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op1(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -43,7 +61,16 @@ fun op1(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op2(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op2(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -75,7 +102,16 @@ fun op2(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op3(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op3(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -107,7 +143,16 @@ fun op3(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op4(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op4(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -139,7 +184,16 @@ fun op4(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op5(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op5(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -171,7 +225,16 @@ fun op5(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op6(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op6(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -203,7 +266,16 @@ fun op6(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op7(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op7(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -235,7 +307,16 @@ fun op7(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op8(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op8(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -267,7 +348,16 @@ fun op8(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op9(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op9(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -299,7 +389,16 @@ fun op9(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2:
 
 @musttail
 @preserve_none
-fun op10(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op10(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -331,7 +430,16 @@ fun op10(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2
 
 @musttail
 @preserve_none
-fun op11(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op11(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -363,7 +471,16 @@ fun op11(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2
 
 @musttail
 @preserve_none
-fun op12(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op12(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -395,7 +512,16 @@ fun op12(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2
 
 @musttail
 @preserve_none
-fun op13(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op13(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -427,7 +553,16 @@ fun op13(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2
 
 @musttail
 @preserve_none
-fun op14(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op14(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64
@@ -459,7 +594,16 @@ fun op14(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2
 
 @musttail
 @preserve_none
-fun op15(code: &Array<U8, 256>, pc: U64, sp: U64, gas: U64, t0: U64, t1: U64, t2: U64, t3: U64): U64 decreases (gas) {
+fun op15(
+  code: &Array<U8, 256>,
+  pc: U64,
+  sp: U64,
+  gas: U64,
+  t0: U64,
+  t1: U64,
+  t2: U64,
+  t3: U64
+): U64 decreases (gas) {
   if (gas == 0u64) { return t0 +% t1 +% t2 +% t3 }
   val g = gas - 1u64
   val npc = (pc +% 1u64) % 256u64

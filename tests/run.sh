@@ -40,6 +40,7 @@ export PATH="$HOME/.elan/bin:$PATH"
 tier=fast
 section_jobs=4
 jobs=10
+since=
 budget=300   # seconds the fast tier may take; over it the run says so
 dt_user=()
 kat_flags=()
@@ -51,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     --jobs=*) jobs=${1#--jobs=}; shift ;;
     --section-jobs) section_jobs=$2; shift 2 ;;
     --base) base=$2; shift 2 ;;
+    --since) since=$2; shift 2 ;;
+    --since=*) since=${1#--since=}; shift ;;
     --no-opt) kat_flags+=(--no-opt); dt_user+=("$1"); shift ;;
     *) dt_user+=("$1"); shift ;;
   esac
@@ -88,7 +91,9 @@ export DT_ARGS KAT_FLAGS
 
 start=$(date +%s)
 set +e
-python3 tools/run_sections.py --jobs "$section_jobs" --cores "$jobs" --tier "$tier" <<'SECTIONS'
+rs_args=(--jobs "$section_jobs" --cores "$jobs" --tier "$tier")
+[[ -z $since ]] || rs_args+=(--since "$since")
+python3 tools/run_sections.py "${rs_args[@]}" <<'SECTIONS'
 @@ differential run
 inputs: *
 weight: 1000
@@ -123,10 +128,11 @@ python3 tests/models/poseidon2_ref.py expect-lazy | diff -q - examples/poseidon2
 python3 tests/models/poseidon2_ref.py check >/dev/null \
   || { echo "tests/models/poseidon2_ref.py disagrees with tests/vectors/poseidon2_perm_vectors.txt"; exit 1; }
 # `clever runtime DIR` writes every runtime file and all of package std, as they are now
-# (not driver_stdin.c and natir_jit.c, which lakefile.toml links into the compiler itself)
+# (not driver_stdin.c, natir_jit.c, clever_llvm_ffi.c and clever_exit.c, which lakefile.toml
+# links into the compiler itself)
 rt=$(mktemp -d)
 .lake/build/bin/clever runtime "$rt" >/dev/null
-stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do [[ $f == runtime/driver_stdin.c || $f == runtime/natir_jit.c ]] || cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
+stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do [[ $f == runtime/driver_stdin.c || $f == runtime/natir_jit.c || $f == runtime/clever_llvm_ffi.c || $f == runtime/clever_exit.c ]] || cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
 rm -rf "$rt"
 [[ -z "$stale" ]] || { echo "clever runtime is out of date (Clever/Cli/Runtime.lean): $stale"; exit 1; }
 python3 tests/models/mont_ref.py | diff -q - examples/mont.expect >/dev/null \
@@ -139,21 +145,9 @@ python3 tests/models/par_hash_ref.py | diff -q - examples/par_hash.expect >/dev/
 @@ crypto known-answer expectations: tests/models/crypto/*_ref.py
 tier: full
 inputs: tests/crypto/ tests/models/ tests/vectors/crypto/ lib/crypto/
-for ref in tests/models/crypto/*_ref.py; do
-  name=$(basename "$ref" _ref.py)
-  python3 "$ref" expect | diff -q - "tests/crypto/$name.expect" >/dev/null \
-    || { echo "tests/crypto/$name.expect is out of date ($ref expect)"; exit 1; }
-  python3 "$ref" native | diff -q - "tests/crypto/$name.native.expect" >/dev/null \
-    || { echo "tests/crypto/$name.native.expect is out of date ($ref native)"; exit 1; }
-done
-# the constant tables of ed25519.clvr are the ones the Python model computes
-python3 tests/models/crypto/ed25519_ref.py consts \
-  | diff -q - <(sed -n '/^\/\/ BEGIN CONSTANTS/,/^\/\/ END CONSTANTS$/p' lib/crypto/src/ec/ed25519.clvr) >/dev/null \
-  || { echo "the CONSTANTS block of lib/crypto/src/ec/ed25519.clvr is out of date (tests/models/crypto/ed25519_ref.py consts)"; exit 1; }
-# the K and IV tables of sha256.clvr and sha512.clvr are the FIPS 180-4 ones
-python3 tests/models/crypto/sha256_ref.py consts && python3 tests/models/crypto/sha512_ref.py consts || exit 1
-# the IV and SIGMA tables of blake2b.clvr are RFC 7693's
-python3 tests/models/crypto/blake2b_ref.py consts || exit 1
+# expect and native of every model, the CONSTANTS block of ed25519.clvr, the K and IV tables of
+# sha256.clvr and sha512.clvr (FIPS 180-4) and the IV and SIGMA tables of blake2b.clvr (RFC 7693)
+python3 tests/crypto/check_refs.py
 
 @@ assembly expectations (tests/asm/*.toml)
 inputs: tools/check_asm.py tests/asm/ tests/cases/ tests/layout/layout.clvr
@@ -333,6 +327,10 @@ python3 tests/stack/check.py
 inputs: tests/stack/ tests/cases/stack_limit.clvr tests/cases/err_stack_limit_chain.clvr tests/cases/err_stack_limit_zero.clvr Clever/Core/StackCost.lean
 tests/stack/check_stack.sh
 
+@@ stack costs against the emitted code: inlined arrays, temporaries, small threads (SPEC-v3 §2.5)
+inputs: tests/stack/ Clever/Core/StackCost.lean Clever/Flow/StackSlots.lean Clever/Flow/Optimize.lean Clever/Backend/C.lean Clever/Backend/LLVM.lean runtime/clever_rt.c
+python3 tests/stack/frames.py
+
 @@ effect inference: `clever check --effects` (SPEC-v3 §4.3)
 inputs: tests/effects/ tests/cases/
 tests/effects/check.sh
@@ -344,6 +342,14 @@ tests/caps/run.sh
 @@ variadic C externs: @variadic(N) prototypes and promotions, run natively (issue #57)
 inputs: tests/variadic/ Clever/Backend/C.lean Clever/Flow/Lower.lean
 tests/variadic/run.sh
+
+@@ direct LLVM: a cold build on 1, 2 and 4 threads ends
+inputs: tests/llvm/ Clever/Cli/LLVM.lean Clever/Backend/LLVM/ Clever/Par.lean
+tests/llvm/cold_threads.sh
+
+@@ x86 SIMD next to the heap and host imports named free and malloc, with gcc and clang
+inputs: tests/gcc/ Clever/Backend/C.lean Clever/Prim/Vec.lean Clever/Prim/Hw.lean
+tests/gcc/run.sh
 
 @@ hosts that keep serving: --trap=return, clv_reset, wasm --heap=host (SPEC-v3 §2.4)
 inputs: tests/heap/

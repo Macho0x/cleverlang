@@ -1,10 +1,10 @@
 build      program                  sha256:c09fd1f43a7ca88a5f9f45d40e8897cb4cb4a512bc27a1f1f79f796ac82f9122  (Core hash of the program, SPEC-v3 §6.4; `clever hash` per definition)
 target     route                    c (native; C printed for the host's C compiler)
-proven     removed checks           507 (overflow 203, bounds 276, div 28)
+proven     removed checks           513 (overflow 203, bounds 282, div 28)
 checked    trap sites               80 (div 5, overflow 18, bounds 57)
-           scheduled order          315 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                111 of 111 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 111 of 111; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 135 re-derived, 20 assumed from the linear engine's walk (certificate checked, premises not re-derived)
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+           scheduled order          317 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
+           optimizer                113 of 113 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 113 of 113; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 153 re-derived, 2 assumed from the linear engine's walk (certificate checked, premises not re-derived)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            secret erasure           4 entries of secret computations zero the stack they used, measured at run time (every function records its stack pointer; on AArch64 and x86-64, elsewhere up to 40 KiB) when they return (clv_stack_scrub: memset_s / explicit_bzero behind a barrier; not registers, caller memory or deeper frames); machine code: `clever secrets F --verify-bin`
 assumed    laws                     7 not proven (not checked 7)
            host obligations         5 exports: valid, non-overlapping buffers; discard `&mut` memory (and the wasm instance) after a trap

@@ -1,0 +1,14 @@
+>>> byRef 1 9
+8
+>>> byRef 9 1
+0
+>>> byVal 1 9
+8
+>>> byVal 0 255
+255
+>>> spans 1 4
+106
+>>> spans 0 0
+20
+>>> spans 0 5
+0

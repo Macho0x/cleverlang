@@ -40,7 +40,10 @@ partial fun visit(fs: &mut Fs, parent: U64, name: &Bytes, path: &Bytes): U64 {
 
 partial fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net, args) = io
-  if (fs.open(b"tree/escape/secret", 0) != 0 || fs.open(b"tree/../outside/secret", 0) != 0) { return 8u8 }
+  if (fs.open(
+    b"tree/escape/secret",
+    0
+  ) != 0 || fs.open(b"tree/../outside/secret", 0) != 0) { return 8u8 }
   var total = 0u64
   for (i in 0u64 until 12u64) {
     val n = visit(fs, 0, b"tree", b"tree")

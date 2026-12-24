@@ -1,0 +1,14 @@
+// SPEC-v3 §10.2: the same through a function the task calls
+fun copies(src: &Buf<Bytes>): U64 {
+  var o = Buf<Bytes>()
+  o.append(src)
+  o.len
+}
+export suspend fun f(): U64 {
+  var src = Buf<Bytes>()
+  src.push(b"ab")
+  scope {
+    spawn { copies(src) }
+  }
+  src.len
+}

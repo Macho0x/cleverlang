@@ -1,4 +1,5 @@
 import Clever.Flow.IR
+import Clever.Backend.LaneBound
 
 /-! Opaque-pointer LLVM printer. Flow temporaries have one dominating
 definition and become SSA values. Mutable slots are hoisted into the entry
@@ -66,6 +67,12 @@ structure Context where
   variadic : Std.HashMap String (Import × Signature) := {}
   locals : Std.HashMap LocalId Local := {}
   labels : List (String × String) := []
+  /-- Byte minima and maxima whose comparisons become lane tests (x86-64 only). -/
+  laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
+  /-- Vector temps whose lanes are 0 or all ones. -/
+  laneMasks : Std.HashSet LocalId := {}
+  /-- The x86-64 microarchitecture level (`HostOpts.x86Level`). -/
+  x86Level : Nat := 1
   tail : List String := []
   exits : Bool := false
   guarded : Bool := false
@@ -145,6 +152,15 @@ def weights (firstCold : Bool) : M String := do
 /-- AArch64 llc rejects coldcc, including LLVM 23. Keep the cold layout
 attribute there and use its supported internal calling convention. -/
 def coldCC (arm : Bool) := if arm then "fastcc " else "coldcc "
+
+/-- Whether a function with these results may be `coldcc`. On x86-64 that convention saves and
+restores nearly every register but RAX, also the others a result comes back in: RDX (the second
+word of a pair or of a `U128`), RCX and XMM0 (a float or a vector). LLVM 23 does not object,
+the caller reads what the register held before. So: at most one integer, in RAX. -/
+def coldResults : List VTy → Bool
+  | [] | [.ptr] => true
+  | [.bv w] => w.bits ≤ 64
+  | _ => false
 
 def trap (arm : Bool) : M Unit := do
   declare "declare void @llvm.trap()"

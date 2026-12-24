@@ -10,6 +10,7 @@
 @sys_global Atomic<U64> 65536 sysabi_jit
 @sys_global Atomic<U64> 65536 sysabi_guarded
 @sys_global Atomic<U64> 128 sysabi_dns
+@sys_global Atomic<U64> 128 sysabi_uring
 @sys_global Atomic<U64> 4224 sysabi_stdout
 @sys_tls 262144 sysabi_tls
 @entry("_start") sysio_boot
@@ -48,6 +49,9 @@ const seqCst: U64 = 5
 @repr(C) epoll_event size 16 12
 @repr(C) epoll_event data 8 4
 @repr(C) statx size 256 256
+@repr(C) statx nlink 16 16
+@repr(C) statx uid 20 20
+@repr(C) statx gid 24 24
 @repr(C) statx mode 28 28
 @repr(C) statx bytes 40 40
 @repr(C) statx mtime 112 112
@@ -113,16 +117,50 @@ unsafe fun trapExit(code: U64, a: U64, b: U64, c: U64, d: U64, n: U64) {
 }
 unsafe fun outOfMemory() { trapExit(125, 0x756f203a70617274, 0x6d656d20666f2074, 0xa79726f, 0, 20) }
 unsafe fun deadlock() { trapExit(126, 0x6564203a70617274, 0xa6b636f6c6461, 0, 0, 15) }
-unsafe fun schedulerFailure() { trapExit(126, 0x6373203a70617274, 0x2072656c75646568, 0xa6572756c696166, 0, 24) }
-unsafe fun invalidArena() { trapExit(125, 0x6e69203a70617274, 0x72612064696c6176, 0x7469786520616e65, 10, 25) }
-unsafe fun invalidAllocation() { trapExit(125, 0x6e69203a70617274, 0x6c612064696c6176, 0x6e6f697461636f6c, 10, 25) }
+unsafe fun schedulerFailure() { trapExit(
+  126,
+  0x6373203a70617274,
+  0x2072656c75646568,
+  0xa6572756c696166,
+  0,
+  24
+) }
+unsafe fun invalidArena() { trapExit(
+  125,
+  0x6e69203a70617274,
+  0x72612064696c6176,
+  0x7469786520616e65,
+  10,
+  25
+) }
+unsafe fun invalidAllocation() { trapExit(
+  125,
+  0x6e69203a70617274,
+  0x6c612064696c6176,
+  0x6e6f697461636f6c,
+  10,
+  25
+) }
 // `--sandbox` is fail-closed: without the kernel's sandbox the program does not run.
-unsafe fun sandboxFailed() { trapExit(70, 0x203a726576656c63, 0x6f62646e61732d2d, 0x2070757465732078, 0xa64656c696166, 31) }
-unsafe fun sandboxRootFailed() { trapExit(70, 0x6f62646e61732d2d, 0x6f6e6e6163203a78, 0x46206e65706f2074, 0xa746f6f722073, 31) }
+unsafe fun sandboxFailed() { trapExit(
+  70,
+  0x203a726576656c63,
+  0x6f62646e61732d2d,
+  0x2070757465732078,
+  0xa64656c696166,
+  31
+) }
+unsafe fun sandboxRootFailed() { trapExit(
+  70,
+  0x6f62646e61732d2d,
+  0x6f6e6e6163203a78,
+  0x46206e65706f2074,
+  0xa746f6f722073,
+  31
+) }
 unsafe fun sysabi_present(p: RawPtr): Bool = addr(p) != 0
 unsafe fun failed(x: U64): Bool = x >= 0xfffffffffffff001u64
 extern fun sysabi_dispatch(cb: U64, fn: U64, frame: RawPtr, state: RawPtr): U64
 extern fun sysabi_jit_call4(fn: U64, a0: U64, a1: U64, a2: U64, a3: U64): U64
 extern fun sysabi_jit_call_mem(fn: U64, mem: RawPtr, len: U64, a0: U64, a1: U64): U64
 extern fun sysabi_clear_cache(p: RawPtr, n: U64)
-

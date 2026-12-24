@@ -1,0 +1,1 @@
+err_heap_share_callee_arg.clvr:13:3: `b` is borrowed by this call and moved or shared by another of its arguments; move or share it before the call

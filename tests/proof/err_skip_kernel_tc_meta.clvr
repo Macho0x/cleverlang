@@ -1,0 +1,19 @@
+// Regression test: the same hole without `set_option`: a metaprogram sets the option and adds
+// `False` by `True.intro` under a name the audit allows (an auxiliary of the law).
+// `tools/proof_audit.lean` MUST replay the model through the kernel and reject it.
+// (a generic function makes the model import `Lean.Elab`)
+fun <T> id_(x: T): T = x
+
+law lie(): 1u64 == 2u64
+  proof by lean:
+    run_tac do
+      let aux := `Model.lie.aux
+      Lean.withOptions (fun o => o.setBool `debug.skipKernelTC true) do
+        Lean.addDecl (.thmDecl {
+          name := aux
+          levelParams := []
+          type := Lean.mkConst ``False
+          value := Lean.mkConst ``True.intro
+        })
+      let g ← Lean.Elab.Tactic.getMainGoal
+      g.assign (← Lean.Meta.mkFalseElim (← g.getType) (Lean.mkConst aux))

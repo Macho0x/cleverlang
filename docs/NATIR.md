@@ -27,6 +27,11 @@ for text output. Without `--exe`, a source without an Io entry emits its
 exported functions and their dependencies. With `--keep-natir` the intermediate
 file is OUT.natir. Otherwise the CLI removes it on both success and failure.
 
+I/O errors (SPEC-v3 §4.4) are not reported on this route yet: its runtime belongs to
+clever-nat. A program that asks for them (`Out.error`, also through the std writers over `Out`)
+is refused with `unsupported host import clever_io_out_error`. `In.error` always answers 0 here,
+and an error nobody looked at stays silent.
+
 ## Lowering
 
 The emitter uses immutable SSA names and reserves NatIR variables for Flow

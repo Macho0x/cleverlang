@@ -1,0 +1,58 @@
+// `ms[i].get(k)`: the index of the map is evaluated before the key, for `String` keys (which are
+// held in a temporary) as for all others, and each once.
+
+data R(val m: Map<String, U64>, val pad: U8)
+fun next(c: &mut U64): U64 {
+  c = c + 1
+  return c - 1
+}
+fun name(c: &mut U64): String {
+  c = c + 1
+  return if (c % 2 == 1) { "odd" } else { "even" }
+}
+fun num(c: &mut U64): U64 {
+  c = c + 1
+  return c % 2
+}
+fun strs(k: U64): Map<String, U64> {
+  var m = Map<String, U64>()
+  m.set("odd", k + 1)
+  m.set("even", k + 2)
+  m
+}
+export fun strKey(): U64 {
+  val ms: Array<Map<String, U64>, 2> = [strs(0), strs(10)]
+  var c: U64 = 0
+  val a = ms[next(c)].get(name(c)) ?: 99
+  return a * 100 + c
+}
+export fun numKey(): U64 {
+  var a = Map<U64, U64>()
+  a.set(1, 1)
+  a.set(0, 2)
+  var b = Map<U64, U64>()
+  b.set(1, 11)
+  b.set(0, 12)
+  val ms: Array<Map<U64, U64>, 2> = [a, b]
+  var c: U64 = 0
+  val r = ms[next(c)].get(num(c)) ?: 99
+  return r * 100 + c
+}
+export fun template(): U64 {
+  val ms: Array<Map<String, U64>, 2> = [strs(0), strs(10)]
+  var c: U64 = 0
+  val a = ms[next(c)].contains("${next(c)}")
+  return (if (a) { 1000 } else { 0 }) + c
+}
+export fun variable(): U64 {
+  val ms: Array<Map<String, U64>, 2> = [strs(0), strs(10)]
+  var c: U64 = 0
+  return ms[c].get(name(c)) ?: 99
+}
+export fun change(): U64 {
+  var rs: Array<R, 2> = [R(strs(0), 0), R(strs(10), 0)]
+  var c: U64 = 0
+  rs[next(c)].m.set(name(c), 7)
+  rs[1 - 1].m.remove(name(c))
+  return (rs[0].m.get("even") ?: 99) * 10000 + (rs[1].m.get("odd") ?: 99) * 100 + rs[0].m.len
+}

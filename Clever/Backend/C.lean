@@ -4,6 +4,7 @@ import Clever.Flow.Locked
 import Clever.Flow.CallGraph
 import Clever.Flow.IR
 import Clever.Flow.TailCall
+import Clever.Backend.LaneBound
 import Clever.Prim.Hw
 import Clever.Prim.GpuHw
 import Clever.Hash.Fast
@@ -235,7 +236,23 @@ structure HostOpts where
   /-- `--sandbox` (with `--exe`; `Backend.Sandbox`): the executable installs a kernel sandbox
   of the capabilities the build can exercise before `main` runs. -/
   sandbox : Bool := false
+  /-- `--cpu` (direct LLVM, x86-64 only): the microarchitecture level the code may use, 1 to 4
+  (`x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`). -/
+  x86Level : Nat := 1
   deriving Inhabited
+
+/-- The CPUs of `--cpu`, by level from 1. -/
+def x86Cpus : List String := ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"]
+
+/-- What is wrong with `--cpu cpu` in a build for `platform`, if anything. -/
+def cpuError? (cpu : Option String) (platform : String) : Option String := do
+  let c ← cpu
+  if !x86Cpus.contains c then some s!"--cpu {c}: expected {", ".intercalate x86Cpus}"
+  else if !platform.endsWith "x86_64" then some s!"--cpu {c}: the program is built for {platform}"
+  else none
+
+/-- The level of an accepted `--cpu`. -/
+def x86LevelOf (cpu : Option String) : Nat := ((cpu.bind x86Cpus.idxOf?).getD 0) + 1
 
 /-- The status an export returns after a trap with `--trap=return` (SPEC-v3 §2.4): the
 trap's code, stable across releases (`0` is success); `255` is "trapped, reset required"
@@ -282,6 +299,11 @@ structure FCtx where
   /-- Locals held as a C float (`float`/`double` of this width) instead of their bits
   (`floatLocals`). -/
   flt : Std.HashMap LocalId W := {}
+  /-- Byte minima and maxima whose comparisons with a constant are printed as a lane test
+  (`LaneBound`). -/
+  laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
+  /-- Vector temps whose lanes are 0 or all ones (`LaneBound.maskVectors`). -/
+  laneMasks : Std.HashSet LocalId := {}
 
 /-- Module-level context. -/
 structure HwPlan where
@@ -628,12 +650,22 @@ def varArg (t : VTy) (signed : Bool) (x : String) : String :=
   | .ptr => s!"(void *){x}"
   | .vec .. => x
 
-/-- The C name a module uses for import `im`: its symbol, or for a variadic import a private
-name bound to the symbol by an assembler label (`variadicImportDecl`), so that a system
-header's own prototype of the same function (`open` in `<fcntl.h>`, which the runtime
-includes) never conflicts with Clever's. -/
+/-- Is `im` a function of the program's host, not of Clever's own runtime? -/
+def isHostImport (im : Import) : Bool :=
+  !["clever_", "sysabi_", "sysio_"].any fun p => im.name.startsWith p
+
+/-- The C name a module uses for import `im`: for a host function a private name bound to the
+symbol by an assembler label (`hostImportDecl`, `variadicImportDecl`), so that a system
+header's own prototype of the same function (`free` in `<stdlib.h>`, which the heap runtime
+includes; `open` in `<fcntl.h>`) never conflicts with Clever's; else its symbol. -/
 def importCName (im : Import) : String :=
-  if im.fixed.isSome then "clv_va_" ++ im.name else im.name
+  if im.fixed.isSome then "clv_va_" ++ im.name
+  else if isHostImport im then "clv_host_" ++ im.name else im.name
+
+/-- The C declaration of a fixed-arity import with the signature `sig`, which names it
+`importCName im`. -/
+def hostImportDecl (im : Import) (sig : String) : String :=
+  s!"extern {sig}" ++ (if isHostImport im then s!" __asm__(CLV_ASM_SYM(\"{im.name}\"))" else "") ++ ";"
 
 /-- The C declaration of a variadic import (native C): the fixed parameters, then `...`,
 under the private name `importCName`, with the symbol's assembler label (the target's user
@@ -642,8 +674,8 @@ def variadicImportDecl (im : Import) (k : Nat) : String :=
   let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
   s!"extern {retTyName im.results} {importCName im}({", ".intercalate (fixed ++ ["..."])}) __asm__(CLV_ASM_SYM(\"{im.name}\"));"
 
-/-- The macros `variadicImportDecl` uses. -/
-def variadicImportPrelude : List String := [
+/-- The macros `variadicImportDecl` and `hostImportDecl` use. -/
+def hostImportPrelude : List String := [
   "#define CLV_ASM_STR2(x) #x",
   "#define CLV_ASM_STR(x) CLV_ASM_STR2(x)",
   "#ifdef __USER_LABEL_PREFIX__",
@@ -711,8 +743,12 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       let l ← localOf fc dst
       match l.ty with
       | .bv dw =>
-        let e := if op.isSigned then s!"({sTy w}){x} {cmpOp op} ({sTy w}){y}"
-          else s!"{x} {cmpOp op} {y}"
+        let e ← match LaneBound.find? fc.laneReds op a b with
+          | some (r, t) => do
+            let call := s!"{VecPrim.laneBoundName r.isMax r.lanes}({← plain fc (.local r.vector)}, {t.bound}u)"
+            pure (if t.negate then s!"!{call}" else call)
+          | none => pure (if op.isSigned then s!"({sTy w}){x} {cmpOp op} ({sTy w}){y}"
+              else s!"{x} {cmpOp op} {y}")
         emit s!"{ind}{lname l} = {if dw == .w1 then e else s!"({wTy dw})({e})"};"
       | _ => fail s!"C backend: function {fc.fname}: comparison into a pointer or vector"
     else
@@ -869,6 +905,15 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | _ => fail s!"C backend: function {fc.fname}: primitive {p.name} writes several float locals"
     let out := match p with
       | .float fp => fp.emitC fc.wasm ds as_ fltDst ((args.zipIdx).map fun (o, k) => fltAt k o)
+      | .vec (.reduce .mask .w8 n) =>
+        let known := args.any fun | .local v => fc.laneMasks.contains v | _ => false
+        if known && VecPrim.hasKnownMask n then
+          .ok [s!"{ds.head!} = {VecPrim.knownMaskName n}({as_.head!});"]
+        else p.emitC fc.wasm ds as_
+      -- its comparisons are lane tests of the vector: maybe nothing reads the value
+      | .vec (.reduce _ .w8 _) => do
+        let ls ← p.emitC fc.wasm ds as_
+        pure (if dsts.any fc.laneReds.contains then ls ++ [s!"(void){ds.head!};"] else ls)
       | _ => p.emitC fc.wasm ds as_
     match out with
     | .ok lines => lines.forM fun l => emit s!"{ind}{l}"
@@ -1203,7 +1248,7 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
       | .prim [d] (.float fp) _ =>
         if (f.findLocal? d).bind width == fp.cFloatResult then acc else d :: acc
       | _ => acc) acc
-  let bad := resW f.body bad
+  let bad := (resW f.body bad).foldl (·.insert ·) ({} : Std.HashSet LocalId)
   let mut cand : Std.HashMap LocalId W := {}
   for l in f.locals do
     if let some w := width l then
@@ -1340,7 +1385,11 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
                      guarded := mc.guarded.contains f.name,
                      wasmStackCheck := mc.wasmStackCheck.contains f.name,
                      aligned := dataAligned mc f, tailCalls,
-                     flt := if mc.wasm then {} else floatLocals f }
+                     flt := if mc.wasm then {} else floatLocals f,
+                     laneReds := if mc.wasm then {} else
+                       LaneBound.reductions (fun id => (locals.get? id).any (!·.mutable)) f.body,
+                     laneMasks := if mc.wasm then {} else
+                       LaneBound.maskVectors (fun id => (locals.get? id).any (!·.mutable)) f.body }
   let body : M Unit := do
     if let some k := mc.count.bind (·.get? f.name) then emit s!"  __atomic_fetch_add(&clv_fcnt[{k}], 1, __ATOMIC_RELAXED);"
     insts mc fc "  " [] f.body
@@ -1855,12 +1904,18 @@ def simd128Marker : String := "/* clever: this module uses Vec; compile with -ms
 frame depth exceeds the default 64 KiB (`Driver.wasmCExtraFlags` passes `-Wl,-z,stack-size=N`). -/
 def wasmStackSizePrefix : String := "/* clever:wasm-stack-size="
 
+-- one accumulator: appending the lists of nested bodies is quadratic in the nesting
+partial def flatInstsInto (acc : Array Inst) (is : List Inst) : Array Inst :=
+  is.foldl (init := acc) fun acc i =>
+    let acc := acc.push i
+    match i with
+    | .block _ b | .loop _ b => flatInstsInto acc b
+    | .ite _ t e => flatInstsInto (flatInstsInto acc t) e
+    | .switch _ _ as d => flatInstsInto (as.foldl (fun acc a => flatInstsInto acc a.2) acc) d
+    | _ => acc
+
 /-- Every instruction of a body, nested ones included. -/
-partial def flatInsts (is : List Inst) : List Inst := is.flatMap fun i => match i with
-  | .block _ b | .loop _ b => i :: flatInsts b
-  | .ite _ t e => i :: (flatInsts t ++ flatInsts e)
-  | .switch _ _ as d => i :: flatInsts (as.flatMap (·.2) ++ d)
-  | _ => [i]
+def flatInsts (is : List Inst) : List Inst := (flatInstsInto #[] is).toList
 
 /-- `s` as a JSON string literal (quotes included). -/
 def jsonQuote (s : String) : String :=
@@ -1969,13 +2024,16 @@ partial def dataRefs : List Inst → List String
       | .switch _ _ as d => dataRefs (as.flatMap (·.2) ++ d)
       | _ => []) ++ dataRefs is
 
+partial def calleesInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call _ _ c _ | .par c .. => acc.push c
+    | .block _ b | .loop _ b => calleesInto acc b
+    | .ite _ t e => calleesInto (calleesInto acc t) e
+    | .switch _ _ as d => calleesInto (as.foldl (fun acc a => calleesInto acc a.2) acc) d
+    | _ => acc
+
 /-- Functions named by a `call` or `par` in `xs`. -/
-partial def callees (xs : List Inst) : List String := xs.flatMap fun
-  | .call _ _ c _ | .par c .. => [c]
-  | .block _ b | .loop _ b => callees b
-  | .ite _ t e => callees t ++ callees e
-  | .switch _ _ as d => callees (as.flatMap (·.2) ++ d)
-  | _ => []
+def callees (xs : List Inst) : List String := (calleesInto #[] xs).toList
 
 /-- `m` keeping only the functions an export reaches through `call` / `par`, in their
 order. A printed translation unit is entered through its exports alone, so the others are
@@ -1983,19 +2041,20 @@ dead code there: e.g. a `const fun` used only in a constant initializer (v2 §3.
 `requires` already ran at compile time. The interpreter keeps the whole module, since
 `clever run` may call any function. -/
 def dropUnreachable (m : Flow.Module) : Flow.Module := Id.run do
-  let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
-  let mut live : Std.HashMap String Unit := {}
-  let mut todo := m.exports.map (·.2.name)
-  -- each function enters `todo`'s head at most once per call site, and is expanded once
-  for _ in [0:m.funcs.length + (m.funcs.map (callees ·.body |>.length)).sum + 1] do
-    match todo with
-    | [] => break
-    | n :: rest =>
-      todo := rest
-      if live.contains n then continue
-      if let some f := byName.get? n then
-        live := live.insert n ()
-        todo := callees f.body ++ todo
+  let funcs := m.funcs.toArray
+  -- the walk over the bodies in parallel; the search over its results is short
+  let called := Par.parMap (fun f => calleesInto #[] f.body) funcs (minChunk := 64)
+  let mut byName : Std.HashMap String Nat := Std.HashMap.emptyWithCapacity funcs.size
+  for f in funcs, i in [:funcs.size] do byName := byName.insert f.name i
+  let mut live : Std.HashSet String := Std.HashSet.emptyWithCapacity funcs.size
+  let mut todo : Array String := (m.exports.map (·.2.name)).toArray
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if live.contains n then continue
+    if let some i := byName.get? n then
+      live := live.insert n
+      todo := todo ++ called[i]!
   return { m with funcs := m.funcs.filter (live.contains ·.name) }
 
 /-- Is `s` printable inside a C string literal as is (non-empty, printable ASCII, no `"` or
@@ -2415,6 +2474,7 @@ those run with the DIT bit (`HostOpts.dit`, where `dit` allows it: native hosted
 secret functions need nothing of their own: their frames lie in the erased region. -/
 def secretEntries (m : Flow.Module) (host : HostOpts) (dit : Bool) :
     Std.HashMap String Nat × Std.HashSet String :=
+  if m.secretFns.isEmpty then ({}, {}) else
   let secret : Std.HashSet String := m.secretFns.foldl (·.insert ·) {}
   let isS (n : String) := isSecretFn secret n
   let fromPublic : Std.HashSet String := m.funcs.foldl (fun h g =>
@@ -2898,7 +2958,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       extImports.zip importSigs |>.map fun (im, sig) =>
         s!"__attribute__((import_module(\"{im.module}\"), import_name(\"{im.name}\"))) extern {sig};"
     else
-      (if extImports.any (·.fixed.isSome) then variadicImportPrelude else []) ++
+      (if extImports.any (fun im => im.fixed.isSome || isHostImport im) then hostImportPrelude else []) ++
       (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
         | some k => variadicImportDecl im k
         | none =>
@@ -2909,14 +2969,15 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
               ", ".intercalate parts.dropLast ++ ", ...)"
             else sig
             "extern " ++ decl ++ " __asm__(\"_" ++ symbol ++ "\");"
-          else (if systemUnit then "static " else "extern ") ++ sig ++ ";")
+          else if systemUnit then "static " ++ sig ++ ";"
+          else hostImportDecl im sig)
   let importDoc := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
-    else extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
+    else extImports.map fun im => match im.fixed with
       | some k =>
         let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
         s!"{retTyName im.results} {im.name}({", ".intercalate (fixed ++ ["..."])})"
-      | none => sig
+      | none => importSig im im.name
   -- data segments (only referenced ones, to stay warning-free)
   let refs := m.funcs.flatMap (dataRefs ·.body)
   let dataLines := m.datas.zipIdx.flatMap fun (d, k) =>
@@ -3008,6 +3069,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if wasm then
        let need := wasmStaticStack m
        let eff := if host.debugFile.isSome then 2 * need else need
+       -- `need` counts one turn of a recursion. Unoptimized frames are several times larger, so
+       -- a depth that the program reaches without `-g` would not fit in 64 KiB: 1 MiB
+       let eff := if host.debugFile.isSome && !wasmStackCheck.isEmpty then max eff 1048576 else eff
        -- SPEC-v3 §2.5: with `@limits(stack = N)` the real stack is at least 8 × N + 1 MiB
        let eff := if m.limits.abstractStack.isSome then max eff m.limits.stack else eff
        if eff > 65536 then
@@ -3226,7 +3290,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let importSig (im : Import) : String :=
     let ps := if im.params.isEmpty then "void"
       else ", ".intercalate (im.params.zipIdx.map fun (t, k) => declare t s!"a{k}")
-    s!"{retTyName im.results} {im.name}({ps})"
+    s!"{retTyName im.results} {importCName im}({ps})"
   -- the shared header
   let reserve := if guarded.isEmpty then 0 else stackReserve m guarded
   let stackLines := if guarded.isEmpty then [] else
@@ -3352,10 +3416,10 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
         structNames := structNames ++ [n]
         let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
         structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
-    let importDecls := (if ims.any (·.fixed.isSome) then variadicImportPrelude else []) ++
+    let importDecls := (if ims.any (fun im => im.fixed.isSome || isHostImport im) then hostImportPrelude else []) ++
       ims.map fun im => match im.fixed with
         | some k => variadicImportDecl im k
-        | none => "extern " ++ importSig im ++ ";"
+        | none => hostImportDecl im (importSig im)
     let dataUsed := (insts.filterMap fun | .dataAddr _ s => some s | _ => none).eraseDups
     let dataDecls := m.datas.filterMap fun d =>
       if dataUsed.contains d.name then (datas.get? d.name).map (dataDecl · d) else none

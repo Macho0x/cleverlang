@@ -1,4 +1,38 @@
 // Metal binds 31 buffers; the captured scalars and the trap flag take two of them.
-export fun go(out: &mut Slice<U32>, a0: &Slice<U32>, a1: &Slice<U32>, a2: &Slice<U32>, a3: &Slice<U32>, a4: &Slice<U32>, a5: &Slice<U32>, a6: &Slice<U32>, a7: &Slice<U32>, a8: &Slice<U32>, a9: &Slice<U32>, a10: &Slice<U32>, a11: &Slice<U32>, a12: &Slice<U32>, a13: &Slice<U32>, a14: &Slice<U32>, a15: &Slice<U32>, a16: &Slice<U32>, a17: &Slice<U32>, a18: &Slice<U32>, a19: &Slice<U32>, a20: &Slice<U32>, a21: &Slice<U32>, a22: &Slice<U32>, a23: &Slice<U32>, a24: &Slice<U32>, a25: &Slice<U32>, a26: &Slice<U32>, a27: &Slice<U32>, a28: &Slice<U32>) {
-  par(gpu) for (i, o in out.elements()) { o = a0[i] +% a1[i] +% a2[i] +% a3[i] +% a4[i] +% a5[i] +% a6[i] +% a7[i] +% a8[i] +% a9[i] +% a10[i] +% a11[i] +% a12[i] +% a13[i] +% a14[i] +% a15[i] +% a16[i] +% a17[i] +% a18[i] +% a19[i] +% a20[i] +% a21[i] +% a22[i] +% a23[i] +% a24[i] +% a25[i] +% a26[i] +% a27[i] +% a28[i] }
+export fun go(
+  out: &mut Slice<U32>,
+  a0: &Slice<U32>,
+  a1: &Slice<U32>,
+  a2: &Slice<U32>,
+  a3: &Slice<U32>,
+  a4: &Slice<U32>,
+  a5: &Slice<U32>,
+  a6: &Slice<U32>,
+  a7: &Slice<U32>,
+  a8: &Slice<U32>,
+  a9: &Slice<U32>,
+  a10: &Slice<U32>,
+  a11: &Slice<U32>,
+  a12: &Slice<U32>,
+  a13: &Slice<U32>,
+  a14: &Slice<U32>,
+  a15: &Slice<U32>,
+  a16: &Slice<U32>,
+  a17: &Slice<U32>,
+  a18: &Slice<U32>,
+  a19: &Slice<U32>,
+  a20: &Slice<U32>,
+  a21: &Slice<U32>,
+  a22: &Slice<U32>,
+  a23: &Slice<U32>,
+  a24: &Slice<U32>,
+  a25: &Slice<U32>,
+  a26: &Slice<U32>,
+  a27: &Slice<U32>,
+  a28: &Slice<U32>
+) {
+  par(gpu) for (
+    i,
+    o in out.elements()
+  ) { o = a0[i] +% a1[i] +% a2[i] +% a3[i] +% a4[i] +% a5[i] +% a6[i] +% a7[i] +% a8[i] +% a9[i] +% a10[i] +% a11[i] +% a12[i] +% a13[i] +% a14[i] +% a15[i] +% a16[i] +% a17[i] +% a18[i] +% a19[i] +% a20[i] +% a21[i] +% a22[i] +% a23[i] +% a24[i] +% a25[i] +% a26[i] +% a27[i] +% a28[i] }
 }
