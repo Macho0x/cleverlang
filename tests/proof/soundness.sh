@@ -40,6 +40,23 @@ expect_reject "cycle_obfuscated"  "tests/proof/err_cycle_obfuscated.clvr"       
 expect_reject "forged_extern" "tests/proof/err_forged_extern_axiom.clvr" "proof text adds declaration Model\.L\.extern\.fake\.ensures_0"
 expect_reject "forged_kernel" "tests/proof/err_forged_kernel_axiom.clvr" "proof text adds declaration Model\.kernel\.forged"
 
+# 2b. Proof text that switches the kernel's check off: by syntax (refused as text), and by a
+#     metaprogram that never writes `set_option` (caught by the audit's kernel replay)
+expect_reject "skip_kernel_tc" "tests/proof/err_skip_kernel_tc.clvr" "sets a .debug\.\*. option"
+expect_reject "skip_kernel_tc_meta" "tests/proof/err_skip_kernel_tc_meta.clvr" "kernel rejects the compiled model"
+# the replay on its own: the audit script, on a model compiled with the option set by syntax
+mkdir -p "$OUT/tc/real" "$OUT/tc/skel"
+tc_model() { printf 'import Std.Tactic.BVDecide\nnamespace Model\ndef lie.stmt : Prop := (1 : Nat) = 2\ntheorem lie : lie.stmt := by\n  unfold lie.stmt\n  %s\nend Model\n' "$1"; }
+tc_model 'set_option debug.skipKernelTC true in decide +kernel' > "$OUT/tc/real/Model.lean"
+tc_model 'sorry' > "$OUT/tc/skel/Model.lean"
+for d in real skel; do (cd "$OUT/tc/$d" && lean -o Model.olean Model.lean > lean.out 2>&1) || { cat "$OUT/tc/$d/lean.out"; bad=1; }; done
+lean --run tools/proof_audit.lean "$OUT/tc/real" "$OUT/tc/skel" Model.lie > "$OUT/tc/audit.out" 2>&1 || true
+if grep -q "^LAW Model.lie bad .*kernel rejects" "$OUT/tc/audit.out"; then
+  echo "ok   [audit_replay]: the kernel replay rejects an unchecked theorem"
+else
+  echo "FAIL [audit_replay]:"; cat "$OUT/tc/audit.out"; bad=1
+fi
+
 # 3. Clever kernel law depending on Lean-proven lemma must surface as `proven (clever kernel + lean)`
 "$CLEVER" prove tests/proof/kernel_uses_lean.clvr -o "$OUT/kernel_uses_lean.proofs.json" --cache "$OUT/cache" > "$OUT/kernel_uses_lean.out" 2>&1
 if ! grep -q "proven (clever kernel + lean)  kernel_using_lean" "$OUT/kernel_uses_lean.out"; then

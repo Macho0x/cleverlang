@@ -103,7 +103,7 @@ def leanVersion? : IO (Except String String) := do
 /-- The text of `tools/proof_audit.lean`, embedded in this compiler: the script that decides
 whether Lean's verdict on a law stands. It is never looked for in the working directory, whose
 files may be somebody else's: whoever writes the judge writes the verdict. (`include_str` is not
-a tracked input: edit this comment with the file, rev 1.) -/
+a tracked input: edit this comment with the file, rev 3.) -/
 def auditScript : String := include_str "../../tools/proof_audit.lean"
 
 /-- `CLEVER_PROOF_AUDIT`: another audit script, for work on the script itself. -/
