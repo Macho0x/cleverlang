@@ -2,8 +2,8 @@ build      program                  sha256:c8fa20e11cbe2204be31ef413e6ea39bd2644
 target     route                    c (native; C printed for the host's C compiler)
 proven     removed checks           74 (overflow 33, bounds 36, shift 5)
 checked    trap sites               15 (bounds 5, overflow 6, shift 1, unreachable 3)
-           scheduled order          343 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                116 of 116 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 116 of 116; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 29 re-derived, 4 assumed from the linear engine's walk (certificate checked, premises not re-derived)
+           scheduled order          342 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
+           optimizer                116 of 116 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 116 of 116; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 29 re-derived, 8 assumed from the linear engine's walk (certificate checked, premises not re-derived)
 tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            secret erasure           no entry of a secret computation in this build; machine code: `clever secrets F --verify-bin`
 assumed    laws                     2 not proven (not checked 2)
@@ -211,6 +211,3 @@ function edMulSecret  (lib/crypto/src/ec/ed25519.clvr:1092)
 function feWeakBounded  (lib/crypto/src/ec/ed25519.clvr:1116)
   checks      remaining      none
   schedule    reordered      1 regions (21 items), validated
-function feSubLazySafe  (lib/crypto/src/ec/ed25519.clvr:1130)
-  checks      remaining      none
-  schedule    reordered      1 regions (15 items), validated
