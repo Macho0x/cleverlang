@@ -110,6 +110,24 @@ Found on the way:
 - A default build falls back to the C runtime with only a note when `sys/` code does not pass its
   checks; the tests now fail on that note.
 
+## The reactor in CleverLang
+
+`lib/std/src/sys/cleverlibc/uring.clvr`: the default build answers `CLEVER_NET_POLLER=uring` too,
+with no C from the program down to the system call. Medians of 5 undisturbed runs, [lowest..highest].
+
+| requests/s | cleverlibc uring | C uring | cleverlibc epoll | C epoll | tokio |
+|---|---:|---:|---:|---:|---:|
+| C100K barrier | **130.7k** [126..134] | 128.3k [123..130] | 96.1k [93..98] | 97.1k [97..99] | 89.1k [89..90] |
+| C10K barrier | 81.5k [76..83] | 79.4k [77..86] | 66.5k [63..69] | 69.1k [62..70] | 62.6k [61..64] |
+| C10K, 10 requests each | 223k [219..227] | 224k [224..226] | 222k [214..224] | 221k [216..221] | 200k [199..203] |
+| wrk keep-alive, 1024 connections | 600k [598..602] | 599k [592..600] | 569k [564..577] | 567k [566..569] | 484k [480..486] |
+| wrk, 16 pipelined | 8.56M [8.51..8.59] | 8.59M [8.57..8.64] | 8.44M [8.37..8.61] | 6.93M [6.79..6.96] | 6.99M [6.93..7.09] |
+
+System calls per request (keep-alive): 0.027 against 0.026. Memory at C100K: 20.5 MiB against 13.4
+(cleverlibc's epoll build has 9.3, the C one 3.7). A program with a poller grows by 29 KiB on Linux.
+No compiler primitive was missing; the compiler only passes `ringPoller`, so that programs whose
+tasks park on descriptors keep epoll. 87 lines with `unsafe` in the file, by cleverlibc's convention.
+
 ## Limits
 
 - No `UDP_GRO`: a received record is always one datagram. macOS lets workers share a UDP port but
