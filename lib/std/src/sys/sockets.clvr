@@ -222,7 +222,14 @@ unsafe partial fun clever_net_udp_recv_from(
   r
 }
 
-unsafe fun clever_net_udp_send_batch(net: RawPtr, h: U64, msgs: RawPtr, mn: U64, src: RawPtr, n: U64): U64 {
+unsafe fun clever_net_udp_send_batch(
+  net: RawPtr,
+  h: U64,
+  msgs: RawPtr,
+  mn: U64,
+  src: RawPtr,
+  n: U64
+): U64 {
   if (sysio_netOp(net)) {
     sysabi_lockNet()
     val r = if (sysabi_kind(h) == 3) sysabi_sendBatch(h, msgs, mn, src, n, true) else sysFail
@@ -232,7 +239,14 @@ unsafe fun clever_net_udp_send_batch(net: RawPtr, h: U64, msgs: RawPtr, mn: U64,
   if (sysabi_socket(h) & 15 == 4) sysabi_sendBatch(h, msgs, mn, src, n, false) else sysFail
 }
 
-unsafe fun clever_net_udp_recv_batch(net: RawPtr, h: U64, msgs: RawPtr, mn: U64, dst: RawPtr, n: U64): U64 {
+unsafe fun clever_net_udp_recv_batch(
+  net: RawPtr,
+  h: U64,
+  msgs: RawPtr,
+  mn: U64,
+  dst: RawPtr,
+  n: U64
+): U64 {
   val oracle = sysio_netOp(net)
   if (mn < 32 || n < mn / 32) { return sysFail }
   if (oracle) {

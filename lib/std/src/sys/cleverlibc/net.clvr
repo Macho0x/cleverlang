@@ -179,11 +179,20 @@ unsafe partial fun bindSocket(net: RawPtr, ip: U64, port: U64, udp: Bool, reuse:
   if (h != 0 && ip == ip6) { mark(fd, 16, true) }
   h
 }
-unsafe partial fun clever_net_listen(net: RawPtr, port: U64): U64 = bindSocket(net, 0x0100007f, port, false, false)
-unsafe partial fun clever_net_listen_on(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, literalIp(host, n), port, false, false)
-unsafe partial fun clever_net_listen_reuseport(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, literalIp(host, n), port, false, true)
-unsafe partial fun clever_net_udp_bind(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, literalIp(host, n), port, true, false)
-unsafe partial fun clever_net_udp_bind_reuseport(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 = bindSocket(net, literalIp(host, n), port, true, true)
+unsafe partial fun clever_net_listen(net: RawPtr, port: U64): U64 =
+  bindSocket(net, 0x0100007f, port, false, false)
+unsafe partial fun clever_net_listen_on(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  bindSocket(net, literalIp(host, n), port, false, false)
+unsafe partial fun clever_net_listen_reuseport(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  bindSocket(net, literalIp(host, n), port, false, true)
+unsafe partial fun clever_net_udp_bind(net: RawPtr, host: RawPtr, n: U64, port: U64): U64 =
+  bindSocket(net, literalIp(host, n), port, true, false)
+unsafe partial fun clever_net_udp_bind_reuseport(
+  net: RawPtr,
+  host: RawPtr,
+  n: U64,
+  port: U64
+): U64 = bindSocket(net, literalIp(host, n), port, true, true)
 unsafe fun clever_net_port(net: RawPtr, h: U64): U64 {
   netOp(net)
   val fd = anySocketFd(h)
@@ -657,7 +666,14 @@ unsafe fun nameIn(rec: RawPtr, p: RawPtr) {
   }
 }
 fun batchPart(segment: U64, left: U64): U64 = if (segment != 0 && segment < left) segment else left
-unsafe partial fun clever_net_udp_send_batch(net: RawPtr, h: U64, msgs: RawPtr, mn: U64, src: RawPtr, n: U64): U64 {
+unsafe partial fun clever_net_udp_send_batch(
+  net: RawPtr,
+  h: U64,
+  msgs: RawPtr,
+  mn: U64,
+  src: RawPtr,
+  n: U64
+): U64 {
   netOp(net)
   val fd = udpFd(h)
   if (fd == sysFail) { return sysFail }
@@ -698,7 +714,15 @@ unsafe partial fun clever_net_udp_send_batch(net: RawPtr, h: U64, msgs: RawPtr, 
     if (k == 0) { return if (done != 0) done else sysFail }
     val seen = edgesOf(fd)
     val flags = if (wait) 0x4040u64 else 0x4000u64
-    var r = if (darwin() && !offload) sysFail else kernel(nr(269, 307), fd, addr(tls(32768)), k, flags, 0, 0)
+    var r = if (darwin() && !offload) sysFail else kernel(
+      nr(269, 307),
+      fd,
+      addr(tls(32768)),
+      k,
+      flags,
+      0,
+      0
+    )
     if (darwin() && failed(r) && r != wouldBlock && r != interrupted) {
       // Not in this system: one at a time.
       offload = false
@@ -719,7 +743,8 @@ unsafe partial fun clever_net_udp_send_batch(net: RawPtr, h: U64, msgs: RawPtr, 
         val rec = offset(msgs, i *% 32)
         val segment = wordAt(rec, 16) >> 32
         val len = wordAt(batchIov(j), 8)
-        done = done +% (if (segment == 0 || len <= segment) 1u64 else (len +% segment -% 1) / segment)
+        done =
+          done +% (if (segment == 0 || len <= segment) 1u64 else (len +% segment -% 1) / segment)
         at = at +% len
         if (at >= wordAt(rec, 24) >> 32) { i = i +% 1; at = 0 }
       }
@@ -728,7 +753,14 @@ unsafe partial fun clever_net_udp_send_batch(net: RawPtr, h: U64, msgs: RawPtr, 
   }
   done
 }
-unsafe partial fun clever_net_udp_recv_batch(net: RawPtr, h: U64, msgs: RawPtr, mn: U64, buf: RawPtr, n: U64): U64 {
+unsafe partial fun clever_net_udp_recv_batch(
+  net: RawPtr,
+  h: U64,
+  msgs: RawPtr,
+  mn: U64,
+  buf: RawPtr,
+  n: U64
+): U64 {
   netOp(net)
   val fd = udpFd(h)
   if (fd == sysFail || mn < 32 || n < mn / 32) { return sysFail }

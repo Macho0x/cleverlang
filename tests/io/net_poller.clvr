@@ -29,7 +29,8 @@ fun decimal(b: &Bytes): U64 {
   for (i in 0u64 until b.len) { x = x *% 10u64 +% (b[i] -% 48u8).toU64() }
   x
 }
-fun byteOf(i: U64, salt: U64): U8 = ((i *% 131u64 +% (i >> 8u64) *% 7u64 +% salt) & 255u64).truncU8()
+fun byteOf(i: U64, salt: U64): U8 =
+  ((i *% 131u64 +% (i >> 8u64) *% 7u64 +% salt) & 255u64).truncU8()
 
 // a connection through listener l: (client, server), both watched by p for reading
 partial fun link(net: &mut Net, p: U64, l: U64, port: U64): (U64, U64) {
@@ -47,7 +48,16 @@ partial fun link(net: &mut Net, p: U64, l: U64, port: U64): (U64, U64) {
 }
 
 // sends n patterned bytes from a to b, b reading `gap` waits late: the bytes that came right
-partial fun stream(net: &mut Net, p: U64, a: U64, b: U64, n: U64, chunk: U64, gap: U64, fin: Bool): U64 {
+partial fun stream(
+  net: &mut Net,
+  p: U64,
+  a: U64,
+  b: U64,
+  n: U64,
+  chunk: U64,
+  gap: U64,
+  fin: Bool
+): U64 {
   var src = Bytes.zeros(chunk)
   var dst = Bytes.zeros(50000u64)
   var sent = 0u64
@@ -118,7 +128,8 @@ suspend fun main(io: Io): U8 {
   net.send(c1, b"hello world")
   var ok = waitFor(net, p, s1, 1u64) & 1u64 == 1u64 && waitFor(net, p, s1, 1u64) & 1u64 == 1u64
   ok = ok && net.recv(s1, buf.sub(0u64, 5u64)) == 5u64 && waitFor(net, p, s1, 1u64) & 1u64 == 1u64
-  ok = ok && net.recv(s1, buf) == 6u64 && buf[0u64] == 32u8 && net.recv(s1, buf) == netAgain && quiet(net, p, s1)
+  ok = ok && net.recv(s1, buf) == 6u64 && buf[0u64] == 32u8 && net.recv(s1, buf) == netAgain &&
+    quiet(net, p, s1)
   bad = bad + say(out, b"level", ok)
 
   // edge: once for each arrival. On sockets watched so from the start: kqueue keeps the level
@@ -130,7 +141,8 @@ suspend fun main(io: Io): U8 {
   net.send(ce, b"abc")
   ok = waitFor(net, p, se, 1u64) & 1u64 == 1u64 && quiet(net, p, se) && net.recv(se, buf) == 3u64
   net.send(ce, b"de")
-  ok = ok && waitFor(net, p, se, 1u64) & 1u64 == 1u64 && net.recv(se, buf) == 2u64 && net.recv(se, buf) == netAgain
+  ok = ok && waitFor(net, p, se, 1u64) & 1u64 == 1u64 && net.recv(se, buf) == 2u64 &&
+    net.recv(se, buf) == netAgain
   net.close(ce)
   ok = ok && waitFor(net, p, se, 1u64) & 1u64 == 1u64 && net.recv(se, buf) == 0u64
   net.close(se)
@@ -156,16 +168,27 @@ suspend fun main(io: Io): U8 {
   bad = bad + say(out, b"recvTimeout", ok)
 
   // order across small and large sends, send2, and a reader that lags
-  bad = bad + say(out, b"stream small", stream(net, p, c1, s1, 300000u64, 700u64, 0u64, false) == 300000u64)
-  bad = bad + say(out, b"stream mixed", stream(net, p, s1, c1, 5000000u64, 16000u64, 3u64, false) == 5000000u64)
-  bad = bad + say(out, b"stream large", stream(net, p, c1, s1, 20000000u64, 65536u64, 5u64, false) == 20000000u64)
-  ok = net.send2(s1, b"head ", b"body") == 9u64 && waitFor(net, p, c1, 1u64) & 1u64 == 1u64 && net.recv(c1, buf) == 9u64 && buf[5u64] == 98u8
+  bad = bad +
+    say(out, b"stream small", stream(net, p, c1, s1, 300000u64, 700u64, 0u64, false) == 300000u64)
+  bad = bad + say(
+    out,
+    b"stream mixed",
+    stream(net, p, s1, c1, 5000000u64, 16000u64, 3u64, false) == 5000000u64
+  )
+  bad = bad + say(
+    out,
+    b"stream large",
+    stream(net, p, c1, s1, 20000000u64, 65536u64, 5u64, false) == 20000000u64
+  )
+  ok = net.send2(s1, b"head ", b"body") == 9u64 && waitFor(net, p, c1, 1u64) & 1u64 == 1u64 &&
+    net.recv(c1, buf) == 9u64 && buf[5u64] == 98u8
   bad = bad + say(out, b"send2", ok)
 
   // half close: the end of the stream one way, bytes the other
   net.send(c1, b"last")
   net.shutdown(c1)
-  ok = waitFor(net, p, s1, 4u64) & 4u64 == 4u64 && net.recv(s1, buf) == 4u64 && net.recv(s1, buf) == 0u64
+  ok = waitFor(net, p, s1, 4u64) & 4u64 == 4u64 && net.recv(s1, buf) == 4u64 &&
+    net.recv(s1, buf) == 0u64
   net.send(s1, b"still here")
   ok = ok && waitFor(net, p, c1, 1u64) & 1u64 == 1u64 && net.recv(c1, buf) == 10u64
   net.close(s1)
@@ -234,13 +257,15 @@ suspend fun main(io: Io): U8 {
   net.udpSendTo(v, b"127.0.0.1", up, b"one")
   net.udpSendTo(v, b"127.0.0.1", up, b"three")
   ok = ok && waitFor(net, p, u, 1u64) & 1u64 == 1u64 && net.udpRecvFrom(u, buf, who) == 3u64
-  ok = ok && waitFor(net, p, u, 1u64) & 1u64 == 1u64 && net.udpRecvFrom(u, buf, who) == 5u64 && net.udpRecvFrom(u, buf, who) == netAgain
+  ok = ok && waitFor(net, p, u, 1u64) & 1u64 == 1u64 && net.udpRecvFrom(u, buf, who) == 5u64 &&
+    net.udpRecvFrom(u, buf, who) == netAgain
   ok = ok && quiet(net, p, u)
   val w = net.udpBind(b"127.0.0.1", 0u64)
   val wp = net.udpPort(w)
   net.watch(p, w, 1u64 | netEdge)
   net.udpSendTo(v, b"127.0.0.1", wp, b"four")
-  ok = ok && waitFor(net, p, w, 1u64) & 1u64 == 1u64 && quiet(net, p, w) && net.udpRecvFrom(w, buf, who) == 4u64
+  ok = ok && waitFor(net, p, w, 1u64) & 1u64 == 1u64 && quiet(net, p, w) &&
+    net.udpRecvFrom(w, buf, who) == 4u64
   net.udpClose(w)
   net.udpClose(u)
   net.udpClose(v)
@@ -252,12 +277,14 @@ suspend fun main(io: Io): U8 {
   val (c6, s6) = link(net, p, l, port)
   ok = true
   if (net.watch(p4, s6, 1u64) == 0u64) {
-    ok = net.watch(p4, s6, 0u64) == 0u64 && net.watch(p, s6, 3u64) == 0u64 && waitFor(net, p, s6, 2u64) & 2u64 == 2u64
+    ok = net.watch(p4, s6, 0u64) == 0u64 && net.watch(p, s6, 3u64) == 0u64 &&
+      waitFor(net, p, s6, 2u64) & 2u64 == 2u64
     ok = ok && net.watch(p, s6, 1u64) == 0u64 && net.watch(p4, s6, 1u64) == 0u64
     net.send(c6, b"both")
     ok = ok && waitFor(net, p, s6, 1u64) & 1u64 == 1u64 && waitFor(net, p4, s6, 1u64) & 1u64 == 1u64
   }
-  ok = ok && net.setNoDelay(c6, 1u64) == 0u64 && net.setNoDelay(c6, 0u64) == 0u64 && net.setNoDelay(c6, 1u64) == 0u64
+  ok = ok && net.setNoDelay(c6, 1u64) == 0u64 && net.setNoDelay(c6, 0u64) == 0u64 &&
+    net.setNoDelay(c6, 1u64) == 0u64
   net.close(c6)
   net.close(s6)
   net.close(p4)
@@ -311,7 +338,11 @@ suspend fun main(io: Io): U8 {
           val r = mine.recv(h, tmp)
           if (r != netAgain && r != fsFail) {
             if (h == a) { pings = pings + r }
-            if (h == c4) { bytes = bytes + r; if (r == 0u64) { ended = true; mine.watch(p2, c4, 0u64) } }
+            if (h == c4) { bytes = bytes + r; if (r == 0u64) { ended = true; mine.watch(
+              p2,
+              c4,
+              0u64
+            ) } }
           }
         }
       }

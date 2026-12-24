@@ -28,12 +28,21 @@ partial fun main(io: Io): U8 {
   for (rep in 0u64 until 5u64) {
     val t0 = clock.now()
     for (k in 0u64 until rounds) {
-      for (i in 0u64 until 32u64) { if (net.udpSendTo(s, b"127.0.0.1", to, src.sub(1200u64 * i, 1200u64)) != 1200u64) { bad = bad + 1u64 } }
+      for (i in 0u64 until 32u64) { if (net.udpSendTo(
+        s,
+        b"127.0.0.1",
+        to,
+        src.sub(1200u64 * i, 1200u64)
+      ) != 1200u64) { bad = bad + 1u64 } }
     }
     val t1 = clock.now()
     for (k in 0u64 until rounds) { if (net.udpSendBatch(s, m, src) != 32u64) { bad = bad + 1u64 } }
     val t2 = clock.now()
-    for (k in 0u64 until rounds) { if (net.udpSendBatch(s, one, src) != 32u64) { bad = bad + 1u64 } }
+    for (k in 0u64 until rounds) { if (net.udpSendBatch(
+      s,
+      one,
+      src
+    ) != 32u64) { bad = bad + 1u64 } }
     val t3 = clock.now()
     one.storeLe64(16u64, rp | (1200u64 << 32u64))
     var a = 0u64
@@ -42,7 +51,11 @@ partial fun main(io: Io): U8 {
     for (k in 0u64 until rounds / 4u64) {
       net.udpSendBatch(s, one, src)
       val u0 = clock.now()
-      for (i in 0u64 until 32u64) { if (net.udpRecvFrom(r, src.sub(1200u64 * i, 1200u64), peer) == 1200u64) { got = got + 1u64 } }
+      for (i in 0u64 until 32u64) { if (net.udpRecvFrom(
+        r,
+        src.sub(1200u64 * i, 1200u64),
+        peer
+      ) == 1200u64) { got = got + 1u64 } }
       val u1 = clock.now()
       net.udpSendBatch(s, one, src)
       val u2 = clock.now()

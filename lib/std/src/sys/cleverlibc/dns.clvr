@@ -506,7 +506,11 @@ unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: 
   var done = 0u64
   while (done < n) {
     val now = sysabi_clock(false)
-    if (now >= limit || waitFd(fd, if (send) 4u64 else 1u64, (limit -% now) / 1000000 +% 1) != 1) { return false }
+    if (now >= limit || waitFd(
+      fd,
+      if (send) 4u64 else 1u64,
+      (limit -% now) / 1000000 +% 1
+    ) != 1) { return false }
     val k = dnsData(fd, offset(buf, done), n -% done, send)
     if (k != wouldBlock) {
       if (k == 0 || k > n -% done) { return false }
