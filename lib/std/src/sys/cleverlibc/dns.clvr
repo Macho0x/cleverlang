@@ -1,7 +1,8 @@
 // DNS resolver with:
 //   - 64-entry TTL-bounded cache (positive 1..300s, negative <= 5s)
 //   - /etc/resolv.conf and /etc/hosts caches keyed by (mtime, size), re-stat'd at most once/s
-//   - Parallel A + AAAA queries over a single connected UDP socket matched by transaction ID
+//   - Parallel A + AAAA queries over a single connected UDP socket matched by transaction ID.
+//     Both answers count: after the first, the other has a short time to come
 //
 // Global storage via sysabi_dns() (128 bytes):
 //   0: lock word
@@ -10,8 +11,9 @@
 // State page layout (65536 bytes):
 //   0..255:   header (LRU clock, active server/port, resolv.conf cache, hosts cache)
 //   256..20735: 64 DNS cache entries * 320 bytes:
-//               0: expiresNs, 8: ip (v4 / ip6 / sysFail), 16..31: ip6bytes,
-//               32: nameLen, 40: lruSeq, 48..303: lowercased name
+//               0: expiresNs, 8: IPv4 address or sysFail, 16..31: ip6bytes,
+//               32: nameLen, 40: lruSeq, 48..303: lowercased name,
+//               304: ip6 or sysFail, 312: families that were asked for
 //   24576..65535: 40960 bytes packed /etc/hosts entries:
 //               0: ip, 8..23: ip6bytes, 24: nameLen, 32..: lowercased name (8-byte aligned)
 const dnsCacheEntries: U64 = 64
@@ -19,9 +21,40 @@ const dnsEntryStride: U64 = 320
 const dnsTableOff: U64 = 256
 const dnsHostsOff: U64 = 24576
 const dnsHostsCap: U64 = 40960
-const dnsMiss: U64 = 0xfffffffffffffffe
 const dnsCheckIntervalNs: U64 = 1000000000
 const dnsNegTtlNs: U64 = 5000000000
+// How long the second answer may take after the first. An IPv4 address is tried first, so its
+// absence costs more than that of an IPv6 one.
+const dnsGrace4Ns: U64 = 500000000
+const dnsGrace6Ns: U64 = 50000000
+
+// Address families, as `resolve` is asked for them.
+const wantV4: U64 = 1
+const wantV6: U64 = 2
+
+// What `resolve` found, at most one address of each family, in this thread's block:
+// 0: IPv4 address or sysFail, 8: ip6 or sysFail, 16..31: ip6bytes.
+unsafe fun found(): RawPtr = tls(22808)
+unsafe fun noneFound() {
+  putWord(found(), 0, sysFail)
+  putWord(found(), 8, sysFail)
+}
+// Keeps the first address of its family; the bytes of an ip6 one are in tls(1568).
+unsafe fun noteFound(ip: U64) {
+  val at = if (ip == ip6) 8u64 else 0u64
+  if (ip == sysFail || wordAt(found(), at) != sysFail) { return }
+  putWord(found(), at, ip)
+  if (ip == ip6) { sysio_memcpy(offset(found(), 16), tls(1568), 16) }
+}
+unsafe fun anyFound(want: U64): Bool =
+  (want & wantV4 != 0 && wordAt(found(), 0) != sysFail) ||
+    (want & wantV6 != 0 && wordAt(found(), 8) != sysFail)
+// The address of a family for `endpoint`, or sysFail.
+unsafe fun foundAddress(family: U64): U64 {
+  if (family == wantV4) { return wordAt(found(), 0) }
+  if (wordAt(found(), 8) == ip6) { sysio_memcpy(tls(1568), offset(found(), 16), 16) }
+  wordAt(found(), 8)
+}
 
 fun white(c: U64): Bool = c == 32 || c == 9 || c == 13
 fun asciiLower(c: U64): U64 = if (c >= 65 && c <= 90) c +% 32 else c
@@ -202,15 +235,14 @@ unsafe partial fun loadHostsCache(st: RawPtr): Bool {
 
 // Host aliases are case insensitive. Streaming fallback when /etc/hosts exceeds
 // the in-memory parsed cache.
-unsafe partial fun hostsFileStream(host: RawPtr, n: U64): U64 {
+unsafe partial fun hostsFileStream(host: RawPtr, n: U64) {
   val path = tls(1536)
   resolverPath(path, true)
   val fd = openAt(cwd, path, 0x80000)
-  if (failed(fd)) { return sysFail }
+  if (failed(fd)) { return }
   val buf = tls(131072)
   var used = 0u64
   var skip = false
-  var found = sysFail
   while (true) {
     var r = interrupted
     while (r == interrupted) { r = k3(nr(63, 0), fd, addr(buf) +% used, 65535u64 -% used) }
@@ -239,27 +271,26 @@ unsafe partial fun hostsFileStream(host: RawPtr, n: U64): U64 {
                 )) != asciiLower(byteAt(host, j))) { matchName = false; break }
               }
               if (matchName) {
-                found = literalIp(offset(buf, ipStart), len)
-                if (found != sysFail) { break }
+                noteFound(literalIp(offset(buf, ipStart), len))
+                break
               }
             }
           }
         }
-        if (found != sysFail) { break }
         skip = false
         start = i +% 1
       }
     }
-    if (r == 0 || found != sysFail) { break }
+    if (r == 0) { break }
     used = end -% start
     if (used == 65535) { skip = true; used = 0 }
     sysio_memmove(buf, offset(buf, start), used)
   }
   closeFd(fd)
-  found
 }
 
-unsafe partial fun hostsFile(host: RawPtr, n: U64): U64 {
+// Notes the first address of each family that the file has for the name.
+unsafe partial fun hostsFile(host: RawPtr, n: U64) {
   val lower = tls(22536)
   lowerCopy(lower, host, n)
   val now = sysabi_clock(false)
@@ -291,7 +322,8 @@ unsafe partial fun hostsFile(host: RawPtr, n: U64): U64 {
   }
   if (mode == 2) {
     sysio_unlock(sysabi_dns())
-    return hostsFileStream(host, n)
+    hostsFileStream(host, n)
+    return
   }
   val total = wordAt(st, 128)
   var at = 0u64
@@ -301,13 +333,11 @@ unsafe partial fun hostsFile(host: RawPtr, n: U64): U64 {
     if (nl == n && sysio_memcmp(offset(ent, 32), lower, n) == 0i32) {
       val ip = wordAt(ent, 0)
       if (ip == ip6) { sysio_memcpy(tls(1568), offset(ent, 8), 16) }
-      sysio_unlock(sysabi_dns())
-      return ip
+      noteFound(ip)
     }
     at = at +% 32u64 +% ((nl +% 7) & ~7u64)
   }
   sysio_unlock(sysabi_dns())
-  sysFail
 }
 
 unsafe fun serverMatches(st: RawPtr, server: U64, server6: RawPtr, port: U64): Bool {
@@ -325,45 +355,50 @@ unsafe fun syncCacheServer(st: RawPtr, server: U64, server6: RawPtr, port: U64) 
   }
 }
 
-// Returns IPv4 / ip6 on positive hit, sysFail on negative hit, dnsMiss on miss.
+// Whether the cache answers for the families of `want`; what it has is noted. An entry that was
+// made for fewer families is a miss.
 unsafe partial fun dnsCacheLookup(
   lower: RawPtr,
   n: U64,
   server: U64,
   server6: RawPtr,
-  port: U64
-): U64 {
+  port: U64,
+  want: U64
+): Bool {
   val now = sysabi_clock(false)
   sysio_lock(sysabi_dns())
   val st = dnsState()
   if (!serverMatches(st, server, server6, port)) {
     sysio_unlock(sysabi_dns())
-    return dnsMiss
+    return false
   }
   for (i in 0u64 until dnsCacheEntries) {
     val ent = offset(st, dnsTableOff +% i *% dnsEntryStride)
     val exp = wordAt(ent, 0)
-    if (exp > now && wordAt(ent, 32) == n && sysio_memcmp(offset(ent, 48), lower, n) == 0i32) {
+    if (exp > now && wordAt(ent, 32) == n && want & ~wordAt(ent, 312) == 0 &&
+        sysio_memcmp(offset(ent, 48), lower, n) == 0i32) {
       val seq = wordAt(st, 0) +% 1
       putWord(st, 0, seq)
       putWord(ent, 40, seq)
-      val ip = wordAt(ent, 8)
-      if (ip == ip6) { sysio_memcpy(tls(1568), offset(ent, 16), 16) }
+      putWord(found(), 0, wordAt(ent, 8))
+      putWord(found(), 8, wordAt(ent, 304))
+      sysio_memcpy(offset(found(), 16), offset(ent, 16), 16)
       sysio_unlock(sysabi_dns())
-      return ip
+      return true
     }
   }
   sysio_unlock(sysabi_dns())
-  dnsMiss
+  false
 }
 
+// Keeps what was found when the families of `want` were asked for.
 unsafe partial fun dnsCachePut(
   lower: RawPtr,
   n: U64,
   server: U64,
   server6: RawPtr,
   port: U64,
-  ip: U64,
+  want: U64,
   ttlNs: U64
 ) {
   val now = sysabi_clock(false)
@@ -390,11 +425,13 @@ unsafe partial fun dnsCachePut(
   putWord(st, 0, seq)
   val ent = offset(st, dnsTableOff +% target *% dnsEntryStride)
   putWord(ent, 0, exp)
-  putWord(ent, 8, ip)
-  if (ip == ip6) { sysio_memcpy(offset(ent, 16), tls(1568), 16) }
+  putWord(ent, 8, wordAt(found(), 0))
+  sysio_memcpy(offset(ent, 16), offset(found(), 16), 16)
   putWord(ent, 32, n)
   putWord(ent, 40, seq)
   sysio_memcpy(offset(ent, 48), lower, n)
+  putWord(ent, 304, wordAt(found(), 8))
+  putWord(ent, 312, want)
   sysio_unlock(sysabi_dns())
 }
 
@@ -566,24 +603,26 @@ unsafe fun dnsPort(): U64 {
   53
 }
 
-unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
-  if (n == 0 || n > 254) { return sysFail }
-  val ip = literalIp(host, n)
-  if (ip != sysFail) { return ip }
-  val local = hostsFile(host, n)
-  if (local != sysFail) { return local }
+// Finds the name's addresses of the families in `want`, for `foundAddress`. False: it has none.
+unsafe partial fun resolve(host: RawPtr, n: U64, want: U64): Bool {
+  noneFound()
+  if (n == 0 || n > 254) { return false }
+  noteFound(literalIp(host, n))
+  if (anyFound(wantV4 | wantV6)) { return anyFound(want) }
+  hostsFile(host, n)
+  if (anyFound(want)) { return true }
+  noneFound()
   val server = nameserver()
-  if (server == sysFail) { return sysFail }
+  if (server == sysFail) { return false }
   val server6 = tls(22792)
   if (server == ip6) { sysio_memcpy(server6, tls(1568), 16) }
   val port = dnsPort()
   val lower = tls(22536)
   lowerCopy(lower, host, n)
-  val cached = dnsCacheLookup(lower, n, server, server6, port)
-  if (cached != dnsMiss) { return cached }
+  if (dnsCacheLookup(lower, n, server, server6, port, want)) { return anyFound(want) }
   val q4 = tls(16384)
   val qn = dnsQuery(q4, host, n)
-  if (qn == 0) { return sysFail }
+  if (qn == 0) { return false }
   val id4 = get16(q4, 0)
   val q6 = tls(16896)
   sysio_memcpy(q6, q4, qn)
@@ -593,20 +632,23 @@ unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
   be16(q6, qn -% 4, 28)
   if (server == ip6) { sysio_memcpy(tls(1568), server6, 16) }
   val fd = socketFd(true, server)
-  if (failed(fd)) { return sysFail }
+  if (failed(fd)) { return false }
   val reply = tls(131072)
-  var answer = sysFail
-  var done4 = false
-  var done6 = false
-  var trunc4 = false
-  var trunc6 = false
+  var ttl = 300u64
+  // Families without a reply so far; those whose reply was cut short; those that a server
+  // failure or silence leaves open.
+  var waiting = want
+  var cut = 0u64
+  var open = 0u64
   var gotReply = false
-  if (k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server)) == 0 &&
-      dnsData(fd, q4, qn, true) == qn) {
-    val sent6 = dnsData(fd, q6, qn, true) == qn
-    if (!sent6) { done6 = true }
-    val limit = sysabi_clock(false) +% 2000000000
-    while (!done4 || !done6) {
+  if (k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server)) == 0) {
+    var sent = 0u64
+    if (want & wantV4 != 0 && dnsData(fd, q4, qn, true) == qn) { sent = sent | wantV4 }
+    if (want & wantV6 != 0 && dnsData(fd, q6, qn, true) == qn) { sent = sent | wantV6 }
+    open = want & ~sent
+    waiting = sent
+    var limit = sysabi_clock(false) +% 2000000000
+    while (waiting != 0) {
       val now = sysabi_clock(false)
       if (now >= limit) { break }
       val rem = (limit -% now +% 999999) / 1000000
@@ -615,42 +657,56 @@ unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
       if (got != wouldBlock) {
         if (got < 12 || got > 4096) { break }
         val rid = get16(reply, 0)
-        val truncated = readBE(reply, 2) & 0xfa00 == 0x8200
-        if (!done4 && rid == id4) {
-          done4 = true
+        val family =
+          if (waiting & wantV4 != 0 && rid == id4) wantV4
+          else if (waiting & wantV6 != 0 && rid == id6) wantV6
+          else 0u64
+        if (family != 0) {
+          waiting = waiting & ~family
           gotReply = true
-          if (truncated) { trunc4 = true }
+          if (readBE(reply, 2) & 0xfa00 == 0x8200) { cut = cut | family }
           else {
-            val a = dnsAnswer(q4, qn, reply, got)
-            if (a != sysFail) { answer = a; break }
-          }
-        } else if (!done6 && rid == id6) {
-          done6 = true
-          gotReply = true
-          if (truncated) { trunc6 = true }
-          else {
-            val a = dnsAnswer(q6, qn, reply, got)
-            if (a != sysFail) { answer = a; break }
+            val a = dnsAnswer(if (family == wantV4) q4 else q6, qn, reply, got)
+            if (a != sysFail) {
+              noteFound(a)
+              ttl = smaller(ttl, wordAt(tls(22528), 0))
+              val grace = if (family == wantV4) dnsGrace6Ns else dnsGrace4Ns
+              limit = smaller(limit, sysabi_clock(false) +% grace)
+            } else if (readBE(reply, 2) & 0xfa0f != 0x8000) { open = open | family }
           }
         }
       }
     }
   }
   closeFd(fd)
-  if (answer == sysFail && trunc4) {
-    answer = dnsTcp(server, server6, port, q4, qn, reply)
+  open = open | waiting
+  // Over TCP; an IPv6 address only when there is no other.
+  if (cut & wantV4 != 0) {
+    val a = dnsTcp(server, server6, port, q4, qn, reply)
+    if (a == sysFail) { open = open | wantV4 }
+    else { noteFound(a); ttl = smaller(ttl, wordAt(tls(22528), 0)) }
   }
-  if (answer == sysFail && trunc6) {
-    answer = dnsTcp(server, server6, port, q6, qn, reply)
+  if (cut & wantV6 != 0) {
+    val a = if (anyFound(want)) sysFail else dnsTcp(server, server6, port, q6, qn, reply)
+    if (a == sysFail) { open = open | wantV6 }
+    else { noteFound(a); ttl = smaller(ttl, wordAt(tls(22528), 0)) }
   }
-  if (answer != sysFail) {
-    val ttlSec = wordAt(tls(22528), 0)
-    val clamped = if (ttlSec < 1) 1u64 else if (ttlSec > 300) 300u64 else ttlSec
-    dnsCachePut(lower, n, server, server6, port, answer, clamped *% 1000000000)
-    return answer
+  if (anyFound(want)) {
+    // Ask again soon for an address that may exist; without the IPv4 one, at the next call.
+    val ns = ttl *% 1000000000
+    if (open & wantV4 == 0) {
+      dnsCachePut(
+        lower,
+        n,
+        server,
+        server6,
+        port,
+        want,
+        if (open == 0) ns else smaller(ns, dnsNegTtlNs)
+      )
+    }
+    return true
   }
-  if (gotReply) {
-    dnsCachePut(lower, n, server, server6, port, sysFail, dnsNegTtlNs)
-  }
-  sysFail
+  if (gotReply) { dnsCachePut(lower, n, server, server6, port, want, dnsNegTtlNs) }
+  false
 }

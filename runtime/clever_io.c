@@ -813,6 +813,7 @@ static bool clv_ring_output(uint64_t h, uint8_t *a, uint64_t an, uint8_t *b, uin
   clv_usock *s = clv_usock_lock(h, &r);
   if (!s) return false;
   *out = flush ? clv_ring_flush(r, s, (uint32_t)(h - 1)) : clv_ring_send(r, s, h, a, an, b, bn);
+  if (flush && *out == CLV_AGAIN && (s->fl & US_SENT)) s->fl |= US_STALL;
   clv_ring_unlock(r, true);
   return true;
 }
@@ -869,8 +870,8 @@ static uint64_t sysabi_shutdown(uint64_t c) {
   clv_usock *s = clv_usock_lock(c, &r);
   if (s) {
     uint64_t k = clv_ring_flush(r, s, (uint32_t)(c - 1));
-    if (k == CLV_AGAIN) s->fl |= US_SHUT; /* once the output is out */
-    else k = k || shutdown((int)(c - 1), SHUT_WR) ? CLV_FAIL : 0;
+    if (k == CLV_AGAIN && (s->tx || (s->fl & (US_SENT | US_CONN)))) s->fl |= US_SHUT; /* once the output is out */
+    else k = (k && k != CLV_AGAIN) || shutdown((int)(c - 1), SHUT_WR) ? CLV_FAIL : 0;
     clv_ring_unlock(r, true);
     return k == CLV_AGAIN ? 0 : k;
   }

@@ -52,7 +52,8 @@ enum {
   US_TODO = 1 << 16, US_READY = 1 << 17, /* on those lists */
   US_SENT = 1 << 18,   /* its SEND is part of the submission under way */
   US_SHUT = 1 << 19,   /* shut the write half down once the output is out */
-  US_CLOSE = 1 << 20   /* closed by another thread during a submission: the owner finishes it */
+  US_CLOSE = 1 << 20,  /* closed by another thread during a submission: the owner finishes it */
+  US_STALL = 1 << 21   /* a writer was turned away during US_SENT: report when it ends */
 };
 enum { UT_IGNORE, UT_RECV, UT_ACCEPT, UT_PIN, UT_POUT, UT_SEND, UT_LINGER, UT_WAKE };
 
@@ -97,6 +98,7 @@ struct clv_ring {
   pthread_mutex_t mu;
   pthread_t owner;
   int fd, wake_fd, enabled, dead, wake_armed;
+  int inside, closing; /* the owner is inside io_uring_enter, without the lock; it is to drop the ring */
   uint32_t maxfd;
   struct clv_ring *next; /* every ring, for the exit handler */
   /* submission and completion rings */
@@ -321,6 +323,9 @@ static void clv_sq_socket(clv_ring *r, clv_usock *s, uint32_t fd) {
     s->tx = NULL;
     s->fl |= US_SENT;
     clv_sq_send(r, (int)fd, s->gen, t, false, false);
+  } else if ((f & US_SHUT) && !s->tx && !block && !(f & (US_SENT | US_ERR))) {
+    s->fl &= ~(uint32_t)US_SHUT;
+    shutdown((int)fd, SHUT_WR);
   }
   if (block && !(f & (US_POUT | US_ERR))) {
     s->fl |= US_POUT;
@@ -544,6 +549,10 @@ static void clv_out_done(clv_ring *r, clv_out *o) {
       clv_ready(r, s, (uint32_t)o->fd);
     }
   }
+  if (s->fl & US_STALL) {
+    s->fl &= ~(uint32_t)US_STALL;
+    if (!again) clv_ready(r, s, (uint32_t)o->fd); /* else it is blocked now, and POLLOUT reports it */
+  }
   if (s->fl & US_CLOSE) { clv_usock_detach(r, s, (uint32_t)o->fd); return; }
   if (s->tx) clv_todo(r, s, (uint32_t)o->fd);
   else if (s->fl & US_SHUT) { s->fl &= ~(uint32_t)US_SHUT; shutdown(o->fd, SHUT_WR); }
@@ -565,9 +574,7 @@ static void clv_ring_reap(clv_ring *r) {
   if (r->held > r->provided / 2) clv_buf_more(r);
 }
 
-/* One system call: submits what is queued and waits up to `ns` for a completion (0: does not
- * wait; UINT64_MAX: no limit). 0, or an errno. The lock is not held while it waits. */
-static int clv_ring_turn(clv_ring *r, uint64_t ns) {
+static int clv_ring_turn_once(clv_ring *r, uint64_t ns) {
   if (r->dead) return EBADF;
   if (!r->enabled) {
     if (syscall(__NR_io_uring_register, r->fd, IORING_REGISTER_ENABLE_RINGS, NULL, 0) != 0) return errno;
@@ -588,10 +595,12 @@ static int clv_ring_turn(clv_ring *r, uint64_t ns) {
     if (atomic_load_explicit(r->cq_head, memory_order_relaxed) != atomic_load_explicit(r->cq_tail, memory_order_acquire)) ns = 0;
     if (submit || ns || (atomic_load_explicit(r->sq_flags, memory_order_acquire) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))) {
       struct __kernel_timespec ts = {(long long)(ns / 1000000000u), (long long)(ns % 1000000000u)};
+      r->inside = 1;
       pthread_mutex_unlock(&r->mu);
       int k = clv_ring_enter(r, submit, ns ? 1 : 0, IORING_ENTER_GETEVENTS, ns && ns != UINT64_MAX ? &ts : NULL);
       err = k < 0 && errno != ETIME && errno != EAGAIN && errno != EBUSY ? errno : 0;
       pthread_mutex_lock(&r->mu);
+      r->inside = 0;
     }
     clv_ring_reap(r);
     if (err && err != EINTR) break;
@@ -603,6 +612,49 @@ static int clv_ring_turn(clv_ring *r, uint64_t ns) {
   for (uint32_t i = 0; i < n; i++) clv_out_done(r, &r->outs[i]);
   r->nouts = 0;
   return err;
+}
+static int clv_ring_finish(clv_ring *r);
+/* One system call: submits what is queued and waits up to `ns` for a completion (0: does not
+ * wait; UINT64_MAX: no limit). 0, or an errno. The lock is not held while it waits: a thread
+ * that closes the poller meanwhile leaves that to this one, which uses the ring's memory. */
+static int clv_ring_turn(clv_ring *r, uint64_t ns) {
+  int err = clv_ring_turn_once(r, ns);
+  if (!r->closing) return err;
+  r->closing = 0;
+  (void)clv_ring_finish(r);
+  return EBADF;
+}
+
+static uint64_t clv_ring_now(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+/* how long a peer that reads nothing holds the end of a poller or of the program */
+#define CLV_DRAIN_NS 1000000000u
+/* sends `t` until `end`; true: all of it went */
+static bool clv_tx_drain(int fd, clv_tx *t, uint64_t end) {
+  while (t && t->off < t->len) {
+    ssize_t k = send(fd, t->data + t->off, t->len - t->off, MSG_NOSIGNAL | MSG_DONTWAIT);
+    uint64_t now = clv_ring_now();
+    if (k > 0) t->off += (uint32_t)k;
+    else if (k < 0 && errno == EINTR) continue;
+    else if (errno != EAGAIN || now >= end) return false;
+    else { struct pollfd pf = {fd, POLLOUT, 0}; poll(&pf, 1, (int)((end - now) / 1000000) + 1); }
+  }
+  return true;
+}
+/* Closes a socket after its output (NULL: none), which no ring will send any more. What the peer
+ * does not take in time is lost: the connection is reset, so that it does not look complete. */
+static void clv_close_after(clv_ring *r, int fd, clv_tx *t, uint64_t end) {
+  if (t) {
+    if (!clv_tx_drain(fd, t, end)) {
+      struct linger now = {1, 0};
+      setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
+    }
+    clv_tx_free(r, t);
+  }
+  close(fd);
 }
 
 /* ---- sockets ---- */
@@ -628,8 +680,7 @@ static void clv_usock_detach(clv_ring *r, clv_usock *s, uint32_t fd) {
   s->gen++;
   atomic_store_explicit(&s->r, NULL, memory_order_release);
   if (r->dead || (!d.tx && !d.narmed)) {
-    if (d.tx) { ssize_t k = send(d.fd, d.tx->data + d.tx->off, d.tx->len - d.tx->off, MSG_NOSIGNAL | MSG_DONTWAIT); (void)k; clv_tx_free(r, d.tx); }
-    close(d.fd);
+    clv_close_after(r, d.fd, d.tx, clv_ring_now() + CLV_DRAIN_NS);
     return;
   }
   r->dying = clv_grow(r->dying, r->ndying, &r->capdying, sizeof *r->dying);
@@ -771,8 +822,10 @@ static uint64_t clv_ring_send(clv_ring *r, clv_usock *s, uint64_t h, uint8_t *a,
   }
   clv_tx *t = s->tx;
   uint64_t have = t ? t->len : 0;
-  if (n + have > CLV_TX_BIG || r->dead || (r->ntx >= CLV_TX_BATCH && !t))
-    return s->fl & US_SENT ? CLV_AGAIN : clv_ring_direct(r, s, fd, a, an, b, bn);
+  if (n + have > CLV_TX_BIG || r->dead || (r->ntx >= CLV_TX_BATCH && !t)) {
+    if (s->fl & US_SENT) { s->fl |= US_STALL; return CLV_AGAIN; }
+    return clv_ring_direct(r, s, fd, a, an, b, bn);
+  }
   if (!t || t->cap < have + n) {
     clv_tx *w = clv_tx_new(r, have + n);
     if (!w) return CLV_FAIL;
@@ -837,17 +890,13 @@ static bool clv_ring_any(clv_ring *r) {
   return false;
 }
 
-static uint64_t clv_ring_now(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
-}
 static uint64_t clv_ring_wait(uint64_t p, uint8_t *buf, uint64_t cap, uint64_t ms) {
   clv_ring *r;
   if (!clv_usock_lock(p, &r)) return CLV_FAIL;
   uint64_t ns = ms == CLV_FAIL ? UINT64_MAX : ms * 1000000u, end = ns && ns != UINT64_MAX ? clv_ring_now() + ns : 0, k;
   for (;;) {
     int err = clv_ring_turn(r, clv_ring_any(r) ? 0 : ns);
+    if (r->dead) { k = CLV_FAIL; break; }
     k = clv_ring_collect(r, (struct epoll_event *)buf, cap);
     if (k || !ns) break;
     if (err) { k = err == EINTR ? CLV_FAIL - 2 : CLV_FAIL; break; }
@@ -875,8 +924,9 @@ static bool clv_ring_poll(uint64_t fd, bool writing, uint64_t ms, uint64_t *out)
     int err = 0;
     bool mine = !r->enabled || clv_ring_mine(r);
     if (mine) err = clv_ring_turn(r, end == UINT64_MAX ? end : end - now);
+    bool dropped = r->dead; /* the poller was closed, not the socket: poll(2) is asked instead */
     clv_ring_unlock(r, !mine);
-    if (err) { *out = err == EINTR ? CLV_FAIL - 2 : CLV_FAIL; return true; }
+    if (err && !dropped) { *out = err == EINTR ? CLV_FAIL - 2 : CLV_FAIL; return true; }
     if (!mine) { struct timespec nap = {0, 200000}; nanosleep(&nap, NULL); }
   }
 }
@@ -887,7 +937,7 @@ static bool clv_ring_poll(uint64_t fd, bool writing, uint64_t ms, uint64_t *out)
 static void clv_rings_exit(void) {
   for (clv_ring *r = atomic_load_explicit(&clv_rings, memory_order_acquire); r; r = r->next) {
     if (pthread_mutex_trylock(&r->mu) != 0) continue;
-    uint64_t end = clv_ring_now() + 1000000000u; /* a peer that reads nothing cannot hold the exit */
+    uint64_t end = clv_ring_now() + CLV_DRAIN_NS;
     for (uint32_t i = 0, n = r->ndying + r->nlinger; r->ntx && i < n + r->maxfd + 1; i++) {
       clv_tx *t = NULL;
       int fd = -1;
@@ -898,13 +948,7 @@ static void clv_rings_exit(void) {
         clv_usock *s = clv_usock_at(i - n, false);
         if (s && atomic_load_explicit(&s->r, memory_order_relaxed) == r && !(s->fl & US_SENT)) { fd = (int)(i - n); t = s->tx; }
       }
-      while (t && t->off < t->len) {
-        ssize_t k = send(fd, t->data + t->off, t->len - t->off, MSG_NOSIGNAL | MSG_DONTWAIT);
-        uint64_t now = clv_ring_now();
-        if (k > 0) t->off += (uint32_t)k;
-        else if (errno != EAGAIN || now >= end) break;
-        else { struct pollfd pf = {fd, POLLOUT, 0}; poll(&pf, 1, (int)((end - now) / 1000000) + 1); }
-      }
+      (void)clv_tx_drain(fd, t, end);
     }
     r->ndying = r->nlinger = 0;
     pthread_mutex_unlock(&r->mu);
@@ -999,33 +1043,57 @@ static uint64_t clv_ring_new(void) {
  * record stays (another thread may be about to lock it), its memory goes unless it is needed. */
 static uint64_t clv_ring_drop(uint64_t p) {
   clv_ring *r;
-  clv_usock *me = clv_usock_lock(p, &r);
-  if (!me) return CLV_FAIL;
-  if (r->enabled && clv_ring_mine(r)) (void)clv_ring_turn(r, 0);
+  if (!clv_usock_lock(p, &r)) return CLV_FAIL;
+  if (r->closing || r->dead) { pthread_mutex_unlock(&r->mu); return CLV_FAIL; } /* by another thread */
+  int k = 0;
+  if (!r->inside) k = clv_ring_finish(r);
+  else {
+    /* the owner is waiting in the kernel, on memory that must stay until it is back */
+    uint64_t one = 1;
+    ssize_t w = write(r->wake_fd, &one, 8);
+    (void)w;
+    r->closing = 1;
+    while (!r->dead) {
+      struct timespec nap = {0, 200000};
+      pthread_mutex_unlock(&r->mu);
+      nanosleep(&nap, NULL);
+      pthread_mutex_lock(&r->mu);
+    }
+  }
+  pthread_mutex_unlock(&r->mu);
+  return k == 0 ? 0 : CLV_FAIL;
+}
+/* with the lock held and no thread inside io_uring_enter */
+static int clv_ring_finish(clv_ring *r) {
+  clv_usock *me = clv_usock_at((uint32_t)r->fd, false);
+  if (clv_ring_mine(r)) (void)clv_ring_turn_once(r, 0);
   r->dead = 1;
+  uint64_t end = clv_ring_now() + CLV_DRAIN_NS;
   bool keep = false;
   for (uint32_t fd = 0; fd <= r->maxfd; fd++) {
     clv_usock *s = clv_usock_at(fd, false);
     if (!s || s == me || atomic_load_explicit(&s->r, memory_order_relaxed) != r) continue;
+    if ((s->fl & US_SHUT) && !(s->fl & (US_SENT | US_ERR)) && clv_tx_drain((int)fd, s->tx, end)) {
+      /* nobody will be there to end the stream later */
+      if (s->tx) { clv_tx_free(r, s->tx); s->tx = NULL; }
+      s->fl &= ~(uint32_t)US_SHUT;
+      shutdown((int)fd, SHUT_WR);
+    }
     if (s->tx && !(s->fl & US_SENT)) (void)clv_ring_direct(r, s, fd, NULL, 0, NULL, 0);
     if (atomic_load_explicit(&s->r, memory_order_relaxed) != r) continue;
     s->fl &= ~(uint32_t)(US_ARMED | US_CANCEL | US_PIN | US_POUT | US_TODO | US_BLOCK);
     if (!clv_usock_release(r, s, fd)) keep = true;
   }
-  for (uint32_t i = 0; i < r->ndying; i++) {
-    if (r->dying[i].tx) { ssize_t k = send(r->dying[i].fd, r->dying[i].tx->data + r->dying[i].tx->off, r->dying[i].tx->len - r->dying[i].tx->off, MSG_NOSIGNAL | MSG_DONTWAIT); (void)k; clv_tx_free(r, r->dying[i].tx); }
-    close(r->dying[i].fd);
-  }
+  for (uint32_t i = 0; i < r->ndying; i++) clv_close_after(r, r->dying[i].fd, r->dying[i].tx, end);
   r->ndying = 0;
   for (uint32_t i = 0; i < r->nlinger; i++)
-    if (r->linger[i].fd >= 0) { clv_tx_free(r, r->linger[i].tx); close(r->linger[i].fd); r->linger[i].fd = -1; }
-  (void)clv_fdtbl_clear(clv_net_chunks, p);
+    if (r->linger[i].fd >= 0) { clv_close_after(r, r->linger[i].fd, r->linger[i].tx, end); r->linger[i].fd = -1; }
+  (void)clv_fdtbl_clear(clv_net_chunks, (uint64_t)r->fd + 1);
   atomic_store_explicit(&me->r, NULL, memory_order_release);
   int k = close(r->fd);
   close(r->wake_fd);
   if (!keep) clv_ring_unmap(r);
-  pthread_mutex_unlock(&r->mu);
-  return k == 0 ? 0 : CLV_FAIL;
+  return k;
 }
 /* the handle's state is cleared already, so only one caller gets here */
 static bool clv_ring_close(uint64_t h) {
