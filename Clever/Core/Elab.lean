@@ -6731,6 +6731,9 @@ partial def elabRecords (p : Pos) (r : Syntax.Expr) (rn : String) (args : List S
   let rt := Ty.record rn
   if let some why ← plainWhy p rt then
     throwAt p s!"`records<{rn}>` needs a plain record (SPEC-v2 §4.3): {why}"
+  -- raw memory never went through `C$new`, yet the optimizer trusts the invariant (SPEC-v3 §1.2)
+  if ← tyHasValueReq p rt then
+    throwAt p s!"`records<{rn}>`: `{rn}` is or contains a value class with `requires`, and raw memory cannot guarantee it (SPEC-v3 §1.2); view a record of plain integers and build the value class from its fields"
   let env := (← get).datas
   let rs := Ty.sizeOf env rt
   let es := Ty.sizeOf env et

@@ -1,0 +1,15 @@
+// `records<R>` of a record holding a value class with `requires`: raw memory never went through
+// the class's constructor, so its invariant is not known to hold (SPEC-v3 §1.2). Directly, in a
+// nested record, in an array, wrapped in another value class, and as the class itself.
+value class Pct(val v: U32) requires v <= 100u32
+value class Wrap(val p: Pct)
+data P(val a: Pct, val b: U32)
+data Nest(val p: P, val c: U64)
+data Arr(val a: Array<Pct, 2>)
+data Wrapped(val w: Wrap)
+
+fun f1(b: &Slice<U8>): U64 = b.records<P>(0u64, 1u64).len
+fun f2(b: &Slice<U8>): U64 = b.records<Nest>(0u64, 1u64).len
+fun f3(b: &Slice<U8>): U64 = b.records<Arr>(0u64, 1u64).len
+fun f4(b: &Slice<U8>): U64 = b.records<Wrapped>(0u64, 1u64).len
+fun f5(b: &Slice<U8>): U64 = b.records<Pct>(0u64, 1u64).len
