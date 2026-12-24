@@ -47,6 +47,9 @@ extern uint64_t clever_fs_file_size(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_stat(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *rec, uint64_t m);
 extern uint64_t clever_fs_read_link(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *buf, uint64_t m);
 extern uint64_t clever_fs_is_dir(uint8_t *fs, uint8_t *p, uint64_t n);
+extern uint64_t clever_fs_create(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t perm);
+extern uint64_t clever_fs_set_mode(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t perm);
+extern uint64_t clever_fs_copy_owner(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *q, uint64_t m);
 extern uint64_t clever_fs_mkdir(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_remove(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_t *name, uint64_t m);
@@ -185,6 +188,31 @@ static void test_symlink_sandbox(void) {
   assert(clever_fs_rename(fs, (uint8_t *)"inside.txt", 10, (uint8_t *)"sym_dangling_out", 16) == CLV_FAIL);
   assert(clever_fs_rename(fs, (uint8_t *)"sym_abs_file", 12, (uint8_t *)"stolen.txt", 10) == CLV_FAIL);
   assert(clever_fs_rename(fs, (uint8_t *)"sym_abs_dir/secret.txt", 22, (uint8_t *)"stolen.txt", 10) == CLV_FAIL);
+
+  /* create, set_mode and copy_owner: never over, through or on a link */
+  for (size_t i = 0; i < sizeof bad_opens / sizeof bad_opens[0]; i++) {
+    uint8_t *s = (uint8_t *)bad_opens[i];
+    uint64_t n = strlen(bad_opens[i]);
+    assert(clever_fs_create(fs, s, n, 0600) == 0);
+    assert(clever_fs_set_mode(fs, s, n, 0777) == CLV_FAIL);
+    assert(clever_fs_copy_owner(fs, s, n, (uint8_t *)"inside.txt", 10) == CLV_FAIL);
+    assert(clever_fs_copy_owner(fs, (uint8_t *)"inside.txt", 10, s, n) == CLV_FAIL);
+  }
+  {
+    struct stat st;
+    snprintf(path, sizeof path, "%s/secret.txt", outside);
+    assert(stat(path, &st) == 0 && (st.st_mode & 07777) != 0777);
+    snprintf(path, sizeof path, "%s/evil_new.txt", outside);
+    assert(access(path, F_OK) != 0);
+    uint64_t made = clever_fs_create(fs, (uint8_t *)"own", 3, 0600);
+    assert(made != 0 && clever_fs_create(fs, (uint8_t *)"own", 3, 0600) == 0);
+    assert(clever_fs_set_mode(fs, (uint8_t *)"own", 3, 0751) == 0);
+    assert(clever_fs_copy_owner(fs, (uint8_t *)"inside.txt", 10, (uint8_t *)"own", 3) == 0);
+    snprintf(path, sizeof path, "%s/own", root);
+    assert(stat(path, &st) == 0 && (st.st_mode & 07777) == 0751);
+    assert(clever_fs_close(fs, made) == 0);
+    assert(clever_fs_remove(fs, (uint8_t *)"own", 3) == 0);
+  }
 
   /* open_dir, sync_dir, entry, is_dir, mtime blocked on symlinks */
   assert(clever_fs_open_dir(fs, (uint8_t *)"sym_abs_dir", 11) == CLV_FAIL);

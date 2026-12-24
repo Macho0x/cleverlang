@@ -71,3 +71,73 @@ uint64_t clever_driver_write(uint32_t fd, b_lean_obj_arg bytes, uint64_t start) 
 }
 
 uint32_t clever_driver_error(void) { return clever_driver_last; }
+
+// Permission bits, which Lean's IO.FS neither reads nor gives a new file.
+#if __has_include(<sys/stat.h>) && __has_include(<fcntl.h>)
+#include <fcntl.h>
+#include <sys/stat.h>
+static int clever_driver_bits(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 ? (int)(st.st_mode & 07777) : -1;
+}
+#else
+extern int open(const char *, int, ...);
+extern int close(int);
+#if defined(__APPLE__)
+#define O_CREAT 0x200
+#define O_EXCL 0x800
+#define O_CLOEXEC 0x1000000
+extern int chmod(const char *, unsigned short);
+extern int fchmod(int, unsigned short);
+extern unsigned short umask(unsigned short);
+extern int getattrlist(const char *, void *, void *, size_t, unsigned int);
+static int clever_driver_bits(const char *path) {
+    // struct attrlist: ATTR_BIT_MAP_COUNT, then ATTR_CMN_ACCESSMASK; FSOPT_NOFOLLOW
+    struct { unsigned short count, reserved; uint32_t common, rest[4]; } want = {5, 0, 0x20000, {0}};
+    struct { uint32_t size, mode; } got = {0, 0};
+    return getattrlist(path, &want, &got, sizeof got, 1) == 0 ? (int)(got.mode & 07777) : -1;
+}
+#else
+#define O_CREAT 0100
+#define O_EXCL 0200
+#define O_CLOEXEC 02000000
+extern int chmod(const char *, unsigned int);
+extern int fchmod(int, unsigned int);
+extern unsigned int umask(unsigned int);
+extern long syscall(long, ...);
+static int clever_driver_bits(const char *path) {
+    // statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_MODE, ..): stx_mode is at byte 28
+    uint64_t st[32];
+#if defined(__x86_64__)
+    long r = syscall(332, -100, path, 0x100, 2, st);
+#else
+    long r = syscall(291, -100, path, 0x100, 2, st);
+#endif
+    return r == 0 ? (int)(((uint16_t *)st)[14] & 07777) : -1;
+}
+#endif
+#endif
+
+uint32_t clever_driver_umask(void) {
+    uint32_t m = (uint32_t)umask(077);
+    umask(m);
+    return m & 0777;
+}
+
+uint32_t clever_driver_mode(b_lean_obj_arg path) {
+    return (uint32_t)clever_driver_bits(lean_string_cstr(path));
+}
+
+uint32_t clever_driver_chmod(b_lean_obj_arg path, uint32_t mode) {
+    return chmod(lean_string_cstr(path), mode) == 0 ? 0 : (uint32_t)errno;
+}
+
+uint32_t clever_driver_put(b_lean_obj_arg path, b_lean_obj_arg bytes, uint32_t mode) {
+    int fd = open(lean_string_cstr(path), 1 /* O_WRONLY */ | O_CREAT | O_EXCL | O_CLOEXEC, mode & 0777);
+    if (fd < 0) return (uint32_t)errno;
+    clever_driver_write((uint32_t)fd, bytes, 0);
+    uint32_t why = clever_driver_last;
+    if (why == 0 && fchmod(fd, mode) != 0) why = (uint32_t)errno;
+    if (close(fd) != 0 && why == 0) why = (uint32_t)errno;
+    return why;
+}

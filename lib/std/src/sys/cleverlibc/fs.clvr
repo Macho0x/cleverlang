@@ -7,8 +7,10 @@ const wouldBlock: U64 = 0xfffffffffffffff5
 const connectionAborted: U64 = 0xffffffffffffff99
 
 unsafe fun closeFd(fd: U64): U64 = k3(nr(57, 3), fd, 0, 0)
-unsafe fun openAt(fd: U64, path: RawPtr, flags: U64): U64 =
-  kernel(nr(56, 257), fd, addr(path), flags, 438, 0, 0)
+unsafe fun openAt(fd: U64, path: RawPtr, flags: U64): U64 = makeAt(fd, path, flags, 438)
+// perm is for a file that the call creates.
+unsafe fun makeAt(fd: U64, path: RawPtr, flags: U64, perm: U64): U64 =
+  kernel(nr(56, 257), fd, addr(path), flags, perm, 0, 0)
 
 // Each descriptor belongs to exactly one class. Scan tokens include a
 // generation to reject stale references after close + descriptor reuse.
@@ -122,12 +124,14 @@ unsafe fun pathCopy(p: RawPtr, n: U64, single: Bool, dst: RawPtr): Bool {
   true
 }
 
-unsafe fun confined(fd: U64, p: RawPtr, n: U64, flags: U64): U64 {
+unsafe fun confined(fd: U64, p: RawPtr, n: U64, flags: U64): U64 =
+  confinedMake(fd, p, n, flags, 438)
+unsafe fun confinedMake(fd: U64, p: RawPtr, n: U64, flags: U64, perm: U64): U64 {
   val path = tls(4096)
   if (failed(fd) || !pathCopy(p, n, false, path)) { return sysFail }
   val how = tls(320)
   putWord(how, 0, flags)
-  putWord(how, 8, if (flags & 64 != 0) 438u64 else 0u64)
+  putWord(how, 8, if (flags & 64 != 0) perm else 0u64)
   // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
   putWord(how, open_how_resolve, 14)
   val r = kernel(437, fd, addr(path), addr(how), open_how_size, 0, 0)
@@ -138,7 +142,7 @@ unsafe fun confined(fd: U64, p: RawPtr, n: U64, flags: U64): U64 {
   for (i in 0u64 until n +% 1) {
     if (i == n || byteAt(path, i) == 47) {
       putByte(path, i, 0)
-      val next = openAt(base, offset(path, start), if (i == n) flags else dirFlags())
+      val next = makeAt(base, offset(path, start), if (i == n) flags else dirFlags(), perm)
       if (base != fd) { closeFd(base) }
       if (failed(next)) { return next }
       base = next
@@ -168,6 +172,16 @@ unsafe partial fun clever_fs_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64
   if (failed(fd)) { return 0 }
   if (!statFd(fd) || statKind() != 1) { closeFd(fd); return 0 }
   publishFile(fd, mode, wordAt(fs, 0))
+}
+
+unsafe partial fun clever_fs_create(fs: RawPtr, p: RawPtr, n: U64, perm: U64): U64 {
+  advance(fs, 16, 1)
+  if (perm > 511 || wordAt(fs, 8) != 0) { return 0 }
+  // O_RDWR | O_CREAT | O_EXCL | O_NONBLOCK: a new file is a regular one.
+  val fd = confinedMake(viewFd(fs), p, n, noFollow() | 2242, perm)
+  if (failed(fd)) { return 0 }
+  if (!statFd(fd)) { closeFd(fd); return 0 }
+  publishFile(fd, 3, wordAt(fs, 0))
 }
 
 unsafe fun fileMode(fs: RawPtr, h: U64): U64 {
@@ -345,6 +359,80 @@ unsafe partial fun clever_fs_read_link(fs: RawPtr, p: RawPtr, n: U64, dst: RawPt
   if (k >= 4096) { return sysFail }
   sysio_memcpy(dst, tls(8192), smaller(k, cap))
   k
+}
+// The entry itself, never what a link names. Before Linux 6.6, and where a filter
+// does not know the call (EPERM), through a descriptor that pins the entry and
+// needs no permission to read it.
+unsafe partial fun modeAt(fd: U64, name: RawPtr, perm: U64): U64 {
+  val r = kernel(452, fd, addr(name), perm, 256, 0, 0)
+  if (targetOs() == "darwin" || (r != 0xffffffffffffffda && r != sysFail)) { return r }
+  val pin = openAt(fd, name, noFollow() | 0x200000)
+  if (failed(pin)) { return pin }
+  val self = tls(384)
+  putWord(self, 0, 0x65732f636f72702f)
+  putWord(self, 8, 0x2f64662f666c)
+  var end = 14u64
+  var unit = 1000000000u64
+  while (unit != 0) {
+    val d = pin / unit
+    if (d != 0 || unit == 1) {
+      putByte(self, end, 48u64 +% d % 10)
+      end = end +% 1
+    }
+    unit = unit / 10
+  }
+  putByte(self, end, 0)
+  val done = k3(nr(53, 268), cwd, addr(self), perm)
+  closeFd(pin)
+  done
+}
+unsafe partial fun clever_fs_set_mode(fs: RawPtr, p: RawPtr, n: U64, perm: U64): U64 {
+  advance(fs, 16, 1)
+  if (wordAt(fs, 8) != 0 || perm > 4095) { return sysFail }
+  val name = tls(24832)
+  val fd = parentAt(viewFd(fs), p, n, name)
+  if (failed(fd)) { return sysFail }
+  var r = sysFail
+  if (statAt(fd, name, 256) == 0 && statKind() <= 2) { r = modeAt(fd, name, perm) }
+  closeFd(fd)
+  if (r == 0) 0u64 else sysFail
+}
+unsafe partial fun clever_fs_links(fs: RawPtr, p: RawPtr, n: U64): U64 {
+  advance(fs, 16, 1)
+  val name = tls(24832)
+  val fd = parentAt(viewFd(fs), p, n, name)
+  if (failed(fd)) { return sysFail }
+  val r = statAt(fd, name, 256)
+  closeFd(fd)
+  if (r == 0) get32(tls(1024), statx_nlink) else sysFail
+}
+unsafe partial fun clever_fs_copy_owner(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr, m: U64): U64 {
+  advance(fs, 16, 1)
+  if (wordAt(fs, 8) != 0) { return sysFail }
+  val name = tls(24832)
+  val st = tls(1024)
+  val src = parentAt(viewFd(fs), p, n, name)
+  if (failed(src)) { return sysFail }
+  val found = statAt(src, name, 256) == 0 && statKind() <= 2
+  closeFd(src)
+  if (!found) { return sysFail }
+  val u = get32(st, statx_uid)
+  val g = get32(st, statx_gid)
+  val fd = parentAt(viewFd(fs), q, m, name)
+  if (failed(fd)) { return sysFail }
+  var r = sysFail
+  if (statAt(fd, name, 256) == 0 && statKind() <= 2) {
+    val user = get32(st, statx_uid) == u
+    val group = get32(st, statx_gid) == g
+    val id = nr(54, 260)
+    if ((user && group) || kernel(id, fd, addr(name), u, g, 256, 0) == 0) { r = 0 }
+    // The group alone: its owner may, when he is in it.
+    else if (group || kernel(id, fd, addr(name), 0xffffffff, g, 256, 0) == 0) {
+      r = if (user) 0u64 else sysAgain
+    }
+  }
+  closeFd(fd)
+  r
 }
 unsafe partial fun mutate(fs: RawPtr, p: RawPtr, n: U64, create: Bool): U64 {
   advance(fs, 16, 1)
