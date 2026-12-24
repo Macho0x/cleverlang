@@ -139,6 +139,8 @@ def tests(h, d):
     for name in ("link", "dangling", "pipe"):
         r = run(d, "create", name, "600")
         check(f"create over {name}", (r[0], r[1][0], r[2]), (0, "made 0", ""))
+    r = run(d, "create", "dirlink/out", "600")
+    check("create through a link", (r[0], r[1][0], os.listdir(f"{d}/dir")), (0, "made 0", []))
     for name in ("../out", "/out", "no/such", "dir/../out", ".", "", "old/below"):
         check(f"create {name!r}", run(d, "create", name, "600"), (0, ["made 0", "mode 0"], "")
               if name != "." else (0, ["made 0", f"mode 1{bits(d):04o}"], ""))
@@ -183,11 +185,21 @@ def tests(h, d):
         check(f"a removed file's bits, {umask:o}", run(d, "again", f"again{umask}", umask=umask),
               (0, ["removed 0", f"mode 1{want:04o}"], ""))
         check("the next one's", bits(f"{d}/again{umask}"), want)
+    r = run(d, "mode", "dirlink/inner", "777")
+    check("set through a link", (r[0], r[1][0], bits(f"{d}/dir/inner")), (0, "set failed", 0o640))
+    # how many names
+    os.link(f"{d}/top", f"{d}/top2")
+    os.link(f"{d}/top", f"{d}/dir/top3")
+    for name, want in (("old", 1), ("top", 3), ("top2", 3), ("dir/top3", 3), ("link", 1), ("dangling", 1), ("pipe", 1),
+                       ("dir", os.lstat(f"{d}/dir").st_nlink)):
+        check(f"links of {name}", run(d, "links", name), (0, [f"links {want}"], ""))
+    for name in ("nothing", "../x", "", "dirlink/top3", "old/below"):
+        check(f"links of {name!r}", run(d, "links", name), (0, ["links failed"], ""))
     # copyOwner
     check("the same owner", run(d, "owner", "old", "top"), (0, ["owner 0"], ""))
     check("a folder's owner", run(d, "owner", "dir", "top"), (0, ["owner 0"], ""))
-    for a, b in (("link", "top"), ("top", "link"), ("nothing", "top"), ("top", "nothing"), ("pipe", "top"),
-                 ("../x", "top"), ("top", "../x")):
+    for a, b in (("link", "top"), ("top", "link"), ("nothing", "top"), ("top", "nothing"), ("pipe", "top"), ("dirlink/inner", "top"),
+                 ("top", "dirlink/inner"), ("../x", "top"), ("top", "../x")):
         check(f"owner {a} to {b}", run(d, "owner", a, b), (0, ["owner failed"], ""))
 
 
@@ -208,9 +220,17 @@ def outside(h, d):
         r = run("/etc", "mode", "hosts", "666")
         check("a file of another user", (r[0], r[1], r[2]), (0, ["set failed", f"mode 1{bits('/etc/hosts'):04o}"], ""))
         # root's owner cannot be given; the group only when we are in it
+        group = os.stat("/etc/hosts").st_gid
+        ours = group in os.getgroups() or group == os.lstat(f"{d}/top").st_gid
         r = run("/", "owner", "etc/hosts", d[1:] + "/top")
-        check("another user's owner", r, (0, ["owner failed"], ""))
-        os.chown(f"{d}/top", -1, os.getgid())
+        check("another user's owner", r, (0, ["owner partly" if ours else "owner failed"], ""))
+        # a file of root that has our group already
+        for path in ("/dev/null", "/usr", "/private/tmp", "/tmp", "/var/mail", "/var/log/journal", "/var/log"):
+            s = os.lstat(path) if os.path.lexists(path) else None
+            if s and s.st_uid != ME and s.st_gid in os.getgroups() and stat.S_ISDIR(s.st_mode):
+                r = run("/", "owner", path[1:], d[1:] + "/top")
+                check(f"the group of {path}", (r, os.lstat(f"{d}/top").st_gid), ((0, ["owner partly"], ""), s.st_gid))
+                break
     # another group of ours
     mine = os.lstat(f"{d}/top").st_gid
     for g in [g for g in os.getgroups() if g != mine][:2]:
@@ -228,6 +248,27 @@ def outside(h, d):
     check("the same, asked for", run(d, "full", "full2", "ask", limit=8192),
           (0, ["wrote 8192", "wrote failed", f"error {errno.EFBIG}", "mode 10600"], ""))
     check("what is there", (bits(f"{d}/full1"), os.path.getsize(f"{d}/full1")), (0o600, 8192))
+    # a link that takes the file's place between the look and the change is not followed (Node has
+    # no such call)
+    if h.route in NATIVE:
+        put(f"{d}/victim", "", 0o644)
+        put(f"{d}/swap", "", 0o644)
+        done = threading.Event()
+        def swap():
+            while not done.is_set():
+                os.symlink("victim", f"{d}/next")
+                os.rename(f"{d}/next", f"{d}/swap")
+                open(f"{d}/next", "w").close()
+                os.rename(f"{d}/next", f"{d}/swap")
+        t = threading.Thread(target=swap)
+        t.start()
+        try:
+            r = run(d, "race", "swap")
+        finally:
+            done.set()
+            t.join()
+        check("files and links in turn", r, (0, ["both 1"], ""))
+        check("what the link names", bits(f"{d}/victim"), 0o644)
     # with a umask of 0, somebody who looks all the time never sees a file that is not private
     os.mkdir(f"{d}/many")
     seen, stop = set(), threading.Event()
@@ -241,9 +282,11 @@ def outside(h, d):
                         pass
     t = threading.Thread(target=look)
     t.start()
-    r = run(f"{d}/many", "many", umask=0)
-    stop.set()
-    t.join()
+    try:
+        r = run(f"{d}/many", "many", umask=0)
+    finally:
+        stop.set()
+        t.join()
     check("many files", (r, len(os.listdir(f"{d}/many"))), ((0, [], ""), 1000))
     check("no moment in which another one may read", seen, {0o600})
 

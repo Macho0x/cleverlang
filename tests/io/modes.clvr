@@ -11,7 +11,9 @@ fun octal(s: &Bytes): U64 {
 fun say(out: &mut Out, what: &Bytes, v: U64) {
   out.write(what)
   out.write(b" ")
-  if (v == fsFail) { out.println(b"failed") } else { out.printU64(v) }
+  if (v == fsFail) { out.println(b"failed") }
+  else if (v == fsFail - 1u64) { out.println(b"partly") }
+  else { out.printU64(v) }
 }
 
 // the bits as octal digits: 1 and four of them; 0 when there is no such entry
@@ -46,6 +48,7 @@ partial fun main(io: Io): U8 {
     say(out, b"set", fs.setMode(path, octal(args.bytes(2u64))))
     say(out, b"mode", shown(fs, path))
   }
+  if (what == b"links") { say(out, b"links", fs.links(path)) }
   if (what == b"owner") { say(out, b"owner", fs.copyOwner(path, args.bytes(2u64))) }
   // numbers that are no permissions
   if (what == b"range") {
@@ -111,6 +114,15 @@ partial fun main(io: Io): U8 {
       if (h == 0u64) { return 9u8 }
       fs.close(h)
     }
+  }
+  // while somebody else puts a link in its place, again and again
+  if (what == b"race") {
+    var good = 0u64
+    var refused = 0u64
+    for (i in 0u64 until 30000u64) {
+      if (fs.setMode(path, 384u64) == 0u64) { good = good + 1 } else { refused = refused + 1 }
+    }
+    say(out, b"both", if (good > 0u64 && refused > 0u64) { 1u64 } else { 0u64 })
   }
   // more than the file may hold
   if (what == b"full") {

@@ -397,6 +397,15 @@ unsafe partial fun clever_fs_set_mode(fs: RawPtr, p: RawPtr, n: U64, perm: U64):
   closeFd(fd)
   if (r == 0) 0u64 else sysFail
 }
+unsafe partial fun clever_fs_links(fs: RawPtr, p: RawPtr, n: U64): U64 {
+  advance(fs, 16, 1)
+  val name = tls(24832)
+  val fd = parentAt(viewFd(fs), p, n, name)
+  if (failed(fd)) { return sysFail }
+  val r = statAt(fd, name, 256)
+  closeFd(fd)
+  if (r == 0) get32(tls(1024), statx_nlink) else sysFail
+}
 unsafe partial fun clever_fs_copy_owner(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr, m: U64): U64 {
   advance(fs, 16, 1)
   if (wordAt(fs, 8) != 0) { return sysFail }
@@ -413,16 +422,17 @@ unsafe partial fun clever_fs_copy_owner(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr
   if (failed(fd)) { return sysFail }
   var r = sysFail
   if (statAt(fd, name, 256) == 0 && statKind() <= 2) {
-    val same = get32(st, statx_uid) == u
-    if (same && get32(st, statx_gid) == g) { r = 0 } else {
-      val id = nr(54, 260)
-      r = kernel(id, fd, addr(name), u, g, 256, 0)
-      // The group alone: its owner may, when he is in it.
-      if (r != 0 && kernel(id, fd, addr(name), 0xffffffff, g, 256, 0) == 0 && same) { r = 0 }
+    val user = get32(st, statx_uid) == u
+    val group = get32(st, statx_gid) == g
+    val id = nr(54, 260)
+    if ((user && group) || kernel(id, fd, addr(name), u, g, 256, 0) == 0) { r = 0 }
+    // The group alone: its owner may, when he is in it.
+    else if (group || kernel(id, fd, addr(name), 0xffffffff, g, 256, 0) == 0) {
+      r = if (user) 0u64 else sysAgain
     }
   }
   closeFd(fd)
-  if (r == 0) 0u64 else sysFail
+  r
 }
 unsafe partial fun mutate(fs: RawPtr, p: RawPtr, n: U64, create: Bool): U64 {
   advance(fs, 16, 1)

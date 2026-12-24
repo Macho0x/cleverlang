@@ -2855,6 +2855,40 @@ walker, Lower and the backends are right.
   opened `O_NOFOLLOW` beneath the view), so neither member reaches or describes anything
   outside the root; the kernel sandbox counts them as `Fs` (`clever_fs_stat`,
   `clever_fs_read_link`).
+- **Amended 2026-12-24: permissions.** So that a program can replace a file safely, or write
+  one that nobody else may read. `perm` is POSIX permission bits, as `FsStat.mode`; there are no
+  octal literals, so 0o600 (`rw-------`) is written 384 and 0o644 is 420.
+  - `Fs.create(path, perm): U64`: a new file, open to read and write (a handle as of `open` with
+    mode 3), 0 on failure. It never opens what is there: any entry of that name, a symbolic link
+    to nothing too, is a failure. The file has the bits `perm` less the process's umask from the
+    call that makes it (`O_CREAT | O_EXCL` with that mode), so no other program can open a file
+    made with 0o600 even at its start. `perm` is at most 0o777. `Fs.open` still gives a new file
+    0o666 less the umask.
+  - `Fs.setMode(path, perm): U64`: the bits of a file or directory set to `perm`, at most
+    0o7777, whatever the umask: 0, or `fsFail`. A symbolic link in the last component is refused:
+    neither it nor what it names changes, also when another program puts one there during the
+    call. An open handle keeps what it may do. The system decides who may (the
+    owner, or root), and may leave out the set-ID bits without an error (for a group the program
+    is not in; in a program with `--sandbox` on macOS).
+  - `Fs.copyOwner(from, to): U64`: the owner and group of the file or directory `from` given to
+    `to`, no link followed: 0 when `to` has both afterwards, `fsFail - 1` when it has only the
+    group, else `fsFail`. The system lets only root give a file away; when that is refused the
+    group alone is tried. It may clear set-ID bits, so `setMode` comes after it.
+  - `Fs.links(path): U64`: how many names (hard links) an entry has, a symbolic link itself and
+    not what it names; `fsFail` when there is none. A rename over a file with several names
+    leaves the others with the old text. In the interpreter it is the count of the tree, 1 for
+    what the run made.
+  - The first three fail in a read-only view (`create` with 0) and confine the path as the other members
+    do. None of them is an I/O error in the sense of the next item: no data is lost.
+  - A replacement that keeps a private file private: `create(beside, 384)`, write, `sync`,
+    `copyOwner(path, beside)`, `setMode(beside, old.mode)`, `close`, `rename(beside, path)`. When
+    `copyOwner` answers `fsFail`, the bits of the group would be for another group.
+  - The interpreter keeps the bits of its tree and reports them, and does not enforce them. With
+    `--root` it reads them and the process's umask, and gives them to the files it writes back; a
+    file the run made with bits of its own has them there from its first moment. Without `--root`
+    the umask is 0o022. It has one owner, so `copyOwner` of two entries is 0. `clever js` has no
+    `main(io: Io)` (§4.5).
+  - Tested by `tests/io/modes.py` on the routes of `faults.py`, under several umasks.
 - **Amended, unreleased: I/O errors.** An I/O error is never silent. A program that ends
   normally (`main` returns) after an error that lost data reports it, whether or not it ever
   looked:
@@ -3342,7 +3376,8 @@ an ordinary model.
   | `In.read` | `ioInput` bytes | standard input | repeated `read` | repeated `readSync` |
   | `In.readSome` | available prefix | one chunk | one `read` with EINTR retry | one `readSync` with EINTR retry |
   | `Args.env` | `ioEnvLen`/`ioEnvByte` | only `--env NAME=VALUE` (hermetic) | `getenv` | `process.env` |
-  | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: files 0o644, directories 0o755 and size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
+  | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: its permission bits (without `--root` new files 0o644, directories 0o755), directories of size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
+  | `Fs.create/setMode/copyOwner/links` (2026-12-24) | `answer` | in-memory tree: bits kept, not enforced; one owner | `openat(O_CREAT \| O_EXCL)`; `fchmodat2`, on older Linux `chmod` through an `O_PATH` descriptor, on macOS `fchmodat(AT_SYMLINK_NOFOLLOW)`; `fchownat`; `fstatat` | `openSync`, `chmodSync`, `lchownSync`, `lstatSync` |
   | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
   | `Out.error`, `In.error`, `Fs.takeError` (unreleased; §4.4, "I/O errors") | `ioOutError`, `ioInputError`, `answer` | errors of the interpreter's own descriptors; files never fail | `errno` | `errno` of the exception |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |

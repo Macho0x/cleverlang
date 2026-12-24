@@ -703,6 +703,7 @@ static uint64_t sysabi_link(uint8_t *cursor, uint8_t *buf) {
 }
 static uint64_t sysabi_size(uint8_t *cursor) { return ((clv_at *)cursor)->st.st_size; }
 static uint64_t sysabi_mtime(uint8_t *cursor) { return clv_fs_stat_mtime(&((clv_at *)cursor)->st); }
+static uint64_t sysabi_links(uint8_t *cursor) { return ((clv_at *)cursor)->st.st_nlink; }
 static uint64_t sysabi_permissions(uint8_t *cursor) { return ((clv_at *)cursor)->st.st_mode & 07777; }
 static uint64_t sysabi_rename(uint8_t *src, uint8_t *dst) {
   clv_at *a = (clv_at *)src, *b = (clv_at *)dst;
@@ -737,8 +738,9 @@ static uint64_t sysabi_copyOwner(uint8_t *src, uint8_t *dst) {
   if (b->st.st_uid == u && b->st.st_gid == g) return 0;
   if (fchownat(b->fd, b->leaf, u, g, AT_SYMLINK_NOFOLLOW) == 0) return 0;
   /* the group alone: its owner may, when he is in it */
-  if (fchownat(b->fd, b->leaf, (uid_t)-1, g, AT_SYMLINK_NOFOLLOW) != 0) return CLV_FAIL;
-  return b->st.st_uid == u ? 0 : CLV_FAIL;
+  if (b->st.st_gid != g && fchownat(b->fd, b->leaf, (uid_t)-1, g, AT_SYMLINK_NOFOLLOW) != 0)
+    return CLV_FAIL;
+  return b->st.st_uid == u ? 0 : CLV_AGAIN;
 }
 static uint64_t sysabi_mkdir(uint8_t *cursor) {
   clv_at *a = (clv_at *)cursor;
@@ -804,6 +806,14 @@ uint64_t clever_fs_mtime(uint8_t *fs, uint8_t *p, uint64_t n) {
   sysio_fsOp(fs);
   clv_at a = {.dir = clv_io_ld(fs), .fd = -1};
   uint64_t r = sysio_mtime((uint8_t *)&a, p, n);
+  clv_at_clear(&a);
+  return r;
+}
+
+uint64_t clever_fs_links(uint8_t *fs, uint8_t *p, uint64_t n) {
+  sysio_fsOp(fs);
+  clv_at a = {.dir = clv_io_ld(fs), .fd = -1};
+  uint64_t r = sysio_links((uint8_t *)&a, p, n);
   clv_at_clear(&a);
   return r;
 }

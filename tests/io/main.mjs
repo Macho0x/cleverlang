@@ -13,7 +13,7 @@
 // (`Io.args.env`), the oracle's `listenOn`/`connectTimeout`/`recvTimeout`/`shutdown`/
 // `setNoDelay`/`peerAddr`, and the exit status of `main(io: Io): U8`. Added 2026-12-10:
 // `stat` (lstat) and `readLink`.
-// Then `create`, `setMode` and `copyOwner`.
+// Then `create`, `setMode`, `copyOwner` and `links`.
 import * as fs from "node:fs";
 import { readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -161,6 +161,18 @@ const isMapped = (p) => {
   return s !== null && [...maps.values()].some((m) => sameFile(m, s));
 };
 const statOf = (p) => { try { return fs.statSync(p); } catch { return null; } };
+// the path of `create`, `setMode`, `copyOwner` and `links`: null too when a folder on the way is
+// a link (the older members of this host follow one)
+const strictPath = (o, p, n) => {
+  const rel = relPath(ld(o), p, n);
+  if (rel === null) return null;
+  const parts = rel.split("/");
+  try {
+    for (let i = 1; i < parts.length; i++)
+      if (!fs.lstatSync(host(parts.slice(0, i).join("/"))).isDirectory()) return null;
+  } catch { return null; }
+  return rel;
+};
 // a file or directory, a link not followed: its path and owner, or null
 const fileOrDir = (rel) => {
   if (rel === null) return null;
@@ -249,7 +261,7 @@ const imports = { env: {
   },
   clever_fs_create: (o, p, n, perm) => {
     const ro = fsOp(o);
-    const rel = relPath(ld(o), p, n);
+    const rel = strictPath(o, p, n);
     if (rel === null || ro || perm > 0o777n) return 0n;
     const { O_RDWR, O_CREAT, O_EXCL } = fs.constants;
     let fd;
@@ -260,17 +272,18 @@ const imports = { env: {
   // Node has no chmod that refuses a link: looked at first
   clever_fs_set_mode: (o, p, n, perm) => {
     const ro = fsOp(o);
-    const s = fileOrDir(relPath(ld(o), p, n));
+    const s = fileOrDir(strictPath(o, p, n));
     if (!s || ro || perm > 0o7777n) return FAIL;
     try { fs.chmodSync(s.path, Number(perm)); return 0n; } catch { return FAIL; }
   },
   clever_fs_copy_owner: (o, p, n, q, m) => {
     const ro = fsOp(o);
-    const a = fileOrDir(relPath(ld(o), p, n)), b = fileOrDir(relPath(ld(o), q, m));
+    const a = fileOrDir(strictPath(o, p, n)), b = fileOrDir(strictPath(o, q, m));
     if (!a || !b || ro) return FAIL;
     if (a.uid === b.uid && a.gid === b.gid) return 0n;
     try { fs.lchownSync(b.path, a.uid, a.gid); return 0n; } catch { /* the group alone */ }
-    try { fs.lchownSync(b.path, b.uid, a.gid); return a.uid === b.uid ? 0n : FAIL; } catch { return FAIL; }
+    try { if (a.gid !== b.gid) fs.lchownSync(b.path, b.uid, a.gid); } catch { return FAIL; }
+    return a.uid === b.uid ? 0n : FAIL - 1n;
   },
   clever_fs_read: (o, h, b, n) => {
     fsOp(o);
@@ -352,6 +365,11 @@ const imports = { env: {
     const rel = selfOrPath(o, p, n);
     if (rel === null) return FAIL;
     try { return BigInt.asUintN(64, fs.statSync(host(rel), { bigint: true }).mtimeNs); } catch { return FAIL; }
+  },
+  clever_fs_links: (o, p, n) => {
+    fsOp(o);
+    const rel = strictPath(o, p, n);
+    try { return rel === null ? FAIL : fs.lstatSync(host(rel), { bigint: true }).nlink; } catch { return FAIL; }
   },
   clever_fs_map_open: (o, p, n) => {
     fsOp(o);

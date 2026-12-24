@@ -344,6 +344,7 @@ fun FsAt.sync(&mut this, h: U64): U64 = this.answer()
 fun FsAt.syncDir(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.rename(&mut this, from: &Bytes, to: &Bytes): U64 = this.answer()
 fun FsAt.mtime(&mut this, path: &Bytes): U64 = this.answer()
+fun FsAt.links(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.mapOpen(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.mapLen(&mut this, id: U64): U64 = this.answer()
 fun FsAt.mapDirect(&mut this, id: U64): U64 = this.answer()
@@ -373,11 +374,12 @@ cap class Fs models FsAt {
   extern fun create(&mut this, path: &Bytes, perm: U64): U64 = "clever_fs_create"
   // the permission bits of a file or directory set to `perm` (0 to 4095, 0o7777; the umask does
   // not matter, and an open handle keeps what it may do): 0, or fsFail, also for a symbolic link,
-  // which is never followed, for a file of another user and in a read-only view
+  // which is never followed, for a file of another user and in a read-only view. The system may
+  // leave out the set-ID bits without saying so; `stat` tells.
   extern fun setMode(&mut this, path: &Bytes, perm: U64): U64 = "clever_fs_set_mode"
   // the owner and group of the file or directory `from` given to `to`, neither followed when it is
-  // a symbolic link: 0 when `to` has both now, else fsFail (only root gives files away; the group
-  // is still set when that is allowed). The system may clear the set-ID bits of `to`, so call
+  // a symbolic link: 0 when `to` has both now, fsFail - 1 when it has only the group (as only root
+  // may give files away), else fsFail. The system may clear the set-ID bits of `to`, so call
   // `setMode` after it.
   extern fun copyOwner(&mut this, from: &Bytes, to: &Bytes): U64 = "clever_fs_copy_owner"
   // up to `buf.len` bytes at the file's position into `buf`: how many (0 at the end)
@@ -491,6 +493,9 @@ cap class Fs models FsAt {
   // when a file or directory was last modified: wall-clock nanoseconds since the Unix epoch
   // (fsFail: no such file)
   extern fun mtime(&mut this, path: &Bytes): U64 = "clever_fs_mtime"
+  // how many names (hard links) the entry `path` has, a symbolic link itself and not what it
+  // names; fsFail: no such entry. A `rename` over a file with several leaves the others behind.
+  extern fun links(&mut this, path: &Bytes): U64 = "clever_fs_links"
 
   // metadata (SPEC-v3 §4.4, 2026-12-10). The host half of `stat`: the 24-byte record of the
   // entry `path` (`.`: the view's own directory) into `rec`, as far as it fits: kind u8, three

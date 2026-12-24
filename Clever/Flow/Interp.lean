@@ -1483,6 +1483,11 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
                         mapH := ws.mapH.map (·.map fun (r, c) =>
                           (if r == p then q else if r == q then "" else r, c)) }
     ret M ws 0
+  -- the tree's count; a file of the run has one name
+  | "clever_fs_links", [.ptr x, .bv _ n] =>
+    let some p ← path x n | ret M ws fsFail
+    if (fileAt ws p).isNone && !ws.dirs.contains p && (extra p).isNone then ret M ws fsFail
+    else ret M ws (((w.links.find? (·.1 == p)).map (·.2)).getD 1)
   | "clever_fs_mtime", [.ptr x, .bv _ n] =>
     let raw ← rd x n
     let p? ← if raw.toList == [46] then pure base? else path x n

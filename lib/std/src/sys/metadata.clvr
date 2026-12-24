@@ -5,6 +5,7 @@ extern fun sysabi_lookup(cursor: RawPtr, p: RawPtr, n: U64, root: Bool): U64
 extern fun sysabi_link(cursor: RawPtr, buf: RawPtr): U64
 extern fun sysabi_size(cursor: RawPtr): U64
 extern fun sysabi_mtime(cursor: RawPtr): U64
+extern fun sysabi_links(cursor: RawPtr): U64
 extern fun sysabi_permissions(cursor: RawPtr): U64
 extern fun sysabi_setMode(cursor: RawPtr, perm: U64): U64
 extern fun sysabi_copyOwner(src: RawPtr, dst: RawPtr): U64
@@ -55,6 +56,9 @@ unsafe fun sysio_mtime(cursor: RawPtr, p: RawPtr, n: U64): U64 {
   val k = sysabi_lookup(cursor, p, n, rootName(p, n))
   if (k == 3 || k > 4) sysFail else sysabi_mtime(cursor)
 }
+
+unsafe fun sysio_links(cursor: RawPtr, p: RawPtr, n: U64): U64 =
+  if (sysabi_lookup(cursor, p, n, false) > 4) sysFail else sysabi_links(cursor)
 
 unsafe fun sysio_isDir(cursor: RawPtr, p: RawPtr, n: U64): U64 =
   if (sysabi_lookup(cursor, p, n, false) == 2) 1u64 else 0u64

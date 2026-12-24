@@ -908,6 +908,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
         | "clever_fs_file_size" | "clever_fs_size" => "sysio_size"
         | "clever_fs_stat" => "sysio_stat"
         | "clever_fs_mtime" => "sysio_mtime"
+        | "clever_fs_links" => "sysio_links"
         | "clever_fs_read_link" => "sysio_readLink"
         | "clever_fs_rename" => "sysio_rename"
         | "clever_fs_is_dir" => "sysio_isDir"
