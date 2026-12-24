@@ -398,13 +398,15 @@ unsafe partial fun addSend(r: RawPtr, fd: U64, t: U64, bits: U64) {
   putWord(o, 16, 0)
   putWord(o, 24, bits)
   val link = bits == outLinger
-  // MSG_NOSIGNAL | MSG_DONTWAIT | MSG_WAITALL
+  // MSG_NOSIGNAL | MSG_DONTWAIT | MSG_WAITALL; and MSG_MORE for a socket's last output: the end
+  // of the stream, which follows at once, then travels in its last segment, not in one more.
+  val how = if (bits & outLinger != 0) 0xc140u64 else 0x4140u64
   entry(
     r,
     if (link) opSend | opLink else opSend,
     fd,
     addr(outputBytes(t)),
-    outputLeft(t) | (0x4140u64 << 32),
+    outputLeft(t) | (how << 32),
     userData(tagSend, i, 0)
   )
   if (link) { addClose(r, fd) }
@@ -766,6 +768,11 @@ unsafe partial fun turnOnce(r: RawPtr, limit: U64): U64 {
       val tasks = ns != 0 && inTask()
       if (tasks) { beginBlocking() }
       val k = ringEnter(r, submit, if (ns != 0) 1u64 else 0u64, 1, if (ns != 0) ns else sysFail)
+      // The kernel runs the completions it deferred to this thread 20 at a time, twice in that
+      // call. When there are more (TASKRUN), take the next 20 too: the program then sends more
+      // answers in one submission. Many more at once are slower again: 640 took longer for each
+      // than 40, and more buffers. Not while it has others to read: `send` turns the ring too.
+      if (sharedWord(r, rSqFlags, acquire) & 4 != 0 && wordAt(r, rHeld) <= 64) { ringEnter(r, 0, 0, 1, sysFail) }
       if (tasks) { endBlocking() }
       ringLock(r)
       putWord(r, rInside, 0)
