@@ -1,0 +1,8 @@
+// SPEC-v3 §2.13: `b[0][0]` lies in the block of `b[0]`, which `toBuf()` shares
+export fun f(): U64 {
+  var b = Buf<Bytes>()
+  b.push(b"abc")
+  var c = Buf<Bytes>()
+  b[0][0] = { c = b.toBuf(); 9u8 }
+  c[0][0].toU64()
+}

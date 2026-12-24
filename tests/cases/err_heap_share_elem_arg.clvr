@@ -1,0 +1,11 @@
+// SPEC-v3 §2.13: `b.first()` is a second reference to `b[0]`, which the call lends `&mut`
+import std.collections.*
+fun use(v: &mut Bytes, c: Bytes): U64 {
+  v[0] = 9u8
+  c[0].toU64()
+}
+export fun f(): U64 {
+  var b = Buf<Bytes>()
+  b.push(b"abc")
+  use(b[0], b.first() ?: Bytes())
+}

@@ -1,0 +1,49 @@
+// SPEC-v3 §2.3, §2.13: second references taken by a callee that do not reach the block being
+// written, or that are gone when the callee returns
+import std.collections.*
+fun sh(b: &Buf<Bytes>): Buf<Bytes> = b.share()
+fun copies(b: &Buf<Bytes>): U64 {
+  val c = b.toBuf()
+  c.len
+}
+fun wr(v: &mut Bytes, n: U64): U64 {
+  v[0] = 9u8
+  v[0].toU64() + n
+}
+fun rd(a: &Bytes, c: Bytes): U64 = a[0].toU64() * 10u64 + c[0].toU64()
+fun mk(): Buf<Bytes> {
+  var b = Buf<Bytes>()
+  b.push(b"\x01")
+  b.push(b"\x02")
+  b
+}
+// an element of `b` stored in `b`: the block of `b` itself stays unique
+export fun elem(): U64 {
+  var b = mk()
+  b[0] = b.last() ?: Bytes()
+  b[1][0] = 7u8
+  b[0][0].toU64() * 10u64 + b[1][0].toU64()
+}
+// `copies` drops its references before `wr` runs
+export fun temp(): U64 {
+  var b = mk()
+  wr(b[0], copies(b))
+}
+// two readers
+export fun reads(): U64 {
+  val b = mk()
+  rd(b[0], b.last() ?: Bytes())
+}
+// `push` evaluates its argument first
+export fun push(): U64 {
+  var b = mk()
+  b.push(b.first() ?: Bytes())
+  b[2][0] = 5u8
+  b[0][0].toU64() * 10u64 + b[2][0].toU64()
+}
+// shared before the call
+export fun before(): U64 {
+  var b = mk()
+  val c = sh(b)
+  wr(b[0], c[0][0].toU64())
+}

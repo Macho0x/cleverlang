@@ -1,0 +1,1 @@
+err_heap_share_callee_assign.clvr:8:3: the value assigned to an element of `b` changes `b`; compute it first

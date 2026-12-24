@@ -2169,6 +2169,10 @@ def checkTyUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
 def zerosMsg (bt : Ty) : String :=
   s!"`{bt}.zeros(n)`: an element holds a value class with a `requires` invariant, which a zero value does not go through; use `{bt}.withCapacity(n)` and `push`, or `resize(n, fill)`"
 
+/-- `Buf<T>.zeros(n)` of an element type whose zero bytes hold a tag that is no variant of `en`. -/
+def zerosEnumMsg (bt en : Ty) : String :=
+  s!"`{bt}.zeros(n)`: enum `{en}` has no variant with discriminant 0, so a zero element is not a value of it; use `{bt}.withCapacity(n)` and `push`, or `resize(n, fill)`"
+
 def expectTy (p : Pos) (exp : Option Ty) (t : Ty) : ElabM Unit :=
   match exp with
   | some e => if e == t then pure () else
@@ -4752,11 +4756,15 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | .ok c => pure c
     | .error e => throwAt p e
   -- §10.2: a captured heap value's reference count belongs to the parent
-  let shared := foldExpr (fun acc e => match e with
-    | .sliceOp _ _ .bufShare [pl] _ _ => acc ++ [pl.root]
-    | _ => acc) [] body
-  if let some c := caps.find? (fun c => shared.contains c.name) then
-    throwAt p s!"`{Tasks.display c.name}` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
+  -- (what the functions it calls do with one is checked on the whole program, `Moves`)
+  let uses := foldExpr (Moves.useV (← get).datas fun _ => none) (#[], #[]) body
+  for c in caps do
+    let what? := (Moves.usesOf uses c.name).findSome? fun
+      | .share _ what _ => some what
+      | .lend .. => none
+    let some what := what? | continue
+    let what := if what == "`share()`" then "`share()` of it" else what
+    throwAt p s!"`{Tasks.display c.name}` is captured by this task; {what} inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
   let mut capHeaps : List (Tasks.Capture × Bool) := []
   for c in caps do
     capHeaps := capHeaps ++ [(c, ← heapTyE c.ty)]
@@ -6731,6 +6739,9 @@ partial def elabRecords (p : Pos) (r : Syntax.Expr) (rn : String) (args : List S
   let rt := Ty.record rn
   if let some why ← plainWhy p rt then
     throwAt p s!"`records<{rn}>` needs a plain record (SPEC-v2 §4.3): {why}"
+  -- raw memory never went through `C$new`, yet the optimizer trusts the invariant (SPEC-v3 §1.2)
+  if ← tyHasValueReq p rt then
+    throwAt p s!"`records<{rn}>`: `{rn}` is or contains a value class with `requires`, and raw memory cannot guarantee it (SPEC-v3 §1.2); view a record of plain integers and build the value class from its fields"
   let env := (← get).datas
   let rs := Ty.sizeOf env rt
   let es := Ty.sizeOf env et
@@ -7504,6 +7515,7 @@ partial def elabBufStatic (p : Pos) (et : Ty) (m : String) (args : List Syntax.A
     if ← heapTyE et then
       throwAt p s!"`{bt}.zeros(n)`: a heap element has no zero value; use `{bt}.withCapacity(n)` and `push`, or `resize(n, fill)`"
     if ← tyHasValueReq p et then throwAt p (zerosMsg bt)
+    if let some en := Ty.noZeroEnum? (← get).datas et then throwAt p (zerosEnumMsg bt en)
     let n' ← elabExpr n (some .u64)
     expectTy p exp bt
     pure (.sliceOp bt p .bufZeros [] [n'] false)
@@ -9454,6 +9466,10 @@ partial def elabSafeMember (p : Pos) (r : Syntax.Expr) (n : String)
             | none => .field p (.ident q x) n
             | some as => .methodCall p (.ident q x) n as
           let m ← withNarrow [(l.uname, .unwrapped)] (elabExpr inner none)
+          -- the payload of a `var` is read in place, after the arguments have run: none of
+          -- them may write the variable (it could hold `null` by then)
+          if !smartCastable l && Ownership.writesE l.uname m then
+            throwAt p s!"`{x}` is changed while `{x}?.{n}` reads its value in place; compute the argument first (`val v = ...`), or take the value out of `{x}` first"
           checkPayload p m.ty
           let (rt, someE) := match m.ty with
             | .adt "Option" [_] => (m.ty, m)
@@ -10767,15 +10783,17 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     let p1 ← match (Mono.run p0 >>= Mono.runData).map (Mono.shareBorrowedReads ∘ Mono.resolvePlain) with
       | .ok p => pure p
       | .error e => throw e
-    -- `Buf<T>.zeros` in generic code, at an instance whose element holds such a class
-    unless reqClasses.isEmpty do
+    -- `Buf<T>.zeros` in generic code, at an instance whose element holds such a class or an
+    -- enum with no discriminant 0
+    if !reqClasses.isEmpty || p1.datas.any (fun d => d.isEnum && d.zeroVariant?.isNone) then
       for f in p1.funcs do
         for e in f.body.toList do
           let bad := foldExpr (fun acc x => acc <|> match x with
             | .sliceOp bt@(.buf et) p .bufZeros _ _ _ =>
-              if tyHasClass reqClasses p1.datas et then some (p, bt) else none
+              if tyHasClass reqClasses p1.datas et then some (p, zerosMsg bt)
+              else (Ty.noZeroEnum? p1.datas et).map fun en => (p, zerosEnumMsg bt en)
             | _ => none) none e
-          if let some (p, bt) := bad then throwAt p s!"{zerosMsg bt} (in `{f.name}`)"
+          if let some (p, msg) := bad then throwAt p s!"{msg} (in `{f.name}`)"
     let funcs ← match Recursion.check p1.funcs id p1.datas with
       | .ok fs => pure fs
       | .error e => throw e

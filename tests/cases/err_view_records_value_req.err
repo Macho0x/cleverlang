@@ -1,0 +1,6 @@
+# errors: 5
+`records<P>`: `P` is or contains a value class with `requires`, and raw memory cannot guarantee it
+`records<Nest>`: `Nest` is or contains a value class with `requires`, and raw memory cannot guarantee it
+`records<Arr>`: `Arr` is or contains a value class with `requires`, and raw memory cannot guarantee it
+`records<Wrapped>`: `Wrapped` is or contains a value class with `requires`, and raw memory cannot guarantee it
+`records<Pct>`: `Pct` is or contains a value class with `requires`, and raw memory cannot guarantee it

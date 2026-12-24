@@ -1,0 +1,14 @@
+// SPEC-v3 §2.3: a callee's `share()` of a borrowed buffer counts in a call that also borrows
+// it `&mut`: `mid` would write a block that `c` shares, and `use` read a freed one
+fun sh(b: &Buf<Bytes>): Buf<Bytes> = b.share()
+fun sh2(b: &Buf<Bytes>): Buf<Bytes> = sh(b)
+fun use(v: &mut Buf<U8>, m: &Bytes): U64 {
+  v = Bytes()
+  m[0].toU64()
+}
+fun mid(v: &mut Buf<U8>, c: Buf<Bytes>): U64 = use(v, c[0])
+export fun f(): U64 {
+  var b = Buf<Bytes>()
+  b.push(b"abc")
+  mid(b[0], sh2(b))
+}

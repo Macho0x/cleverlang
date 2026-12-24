@@ -1,0 +1,18 @@
+// A value class over an aggregate (an array, a record) with `requires`: a function taking it,
+// by `&` or by value, assumes the invariant by reading the field in place (SPEC-v3 §1.2).
+value class Pair(val v: Array<U8, 2>) requires v[0] < v[1]
+data Span(val lo: U64, val hi: U64)
+value class Range(val s: Span) requires s.lo <= s.hi && s.hi <= 4u64
+
+fun gap(p: &Pair): U8 = p.v[1] - p.v[0]
+fun gapOwn(p: Pair): U8 = p.v[1] - p.v[0]
+fun last(r: &Range, t: &Array<U64, 5>): U64 = t[r.s.hi] + (r.s.hi - r.s.lo)
+fun lastOwn(r: Range, t: &Array<U64, 5>): U64 = t[r.s.hi] + (r.s.hi - r.s.lo)
+
+export fun byRef(a: U8, b: U8): U8 = if (a < b) gap(Pair([a, b])) else 0u8
+export fun byVal(a: U8, b: U8): U8 = if (a < b) gapOwn(Pair([a, b])) else 0u8
+export fun spans(lo: U64, hi: U64): U64 {
+  val t = [10u64, 20u64, 30u64, 40u64, 50u64]
+  if (lo <= hi && hi <= 4u64) last(Range(Span(lo, hi)), t) + lastOwn(Range(Span(lo, hi)), t)
+  else 0u64
+}

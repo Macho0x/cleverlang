@@ -687,6 +687,32 @@ partial def Ty.alignOf (env : RecordEnv) : Ty → Nat
         max al (if f.boxed then 8 else Ty.alignOf env f.ty)) al) d.tagWidth.bytes
 end
 
+/-- The variant whose tag is all zero bytes: the one with discriminant 0, wherever declared. -/
+def DataDef.zeroVariant? (d : DataDef) : Option VariantDef :=
+  d.variants.find? (·.discr == 0)
+
+/-- The first enum in a value of type `t` made of zero bytes whose tag 0 is no variant. Only
+the fields of the variant with discriminant 0 are part of such a value (`None` holds no `T`).
+`none`: there is none, or it depends on a type parameter (checked again after Mono). -/
+partial def Ty.noZeroEnum? (env : RecordEnv) (t : Ty) (seen : List Ty := []) : Option Ty :=
+  if seen.contains t then none else
+  let fields (fs : List FieldDef) := fs.findSome? fun f => Ty.noZeroEnum? env f.ty (t :: seen)
+  match t with
+  | .array e n => if n == 0 then none else Ty.noZeroEnum? env e seen
+  | .tuple ts => ts.findSome? (Ty.noZeroEnum? env · seen)
+  | .record r => (env.find? r).bind (fields ·.fields)
+  | .adt .. =>
+    match env.genericRecord? t with
+    | some d => fields d.fields
+    | none => match env.enumDef? t with
+      | some d => match d.zeroVariant? with
+        | some v => fields v.fields
+        | none => some t
+      | none => none
+  -- an empty `Buf`, slice or string has no element
+  | .buf _ | .slice _ | .str | .bool | .uint _ | .sint _ | .float .. | .unit | .vec ..
+  | .tvar _ | .rawPtr => none
+
 /-- The first type inside `t` that has no layout (`Ty.sizeOf` answers 0 for it), so that a
 value of type `t` would overlap its neighbours in memory: an unknown record or sum type, a
 type parameter, a borrow or a bare tuple. `none`: every part has its place. Boxed fields and
@@ -963,7 +989,8 @@ partial def hasType (env : RecordEnv) : Value → Ty → Bool
   | .str bs, .str => bs.all (· < 256)
   | _, _ => false
 
-/-- The zero value of a type (`false`, `0`, `()`, arrays/records of zeros). -/
+/-- The zero value of a type (`false`, `0`, `()`, arrays/records of zeros, the variant with
+discriminant 0). -/
 partial def zero (env : RecordEnv) : Ty → Value
   | .bool => .bool false
   | .uint w => .uint w 0
@@ -980,7 +1007,7 @@ partial def zero (env : RecordEnv) : Ty → Value
   | .tuple ts => .tuple (ts.map (zero env))
   | t@(.adt ..) =>
     match env.enumDef? t with
-    | some d => match d.variants.head? with
+    | some d => match d.zeroVariant? <|> d.variants.head? with
       | some v => .variant t v.name (v.fields.map (zero env ·.ty))
       | none => .variant t "" []
     | none => .variant t "" []

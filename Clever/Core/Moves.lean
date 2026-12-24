@@ -18,7 +18,8 @@ have been moved on some path, and reports:
 * a use of a moved variable: ``x was moved at L:C; write `x.share()` before the move to
   keep a second reference`` (an assignment of the whole variable re-initializes it);
 * a move or `share()` of a variable in a call that also borrows it (the borrow would see
-  a moved or no longer unique value);
+  a moved or no longer unique value); a second reference taken by a callee, or by copying
+  heap elements, counts too when the borrow is `&mut` (`Shares`);
 * a place rooted at a heap variable whose index expressions, assigned value or slice
   operation arguments write, move or share that variable: the place's address is taken
   first, and growth or a move could free the block behind it;
@@ -41,8 +42,27 @@ def join : State → State → State
   | none, s | s, none => s
   | some a, some b => some (a ++ b.filter fun (n, _) => !(a.any (·.1 == n)))
 
+/-- What a piece of code does with the variable `root` that may raise a reference count of
+its blocks: a second reference taken here (`share()`, or the elements of a `Buf` of heap
+values copied by `append`, `toBuf()` or a generic element read), or a borrow passed on as
+parameter `idx` of `callee`.
+
+A block is at level 1 when `root` holds its handle, at level 2 when an element of a level 1
+block does, and so on: `b.share()` raises the count of level 1, `a[j]` read as a value that
+of level 2, so `a[i] = a[j]` leaves the block written (level 1) unique. `level` is the
+lowest level shared; `depth` the number of blocks the borrowed place goes through. -/
+inductive Use where
+  | share (root what : String) (level : Nat)
+  | lend (root callee : String) (idx depth : Nat)
+
+def Use.root : Use → String
+  | .share r .. | .lend r .. => r
+
 structure Ctx where
   where_ : String := ""
+  /-- The lowest level of what a call of this function may leave a second reference to, in
+  what it borrows as this parameter (`Shares.retains`); `none`: it leaves none. -/
+  retains : String → Nat → Option Nat := fun _ _ => none
   /-- The records of the program: a record holding a heap value moves like one. -/
   env : Ty → Bool := fun _ => false
   /-- Checking capabilities (SPEC-v3 §4.4) rather than heap values: the messages differ and
@@ -74,6 +94,172 @@ def heapRoot? (env : Ty → Bool) : Place → Option String
   | .const .. => none
   | .index _ _ b _ _ | .field _ b _ _ _ | .sub _ _ b _ _ _ | .records _ _ b _ _ _
   | .variantField _ b _ _ => heapRoot? env b
+
+/-- Every statement of a list, with the statements of the loops in it. -/
+partial def allStmts (ss : List Stmt) : List Stmt := ss.flatMap fun st => st :: match st with
+  | .forRange _ _ _ _ _ b | .forChunks _ _ _ _ b | .while _ _ _ b => allStmts b
+  | _ => []
+
+/-- Does a slice, array or `Buf` of type `t` hold heap values as its elements? Copying such
+elements takes a second reference to each (SPEC-v3 §2.13). -/
+def heapElems (datas : RecordEnv) : Ty → Bool
+  | .buf e | .slice e | .array e _ => datas.holdsHeap e
+  | _ => false
+
+/-- May code that borrows a `t` reach a reference count through it? -/
+def countedTy (datas : RecordEnv) (t : Ty) : Bool :=
+  datas.isHeapTy t || datas.holdsHeap t || heapElems datas t
+
+/-- The parameter a borrowed argument `k` (of `n`) of `callee` reaches: the member behind a
+call on a locked object, the body of a spawned task. `none`: the locked object itself (its
+state is reached only under its lock). -/
+def lentTo (callee : String) (k n : Nat) (arity : String → Option Nat) : Option (String × Nat) :=
+  if callee.startsWith "clv$locked$" then
+    let member := (callee.drop "clv$locked$".length).toString
+    if k == 0 then none else match arity member with
+      | some m => some (member, m + k - n)
+      | none => some (callee, k)
+  else if callee.endsWith "$spawn" && k > 0 then
+    some ((callee.dropEnd "$spawn".length).toString, k - 1)
+  else some (callee, k)
+
+/-- The blocks a place goes through (`Use`): its element steps. With `up`, the steps through an
+enum value count too (its payload may be behind a block of its own), for a bound from above. -/
+def depthP (up : Bool) : Place → Nat
+  | .var .. | .const .. => 0
+  | .index _ _ b _ _ => depthP up b + (if b.ty matches .array .. then 0 else 1)
+  | .field _ b .. | .sub _ _ b _ _ _ | .records _ _ b _ _ _ => depthP up b
+  | .variantField _ b _ _ => depthP up b + (if up then 1 else 0)
+
+/-- The visitor of the uses of an expression: the uses of one expression node, and the chunk variables bound in
+it (views of the elements of their source). -/
+def useV (datas : RecordEnv) (arity : String → Option Nat)
+    (acc : Array Use × Array (String × String)) (e : Expr) :
+    Array Use × Array (String × String) :=
+  let (us, al) := acc
+  match e with
+  | .sliceOp _ _ .bufShare ps _ _ => 
+    (us ++ (ps.map fun p => Use.share p.root "`share()`" (depthP false p + 1)), al)
+  | .sliceOp _ _ .bufAppend [_, src] _ _ =>
+    (if heapElems datas src.ty then us.push (.share src.root "`append` of its elements" (elems src)) else us, al)
+  | .sliceOp _ _ .bufOfSlice [src] _ _ =>
+    (if heapElems datas src.ty then us.push (.share src.root "`toBuf()` of its elements" (elems src)) else us, al)
+  | .ofPlace t p =>
+    (if datas.isHeapTy t then us.push (.share p.root "a second reference to an element" (depthP false p + 1))
+      else us, al)
+  | .call _ _ callee args => Id.run do
+    let mut us := us
+    for (a, k) in args.zipIdx do
+      match a with
+      | .ref p | .refMut p =>
+        if let some (g, i) := lentTo callee k args.length arity then
+          us := us.push (.lend p.root g i (depthP false p))
+      | _ => pure ()
+    (us, al)
+  | .block _ ss _ => (us, (allStmts ss).foldl (fun al s => match s with
+      | .forChunks _ _ _ srcs _ => srcs.foldl (fun al c => al.push (c.name, c.src.root)) al
+      | _ => al) al)
+  | _ => (us, al)
+where
+  /-- The level of the elements of a slice place. -/
+  elems (p : Place) : Nat := depthP false p + (if p.ty matches .array .. then 1 else 2)
+
+/-- The uses of variable `r` among `us`, directly or through a chunk variable over it. -/
+partial def usesOf (us : Array Use × Array (String × String)) (r : String) : Array Use := Id.run do
+  let mut names := [r]
+  let mut grew := true
+  while grew do
+    grew := false
+    for (n, src) in us.2 do
+      if names.contains src && !names.contains n then
+        names := n :: names
+        grew := true
+  us.1.filter (names.contains ·.root)
+
+/-- What the functions of a program do with the counts of the values they borrow. -/
+structure Shares where
+  funcs : Std.HashMap String Func := {}
+  /-- The uses of each borrowed parameter (function, index) of a function with a body. -/
+  uses : Std.HashMap (String × Nat) (Array Use) := {}
+  /-- The borrowed parameters a function may take a second reference to, itself or through its
+  callees, with the lowest level of it (a function without a body may do anything with a
+  heap value). -/
+  shared : Std.HashMap (String × Nat) Nat := {}
+  /-- The functions that may call a member of a locked object, which can keep a reference. -/
+  lockers : Std.HashSet String := {}
+
+def Shares.arity (funcs : Std.HashMap String Func) (n : String) : Option Nat :=
+  funcs[n]?.map (·.params.length)
+
+/-- The summaries of every function: the least fixed point over the call graph. -/
+partial def sharesOf (prog : Program) : Shares := Id.run do
+  let funcs := prog.funcs.foldl (fun m f => m.insert f.name f) ({} : Std.HashMap String Func)
+  let mut uses : Std.HashMap (String × Nat) (Array Use) := {}
+  let mut shared : Std.HashMap (String × Nat) Nat := {}
+  -- who lends its parameter to this one, and at what depth; who calls this function
+  let mut lenders : Std.HashMap (String × Nat) (List ((String × Nat) × Nat)) := {}
+  let mut callers : Std.HashMap String (List String) := {}
+  let mut work : List ((String × Nat) × Nat) := []
+  let mut lockWork : List String := []
+  for f in prog.funcs do
+    if f.name.startsWith "clv$locked$" then lockWork := f.name :: lockWork
+    for g in f.codeExprs.flatMap (·.callees) do
+      callers := callers.insert g (f.name :: callers.getD g [])
+    let borrowed := f.params.zipIdx.filter fun (q, _) => q.mode != .own && countedTy prog.datas q.ty
+    if borrowed.isEmpty then continue
+    if f.body.isNone then
+      for (_, i) in borrowed do work := ((f.name, i), 1) :: work
+      continue
+    let us := f.codeExprs.foldl (Core.foldExpr (useV prog.datas (Shares.arity funcs))) (#[], #[])
+    for (q, i) in borrowed do
+      let mine := usesOf us q.name
+      uses := uses.insert (f.name, i) mine
+      for u in mine do
+        match u with
+        | .share _ _ l => work := ((f.name, i), l) :: work
+        | .lend _ g k d =>
+          if funcs.contains g then
+            lenders := lenders.insert (g, k) (((f.name, i), d) :: lenders.getD (g, k) [])
+          else work := ((f.name, i), d + 1) :: work
+  while !work.isEmpty do
+    let (n, l) :: rest := work | break
+    work := rest
+    -- levels only go down, so this ends
+    if shared[n]?.any (· ≤ l) then continue
+    shared := shared.insert n l
+    work := (lenders.getD n []).map (fun (m, d) => (m, l + d)) ++ work
+  let mut lockers : Std.HashSet String := {}
+  while !lockWork.isEmpty do
+    let n :: rest := lockWork | break
+    lockWork := rest
+    if lockers.contains n then continue
+    lockers := lockers.insert n
+    lockWork := callers.getD n [] ++ lockWork
+  return { funcs, uses, shared, lockers }
+
+/-- May a call of `g` leave a second reference to what it borrows as parameter `i`? It must
+be able to take one, and to put it somewhere that outlives the call: its result, a `&mut`
+parameter, a locked object or another task. (A function that takes references only for
+itself has dropped them when it returns.) The lowest level of what it shares, if so. -/
+partial def Shares.retains (sh : Shares) (datas : RecordEnv) (g : String) (i : Nat) : Option Nat :=
+  match sh.funcs[g]? with
+  | none => some 1
+  | some f =>
+    if (f.body.isNone || f.isSuspend || countedTy datas f.ret || holds f.ret ||
+      sh.lockers.contains g ||
+      f.params.any fun q => q.mode == .refMut && (countedTy datas q.ty || holds q.ty))
+    then sh.shared[(g, i)]? else none
+where
+  holds : Ty → Bool
+    | .tuple ts | .adt _ ts => ts.any fun t => countedTy datas t || holds t
+    | _ => false
+
+/-- Do these uses leave a second reference to a block of variable `r` at level `lv` or lower? -/
+def keepsRef (retains : String → Nat → Option Nat) (us : Array Use × Array (String × String))
+    (r : String) (lv : Nat) : Bool :=
+  (usesOf us r).any fun
+    | .share _ _ l => l ≤ lv
+    | .lend _ g k d => (retains g k).any (d + · ≤ lv)
 
 mutual
 /-- Does evaluating `e` move or `share()` variable `r`? -/
@@ -197,6 +383,28 @@ def touchesE (env : Ty → Bool) (r : String) (e : Expr) : Bool :=
 def touchesP (env : Ty → Bool) (r : String) (p : Place) : Bool :=
   Ownership.writesP r p || movesP env r p
 
+/-- May evaluating `e` leave a second reference to a block of `r` at level `lv` or lower that
+`movesE` does not see: one taken by a callee, or by copying elements? The address of a place
+that goes through `lv` blocks of `r`, taken before, would then point into a block that is no
+longer unique. -/
+def keepsE (c : Ctx) (r : String) (lv : Nat) (e : Expr) : Bool :=
+  !c.caps && keepsRef c.retains (Core.foldExpr (useV c.datas fun _ => none) (#[], #[]) e) r lv
+
+/-- `keepsE` of the index expressions of a place. -/
+def keepsP (c : Ctx) (r : String) (lv : Nat) (p : Place) : Bool :=
+  !c.caps && keepsRef c.retains (Core.foldPlace (useV c.datas fun _ => none) (#[], #[]) p) r lv
+
+/-- The blocks behind the address of the value at `p`, its own included (a `Buf` lent as
+`&mut`, or written by a slice operation, is made unique itself). -/
+def ownLevel (p : Place) : Nat := depthP true p + 1
+
+/-- Operations that evaluate their arguments before they look at their place, so an argument
+may take a second reference to it. -/
+def argsFirst : SliceOp → Bool
+  | .bufPush | .bufPushInt .. | .bufAppend | .bufResize | .bufResizeUninit | .bufTruncate
+  | .bufSwap => true
+  | _ => false
+
 mutual
 /-- Is any expression in here (or a binder) of a heap type? -/
 partial def heapE (env : Ty → Bool) (e : Expr) : Bool :=
@@ -245,7 +453,7 @@ partial def heapWorkE (env : Ty → Bool) (e : Expr) : Bool :=
     | .ofPlace _ p => heapWorkP env p
     | .sliceOp _ _ op ps as _ =>
       -- an arena opens a region of the heap (SPEC-v3 §2.6), whatever its body does
-      op.isAtomic || op.isRaw || op == .bufResizeUninit || op == .arena ||
+      op.isAtomic || op.isRaw || op == .bufResizeUninit || op == .arena || op == .bufAppend ||
         ps.any (heapWorkP env) || as.any (heapWorkE env)
     | _ => true
 
@@ -326,7 +534,7 @@ def pick (q p : Pos) : Pos := if q.isNone then p else q
 def guardPlace (p : Pos) (pl : Place) : MM Unit := do
   let env := (← read).env
   if let some r := heapRoot? env pl then
-    if touchesP env r pl then
+    if touchesP env r pl || keepsP (← read) r (depthP true pl) pl then
       err p s!"an index of `{displayName r}` changes `{displayName r}` while its place is evaluated; compute the index first (`val i = ...`)"
 
 /-- True iff `pl` reads an element of a `Buf` (or a field of a generic record element of a `Buf`,
@@ -433,10 +641,13 @@ partial def expr (p : Pos) : Expr → MM Unit
     modify fun s => { s with cur := acc }
   | .sliceOp _ q op ps as _ => do
     let q := pick q p
-    let env := (← read).env
+    let c ← read
+    let env := c.env
     for pl in ps do
       if let some r := heapRoot? env pl then
-        if as.any (touchesE env r) || ps.any (touchesP env r) then
+        if as.any (touchesE env r) || ps.any (touchesP env r) ||
+            (op.writes && !argsFirst op && as.any (keepsE c r (ownLevel pl))) ||
+            ps.any (keepsP c r (ownLevel pl)) then
           err q s!"an argument changes `{displayName r}` while it is being accessed; compute it first (`val v = ...`)"
     if op.isBuf then
       as.forM (expr q)
@@ -487,6 +698,12 @@ partial def call (p : Pos) (args : List CallArg) : MM Unit := do
           if caps && bad then
             let what := match rootField? pl with | some f => s!"{displayName r}.{f}" | none => displayName r
             err p s!"`{what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
+          -- a `&mut` argument is the address of a block made unique before the others run: no
+          -- callee among them may take a second reference to it
+          let c ← read
+          let bad := bad || (a matches .refMut _) && match b with
+            | .val e | .refTemp e => keepsE c r (ownLevel pl) e
+            | .ref q | .refMut q => keepsP c r (ownLevel pl) q
           if bad then
             err p s!"`{displayName r}` is borrowed by this call and moved or shared by another of its arguments; move or share it before the call"
   for a in args do
@@ -556,7 +773,7 @@ partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
       if (← read).env t then reinit n
     | _ =>
       if let some r := heapRoot? (← read).env pl then
-        if touchesE (← read).env r v then
+        if touchesE (← read).env r v || keepsE (← read) r (depthP true pl) v then
           err q s!"the value assigned to an element of `{displayName r}` changes `{displayName r}`; compute it first (`val v = ...`)"
       place q pl
       expr q v
@@ -598,54 +815,36 @@ partial def heapFuncs (prog : Program) : List String := Id.run do
         changed := true
   out.toList
 
-/-- Follow a captured borrow through the monomorphic call graph. Visiting
+/-- Follow a captured borrow through the monomorphic call graph (`Shares.uses`). Visiting
 each (function, parameter) once handles recursion and argument permutations.
 A share of a local or of another parameter is unrelated to this capture. -/
-private partial def checkSpawnShares (prog : Program) : Except String Unit := do
+private partial def checkSpawnShares (prog : Program) (sh : Shares) : Except String Unit := do
   unless prog.funcs.any (·.name.endsWith "$spawn") do return
-  let funcs := prog.funcs.foldl (fun m f => m.insert f.name f) ({} : Std.HashMap String Func)
   let mut seen : Std.HashSet (String × Nat) := {}
   for task in prog.funcs do
-    unless task.isSuspend && funcs.contains (task.name ++ "$spawn") do continue
+    unless task.isSuspend && sh.funcs.contains (task.name ++ "$spawn") do continue
     for (cap, i) in task.params.zipIdx do
-      if cap.mode == .own || !RecordEnv.isHeapTy prog.datas cap.ty then continue
+      if cap.mode == .own || !countedTy prog.datas cap.ty then continue
       let mut work := [(task.name, i)]
       while let (name, idx) :: rest := work do
         work := rest
-        if seen.contains (name, idx) then continue
+        -- (a parameter that is never shared needs no walk)
+        if seen.contains (name, idx) || !sh.shared.contains (name, idx) then continue
         seen := seen.insert (name, idx)
-        let some f := funcs[name]? | continue
-        let some param := f.params[idx]? | continue
-        for body in f.codeExprs do
-          let (shares, next) := Core.foldExpr (fun (hit, todo) e => Id.run do
-            match e with
-            | .sliceOp _ _ .bufShare ps _ _ =>
-              return (hit || ps.any (·.root == param.name), todo)
-            | .call _ _ callee args =>
-              let mut more := todo
-              for (arg, k) in args.zipIdx do
-                let some pl := (match arg with
-                  | .ref p | .refMut p => some p
-                  | _ => none) | continue
-                if pl.root != param.name then continue
-                if callee.startsWith "clv$locked$" then
-                  -- The locked state is protected by its mutex. Ordinary
-                  -- borrowed arguments follow the member's state parameters.
-                  if k != 0 then
-                    let member := (callee.drop "clv$locked$".length).toString
-                    if let some md := funcs[member]? then
-                      more := (member, md.params.length + k - args.length) :: more
-                else
-                  more := (callee, k) :: more
-              return (hit, more)
-            | _ => return (hit, todo)) (false, work) body
-          if shares then
-            throw (task.pos.errorAt s!"`{displayName cap.name}` is captured by this task; `share()` through `{name}` would change its parent's reference count from another task (SPEC-v3 §10.2)")
-          work := next
+        let bad (what : String) : Except String Unit :=
+          throw (task.pos.errorAt s!"`{displayName cap.name}` is captured by this task; {what} through `{name}` would change its parent's reference count from another task (SPEC-v3 §10.2)")
+        if (sh.funcs[name]?.bind (·.body)).isNone then bad "passing it on"
+        for u in sh.uses.getD (name, idx) #[] do
+          match u with
+          | .share _ what _ => bad what
+          | .lend _ g k _ =>
+            if sh.funcs.contains g then work := (g, k) :: work else bad "passing it on"
 
 /-- Check every function body (SPEC-v3 §2.3). -/
 def checkProgram (prog : Program) : Except String Unit := do
-  checkSpawnShares prog
+  let sh := sharesOf prog
+  let retains := sh.retains prog.datas
+  checkSpawnShares prog sh
   -- no heap work in a parallel region (SPEC-v3 §2.3): the body of every `par for` is an
   -- outlined function `..$$par..` (`ParOutline`), or a `par` chunk loop
   let heap := heapFuncs prog
@@ -669,7 +868,7 @@ def checkProgram (prog : Program) : Except String Unit := do
           some ((body.findSome? (heapWhatS prog.datas)).getD "a heap value") else none
         if let some what := parBad callees direct then parErr q what
   let checkNonFunc (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
-    let ctx : Ctx := { where_, env := (RecordEnv.isHeapTy prog.datas),
+    let ctx : Ctx := { where_, retains, env := (RecordEnv.isHeapTy prog.datas),
                        inst := false, datas := prog.datas }
     ((expr pos e).run ctx).run' {}
     Arenas.checkExpr prog.datas where_ pos e
@@ -680,7 +879,7 @@ def checkProgram (prog : Program) : Except String Unit := do
       let hasHeapArg := match f.instOf with
         | some (_, args) => args.any (RecordEnv.isHeapTy prog.datas)
         | none => false
-      let ctx : Ctx := { where_ := s!"function `{f.name}`", env := (RecordEnv.isHeapTy prog.datas),
+      let ctx : Ctx := { where_ := s!"function `{f.name}`", retains, env := (RecordEnv.isHeapTy prog.datas),
                          inst := hasHeapArg || f.genericBody, datas := prog.datas }
       ((expr f.pos b).run ctx).run' {}
     -- the static rules of `arena { }` (SPEC-v3 §2.6)

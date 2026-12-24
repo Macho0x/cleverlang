@@ -1,0 +1,1 @@
+err_conc_locked_append.clvr:15:5: `b` is captured by this task; `append` of its elements through `K$scan` would change its parent's reference count from another task (SPEC-v3 §10.2)

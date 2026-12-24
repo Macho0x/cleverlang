@@ -4102,6 +4102,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           -- SPEC-v3 §1.2: a value class's invariant holds of every value of it (each one is
           -- built by `C$new` or checked at the boundary): for a parameter that is not `&mut`,
           -- its field is loaded once and the class's `requires`, over that local, is ghost code
+          -- (an aggregate field is not loaded: the `requires` reads it in place)
           for q in f.params do
             let .record rn := q.ty | continue
             if q.mode == .refMut then continue
@@ -4109,15 +4110,19 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
             let [fp] := nf.params | continue
             if nf.requires.isEmpty then continue
             let some (.mem ptr) := (← get).vars[q.name]? | continue
-            let v ← loadTy fp.ty (addOffset { base := ptr } (← fieldOff rn 0))
-            let some v := v | continue
+            let fAddr := addOffset { base := ptr } (← fieldOff rn 0)
             let saved := (← get).vars
             let savedVc := (← get).vcFields
-            bindVar fp.name (.val (some v))
+            let mut vcs := savedVc
+            if fp.ty.isAggregate then bindVar fp.name (.mem (← materialize fAddr))
+            else
+              let some v ← loadTy fp.ty fAddr | continue
+              bindVar fp.name (.val (some v))
+              vcs := savedVc.insert q.name v
             for r in nf.requires do
               for c in conjuncts r.clause do
                 let _ ← assumeGhost "ghost$" c s!"ghost invariant {rn}: {r.text}"
-            modify fun s => { s with vars := saved, vcFields := savedVc.insert q.name v }
+            modify fun s => { s with vars := saved, vcFields := vcs }
           -- SPEC-v2 §1.3: every conjunct without a call or loop, lowered as the wrapper lowers it,
           -- as ghost code that the optimizer reads and then deletes (no code is emitted)
           for r in f.requires do
