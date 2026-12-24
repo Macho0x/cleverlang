@@ -266,9 +266,9 @@ enum FileSize {
 
 // what `Fs.stat` answers: the entry's kind (`fsKindFile`, `fsKindDir`, `fsKindLink` or
 // `fsKindOther`), its size in bytes (a symbolic link's: the length of its target; a
-// directory's is the host's), its permission bits (POSIX `st_mode & 0o7777`; the interpreter's
-// tree has 0o644 for a file, 0o755 for a directory) and when it was last modified (as `mtime`:
-// wall-clock nanoseconds since the Unix epoch)
+// directory's is the host's), its permission bits (POSIX `st_mode & 0o7777`: 384 is 0o600,
+// `rw-------`; without `--root` the interpreter gives a new file 0o644 and a new directory
+// 0o755) and when it was last modified (as `mtime`: wall-clock nanoseconds since the Unix epoch)
 data FsStat(val kind: U8, val size: U64, val mode: U32, val mtime: U64)
 
 // the kinds of `FsStat` (and of the records of `Fs.scanRead`)
@@ -300,6 +300,9 @@ fun FsAt.answerInto(&mut this, buf: &mut Bytes): U64 {
   r
 }
 fun FsAt.open(&mut this, path: &Bytes, mode: U64): U64 = this.answer()
+fun FsAt.create(&mut this, path: &Bytes, perm: U64): U64 = this.answer()
+fun FsAt.setMode(&mut this, path: &Bytes, perm: U64): U64 = this.answer()
+fun FsAt.copyOwner(&mut this, from: &Bytes, to: &Bytes): U64 = this.answer()
 fun FsAt.read(&mut this, h: U64, buf: &mut Bytes): U64 = this.answerInto(buf)
 fun FsAt.write(&mut this, h: U64, src: &Bytes): U64 = this.answer()
 fun FsAt.close(&mut this, h: U64): U64 = this.answer()
@@ -363,6 +366,20 @@ cap class Fs models FsAt {
   // every write goes to the end), 3 reads and writes (created if missing, not truncated);
   // its handle, 0 on failure. A handle has a position, where `read` and `write` start.
   extern fun open(&mut this, path: &Bytes, mode: U64): U64 = "clever_fs_open"
+  // a new file, open to read and write (as mode 3): its handle, 0 on failure, also when
+  // anything has the name already, even a symbolic link to nothing. It has the permission bits
+  // `perm` (0 to 511, 0o777) from its first moment, less those the process's umask takes away:
+  // with 384 (0o600) nobody else can ever open it. (`open` gives new files 0o666 less the umask.)
+  extern fun create(&mut this, path: &Bytes, perm: U64): U64 = "clever_fs_create"
+  // the permission bits of a file or directory set to `perm` (0 to 4095, 0o7777; the umask does
+  // not matter, and an open handle keeps what it may do): 0, or fsFail, also for a symbolic link,
+  // which is never followed, for a file of another user and in a read-only view
+  extern fun setMode(&mut this, path: &Bytes, perm: U64): U64 = "clever_fs_set_mode"
+  // the owner and group of the file or directory `from` given to `to`, neither followed when it is
+  // a symbolic link: 0 when `to` has both now, else fsFail (only root gives files away; the group
+  // is still set when that is allowed). The system may clear the set-ID bits of `to`, so call
+  // `setMode` after it.
+  extern fun copyOwner(&mut this, from: &Bytes, to: &Bytes): U64 = "clever_fs_copy_owner"
   // up to `buf.len` bytes at the file's position into `buf`: how many (0 at the end)
   extern fun read(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_read"
   // `src` at the file's position: how many bytes were written

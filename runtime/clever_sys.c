@@ -398,8 +398,8 @@ static int clv_fs_beneath_once(int base, const char *path, int search) {
 }
 static int clv_fs_open_beneath(int base, const char *path) {
   if (!clv_fs_beneath_avail()) return -2;
-  int fd = (int)sysio_openAt(base, (uint8_t *)path, 0, true);
-  if (fd < 0 && errno == EACCES) fd = (int)sysio_openAt(base, (uint8_t *)path, 1, true);
+  int fd = (int)sysio_openAt(base, (uint8_t *)path, 0, 0, true);
+  if (fd < 0 && errno == EACCES) fd = (int)sysio_openAt(base, (uint8_t *)path, 1, 0, true);
   if (fd >= 0) return fd;
   switch (errno) {
   case ENOENT: case ENOTDIR: case ELOOP: case EACCES: case EMFILE: case ENFILE: case ENOMEM:
@@ -410,7 +410,8 @@ static int clv_fs_open_beneath(int base, const char *path) {
 }
 #endif
 
-static uint64_t sysabi_openAt(uint64_t dir, uint8_t *path, uint64_t flags, bool beneath) {
+static uint64_t sysabi_openAt(uint64_t dir, uint8_t *path, uint64_t flags, uint64_t perm,
+                              bool beneath) {
   int fd;
 #ifdef CLV_FS_BENEATH
   if (beneath) fd = clv_fs_beneath_once((int)dir, (char *)path, (int)flags);
@@ -418,7 +419,7 @@ static uint64_t sysabi_openAt(uint64_t dir, uint8_t *path, uint64_t flags, bool 
 #else
   (void)beneath;
 #endif
-    fd = openat((int)dir, (char *)path, (int)flags, 0666);
+    fd = openat((int)dir, (char *)path, (int)flags, (int)perm);
   return fd < 0 && errno == EINTR ? CLV_FAIL - 2 : (uint64_t)fd;
 }
 
@@ -565,7 +566,8 @@ static void sysabi_writerUnlock(bool opened) {
   pthread_rwlock_unlock(&clv_map_lock);
 }
 
-static uint64_t sysabi_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) {
+/* `mode` as in Fs.open, or 4: a new file, open as mode 3. `perm`: of a file made here. */
+static uint64_t sysabi_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode, uint64_t perm) {
   /* while files are mapped, truncate only after checking that this one is not */
   int late = mode == 1 && clv_maps_live != 0;
   char lstack[256], *leaf = 0;
@@ -574,10 +576,10 @@ static uint64_t sysabi_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) 
   if (pfd < 0) return 0;
   int flags;
   if (mode == 0) flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-  else flags = (mode == 3 ? O_RDWR : O_WRONLY) | O_CREAT |
-               (mode == 1 ? (late ? 0 : O_TRUNC) : mode == 2 ? O_APPEND : 0) |
+  else flags = (mode >= 3 ? O_RDWR : O_WRONLY) | O_CREAT |
+               (mode == 1 ? (late ? 0 : O_TRUNC) : mode == 2 ? O_APPEND : mode == 4 ? O_EXCL : 0) |
                O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-  int fd = (int)sysio_openAt(pfd, (uint8_t *)leaf, flags, false);
+  int fd = (int)sysio_openAt(pfd, (uint8_t *)leaf, flags, perm, false);
   if (leaf != lstack) free(leaf);
   if (own_pfd) close(pfd);
   if (fd < 0) return 0;
@@ -593,7 +595,7 @@ static uint64_t sysabi_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) 
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
   }
-  int ok = clv_fs_set_mode(fd, mode + 1);
+  int ok = clv_fs_set_mode(fd, (mode == 4 ? 3 : mode) + 1);
   if (ok && mode != 0) clv_fs_dcache_invalidate();
   if (!ok) {
     close(fd);
@@ -706,6 +708,38 @@ static uint64_t sysabi_rename(uint8_t *src, uint8_t *dst) {
   clv_at *a = (clv_at *)src, *b = (clv_at *)dst;
   return b->fd < 0 || renameat(a->fd, a->leaf, b->fd, b->leaf) ? CLV_FAIL : 0;
 }
+/* chmod of the entry itself. Linux has a call that refuses a link only since 6.6 (fchmodat2);
+ * before, and where a filter does not know it (EPERM), the entry is pinned by a descriptor that
+ * needs no permission to read it, and changed through that. */
+static int clv_fs_chmodat(int dir, const char *leaf, mode_t perm) {
+#if defined(__linux__)
+  int r = (int)syscall(452 /* fchmodat2 */, dir, leaf, perm, AT_SYMLINK_NOFOLLOW);
+  if (r == 0 || (errno != ENOSYS && errno != EPERM)) return r;
+  int fd = openat(dir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  char self[40];
+  snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+  r = chmod(self, perm);
+  close(fd);
+  return r;
+#else
+  return fchmodat(dir, leaf, perm, AT_SYMLINK_NOFOLLOW);
+#endif
+}
+static uint64_t sysabi_setMode(uint8_t *cursor, uint64_t perm) {
+  clv_at *a = (clv_at *)cursor;
+  return clv_fs_chmodat(a->fd, a->leaf, (mode_t)perm) ? CLV_FAIL : 0;
+}
+static uint64_t sysabi_copyOwner(uint8_t *src, uint8_t *dst) {
+  clv_at *a = (clv_at *)src, *b = (clv_at *)dst;
+  uid_t u = a->st.st_uid;
+  gid_t g = a->st.st_gid;
+  if (b->st.st_uid == u && b->st.st_gid == g) return 0;
+  if (fchownat(b->fd, b->leaf, u, g, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+  /* the group alone: its owner may, when he is in it */
+  if (fchownat(b->fd, b->leaf, (uid_t)-1, g, AT_SYMLINK_NOFOLLOW) != 0) return CLV_FAIL;
+  return b->st.st_uid == u ? 0 : CLV_FAIL;
+}
 static uint64_t sysabi_mkdir(uint8_t *cursor) {
   clv_at *a = (clv_at *)cursor;
   return a->fd < 0 || mkdirat(a->fd, a->leaf, 0777) ? CLV_FAIL : 0;
@@ -719,6 +753,22 @@ static void sysabi_changed(void) { clv_fs_dcache_invalidate(); }
 uint64_t clever_fs_rename(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *q, uint64_t m) {
   clv_at a = {.dir = clv_io_ld(fs), .fd = -1}, b = a;
   uint64_t r = sysio_rename((uint8_t *)&a, (uint8_t *)&b, sysio_fsOp(fs), p, n, q, m);
+  clv_at_clear(&a);
+  clv_at_clear(&b);
+  return r;
+}
+
+uint64_t clever_fs_set_mode(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t perm) {
+  uint64_t ro = sysio_fsOp(fs);
+  clv_at a = {.dir = clv_io_ld(fs), .fd = -1};
+  uint64_t r = sysio_setMode((uint8_t *)&a, ro, p, n, perm);
+  clv_at_clear(&a);
+  return r;
+}
+
+uint64_t clever_fs_copy_owner(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *q, uint64_t m) {
+  clv_at a = {.dir = clv_io_ld(fs), .fd = -1}, b = a;
+  uint64_t r = sysio_copyOwner((uint8_t *)&a, (uint8_t *)&b, sysio_fsOp(fs), p, n, q, m);
   clv_at_clear(&a);
   clv_at_clear(&b);
   return r;
@@ -864,7 +914,7 @@ uint64_t clever_fs_map_open(uint8_t *fs, uint8_t *p, uint64_t n) {
   int own_pfd = 0;
   int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
   if (pfd < 0) return errno == ENOENT ? CLV_FAIL - 1 : CLV_FAIL;
-  int fd = (int)sysio_openAt(pfd, (uint8_t *)leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, false);
+  int fd = (int)sysio_openAt(pfd, (uint8_t *)leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0, false);
   int err = errno;
   if (leaf != lstack) free(leaf);
   if (own_pfd) close(pfd);
@@ -1440,7 +1490,7 @@ uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
 }
 
 static uint64_t sysabi_openScan(uint64_t base, uint64_t view, uint8_t *name) {
-  int fd = (int)sysio_openAt(base, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, false);
+  int fd = (int)sysio_openAt(base, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, false);
   if (fd < 0) return (errno == EMFILE || errno == ENFILE) ? CLV_FAIL - 1 : CLV_FAIL;
   size_t slot;
   int fresh = 0;
@@ -1552,7 +1602,7 @@ uint64_t clever_fs_scan_read_file(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t 
 static void sysabi_dropFile(uint64_t file) { close((int)(file - 1)); }
 
 static uint64_t sysabi_scanFile(uint64_t base, uint8_t *nm, bool fused) {
-  int fd = (int)sysio_openAt(base, (uint8_t *)nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, false);
+  int fd = (int)sysio_openAt(base, (uint8_t *)nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0, false);
   if (fd < 0) {
     switch (errno) {
     case EMFILE: case ENFILE: return CLV_FAIL - 1;

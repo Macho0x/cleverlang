@@ -911,6 +911,8 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
         | "clever_fs_read_link" => "sysio_readLink"
         | "clever_fs_rename" => "sysio_rename"
         | "clever_fs_is_dir" => "sysio_isDir"
+        | "clever_fs_set_mode" => "sysio_setMode"
+        | "clever_fs_copy_owner" => "sysio_copyOwner"
         | "clever_fs_mkdir" | "clever_fs_remove" => "sysio_mutate"
         | "clever_fs_map_read" => "sysio_mapRead"
         | "clever_net_send_file" => "sysio_sendFile"

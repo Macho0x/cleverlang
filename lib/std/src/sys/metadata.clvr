@@ -6,6 +6,8 @@ extern fun sysabi_link(cursor: RawPtr, buf: RawPtr): U64
 extern fun sysabi_size(cursor: RawPtr): U64
 extern fun sysabi_mtime(cursor: RawPtr): U64
 extern fun sysabi_permissions(cursor: RawPtr): U64
+extern fun sysabi_setMode(cursor: RawPtr, perm: U64): U64
+extern fun sysabi_copyOwner(src: RawPtr, dst: RawPtr): U64
 extern fun sysabi_mkdir(cursor: RawPtr): U64
 extern fun sysabi_remove(cursor: RawPtr, dir: Bool): U64
 extern fun sysabi_rename(src: RawPtr, dst: RawPtr): U64
@@ -70,6 +72,30 @@ unsafe fun sysio_readLink(
   if (len >= 4096) { return sysFail }
   if (room > 0 && sysabi_present(dst)) { sysabi_copy(dst, scratch, smaller(room, len)) }
   len
+}
+
+// Files and directories only. The ABI must not follow the entry either: it can
+// have become a link since the lookup.
+unsafe fun sysio_setMode(cursor: RawPtr, ro: U64, p: RawPtr, n: U64, perm: U64): U64 {
+  if (ro != 0 || perm > 4095) { return sysFail }
+  val k = sysabi_lookup(cursor, p, n, false)
+  if (k == 1 || k == 2) sysabi_setMode(cursor, perm) else sysFail
+}
+
+unsafe fun sysio_copyOwner(
+  src: RawPtr,
+  dst: RawPtr,
+  ro: U64,
+  p: RawPtr,
+  n: U64,
+  q: RawPtr,
+  m: U64
+): U64 {
+  if (ro != 0) { return sysFail }
+  val a = sysabi_lookup(src, p, n, false)
+  if (a != 1 && a != 2) { return sysFail }
+  val b = sysabi_lookup(dst, q, m, false)
+  if (b == 1 || b == 2) sysabi_copyOwner(src, dst) else sysFail
 }
 
 unsafe fun changed(result: U64): U64 {

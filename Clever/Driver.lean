@@ -1901,6 +1901,28 @@ def runMain (src : String) (w : Flow.Interp.World) (engine : Flow.InterpFast.Eng
     Except String Flow.Interp.RunResult := do
   runMainCore (← frontend src) w engine
 
+/-- This process's umask. -/
+@[extern "clever_driver_umask"]
+private opaque umask : BaseIO UInt32
+
+/-- The permission bits of an entry, a link not followed; above 0o7777: unknown. -/
+@[extern "clever_driver_mode"]
+private opaque modeOf (path : @& String) : BaseIO UInt32
+
+/-- `chmod`: 0, or the error number. -/
+@[extern "clever_driver_chmod"]
+private opaque chmod (path : @& String) (mode : UInt32) : BaseIO UInt32
+
+/-- A new file with these permission bits from its first moment (whatever the umask), holding
+`b`: 0, or the error number. -/
+@[extern "clever_driver_put"]
+private opaque putNew (path : @& String) (b : @& ByteArray) (mode : UInt32) : BaseIO UInt32
+
+private def withBits (path : System.FilePath) (rel : String) (tree : Flow.Interp.World) :
+    IO Flow.Interp.World := do
+  let mode ← modeOf path.toString
+  return if mode ≤ 0o7777 then { tree with modes := tree.modes.push (rel, mode.toNat) } else tree
+
 /-- Snapshot the interpreter root without traversing links or reading devices.
 Entries with denied contents still appear in their parent's directory scan. -/
 private partial def loadTree (root : System.FilePath) (rel : String := "")
@@ -1912,6 +1934,7 @@ private partial def loadTree (root : System.FilePath) (rel : String := "")
     let m ← e.path.symlinkMetadata
     let mt := m.modified.sec.toNat * 1000000000 + m.modified.nsec.toNat
     tree := { tree with mtimes := tree.mtimes.push (r, mt), links := tree.links.push (r, m.numLinks.toNat) }
+    tree ← withBits e.path r tree
     let kind := match m.type with
       | .file => 1 | .dir => 2 | .symlink => 3 | .other => 4
     try
@@ -1951,18 +1974,34 @@ def parseNetOracle (txt : String) : Array ByteArray := Id.run do
   out
 
 /-- Write the run's file system back below `root`: new directories, changed and new files,
-removed files and directories. -/
+removed files and directories, permission bits. A file that the run made with permissions of
+its own never has others here either. -/
 def syncTree (root : System.FilePath) (files0 : Array (String × ByteArray)) (dirs0 : Array String)
-    (ws : Flow.Interp.WState) : IO Unit := do
+    (modes0 : Array (String × Nat)) (ws : Flow.Interp.WState) : IO Unit := do
   if !ws.fsInit then return
+  let bits (modes : Array (String × Nat)) (p : String) := (modes.find? (·.1 == p)).map (·.2)
+  let must (p : String) (why : UInt32) : IO Unit := do
+    if why != 0 then throw (IO.userError s!"{root / p}: error number {why}")
   for d in ws.dirs.qsort (·.length < ·.length) do
     if !dirs0.contains d then IO.FS.createDirAll (root / d)
   for (p, c) in ws.files do
-    if (files0.find? (·.1 == p)).map (·.2.toList) != some c.toList then IO.FS.writeBinFile (root / p) c
+    let old := files0.find? (·.1 == p)
+    if old.map (·.2.toList) == some c.toList then continue
+    match bits ws.modes p with
+    | none => IO.FS.writeBinFile (root / p) c
+    | some m =>
+      if old.isSome && bits modes0 p == some m && m &&& 0o200 != 0 then IO.FS.writeBinFile (root / p) c
+      else
+        -- another file than before: replaced by a rename, made anew, or with other permissions
+        if old.isSome then IO.FS.removeFile (root / p)
+        must p (← putNew (root / p).toString c m.toUInt32)
   for (p, _) in files0 do
     if !ws.files.any (·.1 == p) then IO.FS.removeFile (root / p)
   for d in dirs0.qsort (·.length > ·.length) do
     if !ws.dirs.contains d then IO.FS.removeDir (root / d)
+  -- last, and the deepest first: a folder may lose the bits that let us into it
+  for (p, m) in ws.modes.qsort (·.1.length > ·.1.length) do
+    if bits modes0 p != some m then must p (← chmod (root / p).toString m.toUInt32)
 
 /-- One read of standard input; empty at the end and on an error (`lastError`). -/
 @[extern "clever_driver_read"]
@@ -2022,7 +2061,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
   let live := m.imports.any (·.name == "clever_io_read_some")
   let (input, inputError) ← if live then pure (ByteArray.empty, 0) else readStdinAll
   let tree ← match root with
-    | some r => loadTree r
+    | some r => loadTree r (tree := ← withBits r "" { umask := (← umask).toNat })
     | none => pure {}
   let cpus ← try pure (← Std.Internal.UV.System.cpuInfo).size catch _ => pure 1
   let env := env.toArray.map fun (k, v) => (k, v.toUTF8)
@@ -2066,7 +2105,7 @@ partial def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.Int
       continue
     let finish (status : UInt32) (output := w.outFault) :=
       finishRun status r.world.inFault ((output.map (·.2)).getD 0)
-    if let some d := root then syncTree d tree.files tree.dirs r.world
+    if let some d := root then syncTree d tree.files tree.dirs tree.modes r.world
     match r.outcome with
     -- `main(io: Io): U8` (SPEC-v3 §4.13, 2026-11-15): the process's exit status
     | .ok (.uint .w8 c) => return .ok (← finish c.toUInt32)
@@ -2099,7 +2138,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 35). -/
+/-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 36). -/
 def ioRuntimeC (platform : Core.Platform) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"

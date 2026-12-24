@@ -1,0 +1,126 @@
+// Permission bits (SPEC-v3 §4.4): `Fs.create`, `Fs.setMode`, `Fs.copyOwner`. tests/io/modes.py
+// runs it on every host; the answers are printed and the files looked at from outside.
+// Arguments: an operation, then paths and octal numbers.
+
+fun octal(s: &Bytes): U64 {
+  var x = 0u64
+  for (i in 0u64 until s.len) { x = x *% 8 +% (s[i].toU64() -% 48) }
+  x
+}
+
+fun say(out: &mut Out, what: &Bytes, v: U64) {
+  out.write(what)
+  out.write(b" ")
+  if (v == fsFail) { out.println(b"failed") } else { out.printU64(v) }
+}
+
+// the bits as octal digits: 1 and four of them; 0 when there is no such entry
+fun shown(fs: &mut Fs, path: &Bytes): U64 {
+  val st = fs.stat(path)
+  if (st == null) { return 0u64 }
+  val m = st.mode.toU64()
+  10000u64 +% ((m >> 9) & 7) *% 1000 +% ((m >> 6) & 7) *% 100 +% ((m >> 3) & 7) *% 10 +% (m & 7)
+}
+
+fun make(fs: &mut Fs, out: &mut Out, path: &Bytes, perm: U64, text: &Bytes) {
+  val h = fs.create(path, perm)
+  say(out, b"made", if (h != 0u64) { 1u64 } else { 0u64 })
+  if (h != 0u64) {
+    // open to write and to read, whatever the bits say
+    say(out, b"wrote", fs.write(h, text))
+    var back = Bytes.zeros(64)
+    say(out, b"read", fs.readAt(h, 0, back))
+    say(out, b"closed", fs.close(h))
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, inp, fs, _, _, _, args) = io
+  val what = args.bytes(0u64)
+  val path = if (args.len() > 1u64) { args.bytes(1u64) } else { Bytes() }
+  if (what == b"create") {
+    make(fs, out, path, octal(args.bytes(2u64)), b"secret\n")
+    say(out, b"mode", shown(fs, path))
+  }
+  if (what == b"mode") {
+    say(out, b"set", fs.setMode(path, octal(args.bytes(2u64))))
+    say(out, b"mode", shown(fs, path))
+  }
+  if (what == b"owner") { say(out, b"owner", fs.copyOwner(path, args.bytes(2u64))) }
+  // numbers that are no permissions
+  if (what == b"range") {
+    say(out, b"made", fs.create(b"x", 512u64))
+    say(out, b"made", fs.create(b"x", 0x100000180u64))
+    say(out, b"set", fs.setMode(path, 4096u64))
+    say(out, b"set", fs.setMode(path, 0x100000180u64))
+    say(out, b"mode", shown(fs, path))
+  }
+  // a view of a folder: beneath it, and nothing in a read-only one
+  if (what == b"view") {
+    val (a, b) = fs.split()
+    var sub = a.under(path)
+    make(sub, out, b"inner", 384u64, b"in\n")
+    say(out, b"set", sub.setMode(b"inner", 416u64))
+    say(out, b"above", sub.setMode(b"../top", 511u64))
+    say(out, b"above", sub.create(b"../new", 384u64))
+    var ro = b.under(path).readOnly()
+    say(out, b"made", ro.create(b"other", 384u64))
+    say(out, b"set", ro.setMode(b"inner", 511u64))
+    say(out, b"owner", ro.copyOwner(b"inner", b"inner"))
+    return 0u8
+  }
+  // a handle keeps what it may do when the bits go
+  if (what == b"keep") {
+    val h = fs.create(path, 384u64)
+    say(out, b"set", fs.setMode(path, 0u64))
+    say(out, b"wrote", fs.write(h, b"still\n"))
+    say(out, b"sync", fs.sync(h))
+    say(out, b"set", fs.setMode(path, 384u64))
+    say(out, b"closed", fs.close(h))
+    say(out, b"mode", shown(fs, path))
+  }
+  // a safe replacement: beside it, private, then the old one's bits, then its name
+  if (what == b"replace") {
+    val old = fs.stat(path)
+    val h = fs.create(b"beside", 384u64)
+    if (old == null || h == 0u64) { return 9u8 }
+    say(out, b"wrote", fs.write(h, b"new text\n"))
+    say(out, b"owner", fs.copyOwner(path, b"beside"))
+    say(out, b"set", fs.setMode(b"beside", old.mode.toU64()))
+    say(out, b"closed", fs.close(h))
+    say(out, b"renamed", fs.rename(b"beside", path))
+    say(out, b"mode", shown(fs, path))
+  }
+  // a removed file's bits are not the next one's
+  if (what == b"again") {
+    val h = fs.create(path, 384u64)
+    fs.close(h)
+    say(out, b"removed", fs.remove(path))
+    val g = fs.open(path, 1u64)
+    fs.close(g)
+    say(out, b"mode", shown(fs, path))
+  }
+  // many private files, watched from outside
+  if (what == b"many") {
+    var name = [120u8, 48u8, 48u8, 48u8]
+    for (i in 0u64 until 1000u64) {
+      name[1] = 48u8 +% (i / 100u64).truncU8()
+      name[2] = 48u8 +% (i / 10u64 % 10u64).truncU8()
+      name[3] = 48u8 +% (i % 10u64).truncU8()
+      val h = fs.create(name.sub(0u64, 4u64), 384u64)
+      if (h == 0u64) { return 9u8 }
+      fs.close(h)
+    }
+  }
+  // more than the file may hold
+  if (what == b"full") {
+    val h = fs.create(path, 384u64)
+    val much = Bytes.zeros(100000u64)
+    say(out, b"wrote", fs.write(h, much))
+    say(out, b"wrote", fs.write(h, much))
+    if (args.len() > 2u64) { say(out, b"error", fs.takeError()) }
+    fs.close(h)
+    say(out, b"mode", shown(fs, path))
+  }
+  0u8
+}

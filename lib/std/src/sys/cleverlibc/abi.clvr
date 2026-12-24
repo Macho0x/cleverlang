@@ -48,6 +48,8 @@ const seqCst: U64 = 5
 @repr(C) epoll_event size 16 12
 @repr(C) epoll_event data 8 4
 @repr(C) statx size 256 256
+@repr(C) statx uid 20 20
+@repr(C) statx gid 24 24
 @repr(C) statx mode 28 28
 @repr(C) statx bytes 40 40
 @repr(C) statx mtime 112 112
