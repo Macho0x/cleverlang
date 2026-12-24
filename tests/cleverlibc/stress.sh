@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 c=${CLEVER:-.lake/build/bin/clever}
 for arch in arm64 x86_64; do
   dir=out/race/$arch
-  for name in high_fd ipv6 timeout_progress sandbox; do
+  for name in high_fd ipv6 dns_first timeout_progress sandbox; do
     src=$name
     opts=()
     if [ "$name" = sandbox ]; then src=fs_scan_walk; opts=(--sandbox); fi

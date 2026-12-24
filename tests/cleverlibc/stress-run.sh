@@ -27,6 +27,7 @@ for arch in arm64 x86_64; do
     CLEVER_THREADS=1 timeout 45 /t/regression/async_tcp_1000
     apk add --no-cache python3 >/dev/null
     python3 /src/dns-peer.py /t/ipv6 ALIAS.pr3
+    python3 /src/dns-first-peer.py /t/dns_first
   '
   if [ "$arch" = x86_64 ] && [ "${GUEST_AMD64:-0}" = 1 ]; then
     bash tests/cleverlibc/guest-sandbox.sh "$base"

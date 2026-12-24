@@ -475,14 +475,26 @@ unsafe fun dnsAnswer(q: RawPtr, qn: U64, pkt: RawPtr, n: U64): U64 {
   sysFail
 }
 
+// One transfer on a lookup's own socket, which is in no handle table: the
+// words that socketData reads for a socket (edges, flags) do not exist for it,
+// and before the first handle of a program neither does their page. Every
+// caller has waited for the socket, so this never blocks: wouldBlock says to
+// wait again.
+unsafe partial fun dnsData(fd: U64, buf: RawPtr, n: U64, send: Bool): U64 {
+  var r = interrupted
+  while (r == interrupted) { r = socketCall(fd, buf, n, send, 0, 0, 64) }
+  r
+}
 unsafe partial fun dnsTransfer(fd: U64, buf: RawPtr, n: U64, send: Bool, limit: U64): Bool {
   var done = 0u64
   while (done < n) {
     val now = sysabi_clock(false)
     if (now >= limit || waitFd(fd, if (send) 4u64 else 1u64, (limit -% now) / 1000000 +% 1) != 1) { return false }
-    val k = socketData(fd, offset(buf, done), n -% done, send, 0, 0)
-    if (k == 0 || k > n -% done) { return false }
-    done = done +% k
+    val k = dnsData(fd, offset(buf, done), n -% done, send)
+    if (k != wouldBlock) {
+      if (k == 0 || k > n -% done) { return false }
+      done = done +% k
+    }
   }
   true
 }
@@ -557,8 +569,8 @@ unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
   var trunc6 = false
   var gotReply = false
   if (k3(nr(203, 42), fd, addr(endpoint(server, port)), addrSize(server)) == 0 &&
-      socketData(fd, q4, qn, true, 0, 0) == qn) {
-    val sent6 = socketData(fd, q6, qn, true, 0, 0) == qn
+      dnsData(fd, q4, qn, true) == qn) {
+    val sent6 = dnsData(fd, q6, qn, true) == qn
     if (!sent6) { done6 = true }
     val limit = sysabi_clock(false) +% 2000000000
     while (!done4 || !done6) {
@@ -566,25 +578,27 @@ unsafe partial fun resolve(host: RawPtr, n: U64): U64 {
       if (now >= limit) { break }
       val rem = (limit -% now +% 999999) / 1000000
       if (waitFd(fd, 1, rem) != 1) { break }
-      val got = socketData(fd, reply, 4096, false, 0, 0)
-      if (got < 12 || got > 4096) { break }
-      val rid = get16(reply, 0)
-      val truncated = readBE(reply, 2) & 0xfa00 == 0x8200
-      if (!done4 && rid == id4) {
-        done4 = true
-        gotReply = true
-        if (truncated) { trunc4 = true }
-        else {
-          val a = dnsAnswer(q4, qn, reply, got)
-          if (a != sysFail) { answer = a; break }
-        }
-      } else if (!done6 && rid == id6) {
-        done6 = true
-        gotReply = true
-        if (truncated) { trunc6 = true }
-        else {
-          val a = dnsAnswer(q6, qn, reply, got)
-          if (a != sysFail) { answer = a; break }
+      val got = dnsData(fd, reply, 4096, false)
+      if (got != wouldBlock) {
+        if (got < 12 || got > 4096) { break }
+        val rid = get16(reply, 0)
+        val truncated = readBE(reply, 2) & 0xfa00 == 0x8200
+        if (!done4 && rid == id4) {
+          done4 = true
+          gotReply = true
+          if (truncated) { trunc4 = true }
+          else {
+            val a = dnsAnswer(q4, qn, reply, got)
+            if (a != sysFail) { answer = a; break }
+          }
+        } else if (!done6 && rid == id6) {
+          done6 = true
+          gotReply = true
+          if (truncated) { trunc6 = true }
+          else {
+            val a = dnsAnswer(q6, qn, reply, got)
+            if (a != sysFail) { answer = a; break }
+          }
         }
       }
     }
