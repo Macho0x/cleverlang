@@ -11,10 +11,20 @@ fun mk(n: U64): Out {
   var m = Map<U64, U32>()
   var s = Set<U32>()
   var o = Map<Bytes, Bytes>()
-  for (i in 0u64 until n) { m.set(i, i.truncU32()); s.add(i.truncU32()); o.set(key(i), key(i +% 1u64)) }
+  for (i in 0u64 until n) { m.set(i, i.truncU32()); s.add(i.truncU32()); o.set(
+    key(i),
+    key(i +% 1u64)
+  ) }
   Out(1u8, In(m, s, 2u8), o, 3u16)
 }
-fun rd(r: &Out, k: U64): U64 = r.inner.m.len *% 100u64 +% (r.inner.m.get(k) ?: 77u32).toU64() +% (if (r.inner.s.contains(k.truncU32())) 1000u64 else 0u64) +% (if (r.o.contains(key(k))) 10000u64 else 0u64) +% r.o.len +% r.z.toU64()
+fun rd(
+  r: &Out,
+  k: U64
+): U64 =
+  r.inner.m.len *% 100u64 +%
+  (r.inner.m.get(k) ?: 77u32).toU64() +%
+  (if (r.inner.s.contains(k.truncU32())) 1000u64 else 0u64) +%
+  (if (r.o.contains(key(k))) 10000u64 else 0u64) +% r.o.len +% r.z.toU64()
 export fun test(n: U64, k: U64): U64 {
   var r = mk(n)
   val c = r.share()

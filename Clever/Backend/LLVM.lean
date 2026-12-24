@@ -576,7 +576,7 @@ def conventions (m : Flow.Module) (arm system : Bool) :
       (system && ["die", "mapPages", "unmap"].contains f.name)
     if slow then cold := Std.HashSet.insert cold f.name
     let conv := if abi f then "" else if f.musttail || f.preserveNone then (if preserve then "cc 21 " else "")
-      else if slow then coldCC arm else "fastcc "
+      else if slow && coldResults f.results then coldCC arm else "fastcc "
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 

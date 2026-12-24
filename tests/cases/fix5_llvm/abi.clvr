@@ -38,4 +38,8 @@ export fun flagged(a: U32): (Bool, U16, Bool) = (a > 5u32, a.truncU16(), a < 5u3
 export fun three(a: U64, b: U64): (U64, U64, U64) = (a, b, a +% b)
 export fun wide(a: U128): (Bool, U128) = (a > 9u128, a +% 1u128)
 export fun viaPair(a: U8): U32 { val (x, y) = hostPair(a, a > 9u8); if (y) x.toU32() else 0u32 }
-export fun viaTriple(a: U64): U64 { val (x, y, z) = hostTriple(a); x +% y.toU64() *% 1000u64 +% z *% 1000000u64 }
+export fun viaTriple(a: U64): U64 { val (
+  x,
+  y,
+  z
+) = hostTriple(a); x +% y.toU64() *% 1000u64 +% z *% 1000000u64 }

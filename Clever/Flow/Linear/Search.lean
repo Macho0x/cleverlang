@@ -497,16 +497,9 @@ def searchBoth (hyps : Array LFact) (lim : Limits := {}) : Outcome :=
     | r => r.toOutcome
   | r => r.toOutcome
 
-/-- Refute `hyps`: a checked certificate (`some (cert, number of hypotheses it uses)`), or
-`none`. A certificate the checker rejects is an internal error (`Except.error`). -/
-def refute (hyps : Array LFact) (lim : Limits := {}) :
+/-- Check the refutation a search found (`refute`). -/
+private def certify (hyps : Array LFact) (out : FastOutcome) :
     Except String (Option (Cert × Nat)) ⊕ Bool :=
-  let out := match searchFast hyps lim true with
-    | .unknown false =>
-      match searchFast hyps { lim with rows := min lim.rows 256 } false with
-      | .unknown _ => FastOutcome.unknown false
-      | r => r
-    | r => r
   match out with
   | .unknown budget => .inr budget
   | .refuted derivs _ _ last =>
@@ -534,5 +527,23 @@ def refute (hyps : Array LFact) (lim : Limits := {}) :
     if check dense cert then
       .inl (.ok (some (cert, hypCount)))
     else .inl (.error s!"linear: the certificate checker rejected a refutation of {hyps.size} facts")
+
+/-- Refute `hyps`: a checked certificate (`some (cert, number of hypotheses it uses)`), or
+`none`. A certificate the checker rejects is an internal error (`Except.error`). -/
+def refute (hyps : Array LFact) (lim : Limits := {}) :
+    Except String (Option (Cert × Nat)) ⊕ Bool :=
+  let out := match searchFast hyps lim true with
+    | .unknown false =>
+      match searchFast hyps { lim with rows := min lim.rows 256 } false with
+      | .unknown _ => FastOutcome.unknown false
+      | r => r
+    | r => r
+  certify hyps out
+
+/-- One search with few rows: is there a refutation, checked as in `refute`? -/
+def refuteQuick (hyps : Array LFact) : Except String Bool :=
+  match certify hyps (searchFast hyps { rows := 384 } true) with
+  | .inl r => r.map Option.isSome
+  | .inr _ => .ok false
 
 end Clever.Flow.Linear

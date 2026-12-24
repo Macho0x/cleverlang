@@ -138,7 +138,15 @@ unsafe partial fun clever_net_recv_timeout(net: RawPtr, h: U64, p: RawPtr, n: U6
 unsafe partial fun clever_net_recv(net: RawPtr, h: U64, p: RawPtr, n: U64): U64 =
   clever_net_recv_timeout(net, h, p, n, sysFail)
 
-unsafe partial fun sendParts(net: RawPtr, h: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64, pair: Bool): U64 {
+unsafe partial fun sendParts(
+  net: RawPtr,
+  h: U64,
+  a: RawPtr,
+  an: U64,
+  b: RawPtr,
+  bn: U64,
+  pair: Bool
+): U64 {
   val oracle = sysio_netOp(net)
   val n = an +% bn
   if (n < an) { return sysFail }
@@ -154,8 +162,8 @@ unsafe partial fun sendParts(net: RawPtr, h: U64, a: RawPtr, an: U64, b: RawPtr,
   var done = 0u64
   while (done < n) {
     val k = if (!pair) sysabi_send(h, offset(a, done), n -% done)
-      else if (done < an) sysabi_writev(h, offset(a, done), an -% done, b, bn)
-      else sysabi_writev(h, offset(b, done -% an), n -% done, b, 0)
+    else if (done < an) sysabi_writev(h, offset(a, done), an -% done, b, bn)
+    else sysabi_writev(h, offset(b, done -% an), n -% done, b, 0)
     if (k == sysAgain) { return progress(done, sysAgain) }
     if (k == 0 || k == sysFail) { return progress(done, sysFail) }
     if (k != sysIntr) {
@@ -168,10 +176,24 @@ unsafe partial fun sendParts(net: RawPtr, h: U64, a: RawPtr, an: U64, b: RawPtr,
 
 unsafe partial fun clever_net_send(net: RawPtr, h: U64, a: RawPtr, n: U64): U64 =
   sendParts(net, h, a, n, a, 0, false)
-unsafe partial fun clever_net_send2(net: RawPtr, h: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64): U64 =
+unsafe partial fun clever_net_send2(
+  net: RawPtr,
+  h: U64,
+  a: RawPtr,
+  an: U64,
+  b: RawPtr,
+  bn: U64
+): U64 =
   sendParts(net, h, a, an, b, bn, true)
 
-unsafe partial fun sysio_sendFile(net: RawPtr, h: U64, file: U64, off: U64, n: U64, tmp: RawPtr): U64 {
+unsafe partial fun sysio_sendFile(
+  net: RawPtr,
+  h: U64,
+  file: U64,
+  off: U64,
+  n: U64,
+  tmp: RawPtr
+): U64 {
   val oracle = sysio_netOp(net)
   val mode = sysabi_mode(file)
   if ((mode != 0 && mode != 3) || off > sysMax) { return sysFail }

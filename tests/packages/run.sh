@@ -250,6 +250,30 @@ merr mlib/src/net/util.clvr 'fun scale' $'fun connect(p: U64): U64 = p\nfun scal
 mkdir -p "$T/me/mlib/src/Bad"; cp "$M/mlib/src/net/util.clvr" "$T/me/mlib/src/Bad/x.clvr"
 set +e; out=$("$C" check "$T/me/app/main.clvr" 2>&1); set -e
 [[ "$out" == *"is not a module name"* ]] || { echo "FAIL modules: src/Bad/x.clvr is accepted ($out)"; fail=1; }
+# `@unroll` in two files of one package: each file's hints apply to its own loops
+U="$T/unroll"; mkdir -p "$U/src"
+printf '[package]\nname = "unroll"\n' > "$U/clever.toml"
+body='(x: U64): U64 {\n  var s = x\n  @unroll for (r in 0u64 until 40u64) { s = (s *%% 3u64) ^ (s >> 7) ^ r }\n  s\n}\n'
+printf "package unroll\nexport fun one$body" > "$U/src/a.clvr"
+printf "package unroll\n\n\ninline fun two$body\nexport fun both(x: U64): U64 = one(two(x))\n" > "$U/src/b.clvr"
+printf "package unroll\nexport fun three${body/@unroll/@rolled}" > "$U/src/c.clvr"
+want=$(python3 -c '
+def f(s):
+    for r in range(40): s = (s * 3 % 2**64) ^ (s >> 7) ^ r
+    return s
+print(f(f(5)))')
+for tgt in "" "--target c" "--target wasm"; do
+  got=$({ "$C" run "$U/src/b.clvr" both 5 $tgt 2>&1 || true; } | tail -1)
+  [[ "$got" == "$want" ]] || { echo "FAIL @unroll in two files (${tgt:-interp}): $got, want $want"; fail=1; }
+done
+"$C" c "$U/src/b.clvr" -o "$U/b.c" > "$U/log" 2>&1 || { echo "FAIL @unroll in another file: no C"; cat "$U/log"; fail=1; }
+nloops() { cat "$@" | grep -c '; /\* loop ' || true; }
+[[ "$(nloops "$U/b.c")" == 0 ]] || { echo "FAIL @unroll in another file: the loop of a.clvr is not unrolled"; fail=1; }
+"$C" lock --accept "$U" > /dev/null 2>&1 || true
+"$C" build "$U" --target c -o "$U/out" > "$U/log" 2>&1 || { echo "FAIL @unroll in two files: no build"; cat "$U/log"; fail=1; }
+loops=$(nloops "$U"/out/*.c)
+[[ "$loops" == 1 ]] || { echo "FAIL @unroll in two files: $loops loops in the C, want the @rolled one"; fail=1; }
+mods=$((mods + 1))
 # re-exports, budgets and layouts (each on a fresh copy of the fixture)
 mfresh() { rm -rf "$T/mw"; mkdir -p "$T/mw"; cp -r "$M/mlib" "$M/app" "$T/mw/"; }
 msub() { python3 -c 'import sys; p,o,n=sys.argv[1:4]; s=open(p).read(); assert o in s, o; open(p,"w").write(s.replace(o,n,1))' "$@"; }

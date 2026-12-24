@@ -54,7 +54,11 @@ partial fun main(io: Io): U8 {
   val close = decimal(args.bytes(2u64)) == 1u64
   val l = net.listenOn(b"0.0.0.0", decimal(args.bytes(0u64)))
   val p = net.poller()
-  if (l == 0u64 || p == 0u64 || net.watch(p, l, 1u64) != 0u64) { err.println(b"cannot listen"); return 1u8 }
+  if (l == 0u64 || p == 0u64 || net.watch(
+    p,
+    l,
+    1u64
+  ) != 0u64) { err.println(b"cannot listen"); return 1u8 }
   net.trapSignals()
   val reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
   val one = reply.len

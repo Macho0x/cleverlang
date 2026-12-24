@@ -68,7 +68,7 @@
     {
       "section": "checked",
       "label": "optimizer",
-      "text": "5 of 5 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 5 of 5; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 0 re-derived, 3 assumed from the linear engine's walk (certificate checked, premises not re-derived)",
+      "text": "5 of 5 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 5 of 5; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 0 re-derived, 9 assumed from the linear engine's walk (certificate checked, premises not re-derived)",
       "items": [
         {
           "function": "Ledger$get",
@@ -101,26 +101,26 @@
           "function": "transfer",
           "validated": true,
           "inlining": true,
-          "why": "assumed: 1 of 1 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
+          "why": "assumed: 3 of 3 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
           "inliningWhy": "",
           "linRechecked": 0,
-          "linAssumed": 1
+          "linAssumed": 3
         },
         {
           "function": "twoTransfers",
           "validated": true,
           "inlining": true,
-          "why": "assumed: 2 of 2 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
+          "why": "assumed: 6 of 6 linear removals rest on the linear engine's walk (certificate checked, premises not re-derived)",
           "inliningWhy": "",
           "linRechecked": 0,
-          "linAssumed": 2
+          "linAssumed": 6
         }
       ]
     },
     {
       "section": "tested",
       "label": "passes",
-      "text": "Parser, Elab, Caps, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Legalize, C printer (wasm32) (differential: interp, c, wasm, lean)",
+      "text": "Parser, Elab, Caps, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower: not validated), Legalize, StackSlots, C printer (wasm32) (differential: interp, c, wasm, lean)",
       "items": [
         "Parser",
         "Elab",
@@ -132,6 +132,7 @@
         "Lower",
         "Optimize (loop expansion in Lower: not validated)",
         "Legalize",
+        "StackSlots",
         "C printer (wasm32)"
       ]
     },

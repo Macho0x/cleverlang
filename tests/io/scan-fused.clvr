@@ -13,11 +13,11 @@ fun main(io: Io): U8 {
   var seen = 0u64
   var selected = 0u64
   val namesOk = fs.forEachEntry(b"data", scratch) { name, kind ->
-    seen = seen +% 1u64
+      seen = seen +% 1u64
     if (kind == 3u8) { links = links +% 1u64 }
     if (kind == 2u8) {
       val ok = nested.forEachSizedEntry(b"single", second) { child, t, n ->
-        childSize = childSize +% n
+          childSize = childSize +% n
       }
       if (!ok || name != b"adir") { childSize = 0u64 }
     }
@@ -28,10 +28,10 @@ fun main(io: Io): U8 {
   var sized = 0u64
   var total = 0u64
   val sizesOk = fs.forEachSizedEntry(b"data", scratch) { name, kind, size ->
-    sized = sized +% 1u64
+      sized = sized +% 1u64
     if (kind == 2u8) {
       val ok = nested.forEachEntry(b"single", second) { child, t ->
-        childCount = childCount +% 1u64
+          childCount = childCount +% 1u64
       }
       if (!ok || name != b"adir") { childCount = 0u64 }
     }
@@ -49,12 +49,12 @@ fun main(io: Io): U8 {
   if (seen != 517u64 || links != 2u64 || childCount != 1u64 || childSize != 5u64) { return 6u8 }
   var visits = 0u64
   val stopped = fs.forEachEntryWhile(b"data", scratch) { name, kind ->
-    visits = visits +% 1u64
+      visits = visits +% 1u64
     false
   }
   if (!stopped || visits != 1u64) { return 7u8 }
   val stoppedSized = fs.forEachSizedEntryWhile(b"data", scratch) { name, kind, size ->
-    visits = visits +% 1u64
+      visits = visits +% 1u64
     visits < 4u64
   }
   if (!stoppedSized || visits != 4u64) { return 8u8 }
@@ -62,7 +62,10 @@ fun main(io: Io): U8 {
   if (fs.forEachEntry(b"escape", scratch) { name, kind -> visits = 0u64 }) { return 10u8 }
   if (args.len() != 0u64) {
     if (fs.forEachEntry(b"denied", scratch) { name, kind -> visits = 0u64 }) { return 11u8 }
-    if (fs.forEachSizedEntry(b"denied", scratch) { name, kind, size -> visits = 0u64 }) { return 12u8 }
+    if (fs.forEachSizedEntry(
+      b"denied",
+      scratch
+    ) { name, kind, size -> visits = 0u64 }) { return 12u8 }
   }
   out.printU64(seen)
   out.printU64(selected)

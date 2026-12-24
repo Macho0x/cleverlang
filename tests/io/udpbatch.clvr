@@ -43,7 +43,16 @@ partial fun oracle(net: &mut Net, out: &mut Out): U8 {
 // receives until `want` datagrams came or 10 s passed (by the clock: a wait returns at once while
 // another socket of the poller is readable); their bytes are checked against
 // the pattern from `at`, each of the length `seg`, the last of a run of `total` bytes shorter
-partial fun drain(net: &mut Net, clock: &mut Clock, p: U64, s: U64, want: U64, seg: U64, total: U64, peer: U64): Bool {
+partial fun drain(
+  net: &mut Net,
+  clock: &mut Clock,
+  p: U64,
+  s: U64,
+  want: U64,
+  seg: U64,
+  total: U64,
+  peer: U64
+): Bool {
   var m = Bytes.zeros(32u64 * 20u64)
   var buf = Bytes.zeros(20u64 * 1500u64)
   var evs = Bytes.zeros(64u64)
@@ -97,21 +106,34 @@ partial fun loopback(net: &mut Net, clock: &mut Clock, out: &mut Out, v6: Bool):
   var bad = 0u64
 
   // a port in use is taken: a second socket there would get the first one's datagrams
-  bad = bad + say(out, b"own port", net.udpBind(addr, p1) == 0u64 && net.udpBindReusePort(addr, p1) == 0u64)
+  bad = bad +
+    say(out, b"own port", net.udpBind(addr, p1) == 0u64 && net.udpBindReusePort(addr, p1) == 0u64)
 
   // more records than one system call takes, to two peers in turn
-  for (i in 0u64 until 100u64) { rec(m, i, a, b, if (i % 2u64 == 0u64) p1 else p2, 0u64, 0u64, 40u64) }
+  for (i in 0u64 until 100u64) { rec(
+    m,
+    i,
+    a,
+    b,
+    if (i % 2u64 == 0u64) p1 else p2,
+    0u64,
+    0u64,
+    40u64
+  ) }
   var ok = net.udpSendBatch(s, m, src) == 100u64
-  ok = ok && drain(net, clock, p, r1, 50u64, 40u64, 40u64, from) && drain(net, clock, p, r2, 50u64, 40u64, 40u64, from)
+  ok = ok && drain(net, clock, p, r1, 50u64, 40u64, 40u64, from) &&
+    drain(net, clock, p, r2, 50u64, 40u64, 40u64, from)
   bad = bad + say(out, b"many records", ok)
 
   // one record as segments: a short last one; then more than the kernel takes in one message
   rec(m, 0u64, a, b, p1, 1200u64, 0u64, 5000u64)
-  ok = net.udpSendBatch(s, m.sub(0u64, 32u64), src) == 5u64 && drain(net, clock, p, r1, 5u64, 1200u64, 5000u64, from)
+  ok = net.udpSendBatch(s, m.sub(0u64, 32u64), src) == 5u64 &&
+    drain(net, clock, p, r1, 5u64, 1200u64, 5000u64, from)
   rec(m, 0u64, a, b, p1, 1000u64, 0u64, 69999u64)
   rec(m, 1u64, a, b, p2, 0u64, 0u64, 700u64)
   ok = ok && net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 71u64
-  ok = ok && drain(net, clock, p, r1, 70u64, 1000u64, 69999u64, from) && drain(net, clock, p, r2, 1u64, 700u64, 700u64, from)
+  ok = ok && drain(net, clock, p, r1, 70u64, 1000u64, 69999u64, from) &&
+    drain(net, clock, p, r2, 1u64, 700u64, 700u64, from)
   bad = bad + say(out, b"segments", ok)
 
   // an empty datagram, no records, and records that point outside of the src
@@ -119,8 +141,10 @@ partial fun loopback(net: &mut Net, clock: &mut Clock, out: &mut Out, v6: Bool):
   var small = Bytes.zeros(20u64)
   rec(m, 0u64, a, b, p1, 0u64, 70000u64, 0u64)
   rec(m, 1u64, a, b, p1, 0u64, 69999u64, 2u64)
-  ok = net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 1u64 && net.udpSendBatch(s, m.sub(32u64, 32u64), src) == fsFail
-  ok = ok && net.udpSendBatch(s, m.sub(0u64, 0u64), src) == 0u64 && net.udpSendBatch(p, m, src) == fsFail
+  ok = net.udpSendBatch(s, m.sub(0u64, 64u64), src) == 1u64 &&
+    net.udpSendBatch(s, m.sub(32u64, 32u64), src) == fsFail
+  ok = ok && net.udpSendBatch(s, m.sub(0u64, 0u64), src) == 0u64 &&
+    net.udpSendBatch(p, m, src) == fsFail
   var evs = Bytes.zeros(64u64)
   net.wait(p, evs, 2000u64)
   ok = ok && net.udpRecvBatch(r1, one, small) == 1u64 && one.loadLe64(24u64) == 0u64
@@ -137,7 +161,8 @@ partial fun loopback(net: &mut Net, clock: &mut Clock, out: &mut Out, v6: Bool):
     val got = net.udpRecvBatch(r1, one.sub(32u64 * n, 32u64), small.sub(10u64 * n, 10u64))
     if (got == 1u64) { n = n + 1u64 } else { net.wait(p, evs, 5u64) }
   }
-  ok = ok && n == 2u64 && one.loadLe64(24u64) == 10u64 << 32u64 && one.loadLe64(56u64) == 5u64 << 32u64
+  ok =
+    ok && n == 2u64 && one.loadLe64(24u64) == 10u64 << 32u64 && one.loadLe64(56u64) == 5u64 << 32u64
   one.storeLe64(56u64, 10u64 | (5u64 << 32u64))
   ok = ok && small[3u64] == pat(3u64) && small[14u64] == pat(104u64)
   if (!ok || net.udpSendBatch(r1, one, small) != 2u64) { say(out, b"answers", false); return 1u8 }

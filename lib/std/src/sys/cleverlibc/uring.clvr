@@ -167,9 +167,11 @@ unsafe fun signalFd(fd: U64) {
 // Without workers nobody else can hold the lock.
 unsafe partial fun ringLock(r: RawPtr) { if (sharedHeap) { sysio_lock(r) } }
 unsafe fun ringRelease(r: RawPtr) { if (sharedHeap) { sysio_unlock(r) } }
-unsafe fun ringMine(r: RawPtr): Bool = wordAt(r, rEnabled) != 0 && wordAt(r, rOwner) == addr(sysabi_tls())
+unsafe fun ringMine(r: RawPtr): Bool =
+  wordAt(r, rEnabled) != 0 && wordAt(r, rOwner) == addr(sysabi_tls())
 unsafe fun ringUnlock(r: RawPtr, rouseOwner: Bool) {
-  val rouse = sharedHeap && rouseOwner && wordAt(r, rEnabled) != 0 && wordAt(r, rDead) == 0 && !ringMine(r)
+  val rouse =
+    sharedHeap && rouseOwner && wordAt(r, rEnabled) != 0 && wordAt(r, rDead) == 0 && !ringMine(r)
   val fd = wordAt(r, rWaker)
   ringRelease(r)
   if (rouse) { signalFd(fd) }
@@ -191,7 +193,11 @@ unsafe partial fun queuePush(q: RawPtr, x: U64) {
   if (n == cap) {
     val size = if (cap == 0) 256u64 else cap *% 2
     val v = allocBlock(size *% 4, 0, false)
-    for (i in 0u64 until n) { put32(v, i *% 4, get32(getPtr(q, 0), ((head +% i) & (cap -% 1)) *% 4)) }
+    for (i in 0u64 until n) { put32(
+      v,
+      i *% 4,
+      get32(getPtr(q, 0), ((head +% i) & (cap -% 1)) *% 4)
+    ) }
     sysio_free(getPtr(q, 0))
     putWord(q, 0, addr(v))
     putWord(q, 8, 0)
@@ -213,7 +219,10 @@ unsafe partial fun vectorPush(v: RawPtr, stride: U64): RawPtr {
   val cap = wordAt(v, 16)
   if (n == cap) {
     val size = if (cap == 0) 64u64 else cap *% 2
-    val p = if (cap == 0) allocBlock(size *% stride, 0, false) else sysio_resize(getPtr(v, 0), size *% stride)
+    val p = if (cap == 0) allocBlock(size *% stride, 0, false) else sysio_resize(
+      getPtr(v, 0),
+      size *% stride
+    )
     putWord(v, 0, addr(p))
     putWord(v, 16, size)
   }
@@ -239,7 +248,10 @@ unsafe partial fun addDying(r: RawPtr, fd: U64, out: U64, bits: U64): RawPtr {
 }
 
 unsafe partial fun toDo(r: RawPtr, s: RawPtr, fd: U64) {
-  if (flagsOf(s) & uTodo == 0 && wordAt(r, rDead) == 0) { setFlags(s, uTodo); queuePush(offset(r, rTodo), fd) }
+  if (flagsOf(s) & uTodo == 0 && wordAt(r, rDead) == 0) { setFlags(s, uTodo); queuePush(
+    offset(r, rTodo),
+    fd
+  ) }
 }
 unsafe partial fun toReport(r: RawPtr, s: RawPtr, fd: U64) {
   if (flagsOf(s) & uReady == 0) { setFlags(s, uReady); queuePush(offset(r, rReady), fd) }
@@ -258,7 +270,11 @@ unsafe fun giveBuffer(r: RawPtr, id: U64) {
   put32(e, 8, size)
   put16(e, 12, id)
   putWord(r, rBufTail, tail +% 1)
-  sysabi_store32(offset(ring, 12), (get16(ring, 12) | (((tail +% 1) & 0xffff) << 16)).truncU32(), release)
+  sysabi_store32(
+    offset(ring, 12),
+    (get16(ring, 12) | (((tail +% 1) & 0xffff) << 16)).truncU32(),
+    release
+  )
 }
 unsafe fun returnBuffer(r: RawPtr, id: U64) {
   putWord(r, rHeld, wordAt(r, rHeld) -% 1)
@@ -306,7 +322,8 @@ unsafe partial fun joinOutputs(r: RawPtr, a: U64, b: U64): U64 {
   addr(t)
 }
 // What the socket takes at once: a count, or the kernel's error.
-unsafe fun sendNow(fd: U64, t: U64): U64 = socketCall(fd, outputBytes(t), outputLeft(t), true, 0, 0, 64)
+unsafe fun sendNow(fd: U64, t: U64): U64 =
+  socketCall(fd, outputBytes(t), outputLeft(t), true, 0, 0, 64)
 unsafe fun hangUp(fd: U64) { k3(nr(210, 48), fd, 2, 0) }
 
 // ---- submission: the owner, the lock held ----
@@ -321,9 +338,15 @@ unsafe fun ringEnter(r: RawPtr, submit: U64, want: U64, flags: U64, ns: U64): U6
   putWord(arg, 32, ns % 1000000000)
   kernel(426, wordAt(r, rFd), submit, want, flags | 8, addr(arg), 24)
 }
-unsafe fun sharedWord(r: RawPtr, i: U64, order: U64): U64 = sysabi_load32(getPtr(r, i), order).toU64()
-unsafe fun unsubmitted(r: RawPtr): U64 = (wordAt(r, rTail) -% sharedWord(r, rSqHead, acquire)) & 0xffffffff
-unsafe fun publishEntries(r: RawPtr) { sysabi_store32(getPtr(r, rSqTail), wordAt(r, rTail).truncU32(), release) }
+unsafe fun sharedWord(r: RawPtr, i: U64, order: U64): U64 =
+  sysabi_load32(getPtr(r, i), order).toU64()
+unsafe fun unsubmitted(r: RawPtr): U64 =
+  (wordAt(r, rTail) -% sharedWord(r, rSqHead, acquire)) & 0xffffffff
+unsafe fun publishEntries(r: RawPtr) { sysabi_store32(
+  getPtr(r, rSqTail),
+  wordAt(r, rTail).truncU32(),
+  release
+) }
 // Submits without waiting until at most `most` entries are left.
 unsafe partial fun submitDown(r: RawPtr, most: U64) {
   publishEntries(r)
@@ -352,7 +375,14 @@ unsafe partial fun entry(r: RawPtr, op: U64, fd: U64, address: U64, len: U64, ab
 unsafe partial fun addPoll(r: RawPtr, fd: U64, events: U64, multi: Bool, about: U64) {
   entry(r, opPoll, fd, 0, (events << 32) | (if (multi) 1u64 else 0u64), about)
 }
-unsafe partial fun addCancel(r: RawPtr, about: U64) { entry(r, opCancel, sysFail, about, 0, tagIgnore) }
+unsafe partial fun addCancel(r: RawPtr, about: U64) { entry(
+  r,
+  opCancel,
+  sysFail,
+  about,
+  0,
+  tagIgnore
+) }
 unsafe partial fun addClose(r: RawPtr, fd: U64) { entry(r, opClose, fd, 0, 0, tagIgnore) }
 unsafe partial fun addSend(r: RawPtr, fd: U64, t: U64, bits: U64) {
   val i = wordAt(r, rSends +% 8)
@@ -363,7 +393,14 @@ unsafe partial fun addSend(r: RawPtr, fd: U64, t: U64, bits: U64) {
   putWord(o, 24, bits)
   val link = bits == outLinger
   // MSG_NOSIGNAL | MSG_DONTWAIT | MSG_WAITALL
-  entry(r, if (link) opSend | opLink else opSend, fd, addr(outputBytes(t)), outputLeft(t) | (0x4140u64 << 32), userData(tagSend, i, 0))
+  entry(
+    r,
+    if (link) opSend | opLink else opSend,
+    fd,
+    addr(outputBytes(t)),
+    outputLeft(t) | (0x4140u64 << 32),
+    userData(tagSend, i, 0)
+  )
   if (link) { addClose(r, fd) }
 }
 
@@ -431,7 +468,10 @@ unsafe partial fun hangUpDying(r: RawPtr) {
     val fd = wordAt(d, 0)
     val out = wordAt(d, 8)
     val bits = wordAt(d, 40)
-    if (bits & dyingHangup != 0 || (bits & dyingStream != 0 && bits & 255 != 0 && wordAt(r, rArmed) > cancelMost)) {
+    if (bits & dyingHangup != 0 || (bits & dyingStream != 0 && bits & 255 != 0 && wordAt(
+      r,
+      rArmed
+    ) > cancelMost)) {
       if (out != 0) { addSend(r, fd, out, outLinger | outHangup) }
       else { hangUp(fd); addClose(r, fd) }
     } else {
@@ -592,7 +632,8 @@ unsafe partial fun sendDone(r: RawPtr, o: RawPtr) {
   var again = false
   if (bad) {
     if (!failed(res)) { putWord(ptr(t), 0, wordAt(ptr(t), 0) +% res) }
-    again = (!failed(res) || res == wouldBlock || res == interrupted || res == noBuffers || res == noMemory) &&
+    again =
+      (!failed(res) || res == wouldBlock || res == interrupted || res == noBuffers || res == noMemory) &&
       outputLeft(t) != 0
   }
   if (bits & outLinger != 0) {
@@ -737,7 +778,11 @@ unsafe partial fun detach(r: RawPtr, s: RawPtr, fd: U64) {
   val d = addDying(r, fd, out, 0)
   var n = 0u64
   if (f & uArmed != 0) {
-    putWord(d, 16, userData(if (f & uUdp != 0) tagIn else if (f & uListen != 0) tagAccept else tagRecv, fd, gen))
+    putWord(
+      d,
+      16,
+      userData(if (f & uUdp != 0) tagIn else if (f & uListen != 0) tagAccept else tagRecv, fd, gen)
+    )
     n = 1
   }
   if (f & uPollIn != 0) { putWord(d, 16u64 +% n *% 8, userData(tagIn, fd, gen)); n = n +% 1 }
@@ -763,7 +808,10 @@ unsafe fun forget(s: RawPtr) {
 // it is an unwatched socket again, which another poller may take.
 unsafe partial fun releaseSock(r: RawPtr, s: RawPtr, fd: U64): Bool {
   if (wordAt(r, rDead) == 0) { return false }
-  if (get32(s, sUnread) != 0 || wordAt(s, sOutput) != 0 || flagsOf(s) & uSending != 0) { return false }
+  if (get32(
+    s,
+    sUnread
+  ) != 0 || wordAt(s, sOutput) != 0 || flagsOf(s) & uSending != 0) { return false }
   if (flagsOf(s) & uListen != 0) { dropAccepted(s) }
   mark(fd, 32, false)
   forget(s)
@@ -780,7 +828,11 @@ unsafe partial fun ringWatch(ep: U64, fd: U64, h: U64, interest: U64): U64 {
     if (!sysabi_cas(s, 0, ring, acqRel)) { ringUnlock(r, false); return sysFail }
     val kind = kindOf(fd)
     val connecting = wordAt(slot(fd), 24) & 64 != 0
-    put32(s, sFlags, if (kind == 8) uListen else if (kind == 10) uUdp else if (connecting) uConnecting else 0u64)
+    put32(
+      s,
+      sFlags,
+      if (kind == 8) uListen else if (kind == 10) uUdp else if (connecting) uConnecting else 0u64
+    )
     putWord(s, sHandle, h)
     if (kind == 8) { putWord(s, sAccepted, addr(sysio_memset(allocBlock(32, 0, false), 0, 32))) }
     if (fd > wordAt(r, rMaxFd)) { putWord(r, rMaxFd, fd) }
@@ -862,7 +914,15 @@ unsafe partial fun nowBlocked(r: RawPtr, s: RawPtr, fd: U64): U64 {
   sysAgain
 }
 // The queued output and `a`, `b` in one system call: how many of the latter's bytes went.
-unsafe partial fun sendDirect(r: RawPtr, s: RawPtr, fd: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64): U64 {
+unsafe partial fun sendDirect(
+  r: RawPtr,
+  s: RawPtr,
+  fd: U64,
+  a: RawPtr,
+  an: U64,
+  b: RawPtr,
+  bn: U64
+): U64 {
   val t = wordAt(s, sOutput)
   val queued = outputLeft(t)
   val v = tls(2304)
@@ -892,7 +952,15 @@ unsafe partial fun sendDirect(r: RawPtr, s: RawPtr, fd: U64, a: RawPtr, an: U64,
   if (sent < an +% bn) { nowBlocked(r, s, fd) }
   if (sent == 0 && an +% bn != 0) sysAgain else sent
 }
-unsafe partial fun queueOutput(r: RawPtr, s: RawPtr, fd: U64, a: RawPtr, an: U64, b: RawPtr, bn: U64): U64 {
+unsafe partial fun queueOutput(
+  r: RawPtr,
+  s: RawPtr,
+  fd: U64,
+  a: RawPtr,
+  an: U64,
+  b: RawPtr,
+  bn: U64
+): U64 {
   val n = an +% bn
   if (flagsOf(s) & (uError | uShut) != 0) { return sysFail }
   if (n == 0) { return 0 }
@@ -1015,7 +1083,8 @@ unsafe partial fun ringWait(ep: U64, dst: RawPtr, cap: U64, ms: U64): U64 {
   val r = ptr(ring)
   val slices = inTask() || wordAt(sysabi_process(), 88) != 0
   val before = sysabi_load(stopFlag(), relaxed)
-  val deadline = if (ms == 0) 0u64 else if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
+  val deadline = if (ms == 0) 0u64 else if (ms == sysFail) sysFail else sysabi_clock(false) +%
+    smaller(ms, 2147483647) *% 1000000
   var left = if (ms == 0 || ms == sysFail) ms else smaller(ms, 2147483647) *% 1000000
   var k = 0u64
   while (true) {
@@ -1033,7 +1102,8 @@ unsafe partial fun ringWait(ep: U64, dst: RawPtr, cap: U64, ms: U64): U64 {
 // Waits for bytes of one watched socket, which may be here rather than in the kernel: 1, 0 when
 // the time passed or no ring has it any more, or sysFail.
 unsafe partial fun ringReadable(fd: U64, ms: U64): U64 {
-  val deadline = if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
+  val deadline =
+    if (ms == sysFail) sysFail else sysabi_clock(false) +% smaller(ms, 2147483647) *% 1000000
   while (true) {
     val ring = ringOf(fd)
     if (ring == 0) { return waitFd(fd, 1, millis(timeLeft(deadline))) }
@@ -1147,7 +1217,8 @@ unsafe partial fun ringNew(): U64 {
   putWord(r, rLinks, mapSparse(count *% 8))
   val waker = eventFd()
   putWord(r, rWaker, waker)
-  var ok = !failed(waker) && !failed(base) && !failed(wordAt(r, rSqes)) && !failed(wordAt(r, rBufRing)) &&
+  var ok =
+    !failed(waker) && !failed(base) && !failed(wordAt(r, rSqes)) && !failed(wordAt(r, rBufRing)) &&
     !failed(wordAt(r, rBufs)) && !failed(wordAt(r, rLinks))
   if (ok) {
     // IORING_REGISTER_PBUF_RING: group 0
@@ -1188,7 +1259,15 @@ unsafe partial fun ringDrop(r: RawPtr, ep: U64): U64 {
   for (fd in 0u64 until wordAt(r, rMaxFd) +% 1) {
     val s = sock(fd)
     if (fd != ep && sysabi_load(s, relaxed) == addr(r)) {
-      if (wordAt(s, sOutput) != 0 && flagsOf(s) & uSending == 0) { sendDirect(r, s, fd, ptr(0), 0, ptr(0), 0) }
+      if (wordAt(s, sOutput) != 0 && flagsOf(s) & uSending == 0) { sendDirect(
+        r,
+        s,
+        fd,
+        ptr(0),
+        0,
+        ptr(0),
+        0
+      ) }
       clearFlags(s, uArmed | uCancel | uPollIn | uPollOut | uTodo | uBlocked)
       if (!releaseSock(r, s, fd)) { keep = true }
     }
@@ -1231,7 +1310,11 @@ unsafe partial fun flushRings() {
       if (wordAt(r, rOutputs) != 0) {
         for (fd in 0u64 until wordAt(r, rMaxFd) +% 1) {
           val s = sock(fd)
-          if (sysabi_load(s, relaxed) == ring && flagsOf(s) & uSending == 0) { drainOutput(fd, wordAt(s, sOutput), deadline) }
+          if (sysabi_load(s, relaxed) == ring && flagsOf(s) & uSending == 0) { drainOutput(
+            fd,
+            wordAt(s, sOutput),
+            deadline
+          ) }
         }
       }
       ringRelease(r)

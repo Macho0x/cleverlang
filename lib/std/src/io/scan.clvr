@@ -8,16 +8,26 @@ package std
 //
 // The names projection avoids requesting sizes. The compiler specializes the
 // callback with its captures, so filtering and reduction need no entry collection.
-fun Fs.forEachEntry(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8) -> Unit): Bool {
+fun Fs.forEachEntry(
+  &mut this,
+  dir: &Bytes,
+  scratch: &mut Bytes,
+  visit: (&Bytes, U8) -> Unit
+): Bool {
   this.forEachEntryWhile(dir, scratch) { name, kind ->
-    visit(name, kind)
+      visit(name, kind)
     true
   }
 }
 
 // Returning false stops immediately and closes the scan. A deliberate stop
 // counts as success unless closing the directory fails.
-fun Fs.forEachEntryWhile(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8) -> Bool): Bool {
+fun Fs.forEachEntryWhile(
+  &mut this,
+  dir: &Bytes,
+  scratch: &mut Bytes,
+  visit: (&Bytes, U8) -> Bool
+): Bool {
   if (scratch.len < 4096u64) { return false }
   val h = this.scanOpen(0u64, dir)
   if (h >> 63 != 0u64) { return false }
@@ -49,16 +59,26 @@ fun Fs.forEachEntryWhile(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&B
 
 // The sized projection requests data lengths only. The length is meaningful for
 // regular files. Other kinds receive zero, independently of the host ABI.
-fun Fs.forEachSizedEntry(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8, U64) -> Unit): Bool {
+fun Fs.forEachSizedEntry(
+  &mut this,
+  dir: &Bytes,
+  scratch: &mut Bytes,
+  visit: (&Bytes, U8, U64) -> Unit
+): Bool {
   this.forEachSizedEntryWhile(dir, scratch) { name, kind, size ->
-    visit(name, kind, size)
+      visit(name, kind, size)
     true
   }
 }
 
 // Returning false stops immediately and closes the scan. A deliberate stop
 // counts as success unless closing the directory fails.
-fun Fs.forEachSizedEntryWhile(&mut this, dir: &Bytes, scratch: &mut Bytes, visit: (&Bytes, U8, U64) -> Bool): Bool {
+fun Fs.forEachSizedEntryWhile(
+  &mut this,
+  dir: &Bytes,
+  scratch: &mut Bytes,
+  visit: (&Bytes, U8, U64) -> Bool
+): Bool {
   if (scratch.len < 4096u64) { return false }
   val h = this.scanOpen(0u64, dir)
   if (h >> 63 != 0u64) { return false }

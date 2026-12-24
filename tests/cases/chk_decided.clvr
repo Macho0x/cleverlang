@@ -1,0 +1,68 @@
+// Branches the linear engine decides (docs/guides/OPTIMIZER.md, "Decided branches"): tests that
+// hold again on every path, beside twins that are off by one and must stay. The expected values
+// come from a Python model that takes every branch.
+
+// `i < s.len` holds in the loop, so the clamp never runs; `i + 1 < s.len` fails at the end.
+export fun clamp(s: &Slice<U64>): U64 {
+  var t = 0u64
+  for (i in 0u64 until s.len) {
+    if (i < s.len) { t = t +% s[i] } else { t = t +% 1000 }
+    if (i + 1 < s.len) { t = t +% 7 } else { t = t +% 100 }
+  }
+  t
+}
+
+// The loop condition tests `o <= lim` again; `o` steps by 2 and stops at lim or lim - 1.
+export fun steps(n: U64): U64 {
+  val lim = if (n < 100) { n } else { 100u64 }
+  var o = 0u64
+  var it = 0u64
+  while (it < 200 && o <= lim && lim <= 100) decreases (200 - it) {
+    it = it + 1
+    if (o > lim) { return 9999 }
+    if (o == lim) { return it * 1000 + o }
+    o = o + 2
+  }
+  if (lim > 100) { return 8888 }
+  it * 1000 + o
+}
+
+// Nested and in both arms: x < 8 decides the inner tests, each its own way.
+export fun arms(x: U64): U64 {
+  var r = 0u64
+  if (x < 8) {
+    if (x < 9) { r = 1 } else { r = 2 }
+    if (x < 7) { r = r + 10 } else { r = r + 20 }
+  } else {
+    if (x >= 8) { r = 3 } else { r = 4 }
+    if (x > 8) { r = r + 30 } else { r = r + 40 }
+  }
+  if (x < 8) { r + 100 } else { r + 200 }
+}
+
+// Wrapping sums say nothing: `x +% 1 > x` fails at the last value.
+export fun wraps(x: U64): U64 {
+  if (x +% 1 > x) { 1 } else { 2 }
+}
+
+// A test of a value that changed since: only the first is decided.
+export fun changed(x: U64, y: U64): U64 {
+  var a = x
+  if (a >= 10) { return 0 }
+  var r = 0u64
+  if (a < 10) { r = r + 1 }
+  a = y
+  if (a < 10) { r = r + 2 }
+  r
+}
+
+// An early `break` that never runs, in a loop with one that does.
+export fun breaks(s: &Slice<U64>, stop: U64): U64 {
+  var t = 0u64
+  for (i in 0u64 until s.len) {
+    if (i >= s.len) { break }
+    if (s[i] == stop) { break }
+    t = t +% s[i]
+  }
+  t
+}

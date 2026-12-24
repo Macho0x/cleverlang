@@ -115,6 +115,16 @@ if [[ $(uname -s) == Darwin ]]; then
     cmp -s "$T/in/x" "$T/out/x" && ok "in-process LLVM $f: the tools' executable" || no "in-process LLVM $f differs" "$(cat "$T/log")"
   done
 fi
+# the function that erases a secret computation's stack is in one unit, its callers in all
+for f in 1 2 4; do
+  rm -f "$T/ss"; log=$("$C" c tests/llvm/secret_shards.clvr --exe --cgu $f -o "$T/ss" 2>&1)
+  built "secrets with --cgu $f" llvm "$T/ss" 3430075841960750253 0
+done
+# a name looked up before anything is opened (no server on port 9: the name is not found)
+rm -f "$T/dns"; log=$("$C" c tests/llvm/dns_first.clvr --exe -o "$T/dns" 2>&1)
+export CLEVER_DNS=127.0.0.1 CLEVER_DNS_PORT=9
+built "connect to a name before any other descriptor" llvm "$T/dns" no 0
+unset CLEVER_DNS CLEVER_DNS_PORT
 exe bl --backend llvm; built "--backend llvm" llvm "$T/bl" "$WANT" $ST
 if [[ $(uname -s) == Darwin ]]; then
   mkdir "$T/root"
@@ -234,6 +244,11 @@ fi
 L=tests/cases/vec_compress.clvr
 "$C" c $L -o "$T/lib.c" > "$T/log" 2>&1; grep -q "#include" "$T/lib.c" && ok "without --exe: C" || no "without --exe" "$(cat "$T/log")"
 "$C" c $L --backend llvm -o "$T/lib.ll" > "$T/log" 2>&1; grep -q "^target triple" "$T/lib.ll" && ok "--backend llvm: IR" || no "IR" "$(cat "$T/log")"
+# x86-64's coldcc restores RDX and XMM0, so only one integer may come back by it
+"$C" c tests/cases/cold_results.clvr --llvm --platform linux-x86_64 -o "$T/cold.ll" > "$T/log" 2>&1
+cold=$(grep -oE '^define internal coldcc .*@' "$T/cold.ll" | sed 's/^define internal coldcc //; s/ @$//')
+if grep -qw i64 <<< "$cold" && ! grep -vqE '^(void|i1|i8|i16|i32|i64)$' <<< "$cold"; then ok "x86-64: coldcc only for results in RAX"
+else no "x86-64: coldcc with the results" "$cold$(cat "$T/log")"; fi
 
 # 7
 "$C" c tests/io/echo_server.clvr --exe -o "$T/echo" > /dev/null 2>&1

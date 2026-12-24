@@ -48,6 +48,35 @@ def register(m):
             except Break:
                 return
 
+    # ------------------------------------------------------------------ index_const_place
+    # the array before the index; an index may have effects, on its own array too
+
+    T = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+    P_B = [20, 21, 22, 23]
+    TWO = [[1, 2, 3, 4], [5, 6, 7, 8]]
+
+    def branchy(d, i):
+        return T[(d[i] if i < 4 else 0) & 15]
+
+    def parts(k):
+        k1 = wadd(64, k, 1)
+        k2 = wadd(64, k1, 1)
+        return Out(wadd(32, wmul(32, P_B[k1 & 3], 1000), TWO[1][k2 & 3]), ("k", k2))
+
+    def moving(k):
+        k1 = wadd(64, k, 1)
+        return Out(TWO[k & 1][k1 & 3], ("k", k1))
+
+    def changed(i):
+        return [1, 2, 3, 4][i & 3] + 9
+
+    CASE["index_const_place"] = [
+        ("branchy", branchy, [[[7, 200, 15, 16], i] for i in (0, 1, 2, 3, 4)]),
+        ("parts", parts, [[0], [1], [M64]]),
+        ("moving", moving, [[0], [1], [2], [M64]]),
+        ("changed", changed, [[0], [1], [3]]),
+    ]
+
     # ------------------------------------------------------------------ loop_break
 
     def for_break(s, stop):

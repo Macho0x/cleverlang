@@ -49,6 +49,15 @@ symlinks. Only size queries may resolve a final link, with at most 16 relative,
 downward-only hops. A missing target behind a link is an error. A mapped file
 must remain unchanged by other processes until the borrow ends.
 
+The standard streams are descriptors 0, 1 and 2, used directly. Every refused
+transfer records its error number once per kind (`sysabi_fault`), and
+`sysio_finish` of `console.clvr` turns what is recorded into messages and the
+exit status when `main` returns. Both native hosts share it. The interpreter
+(`finishRun` in `Clever/Driver.lean`) and the Node host (`finish` in
+`tests/io/main.mjs`) repeat its texts, and `tests/io/faults.py` compares them.
+A new adapter for an open file passes failures through `clv_file_result` (C) or
+`fileFault` (cleverlibc), which decide whether data was lost.
+
 Scan handles carry a view, slot and generation. Retirement clears the alive
 bit before the last outstanding use releases the descriptor. Darwin bulk
 records are checked against the available bytes, optional field offsets and

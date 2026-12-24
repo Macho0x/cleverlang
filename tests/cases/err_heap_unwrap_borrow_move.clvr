@@ -1,0 +1,14 @@
+// SPEC-v3 §2.3: `x!!` moves `x`, so the same call cannot borrow it
+fun mk(n: U64): Bytes? {
+  if (n == 0u64) { return null }
+  var b = Buf<U8>()
+  b.push(65u8)
+  b
+}
+
+fun g(a: &Bytes?, b: Bytes): U64 = b.len
+
+export fun f(n: U64): U64 {
+  val x = mk(n)
+  g(x, x!!)
+}

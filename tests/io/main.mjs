@@ -22,28 +22,69 @@ let memory;
 const dv = () => new DataView(memory.buffer);
 const ld = (p) => dv().getBigUint64(p, true);
 const st = (p, v) => dv().setBigUint64(p, BigInt.asUintN(64, v), true);
+// I/O errors (SPEC-v3 §4.4): the first error number of standard input 0, output 1, error 2,
+// and of a file operation that lost data 3. finish() reports them, as sysio_finish of
+// lib/std/src/sys/console.clvr does.
+const faults = [0, 0, 0, 0];
+const note = (k, e) => { faults[k] ||= Math.abs(e.errno) || (e.code === "ERR_OUT_OF_RANGE" ? 22 : 5); };
+// whether to repeat a transfer that threw `e`: interrupted, or the descriptor is not ready
+// (Node cannot poll one, so look again a little later)
+const again = (e) => {
+  if (e.code === "EAGAIN") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  return e.code === "EINTR" || e.code === "EAGAIN";
+};
 function input(o, dst, exact) {
   if (ld(o) !== 0n) return 0n;
   let n = 0;
   while (n < dst.length) {
+    let got = 0, why = 0;
     try {
-      const got = fs.readSync(0, dst, n, dst.length - n, null);
-      n += got;
-      if (!exact || !got) break;
+      got = fs.readSync(0, dst, n, dst.length - n, null);
     } catch (e) {
-      if (e.code !== "EINTR") break;
+      if (again(e)) continue;
+      note(0, e);
+      why = Math.abs(e.errno) || 5;
     }
+    if (got === 0) st(o + 16, BigInt(why));
+    n += got;
+    if (!exact || !got) break;
   }
   st(o + 8, ld(o + 8) + BigInt(n));
   return BigInt(n);
+}
+// how many bytes of `b` descriptor `fd` (1 or 2) took: all, unless it failed
+function output(fd, b) {
+  let n = 0;
+  while (n < b.length) {
+    try { n += writeSync(fd, b, n); } catch (e) {
+      if (again(e)) continue;
+      note(fd, e);
+      break;
+    }
+  }
+  return n;
+}
+function finish(status) {
+  const reasons = { 5: "input/output error", 9: "bad file descriptor", 21: "is a directory",
+    27: "file too large", 28: "no space left on device" };
+  let code = status, quiet = 0;
+  for (const [k, what] of [[0, "cannot read standard input"], [1, "cannot write standard output"],
+      [3, "a file operation failed"]]) {
+    const why = faults[k];
+    if (!why) continue;
+    if (k === 1 && why === 32) { quiet = 141; continue; }
+    output(2, Buffer.from(`error: ${what}: ${reasons[why] ?? "error number " + why}\n`));
+    code ||= 1;
+  }
+  return code || quiet;
 }
 const env = (n) => (process.env[n] ? BigInt(process.env[n]) : null);
 const out = (log, bytes, nl) => {
   const fd = ld(log) === 2n ? 2 : 1;
   const b = nl ? Buffer.concat([Buffer.from(bytes), Buffer.from("\n")]) : Buffer.from(bytes);
-  if (b.length) writeSync(fd, b);
-  st(log + 8, ld(log + 8) + BigInt(b.length));
-  st(log + 16, ld(log + 16) + (nl ? 1n : 0n));
+  const n = output(fd, b);
+  st(log + 8, ld(log + 8) + BigInt(n));
+  st(log + 16, ld(log + 16) + (nl && n === b.length ? 1n : 0n));
 };
 const bytes = (p, n) => new Uint8Array(memory.buffer, p, Number(n));
 function splitmix(seed, n) {
@@ -77,16 +118,36 @@ const selfOrPath = (o, p, n) => {
   if (raw.length === 1 && raw[0] === 46) return dirOf(ld(o));
   return relPath(ld(o), p, n);
 };
-// up to buf.length bytes at `pos` (as far as the file goes)
-const preadAll = (fd, buf, pos) => {
-  let got = 0;
-  while (got < buf.length) {
-    const r = fs.readSync(fd, buf, got, buf.length - got, pos + got);
-    if (r === 0) break;
-    got += r;
-  }
-  return got;
+// an error of an operation on an open file: noted, unless the file cannot do this at all or not
+// now. `whole`: truncate and sync, where a file of the wrong kind is EINVAL
+const fileFault = (e, whole = false) => {
+  if (["EINTR", "EAGAIN", "EBADF", "EISDIR", "ESPIPE", "EPIPE"].includes(e.code)) return;
+  if (whole && ["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS"].includes(e.code)) return;
+  note(3, e);
 };
+// `step(done)` transfers more after `done` bytes, until `n` are there or it answers 0: how
+// many, or -1 when the first one failed
+const transfer = (n, step) => {
+  let done = 0;
+  while (done < n) {
+    try {
+      const r = step(done);
+      if (r === 0) break;
+      done += r;
+    } catch (e) {
+      if (e.code === "EINTR") continue;
+      fileFault(e);
+      return done || -1;
+    }
+  }
+  return done;
+};
+// up to buf.length bytes at `pos` (as far as the file goes)
+const preadAll = (fd, buf, pos) =>
+  transfer(buf.length, (k) => fs.readSync(fd, buf, k, buf.length - k, pos + k));
+const pwriteAll = (fd, buf, pos) =>
+  transfer(buf.length, (k) => fs.writeSync(fd, buf, k, buf.length - k, pos === null ? null : pos + k));
+const answer = (n) => (n < 0 ? FAIL : BigInt(n));
 const fsOp = (o) => { st(o + 16, ld(o + 16) + 1n); return ld(o + 8) !== 0n; };
 // mappings (`Fs.withMappedFile`): id -> { fd, size, dev, ino }, copied (never `mapDirect`)
 const maps = new Map();
@@ -182,41 +243,41 @@ const imports = { env: {
     const f = fdOf.get(Number(h));
     if (f === undefined || (f.mode !== 0 && f.mode !== 3)) return FAIL;
     const got = preadAll(f.fd, bytes(b, n), f.pos);
-    f.pos += got;
-    return BigInt(got);
+    if (got > 0) f.pos += got;
+    return answer(got);
   },
   clever_fs_write: (o, h, b, n) => {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined || f.mode === 0) return FAIL;
-    const buf = bytes(b, n);
-    let put = 0;
-    while (put < buf.length) put += fs.writeSync(f.fd, buf, put, buf.length - put, f.mode === 2 ? null : f.pos + put);
-    if (f.mode !== 2) f.pos += put;
-    return BigInt(put);
+    const put = pwriteAll(f.fd, bytes(b, n), f.mode === 2 ? null : f.pos);
+    if (f.mode !== 2 && put > 0) f.pos += put;
+    return answer(put);
   },
   clever_fs_close: (o, h) => {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined) return FAIL;
-    fs.closeSync(f.fd);
     fdOf.delete(Number(h));
-    return 0n;
+    try { fs.closeSync(f.fd); return 0n; } catch (e) { fileFault(e); return FAIL; }
+  },
+  clever_fs_take_error: (o) => {
+    fsOp(o);
+    const why = BigInt(faults[3]);
+    faults[3] = 0;
+    return why;
   },
   clever_fs_read_at: (o, h, off, b, n) => {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined || (f.mode !== 0 && f.mode !== 3)) return FAIL;
-    return BigInt(preadAll(f.fd, bytes(b, n), Number(off)));
+    return answer(preadAll(f.fd, bytes(b, n), Number(off)));
   },
   clever_fs_write_at: (o, h, off, b, n) => {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined || (f.mode !== 1 && f.mode !== 3)) return FAIL;
-    const buf = bytes(b, n);
-    let put = 0;
-    while (put < buf.length) put += fs.writeSync(f.fd, buf, put, buf.length - put, Number(off) + put);
-    return BigInt(put);
+    return answer(pwriteAll(f.fd, bytes(b, n), Number(off)));
   },
   clever_fs_seek: (o, h, off) => {
     fsOp(o);
@@ -229,13 +290,13 @@ const imports = { env: {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined || f.mode === 0) return FAIL;
-    try { fs.ftruncateSync(f.fd, Number(len)); return 0n; } catch { return FAIL; }
+    try { fs.ftruncateSync(f.fd, Number(len)); return 0n; } catch (e) { fileFault(e, true); return FAIL; }
   },
   clever_fs_sync: (o, h) => {
     fsOp(o);
     const f = fdOf.get(Number(h));
     if (f === undefined) return FAIL;
-    try { fs.fsyncSync(f.fd); return 0n; } catch { return FAIL; }
+    try { fs.fsyncSync(f.fd); return 0n; } catch (e) { fileFault(e, true); return FAIL; }
   },
   clever_fs_sync_dir: (o, p, n) => {
     fsOp(o);
@@ -284,7 +345,7 @@ const imports = { env: {
     fsOp(o);
     const m = maps.get(Number(id));
     if (!m) return FAIL;
-    try { return BigInt(preadAll(m.fd, bytes(b, n), 0)); } catch { return FAIL; }
+    return answer(preadAll(m.fd, bytes(b, n), 0));
   },
   clever_fs_map_close: (o, id) => {
     fsOp(o);
@@ -548,6 +609,7 @@ const imports = { env: {
     if (!h || h.listener || h.poller || h.udp || h.shut || f === undefined || (f.mode !== 0 && f.mode !== 3)) return FAIL;
     const buf = Buffer.alloc(Number(len));
     const got = preadAll(f.fd, buf, Number(off));
+    if (got < 0) return FAIL;
     writeSync(2, `net ${c}: ${escape(buf.subarray(0, got))}\n`);
     return BigInt(got);
   },
@@ -697,6 +759,7 @@ const imports = { env: {
     netHs[Number(s) - 1] = null;
     return 0n;
   },
+  clever_io_out_error: (o) => BigInt(faults[ld(o) === 2n ? 2 : 1]),
   clever_io_term: (o) => 0n,
   clever_io_raw: (o, on) => FAIL,
   clever_io_write: (o, d, n) => out(o, bytes(d, n), false),
@@ -750,6 +813,11 @@ const imports = { env: {
     return len;
   },
 } };
+// `clever wasm --direct` also imports the oracles of the models, which no host answers: the
+// members above took their place
+for (const { module, name } of WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(process.argv[2])))) {
+  if (module === "env" && !(name in imports.env)) imports.env[name] = () => { throw new Error(`no host for ${name}`); };
+}
 const { instance } = await WebAssembly.instantiate(readFileSync(process.argv[2]), imports);
 const x = instance.exports;
 memory = x.memory;
@@ -759,4 +827,4 @@ st(io, 1n); st(io + 24, 2n);   // OutLog streams of out and err (the rest of Io 
 const args = [io];
 for (let k = 1; k < x.clever_main.length; k++) args.push(base + 4096 * k);
 const status = x.clever_main(...args);
-if (typeof status === "number") process.exitCode = status & 255;
+process.exitCode = finish(typeof status === "number" ? status & 255 : 0);

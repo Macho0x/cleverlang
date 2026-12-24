@@ -2,9 +2,9 @@ build      program                  sha256:c8adf3ac148fa8cd3383243cac90bb1112752
 target     route                    c (native; C printed for the host's C compiler)
 proven     removed checks           1963 (bounds 314, shift 44, overflow 1555, div 50)
 checked    trap sites               321 (overflow 303, precondition 12, div 6)
-           scheduled order          10570 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
-           optimizer                896 of 896 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 896 of 896; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 492 re-derived, 48 assumed from the linear engine's walk (certificate checked, premises not re-derived)
-tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Sched, Legalize, C printer (differential: interp, c, wasm, lean)
+           scheduled order          10552 regions reordered, each validated against the dependency table at compile time (SPEC-v2 §6)
+           optimizer                896 of 896 functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); inlining (in 896 of 896; the inliners emit a certificate), fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); linear removals: 591 re-derived, 24 assumed from the linear engine's walk (certificate checked, premises not re-derived)
+tested     passes                   Parser, Elab, Effects, Secrecy, Ownership, Moves, Lower, Optimize (loop expansion in Lower, switch folding: not validated), Sched, Legalize, StackSlots, C printer (differential: interp, c, wasm, lean)
            secret erasure           6 entries of secret computations zero the stack they used, measured at run time (every function records its stack pointer; on AArch64 and x86-64, elsewhere up to 64 KiB) when they return (clv_stack_scrub: memset_s / explicit_bzero behind a barrier; not registers, caller memory or deeper frames); machine code: `clever secrets F --verify-bin`
 assumed    laws                     1 not proven (not checked 1)
            host obligations         9 exports: valid, non-overlapping buffers; discard `&mut` memory (and the wasm instance) after a trap
@@ -1611,7 +1611,7 @@ function Secp256k1.bitAt  (lib/crypto/src/ec/weierstrass.clvr:314)
 function Secp256k1.window  (lib/crypto/src/ec/weierstrass.clvr:317)
   checks      remaining      overflow 2
               removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
-  schedule    reordered      2 regions (12 items), validated
+  schedule    reordered      2 regions (47 items), validated
 function Secp256k1.lookup  (lib/crypto/src/ec/weierstrass.clvr:327)
   checks      remaining      overflow 1
   schedule    reordered      1 regions (96 items), validated
@@ -1686,7 +1686,7 @@ function Secp256k1.bitAtSecret  (lib/crypto/src/ec/weierstrass.clvr:776)
 function Secp256k1.windowSecret  (lib/crypto/src/ec/weierstrass.clvr:779)
   checks      remaining      overflow 2
               removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
-  schedule    reordered      2 regions (12 items), validated
+  schedule    reordered      2 regions (47 items), validated
 function Secp256k1.lookupSecret  (lib/crypto/src/ec/weierstrass.clvr:792)
   checks      remaining      none
   schedule    reordered      4 regions (1175 items), validated
@@ -1762,7 +1762,7 @@ function P256.bitAt  (lib/crypto/src/ec/weierstrass.clvr:314)
 function P256.window  (lib/crypto/src/ec/weierstrass.clvr:317)
   checks      remaining      overflow 2
               removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
-  schedule    reordered      2 regions (12 items), validated
+  schedule    reordered      2 regions (47 items), validated
 function P256.lookup  (lib/crypto/src/ec/weierstrass.clvr:327)
   checks      remaining      overflow 1
   schedule    reordered      1 regions (96 items), validated
@@ -1837,7 +1837,7 @@ function P256.bitAtSecret  (lib/crypto/src/ec/weierstrass.clvr:776)
 function P256.windowSecret  (lib/crypto/src/ec/weierstrass.clvr:779)
   checks      remaining      overflow 2
               removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
-  schedule    reordered      2 regions (12 items), validated
+  schedule    reordered      2 regions (47 items), validated
 function P256.lookupSecret  (lib/crypto/src/ec/weierstrass.clvr:792)
   checks      remaining      none
   schedule    reordered      4 regions (1175 items), validated
@@ -1860,7 +1860,7 @@ function P256.addJSecret  (lib/crypto/src/ec/weierstrass.clvr:884)
 function P256.mulJacSecret  (lib/crypto/src/ec/weierstrass.clvr:929)
   checks      remaining      none
               removed        overflow (range) 75, bounds (range) 13, overflow (linear (1 facts, certificate checked)) 12
-  schedule    reordered      126 regions (7203 items), validated
+  schedule    reordered      108 regions (6411 items), validated
 function P256.mulShiftRoundSecret  (lib/crypto/src/ec/weierstrass.clvr:965)
   checks      remaining      none
   schedule    reordered      1 regions (266 items), validated
@@ -1910,7 +1910,7 @@ function P384.bitAt  (lib/crypto/src/ec/weierstrass.clvr:314)
 function P384.window  (lib/crypto/src/ec/weierstrass.clvr:317)
   checks      remaining      overflow 2
               removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
-  schedule    reordered      2 regions (12 items), validated
+  schedule    reordered      2 regions (47 items), validated
 function P384.lookup  (lib/crypto/src/ec/weierstrass.clvr:327)
   checks      remaining      overflow 1
   schedule    reordered      1 regions (96 items), validated
@@ -1979,7 +1979,7 @@ function P384.bitAtSecret  (lib/crypto/src/ec/weierstrass.clvr:776)
 function P384.windowSecret  (lib/crypto/src/ec/weierstrass.clvr:779)
   checks      remaining      overflow 2
               removed        bounds (range) 6, overflow (linear (1 facts, certificate checked)) 11, overflow (linear (2 facts, certificate checked)) 17
-  schedule    reordered      2 regions (12 items), validated
+  schedule    reordered      2 regions (47 items), validated
 function P384.lookupSecret  (lib/crypto/src/ec/weierstrass.clvr:792)
   checks      remaining      none
   schedule    reordered      4 regions (1717 items), validated

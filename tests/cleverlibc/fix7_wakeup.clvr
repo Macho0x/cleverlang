@@ -3,7 +3,7 @@
 // with an Atomic. B only needs any other thread to run it.
 suspend fun a(clk: Clock, ch: Channel<U64>, flag: &Atomic<U64>, spins: &Atomic<U64>) {
   val t0 = clk.now()
-  while (clk.now() -% t0 < 50000000u64) { }
+  while (clk.now() -% t0 < 50000000u64) {}
   ch.send(7u64)
   val t1 = clk.now()
   while (flag.load() == 0u64) {

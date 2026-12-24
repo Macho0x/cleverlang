@@ -5,7 +5,13 @@
 //     A second connect to "cache.test" MUST hit the TTL cache and NOT send another query!
 //   - For "nope.test": answers A and AAAA with NXDOMAIN (RCODE=3). A second connect to
 //     "nope.test" MUST hit the negative cache (<= 5s) and NOT send another query!
-partial fun dnsServer(net: &mut Net, socket: U64, cacheHits: &Atomic<U64>, negHits: &Atomic<U64>, stop: &Atomic<U64>) {
+partial fun dnsServer(
+  net: &mut Net,
+  socket: U64,
+  cacheHits: &Atomic<U64>,
+  negHits: &Atomic<U64>,
+  stop: &Atomic<U64>
+) {
   val pol = net.poller()
   var event = Bytes.zeros(16)
   if (net.watch(pol, socket, 1) != 0) { return }

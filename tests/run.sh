@@ -334,6 +334,10 @@ python3 tests/stack/check.py
 inputs: tests/stack/ tests/cases/stack_limit.clvr tests/cases/err_stack_limit_chain.clvr tests/cases/err_stack_limit_zero.clvr Clever/Core/StackCost.lean
 tests/stack/check_stack.sh
 
+@@ stack costs against the emitted code: inlined arrays, temporaries, small threads (SPEC-v3 §2.5)
+inputs: tests/stack/ Clever/Core/StackCost.lean Clever/Flow/StackSlots.lean Clever/Flow/Optimize.lean Clever/Backend/C.lean Clever/Backend/LLVM.lean runtime/clever_rt.c
+python3 tests/stack/frames.py
+
 @@ effect inference: `clever check --effects` (SPEC-v3 §4.3)
 inputs: tests/effects/ tests/cases/
 tests/effects/check.sh

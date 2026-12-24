@@ -42,7 +42,6 @@ export fun heap(n: U64): U64 {
 }
 //END
 
-
 export fun roundTrip(h: &mut LibcHeap, n: U64): Bool {
   val p = h.reserve(n)
   h.free(p)

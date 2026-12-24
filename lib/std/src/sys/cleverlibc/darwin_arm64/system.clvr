@@ -12,7 +12,14 @@ extern fun sysabi_darwin_os_unfair_lock_lock(p: RawPtr)
 extern fun sysabi_darwin_os_unfair_lock_unlock(p: RawPtr)
 extern fun sysabi_darwin_os_unfair_lock_trylock(p: RawPtr): U32
 extern fun sysabi_darwin_os_sync_wait_on_address(p: RawPtr, v: U64, n: U64, flags: U32): U32
-extern fun sysabi_darwin_os_sync_wait_on_address_with_timeout(p: RawPtr, v: U64, n: U64, flags: U32, clock: U32, ns: U64): U32
+extern fun sysabi_darwin_os_sync_wait_on_address_with_timeout(
+  p: RawPtr,
+  v: U64,
+  n: U64,
+  flags: U32,
+  clock: U32,
+  ns: U64
+): U32
 extern fun sysabi_darwin_os_sync_wake_by_address_any(p: RawPtr, n: U64, flags: U32): U32
 extern fun sysabi_darwin_os_sync_wake_by_address_all(p: RawPtr, n: U64, flags: U32): U32
 
@@ -40,7 +47,11 @@ unsafe fun sysabi_cpus(): U64 {
 }
 unsafe fun initStack() {
   val t = sysabi_darwin_pthread_self()
-  putWord(tls(32), 0, sysabi_darwin_pthread_get_stackaddr_np(t) -% sysabi_darwin_pthread_get_stacksize_np(t) +% 65536)
+  putWord(
+    tls(32),
+    0,
+    sysabi_darwin_pthread_get_stackaddr_np(t) -% sysabi_darwin_pthread_get_stacksize_np(t) +% 65536
+  )
 }
 unsafe fun launch(id: U64, epoch: U64): Bool {
   val p = mapTry(tlsSize)
@@ -68,8 +79,9 @@ unsafe fun sysio_boot(argc: U64, argv: U64, env: U64): U64 {
   initStack()
   initOracle(setting(0x435f524556454c43, 0x4b434f4c, 12), 24)
   initOracle(setting(0x535f524556454c43, 0x444545, 11), 40)
-  val code = sysabi_main()
+  var code = sysabi_main()
   sysio_flush()
+  code = sysio_finish(code, tls(3584))
   if (wordAt(sysabi_terminal(), 0) != 0) { ttySet(false) }
   code
 }
@@ -126,7 +138,13 @@ extern fun sysabi_darwin_fsync(fd: U64): U32
 extern fun sysabi_darwin_fcntl(fd: U64, op: U64, arg: U64): U32
 extern fun sysabi_darwin_fstat(fd: U64, dst: RawPtr): U32
 extern fun sysabi_darwin_fstatat(fd: U64, path: U64, dst: RawPtr, flags: U64): U32
-extern fun sysabi_darwin_getattrlistbulk(fd: U64, attrs: RawPtr, buf: RawPtr, n: U64, opts: U64): U32
+extern fun sysabi_darwin_getattrlistbulk(
+  fd: U64,
+  attrs: RawPtr,
+  buf: RawPtr,
+  n: U64,
+  opts: U64
+): U32
 extern fun sysabi_darwin_mkdirat(fd: U64, path: U64, mode: U64): U32
 extern fun sysabi_darwin_unlinkat(fd: U64, path: U64, flags: U64): U32
 extern fun sysabi_darwin_readlinkat(fd: U64, path: U64, dst: U64, cap: U64): U64
@@ -161,7 +179,12 @@ unsafe fun ttySet(raw: Bool): U64 {
 
 unsafe fun darwinStat(fd: U64, name: U64, flags: U64, dst: RawPtr): U64 {
   val s = tls(2048)
-  val r = if (flags == 4096) sysabi_darwin_fstat(fd, s) else sysabi_darwin_fstatat(dirId(fd), name, s, (flags & 256) >> 3)
+  val r = if (flags == 4096) sysabi_darwin_fstat(fd, s) else sysabi_darwin_fstatat(
+    dirId(fd),
+    name,
+    s,
+    (flags & 256) >> 3
+  )
   if (r != 0) { return lastError() }
   put32(dst, 16, get16(s, 6))
   put32(dst, 28, get16(s, 4))
@@ -209,7 +232,14 @@ unsafe fun directoryBatch(fd: U64, dst: RawPtr, cap: U64): U64 {
 
 // Fast Darwin directory scan: fetch name, type, dev, inode, mtime, nlink, size and
 // allocated blocks directly from getattrlistbulk, eliminating per-entry fstatat calls.
-unsafe partial fun scanBatchFast(fd: U64, buf: RawPtr, room: U64, full: Bool, detail: Bool, eof: Bool): U64 {
+unsafe partial fun scanBatchFast(
+  fd: U64,
+  buf: RawPtr,
+  room: U64,
+  full: Bool,
+  detail: Bool,
+  eof: Bool
+): U64 {
   val attrs = sysio_memset(tls(2400), 0, 24)
   put32(attrs, 0, 5)
   var common = 0x80000009u64
@@ -329,7 +359,14 @@ unsafe partial fun scanBatchFast(fd: U64, buf: RawPtr, room: U64, full: Bool, de
 // The shared runtime uses arm64 operation IDs as its internal vocabulary.
 // Only the Linux module issues raw system calls.
 unsafe fun kernel(id: U64, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64): U64 {
-  if (id == 222) { return result64(sysabi_darwin_mmap(a, b, c, if (d == 34) 0x1002u64 else d, e, f)) }
+  if (id == 222) { return result64(sysabi_darwin_mmap(
+    a,
+    b,
+    c,
+    if (d == 34) 0x1002u64 else d,
+    e,
+    f
+  )) }
   if (id == 215) { return result32(sysabi_darwin_munmap(a, b)) }
   if (id == 226) { return result32(sysabi_darwin_mprotect(a, b, c)) }
   if (id == 94) { sysabi_darwin__exit(a); return sysFail }
@@ -390,4 +427,3 @@ unsafe fun jitWrite(p: U64, src: RawPtr, len: U64, mapped: U64): Bool {
 
 // Clang can lower zero initializers to bzero even in a freestanding TU.
 unsafe fun sysio_bzero(p: RawPtr, n: U64) { sysio_memset(p, 0, n) }
-

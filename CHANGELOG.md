@@ -6,44 +6,86 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [0.4.3] — 2026-12-24
 
 Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians on an AMD Zen 5 server (one core, C route, `clang -O3 -march=x86-64-v3`) against 0.4.2 with the same library sources.
 
-### Performance
+### Language
+
+- **`Bool` parameters of exports on wasm and JS:** a scalar `Bool` parameter is `true` for every nonzero value of the host, as in C, instead of trapping `boundary` above 1. An export that takes one can now be `@noabort(strict)` with `clever wasm --require-noabort`. A `Secret<Bool>` parameter is normalized the same way, without a branch; before, wasm passed any 32-bit value on. `Bool` bytes in memory and `extern` results are still checked (SPEC-v3 §1.3).
+- **`@unroll` / `@rolled` in more than one file:** two files of a package may each have loop hints. The hints in files other than the entry were also silently ignored; they now apply.
+- **Tuples of a capability and heap values** (`val (fs, bytes) = f(fs0)`) can be taken apart. The capability still moves exactly once.
+- **Borrow and move in one call:** a call that borrows a capability field and moves the same field in another argument (`f(io.fs, io.fs)`) is now refused; it was accepted when the borrow came first. So is `g(x, x!!)` for an optional heap value, which let `g` see a moved value.
+- **`Bytes` literals in `par for`:** a body may lend a literal, or a constant holding `Bytes` literals, to a call (`g(c, b"abc")`); it is static data, so nothing is allocated (SPEC-v3 §2.3).
+- **Map and Set fields and elements** can be read and changed in place: `r.m.get(k)`, `r.m.len`, `l[i].seen.add(x)`.
+
+### I/O
+
+- **I/O errors are never silent.** A program that ends normally after a failed write to standard output, a failed read of standard input, or a file operation that lost data (full disk, file size limit, device error; every reason but those that say that the file cannot do this at all) now prints `error: cannot write standard output: no space left on device` (or the like) and exits with 1, even if it never checked. Before, it exited 0 with no message, and a read error passed for the end of the input. A closed pipe still ends a program quietly; where `SIGPIPE` is ignored the status is 141. A status that `main` chose stays. The same on the interpreter, C, cleverlibc / direct LLVM and wasm (SPEC-v3 §4.4).
+- **`Out.error()`, `In.error()`, `Fs.takeError()`** tell a program why a stream or file operation failed. `BufWriter` and `writeAll` over `Out`, and `BufReader` over `In`, now answer `fsFail` on an error.
+- **Non-blocking standard streams** are waited for: an empty non-blocking pipe on standard input was read as its end, and through C and on wasm output to a full one was lost.
+- **Reads and writes of 2 GiB and more** work on macOS, where the system refuses them in one call: a large `readSome` answered 0, the end of the input.
+- **Changed for hosts:** the model `InPos` has a third field `fault`, so a host that lays out `Io` itself gives `In` 24 bytes; wasm hosts of `main` provide `clever_io_out_error` and `clever_fs_take_error`. A program with a closed standard output that prints now exits 1.
+- **The compiler's own output:** `clever c F`, `clever fmt --stdout` and the other commands that print could lose the last buffered part on a full disk and exit 0; so could the value of `main` in `clever run` and `clever script`. They now exit 1 with a message.
+- **`clever script --native`** ends with the status of the program; every status but 0 was 3, the status of a trap.
+- **`Fs.withMappedFile`** of 2 GiB and more also works where the file has to be read instead of mapped.
+
+### Networking
+
+- **Many datagrams in one system call:** `Net.udpSendBatch` and `Net.udpRecvBatch` (`sendmmsg` and `recvmmsg` with segmentation offload on Linux, `sendmsg_x` and `recvmsg_x` on macOS), and `Net.udpBindReusePort` for one socket per worker on the same port. A plain UDP port now belongs to one socket; before, a second one could bind it and take its datagrams.
+- **io_uring behind `Net.poller`, off by default:** a Linux program run with `CLEVER_NET_POLLER=uring` waits through io_uring, in the default build and with `--via-c`, without a change of its source. Without the variable, where the kernel refuses io_uring, and in a program whose tasks park on descriptors it uses epoll, as before.
+- **Fewer system calls per connection:** `TCP_NODELAY` and the registration with the poller are not asked for again once they are set.
+
+### Fixed
+
+- **Wrong results on x86-64 (direct LLVM, the default for executables; also in 0.4.2):** a `@cold` function that returns a pair, a `U128`, a float or a vector gave its caller other values, because LLVM's `coldcc` restores the registers they come back in.
+- **Lost loop results (#93):** a loop that writes a copy-on-write buffer has a fast copy, and a `var` it carried from one turn to the next, or out of the loop, was read there before it was written and never written back.
+- **Map and Set in records and enums (#94):** such a field had size 0 and shared its memory with the fields after it.
+- **Host names:** a `cleverlibc` program whose first network call looked up a host name crashed (macOS and Linux, since 0.4.2): the lookup read the socket table for its own socket, which is not in it.
+- **Secrets in several modules:** direct LLVM sharding of a large program with `@secret` entry points left `@clv.stack.scrub` undefined.
+- **Direct LLVM builds no longer hang on small machines.** With an empty object cache and 4 or fewer worker threads (`LEAN_NUM_THREADS`), every build deadlocked.
+- **x86 vectors next to host functions named `free` or `malloc`.** The generated C did not compile with gcc or clang: `<immintrin.h>` brings in `<stdlib.h>`. Host imports now have a private C name bound to their symbol.
+- **The byte-loop vectorizer reads only inside a known length.** In `unsafe` code whose scan ends at a sentinel, it could read up to 15 bytes past the block.
+- **`clever wasm` keeps its MVP promise.** A plain byte search no longer becomes SIMD in a module without `Vec`.
+- **A type without a memory layout is an internal error**, never a size of 0 (the class of #94).
+- **`clever wasm -g` with recursion:** a module with recursive functions gets a shadow stack of at least 1 MiB (64 KiB before), because its frames are larger than an optimized build's; a decoder of 1000 nested levels trapped only with `-g` (docs/guides/DEBUGGING.md).
+- **`clever fmt`** formats the runtime's own files that use `@sys_global`, `@syscall` and the like. Every other command still refuses them outside the runtime.
+
+### Checks of the compiler
+
+- **`CLEVER_TV=strict` checks the passes after the validator** (`Flow.PostCheck`): undefined variables, lost results, new traps and calls, the class of #93.
+- **Trust report:** far fewer linear removals are listed as only assumed. The validator now shows a removal again also when a sum or product is exact because the program checked it, and through the test of a decided branch: 24 assumed in `ecdsa` (48 in 0.4.2), 0 in `keccak` (45), 162 in `vesta` (291). The rest rests on loop invariants, which it does not derive. The generated code is the same.
+
+### Stack costs
+
+- **`--check-stack` and `@limits(stack = ..)` count what is emitted:** the arrays and records of `inline fun`s are counted in the caller's frame during its other calls, and temporaries that hold an array, record or enum are counted. Costs can only rise, so a program close to its `@limits(stack = ..)` may need a higher limit, and one that recurses with such values may trap `stack overflow` at a smaller depth than before (the same on every target).
+
+### Performance: builds
 
 - **A warm build maps the last build's optimized functions instead of decoding them.** The Flow cache keeps a snapshot of the entries it used (`build/flow/snap`, about 120 MB for a 53k-line program, one per program and profile), written beside the back end; a cold build writes none. The cache keys are cheaper to compute, and the build no longer spends time freeing the lowered module.
 - **An edit to a function no caller copies re-optimizes that function alone.** The Flow cache keyed each function on the bodies of everything it could reach; it now keys on what the optimizer may copy and on a summary of the rest, and `Legalize` checks only what was optimized.
 - **`clever check`:** runs on one thread (`CLEVER_CHECK_JOBS=N` for more), and with `--cache` or `$CLEVER_CACHE` keeps each package file's parse, so only edited files are parsed again. On a 53k-line package after a one-line edit, about 1.1 CPU-s instead of 2.6. It exits without releasing its memory (`CLEVER_CLEAN_EXIT=1` releases it).
-
 - **Incremental direct LLVM builds keep their object cache.** A module now holds the functions whose names hash into it, `cleverlibc` has a module of its own, and symbols, data and alias scopes no longer depend on their position, so an edit of one function recompiles one module (64 of 65 cached on the 53k-line compiler; `opt`, `llc` and the link took 0.9 s on a loaded Apple M5 Max).
 - **Faster rebuilds of large programs.** Past 1024 functions there are 128 modules, not 64, and a build no longer releases the program before it exits, or walks it serially, on the way to the cached objects.
 - **A clean module is not printed.** Each has a key of what its text depends on, so a build whose object is cached neither writes its IR nor, for `cleverlibc`, lowers it.
 - **No ThinLTO in direct LLVM executables.** It recompiled every module after any edit. A module copies the small functions it calls in other modules, for LLVM to inline; `lld` is no longer used on macOS, and a profile's `lto` setting no longer applies to direct LLVM. The 53k-line compiler built this way ran within 3% of its ThinLTO build.
-- **Fixed:** a `cleverlibc` program whose first network call looked up a host name crashed (macOS and Linux, since 0.4.2): the lookup read the socket table for its own socket, which is not in it.
-- **Fixed:** direct LLVM sharding of a large program with `@secret` entry points left `@clv.stack.scrub` undefined.
 - **Direct LLVM, in process (macOS):** `--dev` and single-module builds compile through libLLVM's C API (loaded at run time: `CLEVER_LIBLLVM`, else the one beside `opt`) in place of running `opt` and `llc`, with the same objects. ThinLTO and Linux builds, and `CLEVER_LLVM_INPROC=0`, run the tools.
+
+### Performance: generated code
 
 - **SSE2, SSSE3, AVX2 and AVX-512 arms in the C route** for `maskBits` (it was a loop over the lanes), `laneMask`, `anyNonZero`, `allNonZero` and 32- and 64-lane `lookup16`/`32`/`64`. JSON parse and walk: twitter **123.5 → 71.3 ms**, citm_catalog **100.3 → 39.6 ms**, canada **141.0 → 88.9 ms**, gsoc-2018 **161.2 → 137.0 ms**. LZ4 and PNG do not change measurably.
 - **Comparisons wider than a register** (256 and 512 bits) are made one register at a time in the C and direct LLVM routes. LLVM kept them as a vector of `i1` and took it apart lane by lane: a 64-lane kernel went from 189 to 62 instructions at x86-64-v3.
 - **`minLane(v) < k` and `maxLane(v) >= k`** on bytes are one comparison and a mask on x86-64. The rewrite is proven (`LaneBound.bound_sound`).
 - **`--cpu x86-64-v2|x86-64-v3|x86-64-v4`** for direct LLVM executables (`clever c --exe`, `clever build`, `--llvm`). The program then needs a CPU of that level; the default stays plain x86-64. On a 100 MB text with x86-64-v3, a `wc` took 9.2 ms, not 12.3, and a `sort` 176.5 ms, not 190.2.
+- **`clever wasm --direct` splits 256- and 512-bit vectors into `v128` parts**; they were one local per lane. JSON parse in Node on an Apple M-series Mac is about 5 times as fast as with 0.4.2 on twitter and citm_catalog and 2.5 times on canada. The JSON module went from 380 to 150 KB.
 - **Wasm SIMD through C** (`-msimd128`): `laneMask`, `maskBits` and the lookups are `bitmask` and `swizzle`; a 64-lane lookup and mask read 64 lanes one by one before.
+- **Constant tables are read in place** when the index holds a block or a call (`T[if (..) { d[i] } else { 0 }]`); before, every read copied the whole table to the stack.
+- **`inline fun` kernels stay specialised:** when a small function that calls a large `inline fun` with constant flags is copied into its callers, the copies call one version of it made for those constants (`f$with$..`), not the general one with run-time flags. Neither the caller's code nor its stack grows with the `inline fun`.
+- **Less stack:** arrays of `inline fun` calls that do not run at the same time, and temporaries of arrays and records, share stack memory. Twenty calls of an `inline fun` with a 64 KiB array took 1.3 MB of stack and take 64 KiB (SPEC-v3 §2.5).
+- **Branches the linear engine can decide.** A test that the facts at hand already settle (a loop condition that holds a range for the prover, the clamp of an inlined helper) is now removed like a run-time check: a checked certificate refutes the other outcome, and the translation validator checks the rewrite. At most 3 paths are kept after such a test, which bounds the compile time. `--opt-off decide` turns it off.
+- **Linear engine:** a query first tries a slice of a few facts, without the ranges that need big integers, before the slices it tried until now; the facts common to joined paths are found by position.
 
 ---
-
-### Fixed
-
-- **Direct LLVM builds no longer hang on small machines.** With an empty object cache and 4 or fewer worker threads (`LEAN_NUM_THREADS`), every build deadlocked.
-- **x86 vectors next to host functions named `free` or `malloc`.** The generated C did not compile with gcc or clang: `<immintrin.h>` brings in `<stdlib.h>`. Host imports now have a private C name bound to their symbol.
-- **The byte-loop vectorizer reads only inside a known length.** In `unsafe` code whose scan ends at a sentinel, it could read up to 15 bytes past the block.
-- **`clever wasm` keeps its MVP promise.** A plain byte search no longer becomes SIMD in a module without `Vec`.
-- **`CLEVER_TV=strict` checks the passes after the validator** (`Flow.PostCheck`): undefined variables, lost results, new traps and calls, the class of #93.
-- **A type without a memory layout is an internal error**, never a size of 0 (the class of #94).
-
-### Language
-
-- **Map and Set fields and elements** can be read and changed in place: `r.m.get(k)`, `r.m.len`, `l[i].seen.add(x)`.
 
 ## [0.4.2] — 2026-12-23
 

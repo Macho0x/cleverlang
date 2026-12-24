@@ -96,7 +96,9 @@ partial def movesE (env : Ty → Bool) (r : String) : Expr → Bool
   | .ofPlace _ p => movesP env r p
   | .construct _ _ as => as.any (movesE env r)
   | .cases _ sc arms d => movesRecv env r sc || arms.any (movesE env r ·.body) || d.any (movesE env r)
-  | .variantField _ e _ _ => movesRecv env r e
+  -- a heap payload taken out of a variable (`x!!`, `x ?: y`) moves the variable (`expr`)
+  | .variantField ft e _ _ =>
+    (env ft && match e with | .var _ n .own => n == r | _ => false) || movesRecv env r e
   | .lit .. | .boolLit .. | .unit _ | .var _ _ .ref | .var _ _ .refMut
   | .const .. | .unreachable _ | .unwrapFail .. => false
 
@@ -170,6 +172,23 @@ partial def movedByValRecv (env : Ty → Bool) (r : String) : Expr → Bool
   | e => movedByVal env r e
 end
 
+/-- The field of the root variable a place goes through first (`fs` in `io.fs`); `none`: the
+place is the variable itself, or an element or a view of it. -/
+partial def rootField? : Place → Option String
+  | .field _ (.var ..) _ f _ => some f
+  | .var .. | .const .. => none
+  | .index _ _ b _ _ | .field _ b _ _ _ | .sub _ _ b _ _ _ | .records _ _ b _ _ _
+  | .variantField _ b _ _ => rootField? b
+
+/-- Capabilities only: does evaluating `e` move a field of variable `r` that the borrowed place
+`pl`, rooted at `r`, overlaps? Reading a capability field of a variable moves that field alone
+(`expr`), so `f(io.out, io.fs)` lends one and moves another. -/
+def movesFieldOf (env : Ty → Bool) (r : String) (pl : Place) (e : Expr) : Bool :=
+  Core.foldExpr (fun b x => b || match x with
+    | .field ft (.var _ n .own) _ f _ =>
+      env ft && n == r && (match rootField? pl with | some g => g == f | none => true)
+    | _ => false) false e
+
 /-- Writes, moves or shares `r` (anything that may change or free its block). -/
 def touchesE (env : Ty → Bool) (r : String) (e : Expr) : Bool :=
   Ownership.writesE r e || movesE env r e
@@ -189,13 +208,22 @@ partial def heapS (env : Ty → Bool) (s : Stmt) : Bool :=
   | s => Core.foldStmt (fun b x => b || env x.ty) false s
 end
 
+/-- A `Bytes` / `String` literal, or an array of them (what a use of such a constant is): an
+immortal block of the data segment. Making a handle of it allocates nothing, and sharing or
+dropping it writes nothing (SPEC-v3 §2.4). -/
+partial def staticLit : Expr → Bool
+  | .sliceOp _ _ (.bufLit _) [] [] _ => true
+  | .arrayLit _ es => !es.isEmpty && es.all staticLit
+  | _ => false
+
 mutual
 /-- Does `e` do heap work: allocate, move, share or drop a heap value (or hold one in a
 temporary)? Like `heapE`, except that a heap value *read in place* is not work: the
 scrutinee of a `when` and the receiver of a field read, when it is a borrowed variable or a
 field of one (Lower loads the tag and the fields through the pointer, and no count
 changes; SPEC-v3 §2.3). A heap-typed temporary lent to a call is work (it is dropped after
-the call), and so is a heap value passed, assigned, bound or returned. -/
+the call), and so is a heap value passed, assigned, bound or returned; a literal lent to a
+call or bound to an immutable `val` is not (`staticLit`). -/
 partial def heapWorkE (env : Ty → Bool) (e : Expr) : Bool :=
   match e with
   | .cases t sc arms d =>
@@ -209,7 +237,8 @@ partial def heapWorkE (env : Ty → Bool) (e : Expr) : Bool :=
     | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as
     | .construct _ _ as => as.any (heapWorkE env)
     | .call _ _ _ args => args.any fun
-      | .val a | .refTemp a => heapWorkE env a
+      | .refTemp a => !staticLit a && heapWorkE env a
+      | .val a => heapWorkE env a
       | .ref p | .refMut p => heapWorkP env p
     | .ite _ c t f => heapWorkE env c || heapWorkE env t || heapWorkE env f
     | .block _ ss r => ss.any (heapWorkS env) || heapWorkE env r
@@ -233,7 +262,7 @@ partial def heapWorkP (env : Ty → Bool) : Place → Bool
   | .sub _ _ b o n _ | .records _ _ b o n _ => heapWorkP env b || heapWorkE env o || heapWorkE env n
 
 partial def heapWorkS (env : Ty → Bool) : Stmt → Bool
-  | .let _ _ t _ e => env t || heapWorkE env e
+  | .let _ _ t isVar e => !(!isVar && staticLit e) && (env t || heapWorkE env e)
   | .letTuple _ _ e | .ret _ e | .expr _ e => heapWorkE env e
   | .assign _ p v => heapWorkP env p || heapWorkE env v
   | .forRange _ _ _ lo hi body => heapWorkE env lo || heapWorkE env hi || body.any (heapWorkS env)
@@ -275,6 +304,14 @@ def use (p : Pos) (n : String) : MM Unit := do
         let what := if m == n then "" else s!" (destructured)"
         err p s!"`{displayName n}` was moved at {q.line}:{q.col}{what}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
       err p s!"`{displayName n}` was moved at {q.line}:{q.col}; write `{displayName n}.share()` before the move to keep a second reference"
+
+/-- Capabilities only: field `f` of the variable `n` is read or borrowed in place. It is there
+unless `n` or this field was moved: destructuring moves the capability fields out one by one,
+and the others stay (`val (fs, bytes) = f(fs0)` moves `fs` out, then shares `bytes`). -/
+def useField (p : Pos) (n f : String) : MM Unit := do
+  if let some ms := (← get).cur then
+    if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
+      err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
 
 def move (p : Pos) (n : String) : MM Unit := do
   use p n
@@ -319,9 +356,7 @@ partial def expr (p : Pos) : Expr → MM Unit
       if (← read).caps then
         match a with
         | .var _ n .own =>
-          if let some ms := (← get).cur then
-            if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
-              err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+          useField p n f
           modify fun s => { s with cur := s.cur.map fun ms => ms ++ [(n ++ "." ++ f, p)] }
           return
         | _ => err p s!"cannot move capability field `{f}` out of its record; borrow it (`&mut r.{f}`) or destructure the record (`val (..) = r`)"
@@ -329,9 +364,7 @@ partial def expr (p : Pos) : Expr → MM Unit
     -- a plain field of a record whose capabilities were destructured is still there
     if (← read).caps then
       if let .var _ n _ := a then
-        if let some ms := (← get).cur then
-          if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
-            err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+        useField p n f
         return
     recv p a
   | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => expr p a
@@ -415,7 +448,11 @@ partial def expr (p : Pos) : Expr → MM Unit
 /-- The receiver of a field read: a variable or a field of one is used in place, not moved. -/
 partial def recv (p : Pos) : Expr → MM Unit
   | .var t n _ => do if (← read).env t then use p n
-  | .field _ a .. | .variantField _ a _ _ => recv p a
+  | .field _ a _ f _ => do
+    if (← read).caps then
+      if let .var _ n _ := a then return ← useField p n f
+    recv p a
+  | .variantField _ a _ _ => recv p a
   | e => expr p e
 
 partial def place (p : Pos) (pl : Place) : MM Unit := do
@@ -424,23 +461,32 @@ partial def place (p : Pos) (pl : Place) : MM Unit := do
   | .var t n _ => if (← read).env t then use p n
   | .const .. => pure ()
   | .index _ q b i _ => do place (pick q p) b; expr (pick q p) i
-  | .field _ b .. | .variantField _ b _ _ => place p b
+  | .field _ b _ f _ => do
+    if (← read).caps then
+      if let .var _ n _ := b then return ← useField p n f
+    place p b
+  | .variantField _ b _ _ => place p b
   | .sub _ q b o n _ | .records _ q b o n _ => do place (pick q p) b; expr (pick q p) o; expr (pick q p) n
 
 partial def call (p : Pos) (args : List CallArg) : MM Unit := do
-  -- a variable borrowed by one argument is not moved or shared by another
+  -- a variable borrowed by one argument is not moved or shared by another, nor is a
+  -- capability field of it
   let indexed := (List.range args.length).zip args
   let env := (← read).env
+  let caps := (← read).caps
   for (i, a) in indexed do
     let root? := match a with
-      | .ref pl | .refMut pl => heapRoot? env pl
+      | .ref pl | .refMut pl => (heapRoot? env pl).map (·, pl)
       | _ => none
-    if let some r := root? then
+    if let some (r, pl) := root? then
       for (j, b) in indexed do
         if i != j then
           let bad := match b with
-            | .val e | .refTemp e => movesE env r e
-            | .ref q | .refMut q => movesP env r q
+            | .val e | .refTemp e => movesE env r e || (caps && movesFieldOf env r pl e)
+            | .ref q | .refMut q => movesP env r q || (caps && movesFieldOf env r pl (.ofPlace q.ty q))
+          if caps && bad then
+            let what := match rootField? pl with | some f => s!"{displayName r}.{f}" | none => displayName r
+            err p s!"`{what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
           if bad then
             err p s!"`{displayName r}` is borrowed by this call and moved or shared by another of its arguments; move or share it before the call"
   for a in args do

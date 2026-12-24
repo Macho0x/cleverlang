@@ -1,0 +1,7 @@
+// SPEC-v3 §4.4: one call cannot borrow a capability field and move it
+fun lookeat(s: &mut Fs, t: Fs): U64 = 1u64
+
+fun main(io: Io): U8 {
+  val u = lookeat(io.fs, io.fs)
+  0u8
+}

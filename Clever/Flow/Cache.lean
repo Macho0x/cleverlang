@@ -116,7 +116,7 @@ structure Prep where
   opts   : Optimize.Options
   kept   : Optimize.ParamSets
   vkept  : Validate.ParamUse
-  /-- The functions `switchFoldModule` changed (`m` is the module after it). -/
+  /-- The functions `switchFoldModule` changed (`m` is the module after `prepareModule`). -/
   folded : Std.HashSet String
   ix     : Optimize.FuncIx
   /-- Key of each function, in `m.funcs` order. -/
@@ -172,11 +172,11 @@ def optimizerPrims : List Prim :=
    .vec (.reduce .mask .w8 16), .vec (.reduce .any .w8 16), .scalar (.ctz .w64)]
 
 /-- Keys for every function of `m` (the module `optimizeFull` optimizes, after
-`inlineScalars` for wasm and `switchFoldModule`). `compiler` identifies the compiler binary. -/
+`inlineScalars` for wasm and `prepareModule`). `compiler` identifies the compiler binary. -/
 def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : String)
     (sched : Bool := false) : Prep := Id.run do
   let m := if wasm then Optimize.inlineScalars m0 else m0
-  let (m, folded) := Optimize.switchFoldModule opts m
+  let (m, folded) := Optimize.prepareModule opts m
   -- the whole-module analyses, beside each other
   let keptT := Task.spawn fun _ =>
     if opts.on "shadow" then Optimize.paramSets m else ({} : Optimize.ParamSets)
@@ -223,7 +223,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     compH := compH.push (Hash.Fast.hexStr text)
   let hw := if sched then Sched.hwFuncsOf m else {}
   let hwText := "\n".intercalate (m.funcs.filterMap fun f => if hw.contains f.name then some f.name else none)
-  let global := Hash.Fast.hexStr (s!"clever-flow-cache v5\nsched={sched} hw={Hash.Fast.hexStr hwText}\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
+  let global := Hash.Fast.hexStr (s!"clever-flow-cache v6\nsched={sched} hw={Hash.Fast.hexStr hwText}\n{compiler}\nwasm={wasm}\n{optionsText opts}\n" ++
     s!"limits={m.limits.heap},{m.limits.stack},{m.limits.abstractStack}\n" ++ reprStr m.imports)
   let keys := Par.parMap (fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))) fs

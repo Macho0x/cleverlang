@@ -13,8 +13,8 @@ export fun divrem(x: U128, y: U128): (U128, U128) = (x / y, x % y)
 export fun times(x: F32, y: F32): F32 = x * y
 
 export fun limbs(x: U64): Bool {
-  val (a,b,c,d,k) = add256c(x,x,x,x,1,0,0,0)
-  val (l,m,n,o,p,q,r,s) = mul256(x,x,x,x,x,x,x,x)
+  val (a, b, c, d, k) = add256c(x, x, x, x, 1, 0, 0, 0)
+  val (l, m, n, o, p, q, r, s) = mul256(x, x, x, x, x, x, x, x)
   (a | b | c | d) == 0 && k == 1 && l == 1 && (m | n | o) == 0 &&
     p == x - 1 && (q & r & s) == x
 }

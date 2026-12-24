@@ -18,6 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLEVER=${CLEVER:-.lake/build/bin/clever}
+case $CLEVER in /*) ;; *) CLEVER=$PWD/$CLEVER ;; esac  # (hash/check.sh runs in its own folder)
 OUT=out/trust
 mkdir -p "$OUT"
 update=0; [[ "${1:-}" == --update ]] && update=1

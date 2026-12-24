@@ -42,12 +42,16 @@ impl Write for Net {
   fun writeSome(&mut this, h: U64, src: &Bytes): U64 = this.send(h, src)
 }
 impl Read for In {
-  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.readSome(buf)
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 {
+    val n = this.readSome(buf)
+    if (n == 0u64 && buf.len > 0u64 && this.error() != 0u64) { fsFail } else { n }
+  }
 }
+// The bytes are with the system when it answers: `Out` itself may still hold a short write.
 impl Write for Out {
   fun writeSome(&mut this, h: U64, src: &Bytes): U64 {
     this.write(src)
-    src.len
+    if (this.error() != 0u64) { fsFail } else { src.len }
   }
 }
 
@@ -195,14 +199,16 @@ fun <R: Read> BufReader.readLine(&mut this, src: &mut R, out: &mut Buf<U8>): U64
   this.readUntil(src, 10u8, out)
 
 // Reuse a single line buffer. next replaces its contents, keeps the LF
-// (if present), and returns false only after the last line.
+// (if present), and returns false only after the last line. Input that fails ends there too;
+// `src.error()` tells.
 data LineReader(val reader: BufReader)
 
 fun lineReader(): LineReader = LineReader(bufReaderWith(0u64, 65536u64))
 
 fun LineReader.next(&mut this, src: &mut In, line: &mut Buf<U8>): Bool {
   line.clear()
-  this.reader.readLine(src, line) != 0u64
+  this.reader.readLine(src, line)
+  line.len != 0u64
 }
 
 // Flush explicitly before waiting for an interactive reply and at EOF.

@@ -1,7 +1,15 @@
 // P0-4 proof. Exact wake accounting for timed reads: the same loop as recvWithTimeoutAsync
 // with a counter per resumption. An idle reader must resume exactly once (its
 // deadline), a reader whose peer sends at 50 ms exactly once (its data).
-suspend fun timedRead(net: Net, clk: Clock, c: U64, ms: U64, wakes: &Atomic<U64>, timeouts: &Atomic<U64>, got: &Atomic<U64>) {
+suspend fun timedRead(
+  net: Net,
+  clk: Clock,
+  c: U64,
+  ms: U64,
+  wakes: &Atomic<U64>,
+  timeouts: &Atomic<U64>,
+  got: &Atomic<U64>
+) {
   var n = net
   var k = clk
   var buf = Bytes.zeros(16u64)

@@ -1,0 +1,24 @@
+// SPEC-v3 §2.3, §2.4: a `Bytes` literal and a constant holding such literals are immortal
+// blocks of the data segment, so a `par for` body may lend one to a call: nothing is
+// allocated and no count is written
+const K: Bytes = b"abc"
+const NAMES: Array<Bytes, 2> = [b"xy", b"wxyz"]
+
+fun put(c: &mut Slice<U8>, at: U64, s: &Bytes) {
+  for (i in 0u64 until s.len) { if (at < c.len && i < c.len - at) { c[at + i] = s[i] } }
+}
+
+// a callee that lends a literal itself
+fun mark(
+  c: &mut Slice<U8>,
+  i: U64
+) { if (i % 2u64 == 0u64) { put(c, 0u64, b"E") } else { put(c, 0u64, b"o") } }
+
+export fun fill(out: &mut Array<U8, 64>) {
+  par for (i, c in out.chunksExact(8)) {
+    mark(c, i)
+    put(c, 1u64, b"<>")
+    put(c, 3u64, K)
+    put(c, 6u64, NAMES[i % 2u64])
+  }
+}

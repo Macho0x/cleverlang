@@ -1,0 +1,7 @@
+// SPEC-v3 §4.4: a method borrows its receiver
+fun eat(o: Out): Bytes = "a".utf8
+
+fun main(io: Io): U8 {
+  io.out.write(eat(io.out))
+  0u8
+}

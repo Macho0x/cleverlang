@@ -1,0 +1,9 @@
+// SPEC-v3 §4.4: the move may sit anywhere inside the other argument
+fun eat(s: Fs): U64 = 1u64
+
+fun look(s: &mut Fs, n: U64): U64 = n
+
+fun main(io: Io): U8 {
+  val u = look(io.fs, if (io.args.len() == 1u64) { eat(io.fs) } else { 2u64 })
+  0u8
+}

@@ -110,7 +110,26 @@ fun strFmtHexVec(out: &mut Buf<U8>, b: &Bytes) {
     val hi = lookup16(table, v >> 4)
     val lo = lookup16(table, v & Vec<U8, 16>.splat(15u8))
     shuffle2(hi, lo, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23).storeLe(dst, 0u64)
-    shuffle2(hi, lo, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31).storeLe(dst, 16u64)
+    shuffle2(
+      hi,
+      lo,
+      8,
+      24,
+      9,
+      25,
+      10,
+      26,
+      11,
+      27,
+      12,
+      28,
+      13,
+      29,
+      14,
+      30,
+      15,
+      31
+    ).storeLe(dst, 16u64)
   }
   var i = blocks * 16u64
   while (n - i >= 4u64) decreases (n - i) {

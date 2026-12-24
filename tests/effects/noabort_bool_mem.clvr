@@ -1,0 +1,4 @@
+// SPEC-v3 §1.3: a `Bool` byte the host passes in memory is checked and traps `boundary`, so
+// `@noabort(strict)` fails (see noabort_bool.clvr for a `Bool` passed by value)
+@noabort(strict)
+export fun load(c: &Bool): U32 = c.toU32()
