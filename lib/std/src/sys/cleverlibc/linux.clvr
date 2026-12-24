@@ -454,3 +454,22 @@ unsafe partial fun scanBatchFast(
   eof: Bool
 ): U64 =
   sysAgain
+
+// What proc.clvr needs of the kernel. A plain fork: SIGCHLD and no shared memory.
+unsafe fun procFork(): U64 = kernel(nr(220, 56), 17, 0, 0, 0, 0, 0)
+unsafe fun procPipe(p: RawPtr): U64 = k3(nr(59, 293), addr(p), 0x80000, 0)
+unsafe fun procDup(fd: U64, to: U64): U64 = k3(nr(24, 292), fd, to, 0)
+unsafe fun procChdir(path: RawPtr): U64 = k3(nr(49, 80), addr(path), 0, 0)
+unsafe fun procExec(path: RawPtr, argv: RawPtr, env: RawPtr): U64 =
+  k3(nr(221, 59), addr(path), addr(argv), addr(env))
+unsafe fun procWait(pid: U64, st: RawPtr, flags: U64): U64 =
+  kernel(nr(260, 61), pid, addr(st), flags, 0, 0, 0)
+// SIGKILL for the process group.
+unsafe fun procKill(pid: U64) { k3(nr(129, 62), 0u64 -% pid, 9, 0) }
+// In the child: a process group of its own, SIGPIPE as by default, no signal blocked.
+unsafe fun procReset(scratch: RawPtr) {
+  k3(nr(154, 109), 0, 0, 0)
+  sysio_memset(scratch, 0, 32)
+  kernel(nr(134, 13), 13, addr(scratch), 0, 8, 0, 0)
+  kernel(nr(135, 14), 2, addr(scratch), 0, 8, 0, 0)
+}

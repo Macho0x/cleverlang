@@ -42,6 +42,7 @@
 #include <sys/uio.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -1548,3 +1549,167 @@ uint64_t clever_jit_free(uint8_t *jit, uint64_t h) {
   }
 }
 
+/* ---- processes ---------------------------------------------------------------------- */
+
+/* The record of a child (`Proc.runIn` owns its 128 bytes): words pid, standard output's and
+ * standard error's read end (UINT64_MAX once closed), and the deadline in monotonic
+ * nanoseconds (UINT64_MAX: none). As lib/std/src/sys/cleverlibc/proc.clvr. */
+typedef struct { uint64_t pid, fd[2], deadline; } clv_proc;
+
+/* Without pipe2 a pipe is inheritable for a moment: no other child may start then, or it
+ * would hold the pipe open. */
+static pthread_mutex_t clv_proc_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void clv_proc_close(int *p) {
+  for (int k = 0; k < 2; k++) if (p[k] >= 0) close(p[k]);
+}
+/* A close-on-exec pipe, never on descriptors 0 to 2, which the child replaces. */
+static int clv_proc_pipe(int p[2]) {
+#ifdef __linux__
+  if (pipe2(p, O_CLOEXEC) != 0) { p[0] = p[1] = -1; return errno; }
+#else
+  if (pipe(p) != 0) { p[0] = p[1] = -1; return errno; }
+#endif
+  for (int k = 0; k < 2; k++) {
+    if (p[k] < 3) {
+      int fd = fcntl(p[k], F_DUPFD_CLOEXEC, 3), why = errno;
+      if (fd < 0) return why;
+      close(p[k]);
+      p[k] = fd;
+    } else if (fcntl(p[k], F_SETFD, FD_CLOEXEC) != 0) return errno;
+  }
+  return 0;
+}
+/* The child of a process that may have threads: async-signal-safe calls only. */
+static _Noreturn void clv_proc_child(const char *path, char **argv, const char *cwd, int out, int err, int report) {
+  setpgid(0, 0);
+  sigset_t none;
+  sigemptyset(&none);
+  signal(SIGPIPE, SIG_DFL);
+  sigprocmask(SIG_SETMASK, &none, NULL);
+  if (!*cwd || chdir(cwd) == 0) {
+    int in = open("/dev/null", O_RDONLY);
+    if (in >= 0 && (in == 0 || dup2(in, 0) == 0) && dup2(out, 1) == 1 && dup2(err, 2) == 2) {
+      if (in > 2) close(in);
+      execv(path, argv);
+    }
+  }
+  int why = errno;
+  ssize_t r = write(report, &why, sizeof why);
+  (void)r;
+  _exit(127);
+}
+static int clv_proc_reap(pid_t pid, int *st) {
+  pid_t r;
+  do { r = waitpid(pid, st, 0); } while (r < 0 && errno == EINTR);
+  return r == pid;
+}
+
+uint64_t clever_io_proc_start(uint8_t *proc, uint8_t *args, uint64_t n, uint64_t count, uint8_t *path, uint64_t pn,
+                              uint8_t *cwd, uint64_t cn, uint64_t ms, uint8_t *rec, uint64_t rn) {
+  (void)pn; (void)cn; (void)rn;
+  clv_jit_advance(proc);
+  if (count >= SIZE_MAX / sizeof(char *) - 1) return E2BIG;
+  char **argv = malloc((size_t)(count + 1) * sizeof *argv);
+  if (!argv) return ENOMEM;
+  uint64_t at = 0;
+  for (uint64_t i = 0; i < count && at < n; i++) {
+    argv[i] = (char *)args + at;
+    at += strlen(argv[i]) + 1;
+  }
+  argv[count] = NULL;
+  int out[2] = {-1, -1}, err[2] = {-1, -1}, report[2] = {-1, -1};
+  pid_t pid = -1;
+  pthread_mutex_lock(&clv_proc_mu);
+  int why = clv_proc_pipe(out);
+  if (!why) why = clv_proc_pipe(err);
+  if (!why) why = clv_proc_pipe(report);
+  if (!why) {
+    pid = fork();
+    if (pid == 0) clv_proc_child((char *)path, argv, (char *)cwd, out[1], err[1], report[1]);
+    if (pid < 0) why = errno;
+  }
+  pthread_mutex_unlock(&clv_proc_mu);
+  free(argv);
+  if (pid > 0) {
+    /* exec closes the child's end; before that, only a failure writes to it */
+    close(report[1]);
+    report[1] = -1;
+    ssize_t r;
+    do { r = read(report[0], &why, sizeof why); } while (r < 0 && errno == EINTR);
+    if (r != sizeof why) why = 0;
+    else { int st; clv_proc_reap(pid, &st); if (!why) why = EIO; }
+  }
+  clv_proc_close(report);
+  if (why) {
+    clv_proc_close(out);
+    clv_proc_close(err);
+    return (uint64_t)why;
+  }
+  close(out[1]);
+  close(err[1]);
+  uint64_t now = sysabi_clock(false);
+  clv_proc p = {(uint64_t)pid, {(uint64_t)out[0], (uint64_t)err[0]},
+                ms > (UINT64_MAX - 1 - now) / 1000000 ? UINT64_MAX : now + ms * 1000000};
+  memcpy(rec, &p, sizeof p);
+  return 0;
+}
+
+/* Milliseconds until the deadline, rounded up and at most `most`; 0 once it has passed. */
+static int clv_proc_left(const clv_proc *p, int most) {
+  if (p->deadline == UINT64_MAX) return most;
+  uint64_t now = sysabi_clock(false);
+  if (now >= p->deadline) return 0;
+  uint64_t ms = (p->deadline - now - 1) / 1000000 + 1;
+  return ms < (uint64_t)most ? (int)ms : most;
+}
+
+uint64_t clever_io_proc_next(uint8_t *proc, uint8_t *rec, uint64_t rn, uint8_t *buf, uint64_t n) {
+  (void)rn;
+  clv_jit_advance(proc);
+  clv_proc p;
+  memcpy(&p, rec, sizeof p);
+  while (p.fd[0] != UINT64_MAX || p.fd[1] != UINT64_MAX) {
+    int left = clv_proc_left(&p, 1000000);
+    if (left == 0) return UINT64_MAX;
+    struct pollfd pf[2] = {{(int)p.fd[0], POLLIN, 0}, {(int)p.fd[1], POLLIN, 0}};
+    if (poll(pf, 2, left) <= 0) continue;
+    for (int k = 0; k < 2; k++) {
+      if (p.fd[k] == UINT64_MAX || !pf[k].revents) continue;
+      ssize_t r = read(pf[k].fd, buf, clv_io_chunk(n));
+      if (r > 0) return ((uint64_t)(k + 1) << 32) | (uint64_t)r;
+      if (r < 0 && errno == EINTR) continue;
+      close(pf[k].fd);
+      p.fd[k] = UINT64_MAX;
+      memcpy(rec, &p, sizeof p);
+    }
+  }
+  return 0;
+}
+
+uint64_t clever_io_proc_finish(uint8_t *proc, uint8_t *rec, uint64_t rn, uint64_t late) {
+  (void)rn;
+  clv_jit_advance(proc);
+  clv_proc p;
+  memcpy(&p, rec, sizeof p);
+  for (int k = 0; k < 2; k++) if (p.fd[k] != UINT64_MAX) close((int)p.fd[k]);
+  pid_t pid = (pid_t)p.pid;
+  int st = 0;
+  /* a child that closed its output may still run: look again, ever less often */
+  if (!late && p.deadline != UINT64_MAX) {
+    for (int step = 1;; step = step < 16 ? step * 2 : 16) {
+      pid_t r = waitpid(pid, &st, WNOHANG);
+      if (r == pid) goto done;
+      if (r < 0 && errno != EINTR) return UINT64_MAX;
+      int left = clv_proc_left(&p, step);
+      if (left == 0) break;
+      poll(NULL, 0, left);
+    }
+    late = 1;
+  }
+  /* not reaped yet, so its process group's number is still its own */
+  if (late) kill(-pid, SIGKILL);
+  if (!clv_proc_reap(pid, &st)) return UINT64_MAX;
+done:
+  return (WIFSIGNALED(st) ? 128u + (uint64_t)WTERMSIG(st) : (uint64_t)WEXITSTATUS(st)) | (late ? 256u : 0u);
+}
