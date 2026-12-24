@@ -112,13 +112,51 @@ F2 = (f2add, f2sub, f2mul, f2inv, (0, 0), (3, 0))
 
 
 def g_mul(k, P, F):
-    R = None
-    while k:
-        if k & 1:
-            R = g_add(R, P, *F)
-        P = g_add(P, P, *F)
-        k >>= 1
-    return R
+    """[k] P by double-and-add in Jacobian coordinates (x = X / Z^2, y = Y / Z^3; Z = 0 is
+    the identity): the point `g_add` gives, with one field inversion instead of one a step."""
+    if P is None or k == 0:
+        return None
+    _, sub, mul, inv, zero, _ = F
+    x, y = P
+    one = mul(x, inv(x)) if x != zero else mul(y, inv(y))      # (0, 0) is on neither curve
+    X, Y, Z = x, y, one
+    for bit in bin(k)[3:]:
+        if Z != zero:                                  # double (the curves have a = 0)
+            A, B = mul(X, X), mul(Y, Y)
+            S = mul(X, B)
+            S = sub(S, sub(zero, S))                   # 2 X Y^2
+            S = sub(S, sub(zero, S))                   # 4 X Y^2
+            M = sub(A, sub(zero, sub(A, sub(zero, A))))  # 3 X^2
+            C = mul(B, B)
+            C = sub(C, sub(zero, C))
+            C = sub(C, sub(zero, C))
+            C = sub(C, sub(zero, C))                   # 8 Y^4
+            Z = mul(Y, Z)
+            Z = sub(Z, sub(zero, Z))
+            X = sub(sub(mul(M, M), S), S)
+            Y = sub(mul(M, sub(S, X)), C)
+        if bit == "1":                                 # add the affine P
+            if Z == zero:
+                X, Y, Z = x, y, one
+                continue
+            ZZ = mul(Z, Z)
+            H, R = sub(mul(x, ZZ), X), sub(mul(y, mul(Z, ZZ)), Y)
+            if H == zero:                              # the same x: leave it to g_add
+                zi = inv(Z)
+                zz = mul(zi, zi)
+                T = g_add((mul(X, zz), mul(Y, mul(zz, zi))), P, *F)
+                X, Y, Z = (*T, one) if T else (one, one, zero)
+                continue
+            HH = mul(H, H)
+            V, HHH = mul(X, HH), mul(H, HH)
+            X = sub(sub(sub(mul(R, R), HHH), V), V)
+            Y = sub(mul(R, sub(V, X)), mul(Y, HHH))
+            Z = mul(Z, H)
+    if Z == zero:
+        return None
+    zi = inv(Z)
+    zz = mul(zi, zi)
+    return (mul(X, zz), mul(Y, mul(zz, zi)))
 
 
 def on1(P): return (P[1] * P[1] - P[0] ** 3 - B1) % p == 0
@@ -186,13 +224,51 @@ def pinv(a):
     return (rem + [0] * 12)[:12]
 
 
-def ppow(a, e):
+def ppow_plain(a, e):
     rr = [1] + [0] * 11
     while e:
         if e & 1:
             rr = pmul(rr, a)
         a = pmul(a, a)
         e >>= 1
+    return rr
+
+
+XP = []                                                # X^(i p) for i < 12, on first use
+
+
+def frob(a):
+    """a^p = sum a_i X^(i p): p-th powers are additive in characteristic p, and a_i^p = a_i."""
+    if not XP:
+        xp = ppow_plain([0, 1] + [0] * 10, p)
+        XP.append([1] + [0] * 11)
+        for _ in range(11):
+            XP.append(pmul(XP[-1], xp))
+    return [sum(c * row[j] for c, row in zip(a, XP)) % p for j in range(12)]
+
+
+def ppow(a, e):
+    """a^e. With e = sum d_i p^i in base p, that is the product of (a^(p^i))^(d_i), and the
+    powers share their squarings (four digits a table)."""
+    if e < p:
+        return ppow_plain(a, e)
+    digits, tables = [], []
+    while e:
+        digits.append(e % p)
+        e //= p
+    for i in range(0, len(digits), 4):
+        t = [[1] + [0] * 11]
+        for _ in digits[i:i + 4]:
+            t += [pmul(v, a) for v in t]
+            a = frob(a)
+        tables.append((digits[i:i + 4], t))
+    rr = [1] + [0] * 11
+    for b in range(p.bit_length() - 1, -1, -1):
+        rr = pmul(rr, rr)
+        for ds, t in tables:
+            j = sum((d >> b & 1) << i for i, d in enumerate(ds))
+            if j:
+                rr = pmul(rr, t[j])
     return rr
 
 
@@ -226,19 +302,22 @@ def miller(P, Q):
     Pp, Qq = (emb1(P[0]), emb1(P[1])), untwist(Q)
     T, f = Qq, ONE12
 
-    def line(T, R):
+    def step(T, R):
+        """The line through T and R at P, and T + R: both from the one slope."""
         if T == R:
             lam = pmul(pmul([3] + [0] * 11, pmul(T[0], T[0])), pinv(padd(T[1], T[1])))
         else:
             lam = pmul(psub(R[1], T[1]), pinv(psub(R[0], T[0])))
-        return psub(psub(Pp[1], T[1]), pmul(lam, psub(Pp[0], T[0])))
+        x = psub(psub(pmul(lam, lam), T[0]), R[0])
+        return (psub(psub(Pp[1], T[1]), pmul(lam, psub(Pp[0], T[0]))),
+                (x, psub(pmul(lam, psub(T[0], x)), T[1])))
 
     for i in range(ATE.bit_length() - 2, -1, -1):
-        f = pmul(pmul(f, f), line(T, T))
-        T = g_add(T, T, *F12)
+        ln, T = step(T, T)
+        f = pmul(pmul(f, f), ln)
         if ATE >> i & 1:
-            f = pmul(f, line(T, Qq))
-            T = g_add(T, Qq, *F12)
+            ln, T = step(T, Qq)
+            f = pmul(f, ln)
     return f
 
 
