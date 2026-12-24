@@ -38,3 +38,4 @@ for name, args, status, expected in [
     assert (p.returncode, p.stdout, p.stderr) == (status, expected+"\n", ""), p
 PY
 python3 "$src/dns-peer.py" "$dir/ipv6" localhost
+python3 "$src/dns-first-peer.py" "$dir/dns_first"
